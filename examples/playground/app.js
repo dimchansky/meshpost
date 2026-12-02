@@ -1,16 +1,12 @@
-import { joinRoom, manualSignaling, tabSignaling } from '../../dist/index.js'
+import { joinRoom, manualSignaling, mqttSignaling } from '../../dist/index.js'
+import { autoSignaling } from './relay.js'
 
 const el = (id) => document.getElementById(id)
 const query = new URLSearchParams(location.hash.slice(1))
 el('name').value = query.get('room') || 'room-' + crypto.randomUUID().slice(0, 8)
-el('mode').value =
-  query.get('mode') === 'manual' || (!query.has('mode') && location.protocol === 'file:')
-    ? 'manual'
-    : 'tabs'
-el('mode').onchange = () => {
-  el('localOption').hidden = el('mode').value !== 'manual'
-}
-el('mode').onchange()
+const isManualMode = () => query.get('mode') === 'manual'
+const customRelay = () => query.get('relay')
+
 let room,
   manual,
   frame,
@@ -28,9 +24,19 @@ function log(text) {
   el('messages').prepend(item)
   if (el('messages').children.length > 50) el('messages').lastChild.remove()
 }
+function renderRecipients() {
+  const select = el('recipient')
+  const connected = new Set(room?.peers ?? [])
+  for (const option of select.options) {
+    const id = option.value
+    const suffix = connected.has(id) ? ' · connected' : ' · pending'
+    option.textContent = id.slice(0, 8) + suffix
+  }
+}
 function renderStatus() {
   el('status').textContent =
     'Discovery: ' + room.signalingState + ' · Connected peers: ' + room.peers.length
+  if (manual) renderRecipients()
 }
 function draw(id, x, y) {
   let dot = pointers.get(id)
@@ -57,35 +63,70 @@ function receive(id, bytes, delivery) {
     draw(id, view.getUint16(5) / 65535, view.getUint16(7) / 65535)
   }
 }
+function syncOutgoingField() {
+  const next = replies.get(el('recipient').value) ?? ''
+  if (el('outgoing').value !== next) el('outgoing').value = next
+}
 function outgoing(id, text) {
-  if (!replies.has(id)) el('recipient').add(new Option(id.slice(0, 8), id))
+  const select = el('recipient')
+  if (!replies.has(id)) {
+    select.add(new Option(id.slice(0, 8) + ' · pending', id))
+    if (!select.value) select.value = id
+  }
   replies.set(id, text)
-  el('outgoing').value = replies.get(el('recipient').value) ?? ''
+  const connected = new Set(room?.peers ?? [])
+  if (!el('outgoing').value || connected.has(select.value)) {
+    select.value = id
+  }
+  syncOutgoingField()
+  el('manualHint').textContent = 'Reply ready for ' + id.slice(0, 8)
 }
-el('recipient').onchange = () => {
-  el('outgoing').value = replies.get(el('recipient').value) ?? ''
+el('recipient').onchange = syncOutgoingField
+
+async function copyField(fieldId, buttonId) {
+  const text = el(fieldId).value
+  if (!text) return
+  try {
+    await navigator.clipboard.writeText(text)
+    const button = el(buttonId)
+    button.textContent = 'Copied'
+    setTimeout(() => {
+      button.textContent = 'Copy'
+    }, 1500)
+  } catch {
+    el(fieldId).select()
+  }
 }
+el('copyContact').onclick = () => copyField('contact', 'copyContact')
+el('copyOutgoing').onclick = () => copyField('outgoing', 'copyOutgoing')
+
 el('setup').onsubmit = (event) => {
   event.preventDefault()
   el('error').textContent = ''
   try {
-    const name = el('name').value,
-      mode = el('mode').value
-    const iceServers = JSON.parse(el('ice').value)
-    if (!Array.isArray(iceServers)) throw Error('Expected an array of ICE servers')
-    // Validate browser-specific ICE options before entering the room.
-    new RTCPeerConnection({ iceServers }).close()
-    manual =
-      mode === 'manual'
-        ? manualSignaling(outgoing, { sameDevice: el('sameDevice').checked })
-        : undefined
+    const name = el('name').value
+    const useManual = isManualMode()
+    const relayUrl = customRelay()
+    const pass = query.get('pass')
+    manual = useManual ? manualSignaling(outgoing) : undefined
+    const signaling = manual
+      ? manual.signaling
+      : relayUrl
+        ? mqttSignaling({ urls: [relayUrl] })
+        : location.protocol === 'file:'
+          ? mqttSignaling()
+          : autoSignaling()
     room = joinRoom(name, {
-      signaling: manual?.signaling ?? tabSignaling(),
-      rtcConfig: { iceServers },
+      appId: 'meshpost-playground',
+      ...(pass ? { password: pass } : {}),
+      signaling,
       handshakeTimeoutMs: manual ? 180_000 : 35_000
     })
     room.onSignalingChange(renderStatus)
-    room.onPeerJoin(renderStatus)
+    room.onPeerJoin(() => {
+      if (manual) el('manualHint').textContent = ''
+      renderStatus()
+    })
     room.onPeerLeave((id) => {
       pointers.get(id)?.remove()
       pointers.delete(id)
@@ -93,10 +134,15 @@ el('setup').onsubmit = (event) => {
       renderStatus()
     })
     room.onPacket(receive)
-    location.hash = new URLSearchParams({ room: name, mode })
+    const params = new URLSearchParams({ room: name })
+    if (useManual) params.set('mode', 'manual')
+    if (relayUrl) params.set('relay', relayUrl)
+    if (pass) params.set('pass', pass)
+    location.hash = params
     el('invite').href = location.href
     el('invite').target = '_blank'
     el('invite').rel = 'noopener'
+    el('invite').hidden = useManual
     el('contact').value = manual?.contact() ?? ''
     el('roomTitle').textContent = name
     el('myId').textContent = 'Your session: ' + room.id
@@ -111,16 +157,19 @@ el('setup').onsubmit = (event) => {
 el('exchange').onsubmit = (event) => {
   event.preventDefault()
   try {
+    el('manualHint').textContent = 'Preparing reply...'
     manual.accept(el('incoming').value.trim())
     el('incoming').value = ''
     el('error').textContent = ''
   } catch (error) {
+    el('manualHint').textContent = ''
     el('error').textContent = error.message
   }
 }
 el('field').onpointermove = (event) => {
   if (!room) return
   const rect = el('field').getBoundingClientRect()
+  if (!rect.width || !rect.height) return
   const clamp = (n) => Math.max(0, Math.min(1, n))
   pendingPoint = [
     clamp((event.clientX - rect.left) / rect.width),
@@ -163,6 +212,7 @@ function leave() {
   lastSequence.clear()
   for (const id of ['field', 'messages', 'recipient']) el(id).replaceChildren()
   for (const id of ['outgoing', 'incoming', 'contact']) el(id).value = ''
+  el('manualHint').textContent = ''
   el('error').textContent = ''
   el('setup').hidden = false
   el('session').hidden = true

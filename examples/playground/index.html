@@ -14,26 +14,6 @@
         <label
           >Room <input id="name" required pattern="[A-Za-z0-9_-]{1,64}" maxlength="64"
         /></label>
-        <label
-          >Discovery
-          <select id="mode">
-            <option value="tabs">Local tabs</option>
-            <option value="manual">Manual exchange</option>
-          </select></label
-        >
-        <label id="localOption"
-          ><span
-            ><input id="sameDevice" type="checkbox" /> Both browsers are on this device</span
-          ></label
-        >
-        <details>
-          <summary>ICE servers</summary>
-          <label>WebRTC iceServers JSON <textarea id="ice" spellcheck="false">[]</textarea></label>
-          <p>
-            Leave empty for a local test. For different networks, supply STUN or TURN servers you
-            can use.
-          </p>
-        </details>
         <button>Join room</button>
       </form>
       <p id="error" role="alert"></p>
@@ -48,15 +28,22 @@
         <section id="manual" hidden>
           <h3>Connect two browsers</h3>
           <p>
-            Send your contact to the other browser. Paste each reply addressed to you until both
-            browsers show a connected peer. Repeat for each pair.
+            Send your contact to the other browser, then exchange replies until both show a
+            connected peer. Repeat for each pair.
           </p>
-          <label>Your contact <textarea id="contact" readonly></textarea></label>
+          <div class="field-row">
+            <label>Your contact <textarea id="contact" readonly></textarea></label>
+            <button type="button" id="copyContact" class="secondary">Copy</button>
+          </div>
           <label
             >Outgoing recipient
             <select id="recipient"></select
           ></label>
-          <label>Reply to send <textarea id="outgoing" readonly></textarea></label>
+          <div class="field-row">
+            <label>Reply to send <textarea id="outgoing" readonly></textarea></label>
+            <button type="button" id="copyOutgoing" class="secondary">Copy</button>
+          </div>
+          <p id="manualHint" role="status"></p>
           <form id="exchange">
             <label>Incoming contact or reply <textarea id="incoming" required></textarea></label
             ><button>Apply connection text</button>
