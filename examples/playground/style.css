@@ -230,6 +230,15 @@ button.danger:hover {
   align-items: end;
 }
 
+.password-row {
+  grid-template-columns: 1fr auto auto;
+}
+
+.icon-btn {
+  padding: 0.6rem;
+  min-width: 2.55rem;
+}
+
 .field-row label {
   margin-bottom: 0;
 }

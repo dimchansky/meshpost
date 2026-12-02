@@ -404,14 +404,22 @@ test('playground auto-generates password, shares display names via profile chann
   try {
     const alice = await first.newPage()
     await alice.goto(origin + '/')
-    // Fresh room on localhost pre-fills a strong password automatically.
+    // Fresh room on localhost pre-fills a strong password masked by default, with eye toggle.
+    await expect(alice.locator('#password')).toHaveAttribute('type', 'password')
     const generatedPass = await alice.locator('#password').inputValue()
     expect(generatedPass.length).toBeGreaterThanOrEqual(12)
+    await alice.locator('#togglePassword').click()
+    await expect(alice.locator('#password')).toHaveAttribute('type', 'text')
+    await alice.locator('#togglePassword').click()
+    await expect(alice.locator('#password')).toHaveAttribute('type', 'password')
+
     await alice.locator('#displayName').fill('Alice')
     await alice.getByRole('button', { name: 'Join room' }).click()
     await expect(alice.locator('#lockBadge')).toBeVisible()
 
-    // Invite URL carries both room and password so Bob and Carol join with one click.
+    // Address bar no longer exposes room or password, while invite link keeps both.
+    expect(alice.url()).not.toContain('pass=')
+    expect(alice.url()).not.toContain('room=')
     const inviteUrl = await alice.locator('#invite').getAttribute('href')
     expect(inviteUrl).toContain('pass=' + encodeURIComponent(generatedPass))
 

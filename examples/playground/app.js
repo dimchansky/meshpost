@@ -20,6 +20,7 @@ let manual
 
 // UI, presence, and animation state.
 let myName = ''
+let inviteUrl = ''
 let directTarget = null
 let frame
 let pendingPoint
@@ -92,6 +93,7 @@ function initSetupForm() {
   }
 
   el('password').disabled = !passwordSupported
+  el('togglePassword').disabled = !passwordSupported
   el('regenPassword').disabled = !passwordSupported
   if (!passwordSupported) {
     el('password').value = ''
@@ -226,14 +228,20 @@ function connectRoom(name) {
     })
   })
 
-  // Keep room parameters in the URL hash so the invite link matches this session.
+  // Build the shareable invite URL in memory, then strip room & password from the address bar.
   const params = new URLSearchParams({ room: name })
   if (useManual) params.set('mode', 'manual')
   if (relayUrl) params.set('relay', relayUrl)
   if (pass) params.set('pass', pass)
-  location.hash = params
+  const baseUrl = location.href.split('#')[0]
+  inviteUrl = baseUrl + '#' + params.toString()
+  try {
+    history.replaceState(null, '', location.pathname + location.search)
+  } catch {
+    // Ignore history restrictions on opaque origins.
+  }
 
-  el('invite').href = location.href
+  el('invite').href = inviteUrl
   el('invite').target = '_blank'
   el('invite').rel = 'noopener'
   el('invite').hidden = useManual
@@ -414,6 +422,16 @@ async function copyText(text, buttonId, fallbackFieldId) {
 // 5. DOM event handlers
 // ---------------------------------------------------------------------------
 
+el('togglePassword').onclick = () => {
+  const input = el('password')
+  const show = input.type === 'password'
+  input.type = show ? 'text' : 'password'
+  el('togglePassword').setAttribute('aria-pressed', String(show))
+  el('togglePassword').setAttribute('aria-label', show ? 'Hide password' : 'Show password')
+  el('eyeOpen').hidden = show
+  el('eyeClosed').hidden = !show
+}
+
 el('regenPassword').onclick = () => {
   el('password').value = generatePassword()
 }
@@ -427,7 +445,7 @@ el('modeToggle').onclick = (event) => {
 el('recipient').onchange = syncOutgoingField
 el('copyContact').onclick = () => copyText(el('contact').value, 'copyContact', 'contact')
 el('copyOutgoing').onclick = () => copyText(el('outgoing').value, 'copyOutgoing', 'outgoing')
-el('copyInvite').onclick = () => copyText(location.href, 'copyInvite')
+el('copyInvite').onclick = () => copyText(inviteUrl, 'copyInvite')
 
 el('setup').onsubmit = (event) => {
   event.preventDefault()
