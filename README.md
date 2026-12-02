@@ -144,18 +144,19 @@ Creates a room, assigns a random ID (`room.id`), and immediately starts looking 
 
 ### `Room`
 
-| Member                                            | Description                                                                                             |
-| ------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
-| `room.id`                                         | Local session ID (`string`). A page reload creates a new ID.                                            |
-| `room.peers`                                      | Current list of connected peer IDs (returns a fresh copy each time).                                    |
-| `room.signalingState`                             | Current adapter state: `'connecting' \| 'online' \| 'offline' \| 'closed'`.                             |
-| `room.send(bytes, { to?, delivery? })`            | Sends a `Uint8Array`. `delivery` defaults to `'unreliable'`. Returns `ReadonlyMap<string, SendResult>`. |
-| `room.onPacket((from, bytes, delivery) => ...)`   | Runs when a packet arrives. Returns an unsubscribe function.                                            |
-| `room.onDrain((peerId, delivery) => ...)`         | Runs when a full send buffer has space again (after `send()` returned `'busy'`). Returns unsubscribe.   |
-| `room.onPeerJoin((peerId) => ...)`                | Runs when a peer finishes connecting and is ready to exchange packets. Returns unsubscribe.             |
-| `room.onPeerLeave((peerId) => ...)`               | Runs when a connected peer disconnects. Returns unsubscribe.                                            |
-| `room.onSignalingChange((state, reason?) => ...)` | Runs on future `signalingState` changes. Returns unsubscribe.                                           |
-| `room.leave()`                                    | Leaves the room, tells peers you left, and closes all connections. Safe to call more than once.         |
+| Member                                            | Description                                                                                                          |
+| ------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| `room.id`                                         | Local session ID (`string`). A page reload creates a new ID.                                                         |
+| `room.peers`                                      | Current list of connected peer IDs (returns a fresh copy each time).                                                 |
+| `room.signalingState`                             | Current adapter state: `'connecting' \| 'online' \| 'offline' \| 'closed'`.                                          |
+| `room.send(bytes, { to?, delivery? })`            | Sends a `Uint8Array`. `delivery` defaults to `'unreliable'`. Returns `ReadonlyMap<string, SendResult>`.              |
+| `room.getStats(peerId)`                           | Returns `Promise<PeerStats \| null>` with ping, route, byte counts, and send buffer sizes (`null` if not connected). |
+| `room.onPacket((from, bytes, delivery) => ...)`   | Runs when a packet arrives. Returns an unsubscribe function.                                                         |
+| `room.onDrain((peerId, delivery) => ...)`         | Runs when a full send buffer has space again (after `send()` returned `'busy'`). Returns unsubscribe.                |
+| `room.onPeerJoin((peerId) => ...)`                | Runs when a peer finishes connecting and is ready to exchange packets. Returns unsubscribe.                          |
+| `room.onPeerLeave((peerId) => ...)`               | Runs when a connected peer disconnects. Returns unsubscribe.                                                         |
+| `room.onSignalingChange((state, reason?) => ...)` | Runs on future `signalingState` changes. Returns unsubscribe.                                                        |
+| `room.leave()`                                    | Leaves the room, tells peers you left, and closes all connections. Safe to call more than once.                      |
 
 ### `SendResult`
 
@@ -167,6 +168,19 @@ Creates a room, assigns a random ID (`room.id`), and immediately starts looking 
 | `'busy'`        | Send buffer is full (`64 KiB` unreliable / `256 KiB` reliable). Wait for `onDrain`. |
 | `'unavailable'` | Target peer is not connected, unknown, or is yourself.                              |
 | `'too-large'`   | Packet is larger than 16,384 bytes (or larger than the other browser allows).       |
+
+### `PeerStats`
+
+`await room.getStats(peerId)` returns a read-only snapshot for a connected peer, or `null` if the peer is not connected or the room is closed:
+
+| Field                | Type                               | Meaning                                                                                           |
+| -------------------- | ---------------------------------- | ------------------------------------------------------------------------------------------------- |
+| `rttMs`              | `number \| null`                   | Current round-trip ping in whole milliseconds (`null` if not measured yet).                       |
+| `route`              | `'direct' \| 'relay' \| 'unknown'` | `'direct'` for peer-to-peer, `'relay'` through a TURN server, or `'unknown'` if not reported yet. |
+| `bytesSent`          | `number`                           | Total app payload bytes sent to this peer across both channels.                                   |
+| `bytesReceived`      | `number`                           | Total app payload bytes received from this peer across both channels.                             |
+| `bufferedUnreliable` | `number`                           | Bytes currently waiting in the unreliable send buffer.                                            |
+| `bufferedReliable`   | `number`                           | Bytes currently waiting in the reliable send buffer.                                              |
 
 ### `createChannel(room, name, options?)`
 

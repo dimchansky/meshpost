@@ -42,7 +42,7 @@ This document specifies limits, lifecycle rules, wire formats, and security boun
 - A `failed` or `closed` connection drops immediately.
 - A transient `disconnected` state waits `8,000` ms before dropping.
 - Calling `room.leave()` more than once has no extra effect.
-- Local `room.send()` throws immediately after `leave()` starts.
+- Local `room.send()` throws immediately after `leave()` starts. `room.getStats()` returns `Promise<null>` instead of throwing.
 - `room.signalingState` changes to `'closed'` before `onPeerLeave` callbacks run.
 - `onSignalingChange` emits `'closed'` at most once.
 - Meshpost attempts to send `meshpost/1/leave` over the reliable channel and waits up to `750` ms before closing the `RTCPeerConnection`.
@@ -78,6 +78,14 @@ This document specifies limits, lifecycle rules, wire formats, and security boun
 - Reliable delivery preserves order only within one live channel. A disconnect can drop unacknowledged packets.
 - Broadcast sends one independent packet to each peer. A send can succeed for one peer and fail for another, and peers can receive packets in different orders.
 - A return value of `'accepted'` never proves that the remote app processed the packet.
+
+### Connection stats (`room.getStats(peerId)`)
+
+- Returns `Promise<PeerStats | null>` for a connected remote peer, or `null` if the peer is unknown, not ready, disconnected while awaiting stats, or the room is closed.
+- `rttMs` is the active ICE candidate pair's `currentRoundTripTime` rounded to whole milliseconds (`>= 0`), or `null` if unavailable.
+- `route` is `'relay'` if either the local or remote active candidate is a TURN `'relay'`, `'direct'` if both candidate types are known and neither is `'relay'`, and `'unknown'` otherwise.
+- `bytesSent` and `bytesReceived` sum WebRTC `data-channel` application payload counters across stream `0` and stream `1` (for the current connection; monotonic across ICE path switches, reset on reconnect).
+- `bufferedUnreliable` and `bufferedReliable` report each channel's `bufferedAmount` read after `pc.getStats()` resolves.
 
 ### Application patterns
 

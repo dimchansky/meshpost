@@ -566,6 +566,174 @@ test('standalone HTML connects isolated profiles using only pasted text and no c
   }
 })
 
+test('room.getStats returns connection stats for connected peers and null otherwise', async ({
+  context
+}) => {
+  const a = await peer(context, 'stats-room')
+  const b = await peer(context, 'stats-room')
+  await Promise.all([a, b].map((p) => count(p, 1)))
+  const [aid, bid] = await Promise.all([a, b].map(self))
+
+  expect(await a.evaluate((id) => room.getStats(id), 'unknown-id')).toBeNull()
+  expect(await a.evaluate((id) => room.getStats(id), aid)).toBeNull()
+
+  const payload = Array.from({ length: 512 }, (_, i) => i & 0xff)
+  expect(await send(a, payload, { to: bid, delivery: 'reliable' })).toEqual({ [bid]: 'accepted' })
+  await expect.poll(() => records(b)).toContainEqual([aid, payload, 'reliable'])
+
+  await expect
+    .poll(async () => {
+      const s = await a.evaluate((id) => room.getStats(id), bid)
+      return s && s.bytesSent >= 512 ? s : null
+    })
+    .not.toBeNull()
+
+  const statsA = await a.evaluate((id) => room.getStats(id), bid)
+  expect(statsA).not.toBeNull()
+  expect(statsA.route).toBe('direct')
+  expect(statsA.rttMs === null || (Number.isInteger(statsA.rttMs) && statsA.rttMs >= 0)).toBe(true)
+  expect(statsA.bytesSent).toBeGreaterThanOrEqual(512)
+  expect(statsA.bufferedUnreliable).toBeGreaterThanOrEqual(0)
+  expect(statsA.bufferedReliable).toBeGreaterThanOrEqual(0)
+
+  await expect
+    .poll(async () => {
+      const s = await b.evaluate((id) => room.getStats(id), aid)
+      return s && s.bytesReceived >= 512 ? s : null
+    })
+    .not.toBeNull()
+
+  // Exercise all parsePeerStats branches and async edge cases deterministically on the live peer.
+  const edgeCases = await a.evaluate(async (id) => {
+    const pc = pcs[pcs.length - 1]
+    const makeReport = (entries) => new Map(entries)
+
+    // 1. Relay route (remote relay with missing local candidate) + dual data-channel sum + RTT rounding + distinct buffers.
+    Object.defineProperty(links[0], 'bufferedAmount', { value: 123, configurable: true })
+    Object.defineProperty(links[1], 'bufferedAmount', { value: 456, configurable: true })
+    pc.getStats = async () =>
+      makeReport([
+        ['t1', { type: 'transport', selectedCandidatePairId: 'p1' }],
+        [
+          'p1',
+          {
+            type: 'candidate-pair',
+            state: 'succeeded',
+            currentRoundTripTime: 0.0236,
+            remoteCandidateId: 'rc1'
+          }
+        ],
+        ['rc1', { type: 'remote-candidate', candidateType: 'relay' }],
+        ['dc0', { type: 'data-channel', bytesSent: 100, bytesReceived: 200 }],
+        ['dc1', { type: 'data-channel', bytesSent: 50, bytesReceived: 75 }]
+      ])
+    const relay = await room.getStats(id)
+
+    // 2. Firefox fallback (no transport, pair.selected === true wins over other succeeded+nominated pairs) + 0ms RTT.
+    pc.getStats = async () =>
+      makeReport([
+        [
+          'p_other',
+          {
+            type: 'candidate-pair',
+            state: 'succeeded',
+            nominated: true,
+            currentRoundTripTime: 0.5,
+            localCandidateId: 'lc_host',
+            remoteCandidateId: 'rc_host'
+          }
+        ],
+        [
+          'p_selected',
+          {
+            type: 'candidate-pair',
+            state: 'succeeded',
+            selected: true,
+            currentRoundTripTime: 0,
+            localCandidateId: 'lc_relay',
+            remoteCandidateId: 'rc_host'
+          }
+        ],
+        ['lc_host', { type: 'local-candidate', candidateType: 'host' }],
+        ['lc_relay', { type: 'local-candidate', candidateType: 'relay' }],
+        ['rc_host', { type: 'remote-candidate', candidateType: 'srflx' }]
+      ])
+    const firefoxSelected = await room.getStats(id)
+
+    // 3. Nominated fallback + unknown route when only one non-relay candidate is known + negative/NaN RTT -> null.
+    pc.getStats = async () =>
+      makeReport([
+        [
+          'p_nom',
+          {
+            type: 'candidate-pair',
+            state: 'succeeded',
+            nominated: true,
+            currentRoundTripTime: -0.1,
+            localCandidateId: 'lc_only'
+          }
+        ],
+        ['lc_only', { type: 'local-candidate', candidateType: 'host' }]
+      ])
+    const singleCandidate = await room.getStats(id)
+
+    // 4. Succeeded-only fallback with Infinity RTT and no candidates -> route 'unknown', rttMs null.
+    pc.getStats = async () =>
+      makeReport([
+        ['p_succ', { type: 'candidate-pair', state: 'succeeded', currentRoundTripTime: Infinity }]
+      ])
+    const succeededFallback = await room.getStats(id)
+
+    // 5. Rejected pc.getStats() resolves to null instead of rejecting.
+    pc.getStats = async () => {
+      throw new Error('pc closed')
+    }
+    const rejected = await room.getStats(id)
+
+    // 6. Calling room.leave() while pc.getStats() is still pending resolves to null.
+    let resolvePending
+    pc.getStats = () =>
+      new Promise((resolve) => {
+        resolvePending = resolve
+      })
+    const pendingPromise = room.getStats(id)
+    room.leave()
+    resolvePending(makeReport([]))
+    const midAwaitLeave = await pendingPromise
+
+    // 7. Calling getStats() after leave() resolves to null.
+    const afterLeave = await room.getStats(id)
+
+    return {
+      relay,
+      firefoxSelected,
+      singleCandidate,
+      succeededFallback,
+      rejected,
+      midAwaitLeave,
+      afterLeave
+    }
+  }, bid)
+
+  expect(edgeCases.relay).toEqual({
+    rttMs: 24,
+    route: 'relay',
+    bytesSent: 150,
+    bytesReceived: 275,
+    bufferedUnreliable: 123,
+    bufferedReliable: 456
+  })
+  expect(edgeCases.firefoxSelected.route).toBe('relay')
+  expect(edgeCases.firefoxSelected.rttMs).toBe(0)
+  expect(edgeCases.singleCandidate.route).toBe('unknown')
+  expect(edgeCases.singleCandidate.rttMs).toBeNull()
+  expect(edgeCases.succeededFallback.route).toBe('unknown')
+  expect(edgeCases.succeededFallback.rttMs).toBeNull()
+  expect(edgeCases.rejected).toBeNull()
+  expect(edgeCases.midAwaitLeave).toBeNull()
+  expect(edgeCases.afterLeave).toBeNull()
+})
+
 test('createChannel multiplexes named logical channels without cross-talk or collisions', async ({
   context
 }) => {

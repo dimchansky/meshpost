@@ -32,11 +32,21 @@ export interface SendOptions {
   delivery?: Delivery
 }
 export type SendResult = 'accepted' | 'unavailable' | 'busy' | 'too-large'
+export type PeerRoute = 'direct' | 'relay' | 'unknown'
+export interface PeerStats {
+  readonly rttMs: number | null
+  readonly route: PeerRoute
+  readonly bytesSent: number
+  readonly bytesReceived: number
+  readonly bufferedUnreliable: number
+  readonly bufferedReliable: number
+}
 export interface Room {
   readonly id: string
   readonly peers: readonly string[]
   readonly signalingState: SignalingState
   send(bytes: Uint8Array, options?: SendOptions): ReadonlyMap<string, SendResult>
+  getStats(peerId: string): Promise<PeerStats | null>
   onPacket(fn: (from: string, bytes: Uint8Array, delivery: Delivery) => void): () => void
   onDrain(fn: (id: string, delivery: Delivery) => void): () => void
   onPeerJoin(fn: (id: string) => void): () => void
@@ -70,6 +80,101 @@ function listeners<T extends unknown[]>() {
 }
 
 const maxPacket = 16 * 1024
+
+interface RawStat {
+  type?: unknown
+  selectedCandidatePairId?: unknown
+  selected?: unknown
+  state?: unknown
+  nominated?: unknown
+  currentRoundTripTime?: unknown
+  localCandidateId?: unknown
+  remoteCandidateId?: unknown
+  candidateType?: unknown
+  bytesSent?: unknown
+  bytesReceived?: unknown
+}
+
+function asStat(value: unknown): RawStat | undefined {
+  return value && typeof value === 'object' ? (value as RawStat) : undefined
+}
+
+function nonNegativeNumber(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null
+}
+
+function parsePeerStats(
+  report: RTCStatsReport,
+  bufferedUnreliable: number,
+  bufferedReliable: number
+): PeerStats {
+  const byId = new Map<string, RawStat>()
+  let bytesSent = 0
+  let bytesReceived = 0
+  let selectedId: string | undefined
+  let selectedPair: RawStat | undefined
+  let nominatedPair: RawStat | undefined
+  let succeededPair: RawStat | undefined
+
+  report.forEach((raw, id) => {
+    const stat = asStat(raw)
+    if (!stat) return
+    byId.set(id, stat)
+    if (stat.type === 'data-channel') {
+      bytesSent += nonNegativeNumber(stat.bytesSent) ?? 0
+      bytesReceived += nonNegativeNumber(stat.bytesReceived) ?? 0
+    } else if (stat.type === 'transport' && typeof stat.selectedCandidatePairId === 'string') {
+      selectedId = stat.selectedCandidatePairId
+    } else if (stat.type === 'candidate-pair') {
+      if (stat.selected === true && !selectedPair) selectedPair = stat
+      if (stat.state === 'succeeded') {
+        if (stat.nominated === true && !nominatedPair) nominatedPair = stat
+        if (!succeededPair) succeededPair = stat
+      }
+    }
+  })
+
+  let activePair: RawStat | undefined
+  if (selectedId) {
+    const pair = byId.get(selectedId)
+    if (pair?.type === 'candidate-pair') activePair = pair
+  }
+  activePair ??= selectedPair ?? nominatedPair ?? succeededPair
+
+  const rttSec = activePair ? nonNegativeNumber(activePair.currentRoundTripTime) : null
+  const rttMs = rttSec !== null ? Math.round(rttSec * 1000) : null
+
+  let route: PeerRoute = 'unknown'
+  if (activePair) {
+    const local =
+      typeof activePair.localCandidateId === 'string'
+        ? byId.get(activePair.localCandidateId)
+        : undefined
+    const remote =
+      typeof activePair.remoteCandidateId === 'string'
+        ? byId.get(activePair.remoteCandidateId)
+        : undefined
+    const localType =
+      local?.type === 'local-candidate' && typeof local.candidateType === 'string'
+        ? local.candidateType
+        : undefined
+    const remoteType =
+      remote?.type === 'remote-candidate' && typeof remote.candidateType === 'string'
+        ? remote.candidateType
+        : undefined
+    if (localType === 'relay' || remoteType === 'relay') route = 'relay'
+    else if (localType && remoteType) route = 'direct'
+  }
+
+  return {
+    rttMs,
+    route,
+    bytesSent,
+    bytesReceived,
+    bufferedUnreliable,
+    bufferedReliable
+  }
+}
 const bufferLimit = { unreliable: 64 * 1024, reliable: 256 * 1024 }
 const establishTimeout = 35_000
 const gatherTimeoutDefault = 2_500
@@ -478,6 +583,23 @@ export function joinRoom(name: string, options: RoomOptions): Room {
     onPeerJoin: joins.add,
     onPeerLeave: leaves.add,
     onSignalingChange: status.add,
+    async getStats(peerId) {
+      if (stopped || peerId === self) return null
+      const peer = peers.get(peerId)
+      const link = peer?.link
+      if (!peer || !link?.ready) return null
+      try {
+        const report = await link.pc.getStats()
+        if (stopped || peer.link !== link || !link.ready) return null
+        return parsePeerStats(
+          report,
+          link.channels.unreliable.bufferedAmount,
+          link.channels.reliable.bufferedAmount
+        )
+      } catch {
+        return null
+      }
+    },
     send(bytes, { to, delivery = 'unreliable' } = {}) {
       if (stopped) throw new Error('Room is closed')
       if (!(bytes instanceof Uint8Array)) throw new TypeError('Expected a Uint8Array')
