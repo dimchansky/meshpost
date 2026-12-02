@@ -395,6 +395,59 @@ test('size limits, empty packets, per-peer backpressure, unsubscribe, validation
   expect(check.closedCount).toBe(1)
 })
 
+test('playground auto-generates password, shares display names via profile channel, and supports direct chat', async ({
+  browser
+}) => {
+  const first = await browser.newContext(),
+    second = await browser.newContext(),
+    third = await browser.newContext()
+  try {
+    const alice = await first.newPage()
+    await alice.goto(origin + '/')
+    // Fresh room on localhost pre-fills a strong password automatically.
+    const generatedPass = await alice.locator('#password').inputValue()
+    expect(generatedPass.length).toBeGreaterThanOrEqual(12)
+    await alice.locator('#displayName').fill('Alice')
+    await alice.getByRole('button', { name: 'Join room' }).click()
+    await expect(alice.locator('#lockBadge')).toBeVisible()
+
+    // Invite URL carries both room and password so Bob and Carol join with one click.
+    const inviteUrl = await alice.locator('#invite').getAttribute('href')
+    expect(inviteUrl).toContain('pass=' + encodeURIComponent(generatedPass))
+
+    const bob = await second.newPage()
+    const carol = await third.newPage()
+    await bob.goto(inviteUrl)
+    await bob.locator('#displayName').fill('Bob')
+    await bob.getByRole('button', { name: 'Join room' }).click()
+
+    await carol.goto(inviteUrl)
+    await carol.locator('#displayName').fill('Carol')
+    await carol.getByRole('button', { name: 'Join room' }).click()
+
+    await expect(alice.locator('#status')).toContainText('Connected peers: 2', { timeout: 15_000 })
+    await expect(bob.locator('#status')).toContainText('Connected peers: 2', { timeout: 15_000 })
+    await expect(carol.locator('#status')).toContainText('Connected peers: 2', { timeout: 15_000 })
+
+    // Display names propagate via the 'profile' logical channel.
+    await expect(alice.locator('#peerList')).toContainText('Bob (')
+    await expect(alice.locator('#peerList')).toContainText('Carol (')
+
+    // Click Bob's pill to send a direct message that Carol does not receive.
+    await alice.locator('#peerList button', { hasText: 'Bob (' }).click()
+    await alice.getByLabel('Message', { exact: true }).fill('Secret for Bob')
+    await alice.getByRole('button', { name: 'Send to peers' }).click()
+
+    await expect(bob.locator('#messages')).toContainText('Secret for Bob')
+    await expect(bob.locator('#messages')).toContainText('Alice (')
+    expect(await carol.locator('#messages').innerText()).not.toContain('Secret for Bob')
+  } finally {
+    await first.close()
+    await second.close()
+    await third.close()
+  }
+})
+
 test('playground automatically connects two isolated browser profiles without checkboxes or config', async ({
   browser
 }) => {

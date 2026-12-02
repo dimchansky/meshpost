@@ -2,54 +2,138 @@ import { createChannel, joinRoom, manualSignaling, mqttSignaling } from '../../d
 import { autoSignaling } from './relay.js'
 
 // ---------------------------------------------------------------------------
-// 1. State and DOM helpers
+// 1. State, helpers, and setup defaults
 // ---------------------------------------------------------------------------
 
 const el = (id) => document.getElementById(id)
 const query = new URLSearchParams(location.hash.slice(1))
 const encoder = new TextEncoder()
 const decoder = new TextDecoder()
+const peerPalette = ['#2563eb', '#7c3aed', '#db2777', '#ea580c', '#0891b2', '#4f46e5', '#15803d']
 
 // Active Meshpost session state.
 let room
 let pointerChannel
 let chatChannel
+let profileChannel
 let manual
 
-// UI and pointer animation state.
+// UI, presence, and animation state.
+let myName = ''
+let directTarget = null
 let frame
 let pendingPoint
 let sequence = 0
+const peerNames = new Map()
 const replies = new Map()
 const pointers = new Map()
 const lastSequence = new Map()
-
-el('name').value = query.get('room') || 'room-' + crypto.randomUUID().slice(0, 8)
 
 function isManualMode() {
   return query.get('mode') === 'manual'
 }
 
+function canEncryptOverMqtt() {
+  return Boolean(globalThis.crypto?.subtle)
+}
+
+function generatePassword() {
+  const bytes = crypto.getRandomValues(new Uint8Array(12))
+  return btoa(String.fromCharCode(...bytes))
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/, '')
+}
+
+function peerColor(peerId) {
+  let hash = 0
+  for (let i = 0; i < peerId.length; i++) hash = (hash * 31 + peerId.charCodeAt(i)) >>> 0
+  return peerPalette[hash % peerPalette.length]
+}
+
+function peerLabel(peerId) {
+  if (room && peerId === room.id) return myName ? myName + ' (You)' : 'You'
+  const name = peerNames.get(peerId)
+  return name ? name + ' (' + peerId.slice(0, 4) + ')' : peerId.slice(0, 8)
+}
+
+function sanitizeName(raw) {
+  return raw.replace(/\s+/g, ' ').trim().slice(0, 24)
+}
+
+function loadSavedName() {
+  try {
+    return sanitizeName(localStorage.getItem('meshpost-name') || '')
+  } catch {
+    return ''
+  }
+}
+
+function saveName(name) {
+  try {
+    if (name) localStorage.setItem('meshpost-name', name)
+    else localStorage.removeItem('meshpost-name')
+  } catch {
+    // Ignore storage errors on restricted origins.
+  }
+}
+
+function initSetupForm() {
+  el('displayName').value = loadSavedName()
+  const hasRoomInUrl = query.has('room')
+  el('name').value = query.get('room') || 'room-' + crypto.randomUUID().slice(0, 8)
+
+  const passwordSupported = isManualMode() || canEncryptOverMqtt()
+  if (query.has('pass')) {
+    el('password').value = query.get('pass')
+  } else if (!hasRoomInUrl && !isManualMode() && canEncryptOverMqtt()) {
+    // Pre-fill a strong random password when creating a fresh room.
+    el('password').value = generatePassword()
+  }
+
+  el('password').disabled = !passwordSupported
+  el('regenPassword').disabled = !passwordSupported
+  if (!passwordSupported) {
+    el('password').value = ''
+    el('passwordNote').textContent =
+      'Passwords over public relays require HTTPS or localhost (use npm run demo:tabs).'
+    el('passwordNote').hidden = false
+  }
+
+  const toggle = el('modeToggle')
+  if (isManualMode()) {
+    toggle.textContent = 'Back to automatic discovery'
+    toggle.href = '#room=' + encodeURIComponent(el('name').value)
+  } else {
+    toggle.textContent = 'Offline mode (connect with text codes)'
+    toggle.href = '#room=' + encodeURIComponent(el('name').value) + '&mode=manual'
+  }
+}
+
+initSetupForm()
+
 // ---------------------------------------------------------------------------
-// 2. Binary encoding for pointer coordinates (8 bytes: uint32 seq, uint16 x, uint16 y)
+// 2. Binary encoding for pointer updates (9 bytes: uint32 seq, uint16 x, uint16 y, uint8 click)
 // ---------------------------------------------------------------------------
 
-function encodePointer(seq, x, y) {
-  const packet = new Uint8Array(8)
+function encodePointer(seq, x, y, click = false) {
+  const packet = new Uint8Array(9)
   const view = new DataView(packet.buffer)
   view.setUint32(0, seq)
   view.setUint16(4, Math.round(x * 65535))
   view.setUint16(6, Math.round(y * 65535))
+  packet[8] = click ? 1 : 0
   return packet
 }
 
 function decodePointer(bytes) {
-  if (bytes.length !== 8) return null
+  if (bytes.length !== 9) return null
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
   return {
     seq: view.getUint32(0),
     x: view.getUint16(4) / 65535,
-    y: view.getUint16(6) / 65535
+    y: view.getUint16(6) / 65535,
+    click: bytes[8] === 1
   }
 }
 
@@ -81,7 +165,9 @@ function createSignaling(useManual, relayUrl) {
 function connectRoom(name) {
   const useManual = isManualMode()
   const relayUrl = query.get('relay')
-  const pass = query.get('pass')
+  const pass = el('password').disabled ? '' : el('password').value.trim()
+  myName = sanitizeName(el('displayName').value)
+  saveName(myName)
 
   const signaling = createSignaling(useManual, relayUrl)
 
@@ -92,32 +178,52 @@ function connectRoom(name) {
     handshakeTimeoutMs: useManual ? 180_000 : 35_000
   })
 
+  // Create three named logical channels over the room's underlying links.
+  pointerChannel = createChannel(room, 'pointer', { delivery: 'unreliable' })
+  chatChannel = createChannel(room, 'chat', { delivery: 'reliable' })
+  profileChannel = createChannel(room, 'profile', { delivery: 'reliable' })
+
   // Subscribe to membership and discovery state changes.
   room.onSignalingChange(renderStatus)
-  room.onPeerJoin(() => {
+  room.onPeerJoin((peerId) => {
     if (manual) el('manualHint').textContent = ''
+    if (myName) profileChannel.send(encoder.encode(myName), { to: peerId })
     renderStatus()
   })
   room.onPeerLeave((peerId) => {
     pointers.get(peerId)?.remove()
     pointers.delete(peerId)
     lastSequence.delete(peerId)
+    peerNames.delete(peerId)
+    if (directTarget === peerId) directTarget = null
     renderStatus()
   })
 
-  // Create two named logical channels over the room's underlying links.
-  pointerChannel = createChannel(room, 'pointer', { delivery: 'unreliable' })
-  chatChannel = createChannel(room, 'chat', { delivery: 'reliable' })
+  // Share display names on top of Meshpost without any central server.
+  profileChannel.onPacket((peerId, bytes) => {
+    const clean = sanitizeName(decoder.decode(bytes))
+    if (clean) peerNames.set(peerId, clean)
+    else peerNames.delete(peerId)
+    const dot = pointers.get(peerId)
+    if (dot) dot.textContent = peerLabel(peerId)
+    renderPeers()
+  })
 
   pointerChannel.onPacket((peerId, bytes) => {
     const point = decodePointer(bytes)
     if (!point || isStaleSequence(point.seq, lastSequence.get(peerId))) return
     lastSequence.set(peerId, point.seq)
     drawPointer(peerId, point.x, point.y)
+    if (point.click) drawRipple(point.x, point.y, peerColor(peerId))
   })
 
   chatChannel.onPacket((peerId, bytes) => {
-    logMessage(peerId.slice(0, 8) + ': ' + decoder.decode(bytes))
+    appendMessage({
+      author: peerLabel(peerId),
+      color: peerColor(peerId),
+      text: decoder.decode(bytes),
+      mine: false
+    })
   })
 
   // Keep room parameters in the URL hash so the invite link matches this session.
@@ -131,11 +237,13 @@ function connectRoom(name) {
   el('invite').target = '_blank'
   el('invite').rel = 'noopener'
   el('invite').hidden = useManual
+  el('copyInvite').hidden = useManual
+  el('lockBadge').hidden = !pass
   el('contact').value = manual?.contact() ?? ''
   el('roomTitle').textContent = name
-  el('myId').textContent = 'Your session: ' + room.id
+  el('myId').textContent = 'Session: ' + room.id
   el('manual').hidden = !manual
-  el('setup').hidden = true
+  el('setupCard').hidden = true
   el('session').hidden = false
   renderStatus()
 }
@@ -148,15 +256,18 @@ function leaveRoom() {
   room = undefined
   pointerChannel = undefined
   chatChannel = undefined
+  profileChannel = undefined
   manual = undefined
+  directTarget = null
+  peerNames.clear()
   replies.clear()
   pointers.clear()
   lastSequence.clear()
-  for (const id of ['field', 'messages', 'recipient']) el(id).replaceChildren()
+  for (const id of ['field', 'messages', 'recipient', 'peerList']) el(id).replaceChildren()
   for (const id of ['outgoing', 'incoming', 'contact']) el(id).value = ''
   el('manualHint').textContent = ''
   el('error').textContent = ''
-  el('setup').hidden = false
+  el('setupCard').hidden = false
   el('session').hidden = true
 }
 
@@ -164,17 +275,70 @@ function leaveRoom() {
 // 4. UI rendering and manual-exchange helpers
 // ---------------------------------------------------------------------------
 
-function logMessage(text) {
+function appendMessage({ author, meta, color, text, mine }) {
   const item = document.createElement('li')
-  item.textContent = text
+  item.className = 'msg' + (mine ? ' mine' : '')
+
+  const head = document.createElement('div')
+  head.className = 'msg-head'
+  const who = document.createElement('span')
+  who.textContent = author
+  if (color) who.style.color = color
+  head.append(who)
+  if (meta) {
+    const info = document.createElement('span')
+    info.textContent = '· ' + meta
+    head.append(info)
+  }
+
+  const body = document.createElement('div')
+  body.className = 'msg-text'
+  body.textContent = text
+
+  item.append(head, body)
   el('messages').prepend(item)
   if (el('messages').children.length > 50) el('messages').lastChild.remove()
 }
 
 function renderStatus() {
-  el('status').textContent =
-    'Discovery: ' + room.signalingState + ' · Connected peers: ' + room.peers.length
+  const state = room.signalingState
+  el('status').textContent = 'Discovery: ' + state + ' · Connected peers: ' + room.peers.length
+  el('statusDot').className =
+    'dot ' + (state === 'online' ? 'online' : state === 'offline' ? 'offline' : '')
+  renderPeers()
   if (manual) renderRecipients()
+}
+
+function renderPeers() {
+  const container = el('peerList')
+  container.replaceChildren()
+
+  const selfPill = document.createElement('span')
+  selfPill.className = 'peer-pill self'
+  const selfSwatch = document.createElement('span')
+  selfSwatch.className = 'swatch'
+  selfSwatch.style.background = 'var(--accent)'
+  selfPill.append(selfSwatch, ' ', peerLabel(room.id))
+  container.append(selfPill)
+
+  for (const peerId of room.peers) {
+    const pill = document.createElement('button')
+    pill.type = 'button'
+    pill.className = 'peer-pill' + (directTarget === peerId ? ' selected' : '')
+    const swatch = document.createElement('span')
+    swatch.className = 'swatch'
+    swatch.style.background = peerColor(peerId)
+    pill.append(swatch, ' ', peerLabel(peerId))
+    pill.onclick = () => {
+      directTarget = directTarget === peerId ? null : peerId
+      renderPeers()
+    }
+    container.append(pill)
+  }
+
+  el('chatTarget').textContent = directTarget
+    ? 'Sending directly to ' + peerLabel(directTarget) + ' (click again for everyone)'
+    : 'Sending to everyone (click a peer above to send directly)'
 }
 
 function drawPointer(id, x, y) {
@@ -182,12 +346,23 @@ function drawPointer(id, x, y) {
   if (!dot) {
     dot = document.createElement('span')
     dot.className = 'pointer' + (id === room.id ? ' local' : '')
-    dot.textContent = id === room.id ? 'You' : id.slice(0, 8)
+    if (id !== room.id) dot.style.background = peerColor(id)
+    dot.textContent = peerLabel(id)
     pointers.set(id, dot)
     el('field').append(dot)
   }
   dot.style.left = x * 100 + '%'
   dot.style.top = y * 100 + '%'
+}
+
+function drawRipple(x, y, color) {
+  const ring = document.createElement('span')
+  ring.className = 'ripple'
+  ring.style.left = x * 100 + '%'
+  ring.style.top = y * 100 + '%'
+  ring.style.borderColor = color
+  el('field').append(ring)
+  setTimeout(() => ring.remove(), 600)
 }
 
 function renderRecipients() {
@@ -220,18 +395,18 @@ function handleManualOutgoing(peerId, text) {
   el('manualHint').textContent = 'Reply ready for ' + peerId.slice(0, 8)
 }
 
-async function copyField(fieldId, buttonId) {
-  const text = el(fieldId).value
+async function copyText(text, buttonId, fallbackFieldId) {
   if (!text) return
+  const button = el(buttonId)
+  const original = button.textContent
   try {
     await navigator.clipboard.writeText(text)
-    const button = el(buttonId)
-    button.textContent = 'Copied'
+    button.textContent = 'Copied!'
     setTimeout(() => {
-      button.textContent = 'Copy'
+      button.textContent = original
     }, 1500)
   } catch {
-    el(fieldId).select()
+    if (fallbackFieldId) el(fallbackFieldId).select()
   }
 }
 
@@ -239,9 +414,20 @@ async function copyField(fieldId, buttonId) {
 // 5. DOM event handlers
 // ---------------------------------------------------------------------------
 
+el('regenPassword').onclick = () => {
+  el('password').value = generatePassword()
+}
+
+el('modeToggle').onclick = (event) => {
+  event.preventDefault()
+  location.hash = el('modeToggle').getAttribute('href').slice(1)
+  location.reload()
+}
+
 el('recipient').onchange = syncOutgoingField
-el('copyContact').onclick = () => copyField('contact', 'copyContact')
-el('copyOutgoing').onclick = () => copyField('outgoing', 'copyOutgoing')
+el('copyContact').onclick = () => copyText(el('contact').value, 'copyContact', 'contact')
+el('copyOutgoing').onclick = () => copyText(el('outgoing').value, 'copyOutgoing', 'outgoing')
+el('copyInvite').onclick = () => copyText(location.href, 'copyInvite')
 
 el('setup').onsubmit = (event) => {
   event.preventDefault()
@@ -267,21 +453,37 @@ el('exchange').onsubmit = (event) => {
   }
 }
 
-el('field').onpointermove = (event) => {
-  if (!room) return
+function getFieldPoint(event) {
   const rect = el('field').getBoundingClientRect()
-  if (!rect.width || !rect.height) return
+  if (!rect.width || !rect.height) return null
   const clamp = (n) => Math.max(0, Math.min(1, n))
-  pendingPoint = [
+  return [
     clamp((event.clientX - rect.left) / rect.width),
     clamp((event.clientY - rect.top) / rect.height)
   ]
+}
+
+el('field').onpointermove = (event) => {
+  if (!room) return
+  const point = getFieldPoint(event)
+  if (!point) return
+  pendingPoint = point
   frame ??= requestAnimationFrame(() => {
     frame = undefined
     const [x, y] = pendingPoint
     drawPointer(room.id, x, y)
-    pointerChannel.send(encodePointer(++sequence, x, y))
+    pointerChannel.send(encodePointer(++sequence, x, y, false))
   })
+}
+
+el('field').onpointerdown = (event) => {
+  if (!room) return
+  const point = getFieldPoint(event)
+  if (!point) return
+  const [x, y] = point
+  drawPointer(room.id, x, y)
+  drawRipple(x, y, 'var(--accent)')
+  pointerChannel.send(encodePointer(++sequence, x, y, true))
 }
 
 el('chat').onsubmit = (event) => {
@@ -289,9 +491,15 @@ el('chat').onsubmit = (event) => {
   const text = el('message').value.trim()
   if (!text) return
   // send() returns a ReadonlyMap<peerId, SendResult> immediately.
-  const results = chatChannel.send(encoder.encode(text))
+  const options = directTarget ? { to: directTarget } : {}
+  const results = chatChannel.send(encoder.encode(text), options)
   const accepted = [...results.values()].filter((status) => status === 'accepted').length
-  logMessage('You (' + accepted + '/' + results.size + ' accepted): ' + text)
+  const meta = directTarget
+    ? 'direct to ' + peerLabel(directTarget) + (accepted ? '' : ' (not delivered)')
+    : results.size === 0
+      ? 'no peers yet'
+      : accepted + '/' + results.size + ' accepted'
+  appendMessage({ author: peerLabel(room.id), meta, text, mine: true })
   el('message').value = ''
 }
 

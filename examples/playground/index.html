@@ -9,57 +9,152 @@
   </head>
   <body>
     <main>
-      <h1>Meshpost playground</h1>
-      <form id="setup">
-        <label
-          >Room <input id="name" required pattern="[A-Za-z0-9_-]{1,64}" maxlength="64"
-        /></label>
-        <button>Join room</button>
-      </form>
-      <p id="error" role="alert"></p>
-      <section id="session" hidden>
-        <header>
-          <h2 id="roomTitle"></h2>
-          <button id="leave">Leave room</button>
-        </header>
-        <p id="myId"></p>
-        <p id="status" role="status"></p>
-        <a id="invite">Open another participant</a>
-        <section id="manual" hidden>
-          <h3>Connect two browsers</h3>
-          <p>
-            Send your contact to the other browser, then exchange replies until both show a
-            connected peer. Repeat for each pair.
+      <header class="brand">
+        <div class="brand-mark" aria-hidden="true">M</div>
+        <div>
+          <h1>Meshpost</h1>
+          <p class="subtitle">Direct browser-to-browser rooms</p>
+        </div>
+      </header>
+
+      <section id="setupCard" class="card setup-card">
+        <form id="setup">
+          <label>
+            Your name <span class="muted">(optional)</span>
+            <input
+              id="displayName"
+              maxlength="24"
+              placeholder="e.g. Alice"
+              autocomplete="nickname"
+            />
+          </label>
+          <label>
+            Room
+            <input id="name" required pattern="[A-Za-z0-9_-]{1,64}" maxlength="64" />
+          </label>
+          <div id="passwordGroup">
+            <label>
+              Password <span class="muted">(optional)</span>
+              <div class="input-row">
+                <input
+                  id="password"
+                  type="text"
+                  maxlength="64"
+                  spellcheck="false"
+                  autocomplete="off"
+                  placeholder="No password"
+                />
+                <button
+                  type="button"
+                  id="regenPassword"
+                  class="ghost"
+                  title="Generate a strong password"
+                >
+                  New
+                </button>
+              </div>
+            </label>
+            <p id="passwordNote" class="hint" hidden></p>
+          </div>
+          <button class="primary">Join room</button>
+          <p class="mode-switch">
+            <a id="modeToggle" href="#mode=manual">Offline mode (connect with text codes)</a>
           </p>
-          <div class="field-row">
-            <label>Your contact <textarea id="contact" readonly></textarea></label>
-            <button type="button" id="copyContact" class="secondary">Copy</button>
+        </form>
+      </section>
+
+      <p id="error" role="alert"></p>
+
+      <section id="session" hidden>
+        <div class="card session-bar">
+          <div class="session-meta">
+            <div class="room-heading">
+              <h2 id="roomTitle"></h2>
+              <span id="lockBadge" class="badge" hidden>Protected</span>
+            </div>
+            <p class="status-line">
+              <span id="statusDot" class="dot" aria-hidden="true"></span>
+              <span id="status" role="status"></span>
+            </p>
+            <p id="myId" class="muted small"></p>
           </div>
-          <label
-            >Outgoing recipient
-            <select id="recipient"></select
-          ></label>
-          <div class="field-row">
-            <label>Reply to send <textarea id="outgoing" readonly></textarea></label>
-            <button type="button" id="copyOutgoing" class="secondary">Copy</button>
+          <div class="session-actions">
+            <button type="button" id="copyInvite" class="secondary">Copy invite link</button>
+            <a id="invite" class="button-link">Open another participant</a>
+            <button type="button" id="leave" class="ghost danger">Leave room</button>
           </div>
-          <p id="manualHint" role="status"></p>
+        </div>
+
+        <section id="manual" class="card manual-card" hidden>
+          <div class="section-head">
+            <div>
+              <h3>Offline connection</h3>
+              <p class="muted small">
+                Step 1: Send your code to a friend. Step 2: Paste their code or reply below.
+              </p>
+            </div>
+          </div>
+          <div class="manual-grid">
+            <div class="field-row">
+              <label>Your contact <textarea id="contact" readonly></textarea></label>
+              <button type="button" id="copyContact" class="secondary">Copy</button>
+            </div>
+            <div>
+              <label>
+                Outgoing recipient
+                <select id="recipient"></select>
+              </label>
+              <div class="field-row">
+                <label>Reply to send <textarea id="outgoing" readonly></textarea></label>
+                <button type="button" id="copyOutgoing" class="secondary">Copy</button>
+              </div>
+            </div>
+          </div>
+          <p id="manualHint" class="hint" role="status"></p>
           <form id="exchange">
-            <label>Incoming contact or reply <textarea id="incoming" required></textarea></label
-            ><button>Apply connection text</button>
+            <label>Incoming contact or reply <textarea id="incoming" required></textarea></label>
+            <button class="primary">Apply connection text</button>
           </form>
         </section>
-        <h3>Pointer positions</h3>
-        <p>
-          Move inside the field. Each browser sends the latest position over the unordered channel.
-        </p>
-        <div id="field" aria-label="Shared pointer field"></div>
-        <h3>Reliable messages</h3>
-        <form id="chat">
-          <label>Message <input id="message" maxlength="400" required /></label
-          ><button>Send to peers</button>
-        </form>
-        <ol id="messages" aria-live="polite"></ol>
+
+        <div class="card peers-bar">
+          <span class="peers-label">In this room:</span>
+          <div id="peerList" class="peer-pills"></div>
+        </div>
+
+        <div class="workspace">
+          <section class="card panel">
+            <div class="section-head">
+              <h3>Live field</h3>
+              <span class="pill-tag">Fast · Unreliable</span>
+            </div>
+            <p class="muted small">
+              Move or click inside the field to share your cursor in real time.
+            </p>
+            <div id="field" aria-label="Shared pointer field"></div>
+          </section>
+
+          <section class="card panel chat-panel">
+            <div class="section-head">
+              <h3>Messages</h3>
+              <span class="pill-tag">Ordered · Reliable</span>
+            </div>
+            <p id="chatTarget" class="muted small">
+              Sending to everyone (click a peer above to send directly)
+            </p>
+            <ol id="messages" aria-live="polite"></ol>
+            <form id="chat" class="chat-form">
+              <input
+                id="message"
+                aria-label="Message"
+                maxlength="400"
+                placeholder="Write a message..."
+                required
+              />
+              <button class="primary">Send to peers</button>
+            </form>
+          </section>
+        </div>
       </section>
     </main>
   </body>
