@@ -450,6 +450,16 @@ test('playground auto-generates password, shares display names via profile chann
     await expect(bob.locator('#messages')).toContainText('Alice (')
     await expect(bob.locator('#messages .msg.direct')).toContainText('private')
     expect(await carol.locator('#messages').innerText()).not.toContain('Secret for Bob')
+
+    // Peer pills show live connection stats (Direct P2P + Sent/Received bytes) via room.getStats().
+    await expect
+      .poll(
+        async () => alice.locator('#peerList button', { hasText: 'Bob (' }).getAttribute('title'),
+        {
+          timeout: 10_000
+        }
+      )
+      .toMatch(/Direct P2P.*Sent .*Received /)
   } finally {
     await first.close()
     await second.close()

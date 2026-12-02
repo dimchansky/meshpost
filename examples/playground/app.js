@@ -27,12 +27,17 @@ let frame
 let pendingPoint
 let lastSentAt = 0
 let sequence = 0
+let statsTimer
+let statsInitialTimer
+let statsPolling = false
 const peerNames = new Map()
+const peerStats = new Map()
 const replies = new Map()
 const pointers = new Map()
 const pointerCoords = new Map()
 const lastSequence = new Map()
 const minPointerSendIntervalMs = 20
+const statsPollIntervalMs = 2000
 
 function isManualMode() {
   return query.get('mode') === 'manual'
@@ -196,6 +201,12 @@ function connectRoom(name) {
     if (manual) el('manualHint').textContent = ''
     if (myName) profileChannel.send(encoder.encode(myName), { to: peerId })
     renderStatus()
+    if (!statsInitialTimer) {
+      statsInitialTimer = setTimeout(() => {
+        statsInitialTimer = undefined
+        void refreshPeerStats()
+      }, 500)
+    }
   })
   room.onPeerLeave((peerId) => {
     pointers.get(peerId)?.remove()
@@ -203,6 +214,7 @@ function connectRoom(name) {
     pointerCoords.delete(peerId)
     lastSequence.delete(peerId)
     peerNames.delete(peerId)
+    peerStats.delete(peerId)
     if (directTarget === peerId) directTarget = null
     renderStatus()
   })
@@ -270,6 +282,7 @@ function connectRoom(name) {
   el('manual').hidden = !manual
   el('setupCard').hidden = true
   el('session').hidden = false
+  statsTimer = setInterval(() => void refreshPeerStats(), statsPollIntervalMs)
   renderStatus()
 }
 
@@ -277,6 +290,11 @@ function leaveRoom() {
   if (!room) return
   cancelAnimationFrame(frame)
   frame = undefined
+  clearInterval(statsTimer)
+  statsTimer = undefined
+  clearTimeout(statsInitialTimer)
+  statsInitialTimer = undefined
+  statsPolling = false
   room.leave()
   room = undefined
   pointerChannel = undefined
@@ -286,6 +304,7 @@ function leaveRoom() {
   manual = undefined
   directTarget = null
   peerNames.clear()
+  peerStats.clear()
   replies.clear()
   pointers.clear()
   pointerCoords.clear()
@@ -336,6 +355,69 @@ function renderStatus() {
   if (manual) renderRecipients()
 }
 
+function formatBytes(bytes) {
+  if (bytes < 1024) return bytes + ' B'
+  if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KiB'
+  return (bytes / (1024 * 1024)).toFixed(1) + ' MiB'
+}
+
+function formatPeerMeta(stats) {
+  if (!stats) return ''
+  const parts = []
+  if (stats.rttMs !== null) parts.push(stats.rttMs + ' ms')
+  if (stats.route === 'relay') parts.push('relay')
+  return parts.length ? ' · ' + parts.join(' · ') : ''
+}
+
+function formatPeerTitle(stats) {
+  if (!stats) return 'Measuring connection...'
+  const route =
+    stats.route === 'direct'
+      ? 'Direct P2P'
+      : stats.route === 'relay'
+        ? 'Relayed (TURN)'
+        : 'Connected'
+  const parts = [route]
+  if (stats.rttMs !== null) parts.push(stats.rttMs + ' ms')
+  parts.push('Sent ' + formatBytes(stats.bytesSent))
+  parts.push('Received ' + formatBytes(stats.bytesReceived))
+  return parts.join(' · ')
+}
+
+function applyPeerStats(pill, stats) {
+  const meta = pill.querySelector('.peer-meta')
+  const nextMeta = formatPeerMeta(stats)
+  if (meta && meta.textContent !== nextMeta) meta.textContent = nextMeta
+  const nextTitle = formatPeerTitle(stats)
+  if (pill.title !== nextTitle) pill.title = nextTitle
+}
+
+async function refreshPeerStats() {
+  const activeRoom = room
+  if (!activeRoom || statsPolling || document.visibilityState !== 'visible') return
+  const peerIds = activeRoom.peers
+  if (peerIds.length === 0) return
+  statsPolling = true
+  try {
+    const snapshots = await Promise.all(
+      peerIds.map(async (id) => [id, await activeRoom.getStats(id)])
+    )
+    if (room !== activeRoom) return
+    const currentPeers = new Set(activeRoom.peers)
+    for (const [id, stats] of snapshots) {
+      if (stats && currentPeers.has(id)) {
+        peerStats.set(id, stats)
+      }
+    }
+    for (const pill of el('peerList').querySelectorAll('button[data-peer-id]')) {
+      const id = pill.dataset.peerId
+      if (id) applyPeerStats(pill, peerStats.get(id))
+    }
+  } finally {
+    if (room === activeRoom) statsPolling = false
+  }
+}
+
 function renderPeers() {
   const container = el('peerList')
   container.replaceChildren()
@@ -351,11 +433,15 @@ function renderPeers() {
   for (const peerId of room.peers) {
     const pill = document.createElement('button')
     pill.type = 'button'
+    pill.dataset.peerId = peerId
     pill.className = 'peer-pill' + (directTarget === peerId ? ' selected' : '')
     const swatch = document.createElement('span')
     swatch.className = 'swatch'
     swatch.style.background = peerColor(peerId)
-    pill.append(swatch, ' ', peerLabel(peerId))
+    const meta = document.createElement('span')
+    meta.className = 'peer-meta'
+    pill.append(swatch, ' ', peerLabel(peerId), meta)
+    applyPeerStats(pill, peerStats.get(peerId))
     pill.onclick = () => {
       directTarget = directTarget === peerId ? null : peerId
       renderPeers()
@@ -570,3 +656,6 @@ el('chat').onsubmit = (event) => {
 
 el('leave').onclick = leaveRoom
 addEventListener('pagehide', leaveRoom)
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && room) void refreshPeerStats()
+})

@@ -365,6 +365,12 @@ button.danger:hover {
   display: inline-block;
 }
 
+.peer-meta {
+  font-weight: 400;
+  opacity: 0.75;
+  font-variant-numeric: tabular-nums;
+}
+
 .peer-pill.selected {
   border-color: var(--accent);
   background: var(--accent-soft);
