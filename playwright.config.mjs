@@ -1,5 +1,7 @@
 import { defineConfig } from '@playwright/test'
 
+const port = process.env.MESHPOST_TEST_PORT ?? '4174'
+
 export default defineConfig({
   testDir: './tests',
   timeout: 60_000,
@@ -11,8 +13,8 @@ export default defineConfig({
   },
   webServer: {
     command: 'node examples/serve.mjs',
-    url: 'http://127.0.0.1:4173',
+    url: `http://127.0.0.1:${port}`,
     reuseExistingServer: false,
-    env: { PORT: '4173' }
+    env: { PORT: port }
   }
 })

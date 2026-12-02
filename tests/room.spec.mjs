@@ -1,6 +1,7 @@
 import { test, expect } from '@playwright/test'
 import { build } from 'esbuild'
 import { fileURLToPath } from 'node:url'
+import { startMqttBroker } from './mqtt-broker.mjs'
 
 const library = (
   await build({
@@ -11,20 +12,43 @@ const library = (
     write: false
   })
 ).outputFiles[0].text
-const origin = 'http://127.0.0.1:4173'
+const origin = `http://127.0.0.1:${process.env.MESHPOST_TEST_PORT ?? '4174'}`
 const file = new URL('../dist/playground.html', import.meta.url).href
 
-async function peer(context, name, loseAnswer = false) {
+async function peer(context, name, opts = {}) {
+  const {
+    loseAnswer = false,
+    loseOffer = false,
+    handshakeTimeoutMs,
+    iceGatheringTimeoutMs,
+    rtcConfig = { iceServers: [] },
+    maxPeers
+  } = opts
   const page = await context.newPage()
   await page.goto(origin)
   await page.addScriptTag({ content: library })
   await page.evaluate(
-    ([name, loseAnswer]) => {
+    ([
+      name,
+      loseAnswer,
+      loseOffer,
+      handshakeTimeoutMs,
+      iceGatheringTimeoutMs,
+      rtcConfig,
+      maxPeers
+    ]) => {
       window.received = []
       window.lifecycle = []
+      window.statusHistory = []
       window.links = []
+      window.pcs = []
+      window.drains = []
       const Native = window.RTCPeerConnection
       window.RTCPeerConnection = class extends Native {
+        constructor(config) {
+          super(config)
+          pcs.push(this)
+        }
         createDataChannel(label, options) {
           const channel = super.createDataChannel(label, options)
           links.push(channel)
@@ -34,24 +58,32 @@ async function peer(context, name, loseAnswer = false) {
       const adapter = Meshpost.tabSignaling()
       const signaling = (discovery) => {
         let session = adapter(discovery)
+        let activeDiscovery = discovery
         window.pauseDiscovery = () => {
           session.close()
-          discovery.status('offline')
+          activeDiscovery.status('offline')
         }
         window.resumeDiscovery = () => {
-          session = adapter(discovery)
+          session = adapter(activeDiscovery)
         }
-        let held
+        window.setDiscoveryStatus = (next) => activeDiscovery.status(next)
+        let heldAnswer
+        let droppedOffer = false
         return {
           send(to, signal) {
+            if (loseOffer && signal.kind === 'offer' && !droppedOffer) {
+              droppedOffer = true
+              window.droppedOffer = true
+              return true
+            }
             if (loseAnswer && signal.kind === 'answer') {
-              if (!held) {
-                held = signal
+              if (!heldAnswer) {
+                heldAnswer = signal
                 return true
               }
-              if (held.attempt !== signal.attempt) {
+              if (heldAnswer.attempt !== signal.attempt) {
                 window.replayedAnswer = true
-                session.send(to, held)
+                session.send(to, heldAnswer)
               }
             }
             return session.send(to, signal)
@@ -59,15 +91,19 @@ async function peer(context, name, loseAnswer = false) {
           close: () => session.close()
         }
       }
-      const room = (window.room = Meshpost.joinRoom(name, {
-        signaling,
-        handshakeTimeoutMs: loseAnswer ? 1500 : 35_000
-      }))
+      const roomOptions = { signaling, rtcConfig }
+      if (handshakeTimeoutMs !== undefined) roomOptions.handshakeTimeoutMs = handshakeTimeoutMs
+      if (iceGatheringTimeoutMs !== undefined)
+        roomOptions.iceGatheringTimeoutMs = iceGatheringTimeoutMs
+      if (maxPeers !== undefined) roomOptions.maxPeers = maxPeers
+      const room = (window.room = Meshpost.joinRoom(name, roomOptions))
       room.onPeerJoin((id) => lifecycle.push(['join', id]))
-      room.onPeerLeave((id) => lifecycle.push(['leave', id]))
+      room.onPeerLeave((id) => lifecycle.push(['leave', id, room.signalingState]))
+      room.onSignalingChange((state) => statusHistory.push(state))
       room.onPacket((id, bytes, mode) => received.push([id, [...bytes], mode]))
+      room.onDrain((id, mode) => drains.push([id, mode]))
     },
-    [name, loseAnswer]
+    [name, loseAnswer, loseOffer, handshakeTimeoutMs, iceGatheringTimeoutMs, rtcConfig, maxPeers]
   )
   return page
 }
@@ -125,9 +161,9 @@ test('an offline discovery adapter and the departure of the first participant pr
   await b.evaluate(() => resumeDiscovery())
   const d = await peer(context, 'survive')
   await Promise.all([b, c, d].map((p) => count(p, 2)))
-  expect(await c.evaluate(() => lifecycle.filter(([kind]) => kind === 'leave'))).toEqual([
-    ['leave', aid]
-  ])
+  expect(
+    await c.evaluate(() => lifecycle.filter(([kind]) => kind === 'leave').map(([, id]) => id))
+  ).toEqual([aid])
   expect(await send(c, [5], { to: bid, delivery: 'reliable' })).toEqual({ [bid]: 'accepted' })
   await expect.poll(() => records(b)).toContainEqual([cid, [5], 'reliable'])
 })
@@ -150,8 +186,8 @@ test('the survivors can send immediately after the first tab is closed abruptly'
 test('a lost answer is retried and an answer from the previous attempt is ignored', async ({
   context
 }) => {
-  const a = await peer(context, 'retry', true),
-    b = await peer(context, 'retry', true)
+  const a = await peer(context, 'retry-answer', { loseAnswer: true, handshakeTimeoutMs: 1500 }),
+    b = await peer(context, 'retry-answer', { loseAnswer: true, handshakeTimeoutMs: 1500 })
   for (const p of [a, b]) await expect.poll(() => ids(p), { timeout: 15000 }).toHaveLength(1)
   expect(
     (await a.evaluate(() => Boolean(window.replayedAnswer))) ||
@@ -164,7 +200,92 @@ test('a lost answer is retried and an answer from the previous attempt is ignore
     expect(await p.evaluate(() => lifecycle.map(([kind]) => kind))).toEqual(['join'])
 })
 
-test('size limits, per-peer backpressure, unsubscribe and idempotent leave', async ({
+test('a lost offer is re-sent on need without waiting for handshakeTimeoutMs', async ({
+  context
+}) => {
+  const a = await peer(context, 'retry-offer', { loseOffer: true, handshakeTimeoutMs: 30_000 }),
+    b = await peer(context, 'retry-offer', { loseOffer: true, handshakeTimeoutMs: 30_000 })
+  // Must recover in well under the 30s handshake timeout via offer re-send on `need`.
+  for (const p of [a, b]) await expect.poll(() => ids(p), { timeout: 8000 }).toHaveLength(1)
+  expect(
+    (await a.evaluate(() => Boolean(window.droppedOffer))) ||
+      (await b.evaluate(() => Boolean(window.droppedOffer)))
+  ).toBe(true)
+  const aid = await self(a)
+  await send(a, [99], { delivery: 'reliable' })
+  await expect.poll(() => records(b)).toContainEqual([aid, [99], 'reliable'])
+  for (const p of [a, b])
+    expect(await p.evaluate(() => lifecycle.map(([kind]) => kind))).toEqual(['join'])
+})
+
+test('signaling offline->online resumes discovery for advertised peers whose link dropped', async ({
+  context
+}) => {
+  const a = await peer(context, 'resume-existing'),
+    b = await peer(context, 'resume-existing')
+  await Promise.all([a, b].map((p) => count(p, 1)))
+  const [aid, bid] = await Promise.all([a, b].map(self))
+
+  // Take A's signaling offline, then tear down A's peer connection while offline.
+  await a.evaluate(() => setDiscoveryStatus('offline'))
+  await a.evaluate(() => {
+    for (const pc of pcs) pc.close()
+  })
+  await expect.poll(() => ids(a)).toEqual([])
+  await expect.poll(() => ids(b)).toEqual([])
+
+  // Bring A's signaling back online WITHOUT emitting a new roster event.
+  await a.evaluate(() => setDiscoveryStatus('online'))
+  await expect.poll(() => ids(a), { timeout: 10_000 }).toEqual([bid])
+  await expect.poll(() => ids(b), { timeout: 10_000 }).toEqual([aid])
+  expect(await send(a, [12, 34], { delivery: 'reliable' })).toEqual({ [bid]: 'accepted' })
+  await expect.poll(() => records(b)).toContainEqual([aid, [12, 34], 'reliable'])
+})
+
+test('asymmetric one-sided link drop recovers immediately via need(previous)', async ({
+  context
+}) => {
+  const a = await peer(context, 'asymmetric-drop'),
+    b = await peer(context, 'asymmetric-drop')
+  await Promise.all([a, b].map((p) => count(p, 1)))
+  const [aid, bid] = await Promise.all([a, b].map(self))
+  const answerer = aid > bid ? a : b
+  const offerer = aid > bid ? b : a
+  const offererId = await self(offerer)
+
+  // Drop only the answerer's RTCPeerConnection; it should request a fresh attempt with previous=1.
+  await answerer.evaluate(() => {
+    pcs[pcs.length - 1].close()
+  })
+  await expect
+    .poll(() => answerer.evaluate(() => lifecycle.length), { timeout: 10_000 })
+    .toBeGreaterThanOrEqual(3)
+  await expect.poll(() => ids(answerer), { timeout: 10_000 }).toEqual([offererId])
+  expect(await send(offerer, [88], { delivery: 'reliable' })).toEqual({
+    [await self(answerer)]: 'accepted'
+  })
+  await expect.poll(() => records(answerer)).toContainEqual([offererId, [88], 'reliable'])
+})
+
+test('unreachable STUN server does not stall connection beyond iceGatheringTimeoutMs', async ({
+  context
+}) => {
+  const blackholeStun = { iceServers: [{ urls: 'stun:192.0.2.1:3478' }] }
+  const a = await peer(context, 'stun-timeout', {
+    rtcConfig: blackholeStun,
+    iceGatheringTimeoutMs: 500,
+    handshakeTimeoutMs: 30_000
+  })
+  const b = await peer(context, 'stun-timeout', {
+    rtcConfig: blackholeStun,
+    iceGatheringTimeoutMs: 500,
+    handshakeTimeoutMs: 30_000
+  })
+  // Without soft gathering timeout, unreachable STUN hangs 20-40s.
+  await Promise.all([a, b].map((p) => expect.poll(() => ids(p), { timeout: 8000 }).toHaveLength(1)))
+})
+
+test('size limits, empty packets, per-peer backpressure, unsubscribe, validation and leave state', async ({
   context
 }) => {
   const a = await peer(context, 'limits'),
@@ -173,11 +294,27 @@ test('size limits, per-peer backpressure, unsubscribe and idempotent leave', asy
   const c = await peer(context, 'limits')
   await Promise.all([a, b, c].map((p) => count(p, 2)))
   const [aid, bid, cid] = await Promise.all([a, b, c].map(self))
+
+  // Boundary sizes: 0 bytes and 16,384 bytes succeed; 16,385 bytes is too-large.
+  expect(await send(a, [], { to: bid, delivery: 'reliable' })).toEqual({ [bid]: 'accepted' })
+  await expect.poll(() => records(b)).toContainEqual([aid, [], 'reliable'])
+  expect(
+    await a.evaluate(
+      (target) =>
+        room.send(new Uint8Array(16384), { to: target, delivery: 'reliable' }).get(target),
+      bid
+    )
+  ).toBe('accepted')
+  await expect
+    .poll(() => b.evaluate(() => received.some(([, bytes]) => bytes.length === 16384)))
+    .toBe(true)
   expect(await a.evaluate(() => [...room.send(new Uint8Array(16385)).values()])).toEqual([
     'too-large',
     'too-large'
   ])
   expect(await send(a, [1], { to: 'absent' })).toEqual({ absent: 'unavailable' })
+  expect(await send(a, [1], { to: aid })).toEqual({ [aid]: 'unavailable' })
+
   // Force one full browser buffer deterministically while keeping real data channels.
   await a.evaluate(
     () =>
@@ -186,7 +323,10 @@ test('size limits, per-peer backpressure, unsubscribe and idempotent leave', asy
   )
   expect(await send(a, [42])).toEqual({ [bid]: 'busy', [cid]: 'accepted' })
   await expect.poll(() => records(c)).toContainEqual([aid, [42], 'unreliable'])
-  expect(await records(b)).toEqual([])
+  expect(
+    await b.evaluate(() => received.some(([, bytes]) => bytes.length === 1 && bytes[0] === 42))
+  ).toBe(false)
+
   await b.evaluate(() => {
     const off = room.onPacket(() => {
       window.unexpected = true
@@ -196,21 +336,116 @@ test('size limits, per-peer backpressure, unsubscribe and idempotent leave', asy
   expect(await send(a, [9], { to: bid, delivery: 'reliable' })).toEqual({ [bid]: 'accepted' })
   await expect.poll(() => records(b)).toContainEqual([aid, [9], 'reliable'])
   expect(await b.evaluate(() => Boolean(window.unexpected))).toBe(false)
-  expect(
-    await a.evaluate(() => {
-      room.leave()
-      room.leave()
-      try {
-        room.send(new Uint8Array())
-        return false
-      } catch {
-        return room.signalingState === 'closed'
+
+  // Validation and consistent closed state during leave() (including no duplicate 'closed' event).
+  const check = await a.evaluate(() => {
+    const errors = []
+    try {
+      Meshpost.joinRoom('bad name!', { signaling: Meshpost.tabSignaling() })
+    } catch (e) {
+      errors.push(e.name)
+    }
+    try {
+      Meshpost.joinRoom('bad-rtc', {
+        signaling: Meshpost.tabSignaling(),
+        rtcConfig: { iceServers: [{ urls: 'not-a-valid-url' }] }
+      })
+    } catch (e) {
+      errors.push(e.name)
+    }
+    // Synchronous adapter callbacks must not throw a TDZ error.
+    const syncRoom = Meshpost.joinRoom('sync-adapter', {
+      rtcConfig: { iceServers: [] },
+      signaling: (d) => {
+        d.status('online')
+        d.roster(['00000000-0000-4000-8000-000000000001'])
+        return { send: () => true, close: () => {} }
       }
     })
-  ).toBe(true)
+    const syncOk = syncRoom.signalingState === 'online'
+    syncRoom.leave()
+
+    // Leave sees signalingState === 'closed' inside onPeerLeave and emits 'closed' only once.
+    room.leave()
+    room.leave()
+    let sendAfterLeaveThrew = false
+    try {
+      room.send(new Uint8Array())
+    } catch {
+      sendAfterLeaveThrew = true
+    }
+    const leaveStates = lifecycle.filter(([k]) => k === 'leave').map(([, , s]) => s)
+    const closedCount = statusHistory.filter((s) => s === 'closed').length
+    return {
+      errors,
+      syncOk,
+      sendAfterLeaveThrew,
+      state: room.signalingState,
+      leaveStates,
+      closedCount
+    }
+  })
+  expect(check.errors.length).toBe(2)
+  expect(check.syncOk).toBe(true)
+  expect(check.sendAfterLeaveThrew).toBe(true)
+  expect(check.state).toBe('closed')
+  expect(check.leaveStates).toEqual(['closed', 'closed'])
+  expect(check.closedCount).toBe(1)
 })
 
-test('standalone HTML connects isolated profiles using only pasted text', async ({ browser }) => {
+test('playground automatically connects two isolated browser profiles without checkboxes or config', async ({
+  browser
+}) => {
+  const first = await browser.newContext(),
+    second = await browser.newContext()
+  try {
+    const a = await first.newPage(),
+      b = await second.newPage()
+    for (const page of [a, b]) {
+      await page.goto(origin + '/#room=auto-isolated')
+      await page.getByRole('button', { name: 'Join room' }).click()
+    }
+    await expect(a.locator('#status')).toContainText('Connected peers: 1', { timeout: 15_000 })
+    await expect(b.locator('#status')).toContainText('Connected peers: 1', { timeout: 15_000 })
+    await a.getByLabel('Message', { exact: true }).fill('Hello across browsers')
+    await a.getByRole('button', { name: 'Send to peers' }).click()
+    await expect(b.locator('#messages')).toContainText('Hello across browsers')
+    await a.locator('#field').hover({ position: { x: 60, y: 60 } })
+    await expect(b.locator('#field .pointer')).toHaveCount(1)
+  } finally {
+    await first.close()
+    await second.close()
+  }
+})
+
+test('maxPeers caps simultaneous peer links for a room', async ({ context }) => {
+  const limited = await peer(context, 'capped', { maxPeers: 1 })
+  const b = await peer(context, 'capped')
+  const c = await peer(context, 'capped')
+  await expect.poll(() => ids(limited)).toHaveLength(1)
+  // b and c can still connect to each other while limited stays capped at 1 peer.
+  await expect.poll(() => ids(b)).toContain(await self(c))
+  await expect.poll(() => ids(c)).toContain(await self(b))
+  expect(await ids(limited)).toHaveLength(1)
+})
+
+test('playground falls back to BroadcastChannel when hosted statically without /events', async ({
+  context
+}) => {
+  await context.route('**/events*', (route) => route.fulfill({ status: 404 }))
+  const a = await context.newPage()
+  const b = await context.newPage()
+  for (const page of [a, b]) {
+    await page.goto(origin + '/#room=static-fallback')
+    await page.getByRole('button', { name: 'Join room' }).click()
+  }
+  await expect(a.locator('#status')).toContainText('Connected peers: 1', { timeout: 15_000 })
+  await expect(b.locator('#status')).toContainText('Connected peers: 1', { timeout: 15_000 })
+})
+
+test('standalone HTML connects isolated profiles using only pasted text and no checkboxes', async ({
+  browser
+}) => {
   const first = await browser.newContext(),
     second = await browser.newContext()
   try {
@@ -223,7 +458,6 @@ test('standalone HTML connects isolated profiles using only pasted text', async 
       })
       page.on('websocket', (ws) => network.push(ws.url()))
       await page.goto(file + '#room=manual-test&mode=manual')
-      await page.getByLabel('Both browsers are on this device').check()
       await page.getByRole('button', { name: 'Join room' }).click()
     }
     async function apply(page, text) {
@@ -253,7 +487,7 @@ test('standalone HTML connects isolated profiles using only pasted text', async 
             (await b.locator('#status').innerText()).includes('Connected peers: 1')
           )
         },
-        { timeout: 20000 }
+        { timeout: 20_000 }
       )
       .toBe(true)
     await a.getByLabel('Message', { exact: true }).fill('Hello from a file')
@@ -265,5 +499,262 @@ test('standalone HTML connects isolated profiles using only pasted text', async 
   } finally {
     await first.close()
     await second.close()
+  }
+})
+
+test('standalone file:// playground automatically connects isolated browsers via mqttSignaling', async ({
+  browser
+}) => {
+  const broker = await startMqttBroker()
+  const first = await browser.newContext(),
+    second = await browser.newContext()
+  try {
+    const a = await first.newPage(),
+      b = await second.newPage()
+    const hash = '#room=file-auto-mqtt&relay=' + encodeURIComponent(broker.url)
+    for (const page of [a, b]) {
+      await page.goto(file + hash)
+      await page.getByRole('button', { name: 'Join room' }).click()
+    }
+    await expect(a.locator('#status')).toContainText('Connected peers: 1', { timeout: 15_000 })
+    await expect(b.locator('#status')).toContainText('Connected peers: 1', { timeout: 15_000 })
+    await a.getByLabel('Message', { exact: true }).fill('Auto over file://')
+    await a.getByRole('button', { name: 'Send to peers' }).click()
+    await expect(b.locator('#messages')).toContainText('Auto over file://')
+    await a.locator('#field').hover({ position: { x: 40, y: 40 } })
+    await expect(b.locator('#field .pointer')).toHaveCount(1)
+
+    // Stopping the MQTT relay must preserve the already-established P2P WebRTC connection.
+    await broker.close()
+    await b.getByLabel('Message', { exact: true }).fill('Still alive without broker')
+    await b.getByRole('button', { name: 'Send to peers' }).click()
+    await expect(a.locator('#messages')).toContainText('Still alive without broker')
+  } finally {
+    await first.close()
+    await second.close()
+    await broker.close().catch(() => {})
+  }
+})
+
+test('duplicate answer delivery and malformed signals do not break a live connection', async ({
+  context
+}) => {
+  async function dupPeer(roomName) {
+    const page = await context.newPage()
+    await page.goto(origin)
+    await page.addScriptTag({ content: library })
+    await page.evaluate((roomName) => {
+      window.received = []
+      window.lifecycle = []
+      const base = Meshpost.tabSignaling()
+      const signaling = (discovery) => {
+        window.injectBadSignal = (from) => {
+          discovery.receive(from, { kind: 'offer' })
+          discovery.receive(from, { kind: 'bogus' })
+        }
+        const session = base(discovery)
+        return {
+          send(to, signal) {
+            if (signal.kind === 'answer') {
+              // Deliver the exact same answer twice back-to-back before setRemoteDescription settles.
+              session.send(to, signal)
+              return session.send(to, signal)
+            }
+            return session.send(to, signal)
+          },
+          close: () => session.close()
+        }
+      }
+      const room = (window.room = Meshpost.joinRoom(roomName, {
+        signaling,
+        rtcConfig: { iceServers: [] }
+      }))
+      room.onPeerJoin((id) => lifecycle.push(['join', id]))
+      room.onPeerLeave((id) => lifecycle.push(['leave', id]))
+      room.onPacket((from, bytes, delivery) => received.push([from, [...bytes], delivery]))
+    }, roomName)
+    return page
+  }
+
+  const a = await dupPeer('dup-answer')
+  const b = await dupPeer('dup-answer')
+  await Promise.all([a, b].map((p) => count(p, 1)))
+  const [aid, bid] = await Promise.all([a, b].map(self))
+  await a.evaluate((id) => injectBadSignal(id), bid)
+  expect(await send(a, [55, 66], { delivery: 'reliable' })).toEqual({ [bid]: 'accepted' })
+  await expect.poll(() => records(b)).toContainEqual([aid, [55, 66], 'reliable'])
+  for (const p of [a, b])
+    expect(await p.evaluate(() => lifecycle.map(([kind]) => kind))).toEqual(['join'])
+})
+
+test('top-level appId and password isolate rooms across tabSignaling and mqttSignaling', async ({
+  context
+}) => {
+  const broker = await startMqttBroker()
+  try {
+    async function tabPeer(roomName, appId, password) {
+      const page = await context.newPage()
+      await page.goto(origin)
+      await page.addScriptTag({ content: library })
+      await page.evaluate(
+        ([roomName, appId, password]) => {
+          const opts = { signaling: Meshpost.tabSignaling(), rtcConfig: { iceServers: [] } }
+          if (appId !== undefined) opts.appId = appId
+          if (password !== undefined) opts.password = password
+          window.room = Meshpost.joinRoom(roomName, opts)
+        },
+        [roomName, appId, password]
+      )
+      return page
+    }
+
+    const a1 = await tabPeer('shared', 'app-alpha', 'pw-1')
+    const a2 = await tabPeer('shared', 'app-alpha', 'pw-1')
+    const wrongApp = await tabPeer('shared', 'app-beta', 'pw-1')
+    const wrongPass = await tabPeer('shared', 'app-alpha', 'pw-2')
+    const noPass = await tabPeer('shared', 'app-alpha', undefined)
+
+    await Promise.all([a1, a2].map((p) => count(p, 1)))
+    expect(await ids(wrongApp)).toEqual([])
+    expect(await ids(wrongPass)).toEqual([])
+    expect(await ids(noPass)).toEqual([])
+
+    // Also verify top-level appId + password propagate cleanly into mqttSignaling().
+    async function mqttTopPeer(roomName, appId, password) {
+      const page = await context.newPage()
+      await page.goto(origin)
+      await page.addScriptTag({ content: library })
+      await page.evaluate(
+        ([roomName, appId, password, url]) => {
+          window.room = Meshpost.joinRoom(roomName, {
+            appId,
+            password,
+            signaling: Meshpost.mqttSignaling({ urls: [url] }),
+            rtcConfig: { iceServers: [] }
+          })
+        },
+        [roomName, appId, password, broker.url]
+      )
+      return page
+    }
+
+    const m1 = await mqttTopPeer('shared', 'app-one', 'secret')
+    const m2 = await mqttTopPeer('shared', 'app-one', 'secret')
+    const mOtherApp = await mqttTopPeer('shared', 'app-two', 'secret')
+    const mOtherPass = await mqttTopPeer('shared', 'app-one', 'different')
+
+    await Promise.all(
+      [m1, m2].map((p) => expect.poll(() => ids(p), { timeout: 15_000 }).toHaveLength(1))
+    )
+    expect(await ids(mOtherApp)).toEqual([])
+    expect(await ids(mOtherPass)).toEqual([])
+
+    // Invalid appId or empty password throw synchronously.
+    const invalid = await a1.evaluate(() => {
+      const errs = []
+      for (const opts of [
+        { appId: 'bad app!', signaling: Meshpost.tabSignaling() },
+        { password: '', signaling: Meshpost.tabSignaling() }
+      ]) {
+        try {
+          Meshpost.joinRoom('valid', opts)
+        } catch (e) {
+          errs.push(e.name)
+        }
+      }
+      return errs
+    })
+    expect(invalid).toEqual(['TypeError', 'TypeError'])
+  } finally {
+    await broker.close()
+  }
+})
+
+test('mqttSignaling deduplicates across multiple live brokers, splits unicast topics, sends encrypted bye, and reports initial offline', async ({
+  context
+}) => {
+  const broker1 = await startMqttBroker()
+  const broker2 = await startMqttBroker()
+  try {
+    async function mqttPeer(roomName, urls, password) {
+      const page = await context.newPage()
+      await page.goto(origin)
+      await page.addScriptTag({ content: library })
+      await page.evaluate(
+        ([roomName, urls, password]) => {
+          window.received = []
+          window.lifecycle = []
+          const room = (window.room = Meshpost.joinRoom(roomName, {
+            signaling: Meshpost.mqttSignaling({ urls, password }),
+            rtcConfig: { iceServers: [] },
+            turnConfig: [{ urls: 'stun:stun.cloudflare.com:3478' }],
+            iceGatheringTimeoutMs: 500
+          }))
+          room.onPeerJoin((id) => lifecycle.push(['join', id]))
+          room.onPeerLeave((id) => lifecycle.push(['leave', id]))
+          room.onPacket((from, bytes, delivery) => received.push([from, [...bytes], delivery]))
+        },
+        [roomName, urls, password]
+      )
+      return page
+    }
+
+    const urls = ['ws://127.0.0.1:1/unreachable', broker1.url, broker2.url]
+    const a = await mqttPeer('encrypted-room', urls, 'shared-secret')
+    const b = await mqttPeer('encrypted-room', urls, 'shared-secret')
+    const wrong = await mqttPeer('encrypted-room', urls, 'wrong-secret')
+
+    await Promise.all(
+      [a, b].map((p) => expect.poll(() => ids(p), { timeout: 15_000 }).toHaveLength(1))
+    )
+    const [aid, bid] = await Promise.all([a, b].map(self))
+    expect(await send(a, [7, 8, 9], { delivery: 'reliable' })).toEqual({ [bid]: 'accepted' })
+    await expect.poll(() => records(b)).toContainEqual([aid, [7, 8, 9], 'reliable'])
+    expect(await ids(wrong)).toEqual([])
+    // Both peers saw only a single join despite 2 live brokers carrying every frame.
+    for (const p of [a, b])
+      expect(await p.evaluate(() => lifecycle.map(([kind]) => kind))).toEqual(['join'])
+    // Unicast SDP/present messages were published to per-peer inbox topics, not the room topic.
+    const topics = [...broker1.publishedTopics]
+    expect(topics.some((t) => t.endsWith('/' + aid) || t.endsWith('/' + bid))).toBe(true)
+
+    // Encrypted bye notifies B on leave cleanly.
+    await a.evaluate(() => room.leave())
+    await expect.poll(() => ids(b)).toEqual([])
+
+    // When all MQTT relays are unreachable or hang without CONNACK/SUBACK, signalingState transitions to 'offline'.
+    const offlinePage = await mqttPeer('offline-room', ['ws://127.0.0.1:1/dead'], undefined)
+    await expect
+      .poll(() => offlinePage.evaluate(() => room.signalingState), { timeout: 10_000 })
+      .toBe('offline')
+
+    const hungBroker = await startMqttBroker({ silent: true })
+    try {
+      const hungPage = await context.newPage()
+      await hungPage.goto(origin)
+      await hungPage.addScriptTag({ content: library })
+      const emptyPassRejected = await hungPage.evaluate((url) => {
+        let threw = false
+        try {
+          Meshpost.mqttSignaling({ urls: [url], password: '' })
+        } catch (e) {
+          threw = e.name === 'TypeError'
+        }
+        window.room = Meshpost.joinRoom('hung-room', {
+          signaling: Meshpost.mqttSignaling({ urls: [url], handshakeTimeoutMs: 400 }),
+          rtcConfig: { iceServers: [] }
+        })
+        return threw
+      }, hungBroker.url)
+      expect(emptyPassRejected).toBe(true)
+      await expect
+        .poll(() => hungPage.evaluate(() => room.signalingState), { timeout: 5_000 })
+        .toBe('offline')
+    } finally {
+      await hungBroker.close()
+    }
+  } finally {
+    await broker1.close()
+    await broker2.close()
   }
 })

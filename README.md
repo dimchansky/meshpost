@@ -4,45 +4,48 @@ Meshpost connects a small room of browsers in a WebRTC full mesh. Send a binary 
 
 The client is TypeScript, exports ES modules and has no runtime dependencies. The browser supplies ICE, DTLS and SCTP. Node.js is used to build the example and run tests.
 
-## Try it with just two browsers
+## Quick start (any two browsers)
 
 From the repository root, using Node.js 22+ and npm:
 
 ```sh
 npm ci
-npm run demo
-```
-
-Open **dist/playground.html** directly in Chrome. The HTML contains its CSS, JavaScript and library. You can copy that one file to a second computer. No server starts, and the default ICE configuration contacts no third-party service.
-
-1. Open the file in two browser profiles or on two computers on the same LAN. Enter the **same room name**, choose **Manual exchange**, then **Join room** on both. When using two profiles on one machine, check **Both browsers are on this device** before joining.
-2. Copy **Your contact** from A into **Incoming contact or reply** on B and click **Apply connection text**.
-3. Copy B's **Reply to send** to A and apply it. Continue alternating the newest replies until both show **Connected peers: 1**. Copy the whole JSON field. A short introduction may precede the longer SDP offer and answer. Each attempt in this demo allows three minutes.
-4. Move the pointer in the field and send a chat message. Pointer positions use unreliable packets. Chat uses the reliable channel. The local chat counter reports how many channels accepted a send.
-5. For a third independent browser, connect all three pairs: A–B, A–C and B–C. Choose the matching **Outgoing recipient** when exchanging replies. Close A, then send another chat message from B to C.
-
-A room name selects a namespace. A link to the page alone cannot introduce two independent devices in manual mode. Exchange the connection text privately with the intended peer. It contains connection addresses and a DTLS fingerprint.
-
-**Across the internet:** Open **ICE servers** before joining. Supply a JSON array of ICE servers you control or are authorized to use. For example, the shape of one TURN entry is `[{"urls":"turns:turn.example.org:5349","username":"user","credential":"temporary-password"}]`. Use actual credentials issued for your service. STUN helps discover a direct route. Some pairs require TURN to relay traffic for the duration of their connection. A successful same-machine test does not establish internet reachability.
-
-## Automatic discovery in local tabs
-
-```sh
 npm run demo:tabs
 ```
 
-Open the printed loopback address, choose **Local tabs**, join, and click **Open another participant**. Join the same room in that tab. A third tab works the same way. All tabs must share the origin and browser storage partition. The optional development HTTP server serves only the HTML. BroadcastChannel exchanges introductions and SDP; data packets travel over WebRTC. To use your existing static host, serve the same generated HTML over HTTPS.
+Open the printed address (for example `http://127.0.0.1:4173`) in two tabs or in **two different browsers** (e.g. Chrome and Safari/Firefox, or an incognito window), enter the **same room name**, and click **Join room**.
 
-If a room stays empty, confirm the room and discovery mode match and inspect the ICE options. Some environments block multicast DNS or local network access, and independent browser profiles have separate BroadcastChannels. In Chrome, `chrome://webrtc-internals` shows connection state and candidate pairs. For disconnected routes, retry with working ICE servers. Manual setup codes can expire: exchange the newest reply for the correct recipient.
+- Discovery works automatically across tabs, profiles, and different browsers.
+- Application packets (pointers and chat messages) travel peer-to-peer over WebRTC — stopping the dev server does not disconnect existing peers.
+- Public STUN servers (`defaultIceServers`) and automatic local loopback fallback are built in, so no ICE configuration or device checkboxes are required.
+- To test from another device on the same LAN, start with `HOST=0.0.0.0 npm run demo:tabs` and open your machine's LAN address.
+
+## Standalone single-file HTML (zero server)
+
+```sh
+npm run demo
+```
+
+Open **dist/playground.html** directly in two tabs, in **two different browsers** (e.g. Chrome and Safari/Firefox), or on **two different computers** (`file://`). Enter the **same room name** and click **Join room** on both.
+
+- By default, `dist/playground.html` uses `mqttSignaling()` over public MQTT-over-WebSocket relays for zero-backend discovery, then switches to direct peer-to-peer WebRTC data channels.
+- Once connected, stopping discovery or closing the first participant does not disrupt other connected pairs.
+- For completely offline / air-gapped manual code exchange with zero network requests, open `dist/playground.html#mode=manual`.
+
+If you host `dist/playground.html` on any plain static HTTPS server (without `/events`), it falls back cleanly to `BroadcastChannel` discovery for same-browser tabs, or you can pass `#relay=wss://...` / `#mode=manual`.
 
 ## Use the library
 
 Run `npm run build` and import from the generated ES module. Inside a consuming project that installs this repository as a local package, use `@dimchansky/meshpost` as the module specifier.
 
 ```ts
-import { joinRoom, tabSignaling } from './dist/index.js'
+import { joinRoom, mqttSignaling } from './dist/index.js'
 
-const room = joinRoom('arena', { signaling: tabSignaling() })
+const room = joinRoom('arena', {
+  appId: 'my-game',
+  password: 'optional-shared-secret',
+  signaling: mqttSignaling()
+})
 
 room.onPeerJoin((id) => console.log('Connected', id))
 room.onPeerLeave((id) => console.log('Disconnected', id))
@@ -69,7 +72,11 @@ window.addEventListener(
 )
 ```
 
-The packet limit is **16 KiB**. A send returns a per-recipient result immediately. Applications decide whether to skip a snapshot, retry a reliable command, or wait for an application-level acknowledgement. [Room behavior and wire protocol](docs/behavior.md)
+By default, `joinRoom()` uses `defaultIceServers` (Cloudflare and Google public STUN) with a soft ICE gathering cap (`iceGatheringTimeoutMs`, default 2.5 s) so offline or unreachable STUN servers never stall connections. For production deployments behind strict symmetric NATs or corporate firewalls, append your TURN servers via `turnConfig: [...]` or override `rtcConfig: { iceServers: [...] }`.
+
+Zero-backend signaling across different browsers and networks is also built in via `mqttSignaling({ urls?, appId?, password? })`, which connects to multiple public MQTT-over-WebSocket brokers (`defaultMqttRelays`) in parallel with optional AES-256-GCM handshake encryption.
+
+The packet limit is **16 KiB**. A send returns a per-recipient result immediately, and `room.onDrain` notifies when a buffered channel drops below its low-water mark. Applications decide whether to skip a snapshot, retry a reliable command, or wait for an application-level acknowledgement. [Room behavior and wire protocol](docs/behavior.md)
 
 ## Project layout
 
@@ -78,7 +85,7 @@ The packet limit is **16 KiB**. A send returns a per-recipient result immediatel
 | `src/`                 | Room lifecycle, data channels and replaceable signaling adapters |
 | `examples/playground/` | Interactive demo source                                          |
 | `examples/build.mjs`   | Bundles the playground into one portable HTML file               |
-| `examples/serve.mjs`   | Optional loopback-only static file server for local tabs         |
+| `examples/serve.mjs`   | Zero-dependency local dev server with SSE signaling relay        |
 | `tests/`               | Browser behavior tests against real WebRTC data channels         |
 | `dist/`                | Generated ES modules, declarations and optional standalone demo  |
 
@@ -90,4 +97,4 @@ npx playwright install chromium
 npm test
 ```
 
-To use an installed Google Chrome instead, run `MESHPOST_CHROME_CHANNEL=chrome npm test`. The suite starts a temporary static fixture for the local-tab cases. The manual test opens the HTML as a file in independent browser profiles, exchanges connection text and checks that no HTTP or WebSocket requests occur. The suite uses ordinary Chromium WebRTC settings and no TURN server.
+To use an installed Google Chrome instead, run `MESHPOST_CHROME_CHANNEL=chrome npm test`. The suite tests real WebRTC data channels across tabs, isolated browser profiles, signaling outages, lost offers/answers, unreachable STUN servers, and standalone `file://` manual exchange with zero HTTP/WebSocket requests.
