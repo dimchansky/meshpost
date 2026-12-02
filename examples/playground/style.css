@@ -416,6 +416,10 @@ button.danger:hover:not(:disabled) {
 }
 
 .peer-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4rem;
   max-width: 100%;
   overflow-wrap: anywhere;
   padding: 0.3rem 0.7rem;
@@ -428,6 +432,7 @@ button.danger:hover:not(:disabled) {
 }
 
 .peer-pill .swatch {
+  flex: none;
   width: 0.55rem;
   height: 0.55rem;
   border-radius: 50%;
