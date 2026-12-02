@@ -193,9 +193,14 @@ a:focus-visible {
   outline-offset: 2px;
 }
 
-input:disabled {
-  opacity: 0.6;
+input:disabled,
+button:disabled {
+  opacity: 0.45;
   cursor: not-allowed;
+}
+
+button:disabled:active {
+  transform: none;
 }
 
 textarea {
@@ -261,7 +266,7 @@ button.ghost {
   color: var(--text);
 }
 
-button.ghost:hover {
+button.ghost:hover:not(:disabled) {
   background: var(--surface-soft);
 }
 
@@ -270,7 +275,7 @@ button.danger {
   border-color: #f3d0ce;
 }
 
-button.danger:hover {
+button.danger:hover:not(:disabled) {
   background: var(--danger-soft);
 }
 
@@ -483,12 +488,24 @@ button.danger:hover {
   border-radius: 999px;
 }
 
+.canvas-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-top: 0.65rem;
+}
+
+.canvas-actions button {
+  padding: 0.35rem 0.75rem;
+  font-size: 0.82rem;
+}
+
 #field {
   position: relative;
   overflow: hidden;
   flex: 1;
   min-height: 20rem;
-  margin-top: 0.75rem;
+  margin-top: 0.65rem;
   border: 1px solid var(--border);
   border-radius: 0.75rem;
   background-color: #f8fbfa;
@@ -499,6 +516,14 @@ button.danger:hover {
   -webkit-user-select: none;
   -webkit-touch-callout: none;
   cursor: crosshair;
+}
+
+#canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
 }
 
 .pointer {

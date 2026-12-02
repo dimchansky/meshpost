@@ -14,6 +14,7 @@ const peerPalette = ['#2563eb', '#7c3aed', '#be185d', '#c2410c', '#0e7490', '#43
 // Active Meshpost session state.
 let room
 let pointerChannel
+let drawChannel
 let chatChannel
 let directChannel
 let profileChannel
@@ -27,11 +28,17 @@ let frame
 let pendingPoint
 let lastSentAt = 0
 let sequence = 0
+let drawing = false
+let activePointerId = null
+let lastDrawPoint = null
+let drawFrame
+let pendingSegments = []
 let statsTimer
 let statsInitialTimer
 let statsPolling = false
 const peerNames = new Map()
 const peerStats = new Map()
+const peerSegments = new Map()
 const replies = new Map()
 const pointers = new Map()
 const pointerCoords = new Map()
@@ -39,6 +46,9 @@ const lastSequence = new Map()
 const copyTimers = new Map()
 const minPointerSendIntervalMs = 20
 const statsPollIntervalMs = 2000
+const maxSegmentsPerPeer = 1500
+const minDrawStepPx = 2.5
+const drawOp = { segments: 1, clearMine: 2, clearAll: 3, snapshot: 4 }
 
 function randomRoomSuffix() {
   const bytes = crypto.getRandomValues(new Uint8Array(4))
@@ -169,6 +179,37 @@ function isStaleSequence(seq, last) {
   return seq === last || (seq - last) >>> 0 >= 0x80000000
 }
 
+// Binary encoding for collaborative drawing (1-byte opcode + N * 8-byte uint16 segments).
+function encodeSegments(op, segments) {
+  const packet = new Uint8Array(1 + segments.length * 8)
+  const view = new DataView(packet.buffer)
+  packet[0] = op
+  const clamp = (n) => Math.max(0, Math.min(1, n))
+  let offset = 1
+  for (const [x1, y1, x2, y2] of segments) {
+    view.setUint16(offset, Math.round(clamp(x1) * 65535))
+    view.setUint16(offset + 2, Math.round(clamp(y1) * 65535))
+    view.setUint16(offset + 4, Math.round(clamp(x2) * 65535))
+    view.setUint16(offset + 6, Math.round(clamp(y2) * 65535))
+    offset += 8
+  }
+  return packet
+}
+
+function decodeSegments(bytes) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  const segments = []
+  for (let offset = 1; offset + 8 <= bytes.byteLength; offset += 8) {
+    segments.push([
+      view.getUint16(offset) / 65535,
+      view.getUint16(offset + 2) / 65535,
+      view.getUint16(offset + 4) / 65535,
+      view.getUint16(offset + 6) / 65535
+    ])
+  }
+  return segments
+}
+
 // ---------------------------------------------------------------------------
 // 3. Meshpost room setup
 // ---------------------------------------------------------------------------
@@ -221,6 +262,7 @@ function connectRoom(name) {
 
   // Create named logical channels over the room's underlying links.
   pointerChannel = createChannel(room, 'pointer', { delivery: 'unreliable' })
+  drawChannel = createChannel(room, 'draw', { delivery: 'reliable' })
   chatChannel = createChannel(room, 'chat', { delivery: 'reliable' })
   directChannel = createChannel(room, 'direct', { delivery: 'reliable' })
   profileChannel = createChannel(room, 'profile', { delivery: 'reliable' })
@@ -230,6 +272,10 @@ function connectRoom(name) {
   room.onPeerJoin((peerId) => {
     if (manual) el('manualHint').textContent = ''
     if (myName) profileChannel.send(encoder.encode(myName), { to: peerId })
+    const mine = peerSegments.get(room.id)
+    if (mine && mine.length > 0) {
+      drawChannel.send(encodeSegments(drawOp.snapshot, mine), { to: peerId })
+    }
     renderStatus()
     if (!statsInitialTimer) {
       statsInitialTimer = setTimeout(() => {
@@ -265,6 +311,34 @@ function connectRoom(name) {
     lastSequence.set(peerId, point.seq)
     drawPointer(peerId, point.x, point.y)
     if (point.click) drawRipple(point.x, point.y, peerColor(peerId))
+  })
+
+  drawChannel.onPacket((peerId, bytes) => {
+    if (bytes.length === 0) return
+    const op = bytes[0]
+    if (op === drawOp.segments && bytes.length >= 9 && (bytes.length - 1) % 8 === 0) {
+      appendPeerSegments(peerId, decodeSegments(bytes))
+    } else if (op === drawOp.snapshot && (bytes.length - 1) % 8 === 0) {
+      const incoming = decodeSegments(bytes)
+      if (incoming.length === 0) {
+        peerSegments.delete(peerId)
+      } else {
+        peerSegments.set(
+          peerId,
+          incoming.length > maxSegmentsPerPeer ? incoming.slice(-maxSegmentsPerPeer) : incoming
+        )
+      }
+      redrawCanvas()
+      updateDrawButtons()
+    } else if (op === drawOp.clearMine && bytes.length === 1) {
+      peerSegments.delete(peerId)
+      redrawCanvas()
+      updateDrawButtons()
+    } else if (op === drawOp.clearAll && bytes.length === 1) {
+      peerSegments.clear()
+      redrawCanvas()
+      updateDrawButtons()
+    }
   })
 
   chatChannel.onPacket((peerId, bytes) => {
@@ -313,6 +387,8 @@ function connectRoom(name) {
   el('manual').hidden = !manual
   el('setupCard').hidden = true
   el('session').hidden = false
+  resizeCanvas()
+  updateDrawButtons()
   statsTimer = setInterval(() => void refreshPeerStats(), statsPollIntervalMs)
   renderStatus()
 }
@@ -321,6 +397,10 @@ function leaveRoom() {
   if (!room) return
   cancelAnimationFrame(frame)
   frame = undefined
+  discardPendingSegments()
+  drawing = false
+  activePointerId = null
+  lastDrawPoint = null
   clearInterval(statsTimer)
   statsTimer = undefined
   clearTimeout(statsInitialTimer)
@@ -329,6 +409,7 @@ function leaveRoom() {
   room.leave()
   room = undefined
   pointerChannel = undefined
+  drawChannel = undefined
   chatChannel = undefined
   directChannel = undefined
   profileChannel = undefined
@@ -336,11 +417,15 @@ function leaveRoom() {
   directTarget = null
   peerNames.clear()
   peerStats.clear()
+  peerSegments.clear()
   replies.clear()
   pointers.clear()
   pointerCoords.clear()
   lastSequence.clear()
-  for (const id of ['field', 'messages', 'recipient', 'peerList']) el(id).replaceChildren()
+  el('field').replaceChildren(el('canvas'))
+  redrawCanvas()
+  updateDrawButtons()
+  for (const id of ['messages', 'recipient', 'peerList']) el(id).replaceChildren()
   for (const id of ['outgoing', 'incoming', 'contact', 'message']) el(id).value = ''
   el('manualHint').textContent = ''
   el('error').textContent = ''
@@ -513,8 +598,131 @@ function drawPointer(id, x, y) {
   positionPointer(dot, x, y)
 }
 
+function strokeColor(peerId) {
+  return room && peerId === room.id ? '#0f6b64' : peerColor(peerId)
+}
+
+function drawSegment(ctx, w, h, color, [x1, y1, x2, y2]) {
+  ctx.strokeStyle = color
+  ctx.lineWidth = 3
+  ctx.lineCap = 'round'
+  ctx.lineJoin = 'round'
+  ctx.beginPath()
+  ctx.moveTo(x1 * w, y1 * h)
+  ctx.lineTo(x2 * w, y2 * h)
+  ctx.stroke()
+}
+
+function redrawCanvas() {
+  const canvas = el('canvas')
+  const w = canvas.clientWidth
+  const h = canvas.clientHeight
+  if (!w || !h) return
+  const ctx = canvas.getContext('2d')
+  if (!ctx) return
+  const dpr = Math.min(window.devicePixelRatio || 1, 2)
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+  ctx.clearRect(0, 0, w, h)
+  for (const [peerId, list] of peerSegments) {
+    const color = strokeColor(peerId)
+    for (const seg of list) drawSegment(ctx, w, h, color, seg)
+  }
+}
+
+function resizeCanvas() {
+  const canvas = el('canvas')
+  const w = canvas.clientWidth
+  const h = canvas.clientHeight
+  if (!w || !h) return
+  const dpr = Math.min(window.devicePixelRatio || 1, 2)
+  const targetW = Math.round(w * dpr)
+  const targetH = Math.round(h * dpr)
+  if (canvas.width === targetW && canvas.height === targetH) return
+  canvas.width = targetW
+  canvas.height = targetH
+  const ctx = canvas.getContext('2d')
+  if (ctx) ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
+  redrawCanvas()
+}
+
+function updateDrawButtons() {
+  const hasMine = Boolean(room && peerSegments.get(room.id)?.length)
+  let hasAny = false
+  for (const list of peerSegments.values()) {
+    if (list.length > 0) {
+      hasAny = true
+      break
+    }
+  }
+  el('clearMine').disabled = !hasMine
+  el('clearAll').disabled = !hasAny
+}
+
+function appendPeerSegments(peerId, segments) {
+  if (segments.length === 0) return
+  let list = peerSegments.get(peerId)
+  if (!list) {
+    list = []
+    peerSegments.set(peerId, list)
+  }
+  list.push(...segments)
+  let evicted = false
+  if (list.length > maxSegmentsPerPeer) {
+    list.splice(0, list.length - maxSegmentsPerPeer)
+    evicted = true
+  }
+  resizeCanvas()
+  if (evicted) {
+    redrawCanvas()
+  } else {
+    const canvas = el('canvas')
+    const w = canvas.clientWidth
+    const h = canvas.clientHeight
+    const ctx = canvas.getContext('2d')
+    if (w && h && ctx) {
+      const color = strokeColor(peerId)
+      for (const seg of segments) drawSegment(ctx, w, h, color, seg)
+    }
+  }
+  updateDrawButtons()
+}
+
+function flushPendingSegments() {
+  if (drawFrame) {
+    cancelAnimationFrame(drawFrame)
+    drawFrame = undefined
+  }
+  if (!drawChannel || pendingSegments.length === 0) {
+    pendingSegments = []
+    return
+  }
+  const batch =
+    pendingSegments.length > maxSegmentsPerPeer
+      ? pendingSegments.slice(-maxSegmentsPerPeer)
+      : pendingSegments
+  pendingSegments = []
+  drawChannel.send(encodeSegments(drawOp.segments, batch))
+}
+
+function discardPendingSegments() {
+  if (drawFrame) {
+    cancelAnimationFrame(drawFrame)
+    drawFrame = undefined
+  }
+  pendingSegments = []
+}
+
+function stopDrawing() {
+  if (!drawing) return
+  drawing = false
+  activePointerId = null
+  lastDrawPoint = null
+  flushPendingSegments()
+}
+
 if (typeof ResizeObserver === 'function') {
   new ResizeObserver(() => {
+    resizeCanvas()
     for (const [id, [x, y]] of pointerCoords) {
       const dot = pointers.get(id)
       if (dot) positionPointer(dot, x, y)
@@ -668,6 +876,24 @@ el('exchange').onsubmit = (event) => {
   }
 }
 
+el('clearMine').onclick = () => {
+  if (!room || !drawChannel) return
+  discardPendingSegments()
+  peerSegments.delete(room.id)
+  redrawCanvas()
+  updateDrawButtons()
+  drawChannel.send(new Uint8Array([drawOp.clearMine]))
+}
+
+el('clearAll').onclick = () => {
+  if (!room || !drawChannel) return
+  discardPendingSegments()
+  peerSegments.clear()
+  redrawCanvas()
+  updateDrawButtons()
+  drawChannel.send(new Uint8Array([drawOp.clearAll]))
+}
+
 function getFieldPoint(event) {
   const rect = el('field').getBoundingClientRect()
   if (!rect.width || !rect.height) return null
@@ -680,8 +906,23 @@ function getFieldPoint(event) {
 
 el('field').onpointermove = (event) => {
   if (!room || !event.isPrimary) return
+  if (drawing && event.pointerType === 'mouse' && (event.buttons & 1) === 0) {
+    stopDrawing()
+  }
   const point = getFieldPoint(event)
   if (!point) return
+  if (drawing && event.pointerId === activePointerId && lastDrawPoint) {
+    const field = el('field')
+    const dx = (point[0] - lastDrawPoint[0]) * field.clientWidth
+    const dy = (point[1] - lastDrawPoint[1]) * field.clientHeight
+    if (Math.hypot(dx, dy) >= minDrawStepPx) {
+      const seg = [lastDrawPoint[0], lastDrawPoint[1], point[0], point[1]]
+      lastDrawPoint = point
+      appendPeerSegments(room.id, [seg])
+      pendingSegments.push(seg)
+      drawFrame ??= requestAnimationFrame(flushPendingSegments)
+    }
+  }
   pendingPoint = point
   frame ??= requestAnimationFrame(() => {
     frame = undefined
@@ -697,6 +938,7 @@ el('field').onpointermove = (event) => {
 
 el('field').onpointerdown = (event) => {
   if (!room || !event.isPrimary) return
+  if (event.pointerType === 'mouse' && event.button !== 0) return
   try {
     event.currentTarget.setPointerCapture?.(event.pointerId)
   } catch {
@@ -705,10 +947,24 @@ el('field').onpointerdown = (event) => {
   const point = getFieldPoint(event)
   if (!point) return
   const [x, y] = point
+  drawing = true
+  activePointerId = event.pointerId
+  lastDrawPoint = point
   drawPointer(room.id, x, y)
   drawRipple(x, y, 'var(--accent)')
   pointerChannel.send(encodePointer(++sequence, x, y, true))
 }
+
+const endFieldPointer = (event) => {
+  if (event.pointerId === activePointerId) stopDrawing()
+}
+
+el('field').onpointerup = endFieldPointer
+el('field').onpointercancel = endFieldPointer
+el('field').onlostpointercapture = endFieldPointer
+addEventListener('pointerup', endFieldPointer)
+addEventListener('pointercancel', endFieldPointer)
+addEventListener('blur', stopDrawing)
 
 el('chat').onsubmit = (event) => {
   event.preventDefault()

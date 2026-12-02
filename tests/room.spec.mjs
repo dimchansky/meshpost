@@ -1124,3 +1124,90 @@ test('playground works cleanly on mobile viewports without horizontal overflow',
     await ctxB.close()
   }
 })
+
+test('playground collaborative canvas syncs strokes, clear mine, late-join snapshot, and clear all', async ({
+  browser
+}) => {
+  const ctxA = await browser.newContext()
+  const ctxB = await browser.newContext()
+  const ctxC = await browser.newContext()
+  try {
+    const a = await ctxA.newPage()
+    const b = await ctxB.newPage()
+
+    for (const page of [a, b]) {
+      await page.goto(origin + '/#room=draw-sync')
+      await page.getByRole('button', { name: 'Join room' }).click()
+    }
+    await expect(a.locator('#status')).toContainText('Connected peers: 1', { timeout: 15_000 })
+    await expect(b.locator('#status')).toContainText('Connected peers: 1', { timeout: 15_000 })
+
+    // Helper: count non-transparent pixels in left or right half of #canvas.
+    const inkPixels = (page, half) =>
+      page.evaluate((side) => {
+        const canvas = document.getElementById('canvas')
+        const ctx = canvas.getContext('2d')
+        const mid = Math.floor(canvas.width / 2)
+        const x = side === 'left' ? 0 : mid
+        const w = side === 'left' ? mid : canvas.width - mid
+        const data = ctx.getImageData(x, 0, w, canvas.height).data
+        let count = 0
+        for (let i = 3; i < data.length; i += 4) if (data[i] > 0) count++
+        return count
+      }, half)
+
+    const dragInHalf = async (page, side) => {
+      const box = await page.locator('#field').boundingBox()
+      const x1 = side === 'left' ? box.x + box.width * 0.15 : box.x + box.width * 0.65
+      const x2 = side === 'left' ? box.x + box.width * 0.35 : box.x + box.width * 0.85
+      const y1 = box.y + box.height * 0.25
+      const y2 = box.y + box.height * 0.75
+      await page.mouse.move(x1, y1)
+      await page.mouse.down()
+      await page.mouse.move(x2, y2, { steps: 6 })
+      await page.mouse.up()
+    }
+
+    // Initially buttons are disabled and canvas is blank.
+    await expect(a.locator('#clearMine')).toBeDisabled()
+    await expect(a.locator('#clearAll')).toBeDisabled()
+
+    // Peer A draws in left half, Peer B draws in right half.
+    await dragInHalf(a, 'left')
+    await dragInHalf(b, 'right')
+
+    await expect.poll(() => inkPixels(b, 'left')).toBeGreaterThan(20)
+    await expect.poll(() => inkPixels(a, 'right')).toBeGreaterThan(20)
+    await expect(a.locator('#clearMine')).toBeEnabled()
+    await expect(a.locator('#clearAll')).toBeEnabled()
+
+    // Clear mine on A removes only left-half ink on both peers, preserving B's right-half ink.
+    await a.locator('#clearMine').click()
+    await expect.poll(() => inkPixels(a, 'left')).toBe(0)
+    await expect.poll(() => inkPixels(b, 'left')).toBe(0)
+    expect(await inkPixels(a, 'right')).toBeGreaterThan(20)
+    expect(await inkPixels(b, 'right')).toBeGreaterThan(20)
+    await expect(a.locator('#clearMine')).toBeDisabled()
+    await expect(a.locator('#clearAll')).toBeEnabled()
+
+    // Late-joining Peer C receives Peer B's right-half drawing via snapshot on join.
+    const c = await ctxC.newPage()
+    await c.goto(origin + '/#room=draw-sync')
+    await c.getByRole('button', { name: 'Join room' }).click()
+    await expect(c.locator('#status')).toContainText('Connected peers: 2', { timeout: 15_000 })
+    await expect.poll(() => inkPixels(c, 'right')).toBeGreaterThan(20)
+    expect(await inkPixels(c, 'left')).toBe(0)
+
+    // Clear all clears canvases for everyone.
+    await a.locator('#clearAll').click()
+    await expect.poll(() => inkPixels(a, 'right')).toBe(0)
+    await expect.poll(() => inkPixels(b, 'right')).toBe(0)
+    await expect.poll(() => inkPixels(c, 'right')).toBe(0)
+    await expect(a.locator('#clearAll')).toBeDisabled()
+    await expect(b.locator('#clearAll')).toBeDisabled()
+  } finally {
+    await ctxA.close()
+    await ctxB.close()
+    await ctxC.close()
+  }
+})

@@ -197,13 +197,19 @@
         <div class="workspace">
           <section class="card panel">
             <div class="section-head">
-              <h3>Live field</h3>
-              <span class="pill-tag">Fast · Unreliable</span>
+              <h3>Live canvas</h3>
+              <span class="pill-tag">Unreliable cursors · Reliable ink</span>
             </div>
             <p class="muted small">
-              Move, tap, or drag inside the field to share your cursor in real time.
+              Move to share your cursor. Hold and drag (or draw with a finger) to sketch together.
             </p>
-            <div id="field" role="region" aria-label="Shared pointer field"></div>
+            <div class="canvas-actions">
+              <button type="button" id="clearMine" class="ghost" disabled>Clear mine</button>
+              <button type="button" id="clearAll" class="ghost danger" disabled>Clear all</button>
+            </div>
+            <div id="field" role="region" aria-label="Shared pointer and drawing canvas">
+              <canvas id="canvas" aria-hidden="true"></canvas>
+            </div>
           </section>
 
           <section class="card panel chat-panel">
