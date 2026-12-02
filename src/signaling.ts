@@ -6,11 +6,11 @@ export type Signal =
 export type SignalingState = 'connecting' | 'online' | 'offline' | 'closed'
 
 export interface Discovery {
-  appId: string
-  room: string
-  self: string
-  password?: string
-  roster(ids: string[]): void
+  readonly appId: string
+  readonly room: string
+  readonly self: string
+  readonly password?: string
+  roster(ids: readonly string[]): void
   receive(from: string, signal: Signal): void
   status(state: SignalingState, reason?: string): void
 }
@@ -23,9 +23,20 @@ export interface SignalingSession {
 export type Signaling = (discovery: Discovery) => SignalingSession
 
 export const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+export const maxAttemptNumber = 0x7fffffff
 
 export function isUuid(value: unknown): value is string {
   return typeof value === 'string' && uuidPattern.test(value)
+}
+
+/** Generate an RFC 4122 v4 UUID even in non-secure contexts (e.g. plain HTTP LAN) where crypto.randomUUID is absent. */
+export function randomUuid(): string {
+  if (typeof crypto.randomUUID === 'function') return crypto.randomUUID()
+  const bytes = crypto.getRandomValues(new Uint8Array(16))
+  bytes[6] = (bytes[6]! & 0x0f) | 0x40
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
 }
 
 /** Deterministic 64-bit hex hash (works even in non-secure contexts such as file://). */
@@ -51,7 +62,8 @@ export function isSignal(value: unknown): value is Signal {
       (value.previous === null ||
         (typeof value.previous === 'number' &&
           Number.isSafeInteger(value.previous) &&
-          value.previous > 0))
+          value.previous > 0 &&
+          value.previous <= maxAttemptNumber))
     )
   }
   return (
@@ -60,6 +72,7 @@ export function isSignal(value: unknown): value is Signal {
     typeof value.attempt === 'number' &&
     Number.isSafeInteger(value.attempt) &&
     value.attempt > 0 &&
+    value.attempt <= maxAttemptNumber &&
     'sdp' in value &&
     typeof value.sdp === 'string'
   )

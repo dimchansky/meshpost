@@ -853,6 +853,17 @@ test('duplicate answer delivery and malformed signals do not break a live connec
         window.injectBadSignal = (from) => {
           discovery.receive(from, { kind: 'offer' })
           discovery.receive(from, { kind: 'bogus' })
+          // Forged extreme attempt or invalid SDP must not poison peer.previous or break the link.
+          discovery.receive(from, {
+            kind: 'offer',
+            attempt: Number.MAX_SAFE_INTEGER,
+            sdp: 'v=0\r\ninvalid'
+          })
+          discovery.receive(from, {
+            kind: 'offer',
+            attempt: 0x7fffffff,
+            sdp: 'v=0\r\ninvalid'
+          })
         }
         const session = base(discovery)
         return {
@@ -883,6 +894,7 @@ test('duplicate answer delivery and malformed signals do not break a live connec
   await Promise.all([a, b].map((p) => count(p, 1)))
   const [aid, bid] = await Promise.all([a, b].map(self))
   await a.evaluate((id) => injectBadSignal(id), bid)
+  await b.evaluate((id) => injectBadSignal(id), aid)
   expect(await send(a, [55, 66], { delivery: 'reliable' })).toEqual({ [bid]: 'accepted' })
   await expect.poll(() => records(b)).toContainEqual([aid, [55, 66], 'reliable'])
   for (const p of [a, b])

@@ -9,7 +9,7 @@ export type {
   SendResult
 } from './room.js'
 export { createChannel } from './channel.js'
-export type { Channel, ChannelOptions } from './channel.js'
+export type { Channel, ChannelOptions, ChannelSendOptions } from './channel.js'
 export { tabSignaling } from './tabs.js'
 export { manualSignaling } from './manual.js'
 export type { ManualSignaling } from './manual.js'

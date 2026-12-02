@@ -7,11 +7,12 @@ import {
   type Signaling
 } from './signaling.js'
 
-export const defaultMqttRelays: readonly string[] = [
+/** Built-in public MQTT-over-WebSocket relay URLs used by default. */
+export const defaultMqttRelays: readonly string[] = Object.freeze([
   'wss://broker.emqx.io:8084/mqtt',
   'wss://broker.hivemq.com:8884/mqtt',
   'wss://test.mosquitto.org:8081/mqtt'
-]
+])
 
 export interface MqttSignalingOptions {
   /** MQTT-over-WebSocket broker URLs to connect to in parallel for redundancy. */

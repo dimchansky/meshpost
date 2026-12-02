@@ -1,13 +1,19 @@
 import type { Delivery, Room, SendResult } from './room.js'
 
 export interface ChannelOptions {
+  /** Delivery mode for this logical channel. Defaults to `'unreliable'`. */
   delivery?: Delivery
+}
+
+export interface ChannelSendOptions {
+  /** Optional target peer ID. Omit to broadcast to all connected peers. */
+  to?: string
 }
 
 export interface Channel {
   readonly name: string
   readonly delivery: Delivery
-  send(bytes: Uint8Array, options?: { to?: string }): ReadonlyMap<string, SendResult>
+  send(bytes: Uint8Array, options?: ChannelSendOptions): ReadonlyMap<string, SendResult>
   onPacket(fn: (from: string, bytes: Uint8Array) => void): () => void
 }
 

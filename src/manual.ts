@@ -18,10 +18,14 @@ interface Envelope {
 }
 
 export interface ManualSignaling {
-  signaling: Signaling
+  /** Pass this adapter into `joinRoom(name, { signaling: manual.signaling })`. */
+  readonly signaling: Signaling
+  /** Return your contact card JSON to share with another peer. */
   contact(): string
+  /** Apply an incoming contact card or reply JSON from another peer. */
   accept(text: string): void
-  forget(peer: string): void
+  /** Stop requesting new attempts for this contact. Existing data channels stay open. */
+  forget(peerId: string): void
 }
 
 function authTag(d: Discovery): string | undefined {
@@ -86,7 +90,7 @@ export function manualSignaling(outgoing: (to: string, text: string) => void): M
     accept(text: string): void {
       const d = active
       if (!d) throw new Error('Join a room first')
-      if (text.length > 128 * 1024) throw new Error('Connection text is too large')
+      if (text.length > 128 * 1024) throw new RangeError('Connection text is too large')
       const msg = JSON.parse(text) as Partial<Envelope> | null
       if (
         !msg ||

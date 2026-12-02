@@ -1,5 +1,6 @@
 import {
   isSignal,
+  randomUuid,
   withLoopbackFallback,
   type Signal,
   type Signaling,
@@ -7,11 +8,12 @@ import {
   type SignalingState
 } from './signaling.js'
 
-export const defaultIceServers: readonly RTCIceServer[] = [
-  { urls: 'stun:stun.cloudflare.com:3478' },
-  { urls: 'stun:stun.l.google.com:19302' },
-  { urls: 'stun:stun1.l.google.com:19302' }
-]
+/** Built-in Cloudflare and Google public STUN servers used by default. */
+export const defaultIceServers: readonly RTCIceServer[] = Object.freeze([
+  Object.freeze({ urls: 'stun:stun.cloudflare.com:3478' }),
+  Object.freeze({ urls: 'stun:stun.l.google.com:19302' }),
+  Object.freeze({ urls: 'stun:stun1.l.google.com:19302' })
+])
 
 export type Delivery = 'unreliable' | 'reliable'
 export interface RoomOptions {
@@ -187,6 +189,7 @@ type Link = {
   pc: RTCPeerConnection
   channels: Record<Delivery, RTCDataChannel>
   ready: boolean
+  accepted: boolean
   published: boolean
   answerApplied: boolean
   deadline?: Timer
@@ -204,9 +207,11 @@ type Peer = {
 
 /** Start discovery immediately. Membership becomes observable as peer links open. */
 export function joinRoom(name: string, options: RoomOptions): Room {
-  if (!/^[a-zA-Z0-9_-]{1,64}$/.test(name)) throw new TypeError('Invalid room name')
+  if (typeof name !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(name))
+    throw new TypeError('Invalid room name')
   const appId = options.appId ?? 'meshpost'
-  if (!/^[a-zA-Z0-9._-]{1,64}$/.test(appId)) throw new TypeError('Invalid appId')
+  if (typeof appId !== 'string' || !/^[a-zA-Z0-9._-]{1,64}$/.test(appId))
+    throw new TypeError('Invalid appId')
   const password = options.password
   if (password !== undefined && (typeof password !== 'string' || password.length === 0))
     throw new TypeError('Invalid password')
@@ -236,7 +241,7 @@ export function joinRoom(name: string, options: RoomOptions): Room {
       return urls.some((u) => /^turns?:/i.test(u))
     }) ?? false
 
-  const self = crypto.randomUUID()
+  const self = randomUuid()
   const peers = new Map<string, Peer>()
   const joins = listeners<[string]>()
   const leaves = listeners<[string]>()
@@ -265,7 +270,7 @@ export function joinRoom(name: string, options: RoomOptions): Room {
   function drop(peer: Peer, link: Link, flushLeave = false, shouldRetry = true) {
     if (peer.link !== link) return
     delete peer.link
-    peer.previous = link.attempt
+    if (link.accepted) peer.previous = link.attempt
     clearTimeout(link.deadline)
     clearTimeout(link.gather)
     clearTimeout(link.grace)
@@ -325,6 +330,7 @@ export function joinRoom(name: string, options: RoomOptions): Room {
       channels,
       attempt,
       ready: false,
+      accepted: false,
       published: false,
       answerApplied: false
     }
@@ -396,9 +402,11 @@ export function joinRoom(name: string, options: RoomOptions): Room {
     try {
       link = createLink(peer, attempt)
       const { pc } = link
-      if (remoteOffer !== undefined)
+      if (remoteOffer !== undefined) {
         await pc.setRemoteDescription({ type: 'offer', sdp: remoteOffer })
-      if (peer.link !== link) return
+        if (peer.link !== link) return
+      }
+      link.accepted = true
       const description =
         remoteOffer === undefined ? await pc.createOffer() : await pc.createAnswer()
       if (peer.link !== link) return
@@ -500,7 +508,10 @@ export function joinRoom(name: string, options: RoomOptions): Room {
         discover(peer)
       }
     } else if (signal.kind === 'offer') {
-      if (self <= id || signal.attempt <= (link?.attempt ?? peer.previous ?? 0)) return
+      const baseline = link?.attempt ?? peer.previous ?? 0
+      if (self <= id || signal.attempt <= baseline) return
+      // Reject extreme attempt jumps once a baseline exists to prevent attempt-space exhaustion DoS.
+      if (baseline > 0 && signal.attempt - baseline > 1024) return
       if (link) drop(peer, link, false, false)
       void negotiate(peer, signal.attempt, prepareRemoteSdp(signal))
     } else if (
