@@ -278,7 +278,7 @@ function connectRoom(name) {
   el('lockBadge').hidden = !pass
   el('contact').value = manual?.contact() ?? ''
   el('roomTitle').textContent = name
-  el('myId').textContent = 'Session: ' + room.id
+  el('myId').textContent = 'Your peer ID: ' + room.id
   el('manual').hidden = !manual
   el('setupCard').hidden = true
   el('session').hidden = false

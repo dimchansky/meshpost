@@ -1,4 +1,4 @@
-/** Discovery supplies session IDs. Only the two endpoints interpret the signal payload. */
+/** Discovery supplies peer IDs. Only the two endpoints interpret the signal payload. */
 export type Signal =
   | { kind: 'need'; previous: number | null }
   | { kind: 'offer' | 'answer'; attempt: number; sdp: string }

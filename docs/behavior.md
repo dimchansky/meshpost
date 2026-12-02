@@ -8,8 +8,8 @@ This document specifies limits, lifecycle rules, wire formats, and security boun
 | ---------------------------- | ---------------------------------------- | --------------------------------------------------------------------------------------------- |
 | Max packet size              | `16,384` bytes (16 KiB)                  | Or the smaller peer SCTP `maxMessageSize`.                                                    |
 | `createChannel` payload max  | `16,384 - (1 + nameBytes.length)` bytes  | `name` must be `1–64` UTF-8 bytes.                                                            |
-| Send buffer limit            | `64 KiB` unreliable / `256 KiB` reliable | Per peer and per channel. Exceeding returns `'busy'`.                                         |
-| `onDrain` threshold          | `32 KiB` unreliable / `128 KiB` reliable | Fires when `bufferedAmount` drops to half the channel limit.                                  |
+| Send buffer limit            | `64 KiB` unreliable / `256 KiB` reliable | Per peer and per data channel. Exceeding returns `'busy'`.                                    |
+| `onDrain` threshold          | `32 KiB` unreliable / `128 KiB` reliable | Fires when `bufferedAmount` drops to half the data channel limit.                             |
 | `maxPeers`                   | `32`                                     | Simultaneous peer connections per room.                                                       |
 | `handshakeTimeoutMs`         | `35,000` ms (`180,000` ms manual demo)   | Deadline per connection attempt before retry.                                                 |
 | `iceGatheringTimeoutMs`      | `2,500` ms (up to `10,000` ms with TURN) | Max wait for ICE candidates before publishing SDP (never more than `handshakeTimeoutMs / 2`). |
@@ -24,7 +24,7 @@ This document specifies limits, lifecycle rules, wire formats, and security boun
 
 ### Identity and membership
 
-- `joinRoom(name, options)` generates a fresh random UUID (`room.id`). A page reload creates a new participant.
+- `joinRoom(name, options)` generates a fresh random peer ID (UUID v4, exposed as `room.id`). A page reload creates a new peer ID.
 - `joinRoom()` returns synchronously and starts discovery immediately.
 - `room.peers` returns a snapshot array of remote peer IDs whose unreliable and reliable channels are both open.
 - Subscribe to `onPeerJoin` and `onPeerLeave` for future changes. Each subscription returns an unsubscribe function.
@@ -61,7 +61,7 @@ This document specifies limits, lifecycle rules, wire formats, and security boun
 
 - Without `to`, Meshpost snapshots `room.peers` and attempts one independent send per peer.
 - No local echo occurs. An empty room returns an empty map.
-- Unicast to yourself or an unknown ID returns `'unavailable'`.
+- Unicast to yourself or an unknown peer ID returns `'unavailable'`.
 
 | `SendResult`  | Meaning                                                                            |
 | ------------- | ---------------------------------------------------------------------------------- |
@@ -172,8 +172,8 @@ Each `RTCPeerConnection` creates two pre-negotiated channels with `protocol` set
 ## Security model
 
 - **In-transit data:** WebRTC DTLS encrypts all data channel traffic end-to-end between connected peers.
-- **Signaling integrity:** SDP contains the DTLS certificate fingerprint. An attacker who can modify signaling messages can MitM the handshake.
+- **Signaling integrity:** SDP contains the DTLS certificate fingerprint. An attacker who can modify signaling messages can intercept and alter the handshake (MitM).
 - **Public MQTT without `password`:** Anyone on a public broker can observe room topics or tamper with unencrypted SDP. Use `password` or a trusted signaling server whenever confidentiality or authenticity matters.
-- **Public MQTT with `password`:** Meshpost encrypts and authenticates MQTT signaling payloads with AES-256-GCM (key derived via PBKDF2-SHA256, 100,000 iterations) and binds each message to its MQTT topic (AAD). To block replays, it rejects timestamps outside `±60 s` and tracks seen message IDs (`mid`) for `120 s`. Browser encryption (`crypto.subtle`) requires HTTPS or `localhost`.
+- **Public MQTT with `password`:** Meshpost encrypts and authenticates MQTT signaling payloads with AES-256-GCM (key derived via PBKDF2-SHA256, 100,000 iterations) and binds each message to its MQTT topic as additional authenticated data (AAD). To block replays, it rejects timestamps outside `±60 s` and tracks seen message IDs (`mid`) for `120 s`. Browser encryption (`crypto.subtle`) requires HTTPS or `localhost`.
 - **Manual signaling:** Exchange connection text only over a trusted channel with the intended peer.
 - **Application concerns:** Durable user identity, authorization, shared state, and game rules belong in the application layer.

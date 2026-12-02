@@ -102,7 +102,7 @@ const server = createServer(async (req, res) => {
       rooms.set(room, members)
     }
     if (members.has(id)) {
-      res.writeHead(409).end('Session ID already connected')
+      res.writeHead(409).end('Peer ID already connected')
       return
     }
     if (members.size >= maxMembersPerRoom) {

@@ -120,13 +120,13 @@ manual.accept(pastedTextFromPeer) // Paste incoming contact cards and replies he
 manual.forget(oldPeerId) // Optional: stop retrying an old contact.
 ```
 
-> **Password note:** Pass `password: 'secret'` to `joinRoom()` so only peers with the same password can join the room. With `mqttSignaling()`, this also encrypts setup messages. Browsers allow encryption only on `https://` pages or `http://localhost` (`127.0.0.1`). Using `password` on `file://` or plain `http://<lan-ip>` throws an error.
+> **Password note:** Pass `password: 'secret'` to `joinRoom()` so only peers with the same password can join the room. With `mqttSignaling()`, this also encrypts setup messages. Browsers allow encryption only on `https://` pages or `http://localhost` (`127.0.0.1`), so using `password` with `mqttSignaling()` on `file://` or plain `http://<lan-ip>` throws an error. (`tabSignaling()` and `manualSignaling()` support `password` everywhere.)
 
 ## Public API reference
 
 ### `joinRoom(name, options)`
 
-Creates a room, assigns a random ID (`room.id`), and immediately starts looking for other peers.
+Creates a room, assigns a random peer ID (`room.id`), and immediately starts looking for other peers.
 
 - `name`: Room ID. Must match `^[a-zA-Z0-9_-]{1,64}$`.
 - Throws an error immediately if `name`, `appId`, `password`, timeouts, `maxPeers`, or `rtcConfig` are invalid.
@@ -136,7 +136,7 @@ Creates a room, assigns a random ID (`room.id`), and immediately starts looking 
 | `signaling`             | `Signaling`               | _(required)_        | Adapter that helps browsers find each other and start direct connections.                        |
 | `appId`                 | `string`                  | `'meshpost'`        | Keeps your app's rooms separate from other apps on the same relay (`[a-zA-Z0-9._-]{1,64}`).      |
 | `password`              | `string`                  | `undefined`         | Optional shared password. Keeps rooms separate and encrypts setup messages on MQTT.              |
-| `turnConfig`            | `readonly RTCIceServer[]` | `[]`                | Extra relay servers (TURN/STUN) for strict firewalls, added to `defaultIceServers`.              |
+| `turnConfig`            | `readonly RTCIceServer[]` | `[]`                | Extra TURN (or STUN) servers for strict firewalls, added to `defaultIceServers`.                 |
 | `rtcConfig`             | `RTCConfiguration`        | `defaultIceServers` | Replaces the full WebRTC config. Pass `{ iceServers: [] }` to avoid public servers when offline. |
 | `handshakeTimeoutMs`    | `number`                  | `35_000`            | Max time to wait per connection attempt before retrying.                                         |
 | `iceGatheringTimeoutMs` | `number`                  | `2_500`             | Max time to wait for network addresses before starting a connection.                             |
@@ -144,19 +144,19 @@ Creates a room, assigns a random ID (`room.id`), and immediately starts looking 
 
 ### `Room`
 
-| Member                                            | Description                                                                                                          |
-| ------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
-| `room.id`                                         | Local session ID (`string`). A page reload creates a new ID.                                                         |
-| `room.peers`                                      | Current list of connected peer IDs (returns a fresh copy each time).                                                 |
-| `room.signalingState`                             | Current adapter state: `'connecting' \| 'online' \| 'offline' \| 'closed'`.                                          |
-| `room.send(bytes, { to?, delivery? })`            | Sends a `Uint8Array`. `delivery` defaults to `'unreliable'`. Returns `ReadonlyMap<string, SendResult>`.              |
-| `room.getStats(peerId)`                           | Returns `Promise<PeerStats \| null>` with ping, route, byte counts, and send buffer sizes (`null` if not connected). |
-| `room.onPacket((from, bytes, delivery) => ...)`   | Runs when a packet arrives. Returns an unsubscribe function.                                                         |
-| `room.onDrain((peerId, delivery) => ...)`         | Runs when a full send buffer has space again (after `send()` returned `'busy'`). Returns unsubscribe.                |
-| `room.onPeerJoin((peerId) => ...)`                | Runs when a peer finishes connecting and is ready to exchange packets. Returns unsubscribe.                          |
-| `room.onPeerLeave((peerId) => ...)`               | Runs when a connected peer disconnects. Returns unsubscribe.                                                         |
-| `room.onSignalingChange((state, reason?) => ...)` | Runs on future `signalingState` changes. Returns unsubscribe.                                                        |
-| `room.leave()`                                    | Leaves the room, tells peers you left, and closes all connections. Safe to call more than once.                      |
+| Member                                            | Description                                                                                                                                                                                     |
+| ------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `room.id`                                         | Your peer ID (`string`). A page reload creates a new peer ID.                                                                                                                                   |
+| `room.peers`                                      | Current list of connected peer IDs (returns a fresh copy each time).                                                                                                                            |
+| `room.signalingState`                             | Current adapter state: `'connecting' \| 'online' \| 'offline' \| 'closed'`.                                                                                                                     |
+| `room.send(bytes, options?: SendOptions)`         | Sends a `Uint8Array`. `options` accepts `{ to?: string, delivery?: Delivery }` (`Delivery` is `'unreliable' \| 'reliable'`, default `'unreliable'`). Returns `ReadonlyMap<string, SendResult>`. |
+| `room.getStats(peerId)`                           | Returns `Promise<PeerStats \| null>` with ping, route, byte counts, and send buffer sizes (`null` if not connected).                                                                            |
+| `room.onPacket((from, bytes, delivery) => ...)`   | Runs when a packet arrives. Returns an unsubscribe function.                                                                                                                                    |
+| `room.onDrain((peerId, delivery) => ...)`         | Runs when a full send buffer has space again (after `send()` returned `'busy'`). Returns unsubscribe.                                                                                           |
+| `room.onPeerJoin((peerId) => ...)`                | Runs when a peer finishes connecting and is ready to exchange packets. Returns unsubscribe.                                                                                                     |
+| `room.onPeerLeave((peerId) => ...)`               | Runs when a connected peer disconnects. Returns unsubscribe.                                                                                                                                    |
+| `room.onSignalingChange((state, reason?) => ...)` | Runs on future `signalingState` changes. Returns unsubscribe.                                                                                                                                   |
+| `room.leave()`                                    | Leaves the room, tells peers you left, and closes all connections. Safe to call more than once.                                                                                                 |
 
 ### `SendResult`
 
@@ -173,28 +173,28 @@ Creates a room, assigns a random ID (`room.id`), and immediately starts looking 
 
 `await room.getStats(peerId)` returns a read-only snapshot for a connected peer, or `null` if the peer is not connected or the room is closed:
 
-| Field                | Type                               | Meaning                                                                                           |
-| -------------------- | ---------------------------------- | ------------------------------------------------------------------------------------------------- |
-| `rttMs`              | `number \| null`                   | Current round-trip ping in whole milliseconds (`null` if not measured yet).                       |
-| `route`              | `'direct' \| 'relay' \| 'unknown'` | `'direct'` for peer-to-peer, `'relay'` through a TURN server, or `'unknown'` if not reported yet. |
-| `bytesSent`          | `number`                           | Total app payload bytes sent to this peer across both channels.                                   |
-| `bytesReceived`      | `number`                           | Total app payload bytes received from this peer across both channels.                             |
-| `bufferedUnreliable` | `number`                           | Bytes currently waiting in the unreliable send buffer.                                            |
-| `bufferedReliable`   | `number`                           | Bytes currently waiting in the reliable send buffer.                                              |
+| Field                | Type             | Meaning                                                                                               |
+| -------------------- | ---------------- | ----------------------------------------------------------------------------------------------------- |
+| `rttMs`              | `number \| null` | Current round-trip ping in whole milliseconds (`null` if not measured yet).                           |
+| `route`              | `PeerRoute`      | `'direct'` for peer-to-peer, `'relay'` through a TURN server, or `'unknown'` if not reported yet.     |
+| `bytesSent`          | `number`         | Total app payload bytes sent to this peer across both delivery modes (unreliable and reliable).       |
+| `bytesReceived`      | `number`         | Total app payload bytes received from this peer across both delivery modes (unreliable and reliable). |
+| `bufferedUnreliable` | `number`         | Bytes currently waiting in the unreliable send buffer.                                                |
+| `bufferedReliable`   | `number`         | Bytes currently waiting in the reliable send buffer.                                                  |
 
-### `createChannel(room, name, options?)`
+### `createChannel(room, name, options?: ChannelOptions)`
 
 Creates a named message stream (such as `'chat'` or `'cursor'`) on your existing room connections. Each channel only receives packets sent to its own name.
 
 - `name`: 1–64 UTF-8 bytes. Uses `1 + nameBytes.length` bytes of the 16,384-byte packet limit.
-- `options.delivery`: `'unreliable'` (default) or `'reliable'`.
+- `options` (`ChannelOptions`): `{ delivery?: Delivery }`. Defaults to `'unreliable'`.
 - Returns a `Channel` with `{ name, delivery, send(bytes, { to? }), onPacket((from, bytes) => ...) }`.
 
 ### Signaling exports
 
 - `mqttSignaling({ urls?, appId?, password?, handshakeTimeoutMs? })` — Connects browsers across different devices and networks using built-in public MQTT relay servers (`defaultMqttRelays`).
 - `tabSignaling()` — Connects tabs open to the same site (same protocol, domain, and port) in the same browser. Works offline with no server.
-- `manualSignaling(outgoing)` — Connects completely offline browsers by copying and pasting text. Returns `{ signaling, contact(), accept(text), forget(peer) }`.
+- `manualSignaling(outgoing)` — Connects completely offline browsers by copying and pasting text. Returns `{ signaling, contact(), accept(text), forget(peerId) }`.
 - `defaultIceServers` — Built-in Cloudflare and Google public servers (STUN) that help browsers find their public network address.
 - Custom adapter types and helpers: `Signaling`, `Discovery`, `SignalingSession`, `SignalingState`, `Signal`, `ManualSignaling`, `MqttSignalingOptions`, `isSignal`, `isUuid`, and `withLoopbackFallback` (adds a local `127.0.0.1` fallback for same-machine connections).
 
@@ -221,8 +221,10 @@ npm ci
 npm run demo:tabs
 ```
 
-Open the printed URL (for example `http://127.0.0.1:4173`) in two tabs or **two different browsers** (such as Chrome and Safari/Firefox). Enter the same room name and click **Join room**.
+Open the printed URL (for example `http://127.0.0.1:4173`) and click **Join room**. New rooms pre-fill a strong random password automatically.
 
+- To join from another tab, click **Open another participant**.
+- To join from **another browser** (such as Safari or Firefox) or another device, click **Copy invite link** and open that URL there (or enter the same room name and password).
 - To test from another device on your LAN, run `HOST=0.0.0.0 npm run demo:tabs`.
 - Stopping the server does not disconnect active peer-to-peer links.
 
@@ -235,12 +237,12 @@ npm run demo
 Open **dist/playground.html** directly in two browsers (`file://`). Enter the same room name and click **Join room**.
 
 - By default, `dist/playground.html` uses `mqttSignaling()` for automatic discovery.
-- For completely offline copy-paste exchange with zero network requests, open `dist/playground.html#mode=manual`.
-- On a static website host without the demo's local relay server, the playground automatically switches to `tabSignaling()` (same-browser tabs only).
+- For completely offline copy-paste exchange with zero network requests, open `dist/playground.html#mode=manual` (or click **Offline mode** on the join screen).
+- When you host `dist/playground.html` over `http(s)://` on a static website without the demo's local relay server, it automatically switches to `tabSignaling()` (same-browser tabs only).
 
 ### Read the example code
 
-- [examples/playground/app.js](examples/playground/app.js) — Shows `joinRoom`, `createChannel('pointer')` (unreliable packets, ignoring out-of-order updates), `createChannel('chat')` (reliable), checking `SendResult`, and manual exchange.
+- [examples/playground/app.js](examples/playground/app.js) — Shows `joinRoom` (with auto-generated password and invite links), `createChannel('pointer')` (unreliable cursor and click ripples, ignoring out-of-order updates), `createChannel('chat')` (group messages), `createChannel('direct')` (private messages to one peer), `createChannel('profile')` (display names without a server), `room.getStats()` (live ping and route tooltips), checking `SendResult`, and manual exchange.
 - [examples/playground/relay.js](examples/playground/relay.js) — Shows how to write a custom `Signaling` adapter using Server-Sent Events with a fallback to `tabSignaling()`.
 - [examples/playground/index.html](examples/playground/index.html) — Minimal HTML markup for the playground.
 
