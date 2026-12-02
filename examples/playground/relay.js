@@ -1,5 +1,6 @@
 import { isSignal, tabSignaling } from '../../dist/index.js'
 
+// Hash (appId, room, password) into a URL-safe key so the local relay never sees raw passwords.
 function scopeKey(discovery) {
   const input =
     discovery.appId +
