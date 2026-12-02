@@ -1,0 +1,83 @@
+:root {
+  color-scheme: light;
+  font-family: system-ui, sans-serif;
+  color: #172f36;
+  background: #f4f6f2;
+}
+body {
+  margin: 0;
+}
+main {
+  max-width: 46rem;
+  margin: 3rem auto;
+  padding: 0 1.25rem 3rem;
+}
+h1,
+h2,
+h3 {
+  letter-spacing: -0.025em;
+}
+label {
+  display: grid;
+  gap: 0.3rem;
+  margin: 0.75rem 0;
+  font-weight: 600;
+}
+input,
+select,
+textarea,
+button {
+  font: inherit;
+  padding: 0.55rem;
+}
+textarea {
+  min-height: 3rem;
+  overflow-wrap: anywhere;
+}
+button {
+  cursor: pointer;
+  background: #164e50;
+  color: white;
+  border: 0;
+  border-radius: 0.3rem;
+}
+a {
+  color: #125558;
+}
+header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+#field {
+  position: relative;
+  overflow: hidden;
+  height: 14rem;
+  border: 1px solid #91b6b2;
+  border-radius: 0.5rem;
+  background: repeating-linear-gradient(0deg, #e6efeb 0 23px, #d2e3dd 23px 24px);
+  touch-action: none;
+}
+.pointer {
+  pointer-events: none;
+  position: absolute;
+  transform: translate(-50%, -50%);
+  color: white;
+  background: #513677;
+  padding: 0.15rem 0.35rem;
+  border-radius: 0.4rem;
+  font-size: 0.75rem;
+}
+.pointer.local {
+  background: #11665c;
+}
+#error {
+  color: #8c241a;
+}
+#messages {
+  overflow-wrap: anywhere;
+}
+
+[hidden] {
+  display: none !important;
+}

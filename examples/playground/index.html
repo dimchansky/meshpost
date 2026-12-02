@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Meshpost playground</title>
+    <link rel="stylesheet" href="./style.css" />
+    <script type="module" src="./app.js"></script>
+  </head>
+  <body>
+    <main>
+      <h1>Meshpost playground</h1>
+      <form id="setup">
+        <label
+          >Room <input id="name" required pattern="[A-Za-z0-9_-]{1,64}" maxlength="64"
+        /></label>
+        <label
+          >Discovery
+          <select id="mode">
+            <option value="tabs">Local tabs</option>
+            <option value="manual">Manual exchange</option>
+          </select></label
+        >
+        <label id="localOption"
+          ><span
+            ><input id="sameDevice" type="checkbox" /> Both browsers are on this device</span
+          ></label
+        >
+        <details>
+          <summary>ICE servers</summary>
+          <label>WebRTC iceServers JSON <textarea id="ice" spellcheck="false">[]</textarea></label>
+          <p>
+            Leave empty for a local test. For different networks, supply STUN or TURN servers you
+            can use.
+          </p>
+        </details>
+        <button>Join room</button>
+      </form>
+      <p id="error" role="alert"></p>
+      <section id="session" hidden>
+        <header>
+          <h2 id="roomTitle"></h2>
+          <button id="leave">Leave room</button>
+        </header>
+        <p id="myId"></p>
+        <p id="status" role="status"></p>
+        <a id="invite">Open another participant</a>
+        <section id="manual" hidden>
+          <h3>Connect two browsers</h3>
+          <p>
+            Send your contact to the other browser. Paste each reply addressed to you until both
+            browsers show a connected peer. Repeat for each pair.
+          </p>
+          <label>Your contact <textarea id="contact" readonly></textarea></label>
+          <label
+            >Outgoing recipient
+            <select id="recipient"></select
+          ></label>
+          <label>Reply to send <textarea id="outgoing" readonly></textarea></label>
+          <form id="exchange">
+            <label>Incoming contact or reply <textarea id="incoming" required></textarea></label
+            ><button>Apply connection text</button>
+          </form>
+        </section>
+        <h3>Pointer positions</h3>
+        <p>
+          Move inside the field. Each browser sends the latest position over the unordered channel.
+        </p>
+        <div id="field" aria-label="Shared pointer field"></div>
+        <h3>Reliable messages</h3>
+        <form id="chat">
+          <label>Message <input id="message" maxlength="400" required /></label
+          ><button>Send to peers</button>
+        </form>
+        <ol id="messages" aria-live="polite"></ol>
+      </section>
+    </main>
+  </body>
+</html>
