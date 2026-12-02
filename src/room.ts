@@ -15,45 +15,79 @@ export const defaultIceServers: readonly RTCIceServer[] = Object.freeze([
   Object.freeze({ urls: 'stun:stun1.l.google.com:19302' })
 ])
 
+/** Delivery guarantee for a packet: fast unordered (`'unreliable'`) or ordered reliable (`'reliable'`). */
 export type Delivery = 'unreliable' | 'reliable'
+
 export interface RoomOptions {
+  /** Signaling adapter used to discover peers and exchange WebRTC setup messages. */
   signaling: Signaling
-  /** Application namespace isolating rooms across different apps. Defaults to 'meshpost'. */
+  /** Application namespace isolating rooms across different apps. @default 'meshpost' */
   appId?: string
-  /** Optional shared password isolating/encrypting signaling for this room. */
+  /** Optional non-empty shared password isolating (and on MQTT, encrypting) room signaling. */
   password?: string
+  /** Custom WebRTC configuration. Keeps `defaultIceServers` unless `iceServers` is specified. */
   rtcConfig?: RTCConfiguration
-  /** Additional TURN (or STUN) servers appended to rtcConfig.iceServers or defaultIceServers. */
+  /** Additional TURN (or STUN) servers appended to `rtcConfig.iceServers` or `defaultIceServers`. */
   turnConfig?: readonly RTCIceServer[]
+  /** Max time in milliseconds per connection attempt before retrying. @default 35000 */
   handshakeTimeoutMs?: number
+  /** Soft cap in milliseconds for ICE candidate gathering before sending SDP. @default 2500 */
   iceGatheringTimeoutMs?: number
+  /** Maximum simultaneous peer connections in this room. @default 32 */
   maxPeers?: number
 }
+
 export interface SendOptions {
+  /** Optional target peer ID. Omit to broadcast to all connected peers. */
   to?: string
+  /** Delivery mode for this packet. @default 'unreliable' */
   delivery?: Delivery
 }
+
+/** Immediate per-recipient outcome returned by `room.send()` and `channel.send()`. */
 export type SendResult = 'accepted' | 'unavailable' | 'busy' | 'too-large'
+
+/** Network path used by an active peer connection. */
 export type PeerRoute = 'direct' | 'relay' | 'unknown'
+
+/** Read-only connection statistics snapshot returned by `room.getStats()`. */
 export interface PeerStats {
+  /** Current round-trip ping in whole milliseconds, or `null` if not measured yet. */
   readonly rttMs: number | null
+  /** `'direct'` for peer-to-peer, `'relay'` through a TURN server, or `'unknown'`. */
   readonly route: PeerRoute
+  /** Total app payload bytes sent on this connection across both delivery modes. */
   readonly bytesSent: number
+  /** Total app payload bytes received on this connection across both delivery modes. */
   readonly bytesReceived: number
+  /** Bytes currently queued in the unreliable send buffer. */
   readonly bufferedUnreliable: number
+  /** Bytes currently queued in the reliable send buffer. */
   readonly bufferedReliable: number
 }
+
 export interface Room {
+  /** Local peer ID (random UUID v4). A page reload creates a new peer ID. */
   readonly id: string
+  /** Snapshot array of currently connected remote peer IDs. */
   readonly peers: readonly string[]
+  /** Current state of the signaling adapter. */
   readonly signalingState: SignalingState
+  /** Send a binary packet (max 16 KiB) synchronously. Returns a per-recipient result map. */
   send(bytes: Uint8Array, options?: SendOptions): ReadonlyMap<string, SendResult>
+  /** Read current ping, route, byte counts, and buffer sizes for a connected peer, or `null` if unavailable. */
   getStats(peerId: string): Promise<PeerStats | null>
+  /** Subscribe to incoming binary packets. Returns an unsubscribe function. */
   onPacket(fn: (from: string, bytes: Uint8Array, delivery: Delivery) => void): () => void
+  /** Subscribe to send-buffer drain events (fires after `'busy'` clears). Returns an unsubscribe function. */
   onDrain(fn: (id: string, delivery: Delivery) => void): () => void
+  /** Subscribe to peer connection events. Returns an unsubscribe function. */
   onPeerJoin(fn: (id: string) => void): () => void
+  /** Subscribe to peer disconnection events. Returns an unsubscribe function. */
   onPeerLeave(fn: (id: string) => void): () => void
+  /** Subscribe to future signaling state changes. Returns an unsubscribe function. */
   onSignalingChange(fn: (state: SignalingState, reason?: string) => void): () => void
+  /** Leave the room, notify peers, and close all connections. Safe to call more than once. */
   leave(): void
 }
 

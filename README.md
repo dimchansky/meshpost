@@ -1,5 +1,7 @@
 # Meshpost
 
+[![CI](https://github.com/dimchansky/meshpost/actions/workflows/ci.yml/badge.svg)](https://github.com/dimchansky/meshpost/actions/workflows/ci.yml)
+
 Meshpost connects browsers directly to send small binary packets (up to 16 KiB) with no backend server for app traffic.
 
 - **Direct peer-to-peer:** Browsers connect directly to each other. There is no host or central relay for your data.

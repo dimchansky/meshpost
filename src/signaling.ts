@@ -3,28 +3,42 @@ export type Signal =
   | { kind: 'need'; previous: number | null }
   | { kind: 'offer' | 'answer'; attempt: number; sdp: string }
 
+/** Connection state reported by a signaling adapter. */
 export type SignalingState = 'connecting' | 'online' | 'offline' | 'closed'
 
+/** Callbacks and room metadata passed by `joinRoom()` into a `Signaling` adapter factory. */
 export interface Discovery {
+  /** Application namespace isolating rooms across apps. */
   readonly appId: string
+  /** Room name. */
   readonly room: string
+  /** Local peer ID (UUID v4). */
   readonly self: string
+  /** Optional shared room password, if configured in `joinRoom()`. */
   readonly password?: string
+  /** Publish the current list of remote peer IDs present in the room. */
   roster(ids: readonly string[]): void
+  /** Deliver an incoming signaling message from a peer already in the roster. */
   receive(from: string, signal: Signal): void
+  /** Report a signaling state transition (with an optional human-readable reason). */
   status(state: SignalingState, reason?: string): void
 }
 
+/** Active signaling handle returned by a `Signaling` adapter factory. */
 export interface SignalingSession {
+  /** Send a signal to a peer. Return `true` if accepted, or `false` if signaling is unavailable. */
   send(to: string, signal: Signal): boolean
+  /** Shut down the signaling adapter and release all sockets/timers. */
   close(): void
 }
 
+/** Factory function that connects a room to a discovery and SDP exchange transport. */
 export type Signaling = (discovery: Discovery) => SignalingSession
 
 export const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 export const maxAttemptNumber = 0x7fffffff
 
+/** Check whether a value is a lowercase hyphenated UUID string. */
 export function isUuid(value: unknown): value is string {
   return typeof value === 'string' && uuidPattern.test(value)
 }
@@ -53,6 +67,7 @@ export function namespaceHash(input: string): string {
   return (h2 >>> 0).toString(16).padStart(8, '0') + (h1 >>> 0).toString(16).padStart(8, '0')
 }
 
+/** Type guard validating a parsed signaling payload (`need`, `offer`, or `answer`). */
 export function isSignal(value: unknown): value is Signal {
   if (!value || typeof value !== 'object') return false
   if (!('kind' in value)) return false

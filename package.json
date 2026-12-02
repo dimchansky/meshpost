@@ -48,6 +48,7 @@
   "scripts": {
     "clean": "node -e \"import('node:fs').then(fs => fs.rmSync('dist', { recursive: true, force: true }))\"",
     "build": "tsc -p tsconfig.json",
+    "check:pkg": "publint",
     "demo": "npm run build && node examples/build.mjs",
     "test": "npm run demo && playwright test",
     "demo:tabs": "npm run demo && node examples/serve.mjs",
@@ -59,6 +60,7 @@
     "@playwright/test": "1.56.1",
     "esbuild": "0.25.12",
     "prettier": "3.6.2",
+    "publint": "0.3.25",
     "typescript": "5.9.3"
   }
 }

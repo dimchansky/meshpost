@@ -1,7 +1,7 @@
 import type { Delivery, Room, SendResult } from './room.js'
 
 export interface ChannelOptions {
-  /** Delivery mode for this logical channel. Defaults to `'unreliable'`. */
+  /** Delivery mode for this logical channel. @default 'unreliable' */
   delivery?: Delivery
 }
 
@@ -10,10 +10,15 @@ export interface ChannelSendOptions {
   to?: string
 }
 
+/** Named logical message stream multiplexed over a Room's existing data channels. */
 export interface Channel {
+  /** Logical channel name (1-64 UTF-8 bytes). */
   readonly name: string
+  /** Delivery mode configured for this channel. */
   readonly delivery: Delivery
+  /** Send a binary packet on this named channel synchronously. Returns a per-recipient result map. */
   send(bytes: Uint8Array, options?: ChannelSendOptions): ReadonlyMap<string, SendResult>
+  /** Subscribe to packets sent to this channel name. Returns an unsubscribe function. */
   onPacket(fn: (from: string, bytes: Uint8Array) => void): () => void
 }
 
