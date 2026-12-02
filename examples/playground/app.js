@@ -425,6 +425,7 @@ function leaveRoom() {
   el('field').replaceChildren(el('canvas'))
   redrawCanvas()
   updateDrawButtons()
+  renderPeerDetails()
   for (const id of ['messages', 'recipient', 'peerList']) el(id).replaceChildren()
   for (const id of ['outgoing', 'incoming', 'contact', 'message']) el(id).value = ''
   el('manualHint').textContent = ''
@@ -508,6 +509,18 @@ function applyPeerStats(pill, stats) {
   if (pill.title !== nextTitle) pill.title = nextTitle
 }
 
+function renderPeerDetails() {
+  const details = el('peerDetails')
+  if (!room || !directTarget || !room.peers.includes(directTarget)) {
+    details.hidden = true
+    if (details.textContent) details.textContent = ''
+    return
+  }
+  const next = peerLabel(directTarget) + ' · ' + formatPeerTitle(peerStats.get(directTarget))
+  if (details.textContent !== next) details.textContent = next
+  details.hidden = false
+}
+
 async function refreshPeerStats() {
   const activeRoom = room
   if (!activeRoom || statsPolling || document.visibilityState !== 'visible') return
@@ -529,6 +542,7 @@ async function refreshPeerStats() {
       const id = pill.dataset.peerId
       if (id) applyPeerStats(pill, peerStats.get(id))
     }
+    renderPeerDetails()
   } finally {
     if (room === activeRoom) statsPolling = false
   }
@@ -566,11 +580,13 @@ function renderPeers() {
     pill.onclick = () => {
       directTarget = directTarget === peerId ? null : peerId
       renderPeers()
+      if (directTarget && !peerStats.has(directTarget)) void refreshPeerStats()
     }
     container.append(pill)
     if (peerId === focusedPeerId) restoreFocus = pill
   }
   restoreFocus?.focus()
+  renderPeerDetails()
 
   el('chatTarget').textContent = directTarget
     ? 'Sending directly to ' + peerLabel(directTarget) + ' (select again for everyone)'

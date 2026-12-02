@@ -52,7 +52,7 @@
             <input
               id="name"
               required
-              pattern="[A-Za-z0-9_-]{1,64}"
+              pattern="[A-Za-z0-9_\-]{1,64}"
               maxlength="64"
               title="Use 1 to 64 letters, digits, hyphens, or underscores"
             />
@@ -192,6 +192,7 @@
         <div class="card peers-bar">
           <span class="peers-label">In this room:</span>
           <div id="peerList" class="peer-pills"></div>
+          <p id="peerDetails" class="muted small peer-details" hidden></p>
         </div>
 
         <div class="workspace">

@@ -1081,6 +1081,12 @@ test('playground works cleanly on mobile viewports without horizontal overflow',
   try {
     const a = await ctxA.newPage()
     const b = await ctxB.newPage()
+    const consoleErrors = []
+    for (const page of [a, b]) {
+      page.on('console', (msg) => {
+        if (msg.type() === 'error') consoleErrors.push(msg.text())
+      })
+    }
     const checkNoOverflow = async (page) => {
       const metrics = await page.evaluate(() => ({
         scrollWidth: document.documentElement.scrollWidth,
@@ -1117,8 +1123,22 @@ test('playground works cleanly on mobile viewports without horizontal overflow',
     await b.getByLabel('Message', { exact: true }).fill('Hello from mobile!')
     await b.getByRole('button', { name: 'Send to peers' }).click()
     await expect(a.locator('#messages')).toContainText('Hello from mobile!')
+
+    // Verify tapping a peer pill on a narrow 320px touch screen reveals live connection details without overflow.
+    const peerPill = b.locator('#peerList button[data-peer-id]').first()
+    await expect(b.locator('#peerDetails')).toBeHidden()
+    await peerPill.tap()
+    await expect(b.locator('#peerDetails')).toBeVisible()
+    await expect(b.locator('#peerDetails')).toContainText('Direct P2P', { timeout: 5_000 })
+    await expect(b.locator('#peerDetails')).toContainText('Sent')
+    await expect(b.locator('#peerDetails')).toContainText('Received')
+    await checkNoOverflow(b)
+    await peerPill.tap()
+    await expect(b.locator('#peerDetails')).toBeHidden()
+
     await checkNoOverflow(a)
     await checkNoOverflow(b)
+    expect(consoleErrors).toEqual([])
   } finally {
     await ctxA.close()
     await ctxB.close()

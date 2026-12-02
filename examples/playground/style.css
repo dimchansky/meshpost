@@ -451,6 +451,13 @@ button.danger:hover:not(:disabled) {
   opacity: 0.85;
 }
 
+.peer-details {
+  flex-basis: 100%;
+  margin: 0.15rem 0 0;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+
 .workspace {
   display: grid;
   grid-template-columns: 1.1fr 0.9fr;
