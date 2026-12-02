@@ -24,11 +24,14 @@ let inviteUrl = ''
 let directTarget = null
 let frame
 let pendingPoint
+let lastSentAt = 0
 let sequence = 0
 const peerNames = new Map()
 const replies = new Map()
 const pointers = new Map()
+const pointerCoords = new Map()
 const lastSequence = new Map()
+const minPointerSendIntervalMs = 20
 
 function isManualMode() {
   return query.get('mode') === 'manual'
@@ -195,6 +198,7 @@ function connectRoom(name) {
   room.onPeerLeave((peerId) => {
     pointers.get(peerId)?.remove()
     pointers.delete(peerId)
+    pointerCoords.delete(peerId)
     lastSequence.delete(peerId)
     peerNames.delete(peerId)
     if (directTarget === peerId) directTarget = null
@@ -270,6 +274,7 @@ function leaveRoom() {
   peerNames.clear()
   replies.clear()
   pointers.clear()
+  pointerCoords.clear()
   lastSequence.clear()
   for (const id of ['field', 'messages', 'recipient', 'peerList']) el(id).replaceChildren()
   for (const id of ['outgoing', 'incoming', 'contact']) el(id).value = ''
@@ -349,6 +354,13 @@ function renderPeers() {
     : 'Sending to everyone (click a peer above to send directly)'
 }
 
+function positionPointer(dot, x, y) {
+  const field = el('field')
+  const px = Math.round(x * field.clientWidth * 10) / 10
+  const py = Math.round(y * field.clientHeight * 10) / 10
+  dot.style.transform = `translate3d(${px}px, ${py}px, 0) translate(-50%, -50%)`
+}
+
 function drawPointer(id, x, y) {
   let dot = pointers.get(id)
   if (!dot) {
@@ -359,8 +371,17 @@ function drawPointer(id, x, y) {
     pointers.set(id, dot)
     el('field').append(dot)
   }
-  dot.style.left = x * 100 + '%'
-  dot.style.top = y * 100 + '%'
+  pointerCoords.set(id, [x, y])
+  positionPointer(dot, x, y)
+}
+
+if (typeof ResizeObserver === 'function') {
+  new ResizeObserver(() => {
+    for (const [id, [x, y]] of pointerCoords) {
+      const dot = pointers.get(id)
+      if (dot) positionPointer(dot, x, y)
+    }
+  }).observe(el('field'))
 }
 
 function drawRipple(x, y, color) {
@@ -490,7 +511,11 @@ el('field').onpointermove = (event) => {
     frame = undefined
     const [x, y] = pendingPoint
     drawPointer(room.id, x, y)
-    pointerChannel.send(encodePointer(++sequence, x, y, false))
+    const now = performance.now()
+    if (now - lastSentAt >= minPointerSendIntervalMs) {
+      lastSentAt = now
+      pointerChannel.send(encodePointer(++sequence, x, y, false))
+    }
   })
 }
 
