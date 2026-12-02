@@ -5,6 +5,8 @@ const port = process.env.MESHPOST_TEST_PORT ?? '4174'
 export default defineConfig({
   testDir: './tests',
   timeout: 60_000,
+  forbidOnly: Boolean(process.env.CI),
+  retries: process.env.CI ? 1 : 0,
   use: {
     browserName: 'chromium',
     launchOptions: process.env.MESHPOST_CHROME_CHANNEL

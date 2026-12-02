@@ -4,21 +4,21 @@ This document specifies limits, lifecycle rules, wire formats, and security boun
 
 ## Limits and timeouts
 
-| Parameter                    | Default / Limit                          | Notes                                                                                         |
-| ---------------------------- | ---------------------------------------- | --------------------------------------------------------------------------------------------- |
-| Max packet size              | `16,384` bytes (16 KiB)                  | Or the smaller peer SCTP `maxMessageSize`.                                                    |
-| `createChannel` payload max  | `16,384 - (1 + nameBytes.length)` bytes  | `name` must be `1–64` UTF-8 bytes.                                                            |
-| Send buffer limit            | `64 KiB` unreliable / `256 KiB` reliable | Per peer and per data channel. Exceeding returns `'busy'`.                                    |
-| `onDrain` threshold          | `32 KiB` unreliable / `128 KiB` reliable | Fires when `bufferedAmount` drops to half the data channel limit.                             |
-| `maxPeers`                   | `32`                                     | Simultaneous peer connections per room.                                                       |
-| `handshakeTimeoutMs`         | `35,000` ms (`180,000` ms manual demo)   | Deadline per connection attempt before retry.                                                 |
-| `iceGatheringTimeoutMs`      | `2,500` ms (up to `10,000` ms with TURN) | Max wait for ICE candidates before publishing SDP (never more than `handshakeTimeoutMs / 2`). |
-| Disconnect grace period      | `8,000` ms                               | Wait time for transient `disconnected` state before dropping.                                 |
-| Leave flush grace            | `750` ms                                 | Max wait for `meshpost/1/leave` to flush on `room.leave()`.                                   |
-| Early-packet buffer          | `64` packets or `256 KiB` per peer       | Holds packets arriving before both data channels open.                                        |
-| Discovery lease              | `30,000` ms (`5,000` ms heartbeat)       | Peers send a heartbeat every 5,000 ms and expire from the roster after 30,000 ms of silence.  |
-| MQTT handshake timeout       | `10,000` ms                              | Deadline for `CONNECT -> CONNACK -> SUBACK` per broker.                                       |
-| MQTT replay window / MID TTL | `±60,000` ms / `120,000` ms              | Anti-replay window for password-encrypted MQTT signaling.                                     |
+| Parameter                    | Default / Limit                          | Notes                                                                                           |
+| ---------------------------- | ---------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| Max packet size              | `16,384` bytes (16 KiB)                  | Or the smaller peer SCTP `maxMessageSize`.                                                      |
+| `createChannel` payload max  | `16,384 - (1 + nameBytes.length)` bytes  | `name` must be `1–64` UTF-8 bytes.                                                              |
+| Send buffer limit            | `64 KiB` unreliable / `256 KiB` reliable | Per peer and per data channel. Exceeding returns `'busy'`.                                      |
+| `onDrain` threshold          | `32 KiB` unreliable / `128 KiB` reliable | Fires when `bufferedAmount` drops to half the data channel limit.                               |
+| `maxPeers`                   | `32`                                     | Simultaneous peer connections per room.                                                         |
+| `handshakeTimeoutMs`         | `35,000` ms (`180,000` ms manual demo)   | Deadline per connection attempt before retry.                                                   |
+| `iceGatheringTimeoutMs`      | `2,500` ms (up to `10,000` ms with TURN) | Max wait for ICE candidates before publishing SDP (default capped at `handshakeTimeoutMs / 2`). |
+| Disconnect grace period      | `8,000` ms                               | Wait time for transient `disconnected` state before dropping.                                   |
+| Leave flush grace            | `750` ms                                 | Max wait for `meshpost/1/leave` to flush on `room.leave()`.                                     |
+| Early-packet buffer          | `64` packets or `256 KiB` per peer       | Holds packets arriving before both data channels open.                                          |
+| Discovery lease              | `30,000` ms (`5,000` ms heartbeat)       | Peers send a heartbeat every 5,000 ms and expire from the roster after 30,000 ms of silence.    |
+| MQTT handshake timeout       | `10,000` ms                              | Deadline for `CONNECT -> CONNACK -> SUBACK` per broker.                                         |
+| MQTT replay window / MID TTL | `±60,000` ms / `120,000` ms              | Anti-replay window for password-encrypted MQTT signaling.                                       |
 
 ## Room lifecycle
 
@@ -34,7 +34,7 @@ This document specifies limits, lifecycle rules, wire formats, and security boun
 ### Roster and retries
 
 - Meshpost uses the signaling roster only to start new connections. Removing a peer ID stops future retries, but does not close an already-open link.
-- Meshpost retries missing connections with increasing random delays (`350 ms` to `8 s`) while the peer remains in the roster and signaling is `'online'`.
+- Meshpost retries missing connections with increasing random delays (`350 ms` to `8 s` base delay with `±25%` jitter) while the peer remains in the roster and signaling is `'online'`.
 - When `signalingState` transitions back to `'online'`, Meshpost automatically resumes discovery for all advertised peers without an active link.
 
 ### Disconnects and `leave()`
@@ -51,7 +51,7 @@ This document specifies limits, lifecycle rules, wire formats, and security boun
 ### Synchronous errors
 
 - `joinRoom()` throws `TypeError` for invalid `name` (`^[a-zA-Z0-9_-]{1,64}$`), invalid `appId` (`^[a-zA-Z0-9._-]{1,64}$`), or empty `password`.
-- `joinRoom()` throws `RangeError` for invalid timeouts or `maxPeers`, and throws browser errors immediately if `rtcConfig` is malformed.
+- `joinRoom()` throws `RangeError` for invalid timeouts or `maxPeers`, throws browser errors immediately if `rtcConfig` is malformed, and throws `Error` if `mqttSignaling()` is used with `password` without `crypto.subtle`.
 - `room.send()` throws `Error` after `leave()`, and `TypeError` for non-`Uint8Array` payloads or invalid `delivery`.
 - `createChannel()` throws `TypeError` for an empty name or invalid `delivery`, and `RangeError` if the UTF-8 name exceeds 64 bytes.
 
@@ -97,8 +97,8 @@ This document specifies limits, lifecycle rules, wire formats, and security boun
 ### Negotiation (avoiding simultaneous offers / glare)
 
 - When two peers discover each other at the same time, only the peer with the lexicographically smaller UUID creates the SDP offer.
-- The offerer assigns strictly increasing `attempt` numbers starting from a random 28-bit positive integer.
-- Stale offers, stale answers, and callbacks from replaced links cannot close a newer link.
+- The offerer assigns strictly increasing `attempt` numbers starting from a random 28-bit positive integer (valid range `1..2^31 - 1`).
+- Stale offers, stale answers, invalid SDPs, extreme attempt jumps (`> 1024` above a known baseline), and callbacks from replaced links cannot poison `previous` or close a newer link.
 - Duplicate `answer` delivery is ignored once the first `answer` for an attempt is applied.
 
 ### ICE gathering and loopback fallback
@@ -138,6 +138,7 @@ Each `RTCPeerConnection` creates two pre-negotiated channels with `protocol` set
 ### Custom `Signaling` contract
 
 - A `Signaling` factory receives `Discovery` (`appId`, `room`, `self`, optional `password`, `roster`, `receive`, `status`) and returns `{ send(to, signal), close() }`.
+- `send(to, signal)` must return `boolean` (`true` when accepted for delivery; returning `false` drops the pending link).
 - Report `status('online')` before publishing a roster.
 - Deliver a roster containing a sender before calling `receive(from, signal)`.
 - Isolate rooms by `(appId, room)` (and `password` if used).

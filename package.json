@@ -1,9 +1,37 @@
 {
   "name": "@dimchansky/meshpost",
   "version": "0.1.0",
-  "private": true,
+  "license": "MIT",
   "type": "module",
-  "description": "Hostless WebRTC rooms for small binary messages.",
+  "sideEffects": false,
+  "description": "Zero-dependency TypeScript library for hostless browser-to-browser WebRTC mesh rooms.",
+  "keywords": [
+    "webrtc",
+    "p2p",
+    "peer-to-peer",
+    "mesh",
+    "datachannel",
+    "serverless",
+    "mqtt",
+    "typescript",
+    "esm"
+  ],
+  "homepage": "https://github.com/dimchansky/meshpost#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/dimchansky/meshpost.git"
+  },
+  "bugs": {
+    "url": "https://github.com/dimchansky/meshpost/issues"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
@@ -14,14 +42,16 @@
     "dist/*.js",
     "dist/*.d.ts",
     "README.md",
+    "LICENSE",
     "docs"
   ],
   "scripts": {
+    "clean": "node -e \"import('node:fs').then(fs => fs.rmSync('dist', { recursive: true, force: true }))\"",
     "build": "tsc -p tsconfig.json",
     "demo": "npm run build && node examples/build.mjs",
     "test": "npm run demo && playwright test",
     "demo:tabs": "npm run demo && node examples/serve.mjs",
-    "prepack": "npm run build",
+    "prepack": "npm run clean && npm run build",
     "format": "prettier --write .",
     "format:check": "prettier --check ."
   },

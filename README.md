@@ -9,14 +9,16 @@ Meshpost connects browsers directly to send small binary packets (up to 16 KiB) 
 
 ## Quick start: 2-browser chat in 30 lines
 
-1. Build the library (requires Node.js 22+):
+1. Install from npm, or clone and build from source (requires Node.js 22+):
 
    ```sh
+   git clone https://github.com/dimchansky/meshpost.git
+   cd meshpost
    npm ci
    npm run build
    ```
 
-2. Import `joinRoom` and a signaling adapter (used only to help browsers find each other) in your browser app, or use `@dimchansky/meshpost` if installed as a package:
+2. Import `joinRoom` and a signaling adapter (used only to help browsers find each other) in your browser app (use `@dimchansky/meshpost` if installed as a package, or `./dist/index.js` from a local build):
 
    ```ts
    import { joinRoom, mqttSignaling } from './dist/index.js'
@@ -128,19 +130,19 @@ manual.forget(oldPeerId) // Optional: stop retrying an old contact.
 
 Creates a room, assigns a random peer ID (`room.id`), and immediately starts looking for other peers.
 
-- `name`: Room ID. Must match `^[a-zA-Z0-9_-]{1,64}$`.
+- `name`: Room name. Must match `^[a-zA-Z0-9_-]{1,64}$`.
 - Throws an error immediately if `name`, `appId`, `password`, timeouts, `maxPeers`, or `rtcConfig` are invalid.
 
-| `RoomOptions` field     | Type                      | Default             | Purpose                                                                                          |
-| ----------------------- | ------------------------- | ------------------- | ------------------------------------------------------------------------------------------------ |
-| `signaling`             | `Signaling`               | _(required)_        | Adapter that helps browsers find each other and start direct connections.                        |
-| `appId`                 | `string`                  | `'meshpost'`        | Keeps your app's rooms separate from other apps on the same relay (`[a-zA-Z0-9._-]{1,64}`).      |
-| `password`              | `string`                  | `undefined`         | Optional shared password. Keeps rooms separate and encrypts setup messages on MQTT.              |
-| `turnConfig`            | `readonly RTCIceServer[]` | `[]`                | Extra TURN (or STUN) servers for strict firewalls, added to `defaultIceServers`.                 |
-| `rtcConfig`             | `RTCConfiguration`        | `defaultIceServers` | Replaces the full WebRTC config. Pass `{ iceServers: [] }` to avoid public servers when offline. |
-| `handshakeTimeoutMs`    | `number`                  | `35_000`            | Max time to wait per connection attempt before retrying.                                         |
-| `iceGatheringTimeoutMs` | `number`                  | `2_500`             | Max time to wait for network addresses before starting a connection.                             |
-| `maxPeers`              | `number`                  | `32`                | Maximum simultaneous peer connections.                                                           |
+| `RoomOptions` field     | Type                      | Default             | Purpose                                                                                                          |
+| ----------------------- | ------------------------- | ------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| `signaling`             | `Signaling`               | _(required)_        | Adapter that helps browsers find each other and start direct connections.                                        |
+| `appId`                 | `string`                  | `'meshpost'`        | Keeps your app's rooms separate from other apps on the same relay (`[a-zA-Z0-9._-]{1,64}`).                      |
+| `password`              | `string`                  | `undefined`         | Optional shared password. Keeps rooms separate and encrypts setup messages on MQTT.                              |
+| `turnConfig`            | `readonly RTCIceServer[]` | `[]`                | Extra TURN (or STUN) servers appended to `rtcConfig.iceServers` (or `defaultIceServers` when omitted).           |
+| `rtcConfig`             | `RTCConfiguration`        | `defaultIceServers` | Custom WebRTC config. Keeps `defaultIceServers` unless you set `iceServers` (pass `{ iceServers: [] }` offline). |
+| `handshakeTimeoutMs`    | `number`                  | `35_000`            | Max time to wait per connection attempt before retrying.                                                         |
+| `iceGatheringTimeoutMs` | `number`                  | `2_500`             | Max time to wait for network addresses before starting a connection.                                             |
+| `maxPeers`              | `number`                  | `32`                | Maximum simultaneous peer connections.                                                                           |
 
 ### `Room`
 
@@ -188,7 +190,7 @@ Creates a named message stream (such as `'chat'` or `'cursor'`) on your existing
 
 - `name`: 1–64 UTF-8 bytes. Uses `1 + nameBytes.length` bytes of the 16,384-byte packet limit.
 - `options` (`ChannelOptions`): `{ delivery?: Delivery }`. Defaults to `'unreliable'`.
-- Returns a `Channel` with `{ name, delivery, send(bytes, { to? }), onPacket((from, bytes) => ...) }`.
+- Returns a `Channel` with `{ name, delivery, send(bytes, options?: ChannelSendOptions), onPacket((from, bytes) => ...) }` (`ChannelSendOptions` is `{ to?: string }`).
 
 ### Signaling exports
 
@@ -200,7 +202,7 @@ Creates a named message stream (such as `'chat'` or `'cursor'`) on your existing
 
 ## Connecting through strict firewalls (TURN)
 
-- Most home, mobile, and same-computer connections work out of the box using Meshpost's built-in public address servers (`defaultIceServers`) and local-device fallback.
+- Most home, mobile, and same-computer connections work out of the box using Meshpost's built-in public STUN servers (`defaultIceServers`) and local-device fallback.
 - Strict corporate firewalls and restrictive routers block direct connections. For those networks, add a TURN relay server (a server that forwards traffic when a direct link fails).
 - Add your TURN credentials without replacing the default servers:
 
@@ -268,3 +270,12 @@ npm test
 To use an already-installed Google Chrome instead of downloading Chromium, run `MESHPOST_CHROME_CHANNEL=chrome npm test`.
 
 For full limits, wire protocol details, edge cases, and the security model, read [docs/behavior.md](docs/behavior.md).
+
+## Browser support
+
+- Runs in modern browsers (Chrome, Firefox, Safari) with WebRTC `RTCDataChannel`, `WebSocket`, and `BroadcastChannel`. Meshpost is a browser library (not for Node.js).
+- `mqttSignaling()` with `password` uses browser Web Crypto (`crypto.subtle`), which requires `https://` or `http://localhost` (`127.0.0.1`).
+
+## License
+
+MIT — see [LICENSE](LICENSE).
