@@ -201,12 +201,14 @@ export function joinRoom(name: string, options: RoomOptions): Room {
           negotiated: true,
           id: 0,
           ordered: false,
-          maxRetransmits: 0
+          maxRetransmits: 0,
+          protocol: appId
         }),
         reliable: pc.createDataChannel('meshpost/1/reliable', {
           negotiated: true,
           id: 1,
-          ordered: true
+          ordered: true,
+          protocol: appId
         })
       }
     } catch (error) {
