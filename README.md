@@ -39,7 +39,7 @@ If you host `dist/playground.html` on any plain static HTTPS server (without `/e
 Run `npm run build` and import from the generated ES module. Inside a consuming project that installs this repository as a local package, use `@dimchansky/meshpost` as the module specifier.
 
 ```ts
-import { joinRoom, mqttSignaling } from './dist/index.js'
+import { createChannel, joinRoom, mqttSignaling } from './dist/index.js'
 
 const room = joinRoom('arena', {
   appId: 'my-game',
@@ -49,16 +49,21 @@ const room = joinRoom('arena', {
 
 room.onPeerJoin((id) => console.log('Connected', id))
 room.onPeerLeave((id) => console.log('Disconnected', id))
-const unsubscribe = room.onPacket((from, bytes, delivery) => {
-  console.log(from, delivery, bytes.byteLength)
+
+// Optional: multiplex named logical channels over the room's reliable/unreliable links
+const snapshots = createChannel(room, 'snapshot', { delivery: 'unreliable' })
+const commands = createChannel(room, 'command', { delivery: 'reliable' })
+
+const unsubscribe = commands.onPacket((from, bytes) => {
+  console.log('Command from', from, bytes.byteLength)
 })
 
 function publishSnapshot(snapshot: Uint8Array) {
-  return room.send(snapshot)
+  return snapshots.send(snapshot)
 }
 
 function sendCommand(to: string, command: Uint8Array) {
-  return room.send(command, { to, delivery: 'reliable' }).get(to)
+  return commands.send(command, { to }).get(to)
 }
 
 // During application teardown:

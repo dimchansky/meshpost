@@ -135,11 +135,13 @@ test('mesh delivers actual binary messages, with explicit addressing and channel
   expect(await records(a)).toEqual([])
   expect(await records(outsider)).toEqual([])
   expect(await ids(outsider)).toEqual([])
-  expect(await a.evaluate(() => links.map((c) => [c.ordered, c.maxRetransmits]))).toEqual([
-    [false, 0],
-    [true, null],
-    [false, 0],
-    [true, null]
+  expect(
+    await a.evaluate(() => links.map((c) => [c.ordered, c.maxRetransmits, c.protocol]))
+  ).toEqual([
+    [false, 0, 'meshpost'],
+    [true, null, 'meshpost'],
+    [false, 0, 'meshpost'],
+    [true, null, 'meshpost']
   ])
 })
 
@@ -500,6 +502,66 @@ test('standalone HTML connects isolated profiles using only pasted text and no c
     await first.close()
     await second.close()
   }
+})
+
+test('createChannel multiplexes named logical channels without cross-talk or collisions', async ({
+  context
+}) => {
+  const a = await peer(context, 'channels')
+  const b = await peer(context, 'channels')
+  await Promise.all([a, b].map((p) => count(p, 1)))
+  const [aid, bid] = await Promise.all([a, b].map(self))
+
+  await b.evaluate(() => {
+    window.chatMsgs = []
+    window.moveMsgs = []
+    window.chat2Msgs = []
+    Meshpost.createChannel(room, 'chat', { delivery: 'reliable' }).onPacket((from, bytes) =>
+      chatMsgs.push([from, [...bytes]])
+    )
+    // Prefix-overlapping name ('chat2') and different delivery mode must never cross-talk.
+    Meshpost.createChannel(room, 'chat2', { delivery: 'reliable' }).onPacket((from, bytes) =>
+      chat2Msgs.push([from, [...bytes]])
+    )
+    Meshpost.createChannel(room, 'move', { delivery: 'unreliable' }).onPacket((from, bytes) =>
+      moveMsgs.push([from, [...bytes]])
+    )
+  })
+
+  const results = await a.evaluate((target) => {
+    const errors = []
+    for (const args of [
+      ['', {}],
+      ['x'.repeat(65), {}],
+      ['ok', { delivery: 'bogus' }]
+    ]) {
+      try {
+        Meshpost.createChannel(room, args[0], args[1])
+      } catch (e) {
+        errors.push(e.name)
+      }
+    }
+    const chat = Meshpost.createChannel(room, 'chat', { delivery: 'reliable' })
+    const move = Meshpost.createChannel(room, 'move')
+    const r1 = Object.fromEntries(chat.send(Uint8Array.from([1, 2, 3]), { to: target }))
+    const r2 = Object.fromEntries(move.send(Uint8Array.from([9, 8])))
+    const r3 = Object.fromEntries(chat.send(new Uint8Array(0)))
+    return { errors, r1, r2, r3 }
+  }, bid)
+
+  expect(results.errors).toEqual(['TypeError', 'RangeError', 'TypeError'])
+  expect(results.r1).toEqual({ [bid]: 'accepted' })
+  expect(results.r2).toEqual({ [bid]: 'accepted' })
+  expect(results.r3).toEqual({ [bid]: 'accepted' })
+
+  await expect
+    .poll(() => b.evaluate(() => chatMsgs))
+    .toEqual([
+      [aid, [1, 2, 3]],
+      [aid, []]
+    ])
+  await expect.poll(() => b.evaluate(() => moveMsgs)).toEqual([[aid, [9, 8]]])
+  expect(await b.evaluate(() => chat2Msgs)).toEqual([])
 })
 
 test('standalone file:// playground automatically connects isolated browsers via mqttSignaling', async ({

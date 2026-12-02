@@ -1,5 +1,7 @@
 export { defaultIceServers, joinRoom } from './room.js'
 export type { Delivery, Room, RoomOptions, SendOptions, SendResult } from './room.js'
+export { createChannel } from './channel.js'
+export type { Channel, ChannelOptions } from './channel.js'
 export { tabSignaling } from './tabs.js'
 export { manualSignaling } from './manual.js'
 export type { ManualSignaling } from './manual.js'

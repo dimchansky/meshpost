@@ -1,4 +1,4 @@
-import { joinRoom, manualSignaling, mqttSignaling } from '../../dist/index.js'
+import { createChannel, joinRoom, manualSignaling, mqttSignaling } from '../../dist/index.js'
 import { autoSignaling } from './relay.js'
 
 const el = (id) => document.getElementById(id)
@@ -8,6 +8,8 @@ const isManualMode = () => query.get('mode') === 'manual'
 const customRelay = () => query.get('relay')
 
 let room,
+  pointerChannel,
+  chatChannel,
   manual,
   frame,
   pendingPoint,
@@ -50,18 +52,18 @@ function draw(id, x, y) {
   dot.style.left = x * 100 + '%'
   dot.style.top = y * 100 + '%'
 }
-function receive(id, bytes, delivery) {
-  if (delivery === 'reliable' && bytes[0] === 2) {
-    log(id.slice(0, 8) + ': ' + decoder.decode(bytes.subarray(1)))
-  } else if (delivery === 'unreliable' && bytes[0] === 1 && bytes.length === 9) {
-    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-    const seq = view.getUint32(1),
-      last = lastSequence.get(id)
-    if (last !== undefined && (seq - last) >>> 0 >= 0x80000000) return
-    if (last === seq) return
-    lastSequence.set(id, seq)
-    draw(id, view.getUint16(5) / 65535, view.getUint16(7) / 65535)
-  }
+function receivePointer(id, bytes) {
+  if (bytes.length !== 8) return
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  const seq = view.getUint32(0),
+    last = lastSequence.get(id)
+  if (last !== undefined && (seq - last) >>> 0 >= 0x80000000) return
+  if (last === seq) return
+  lastSequence.set(id, seq)
+  draw(id, view.getUint16(4) / 65535, view.getUint16(6) / 65535)
+}
+function receiveChat(id, bytes) {
+  log(id.slice(0, 8) + ': ' + decoder.decode(bytes))
 }
 function syncOutgoingField() {
   const next = replies.get(el('recipient').value) ?? ''
@@ -133,7 +135,10 @@ el('setup').onsubmit = (event) => {
       lastSequence.delete(id)
       renderStatus()
     })
-    room.onPacket(receive)
+    pointerChannel = createChannel(room, 'pointer', { delivery: 'unreliable' })
+    chatChannel = createChannel(room, 'chat', { delivery: 'reliable' })
+    pointerChannel.onPacket(receivePointer)
+    chatChannel.onPacket(receiveChat)
     const params = new URLSearchParams({ room: name })
     if (useManual) params.set('mode', 'manual')
     if (relayUrl) params.set('relay', relayUrl)
@@ -179,24 +184,19 @@ el('field').onpointermove = (event) => {
     frame = undefined
     const [x, y] = pendingPoint
     draw(room.id, x, y)
-    const packet = new Uint8Array(9)
+    const packet = new Uint8Array(8)
     const view = new DataView(packet.buffer)
-    packet[0] = 1
-    view.setUint32(1, ++sequence)
-    view.setUint16(5, Math.round(x * 65535))
-    view.setUint16(7, Math.round(y * 65535))
-    room.send(packet)
+    view.setUint32(0, ++sequence)
+    view.setUint16(4, Math.round(x * 65535))
+    view.setUint16(6, Math.round(y * 65535))
+    pointerChannel.send(packet)
   })
 }
 el('chat').onsubmit = (event) => {
   event.preventDefault()
   const text = el('message').value.trim()
   if (!text) return
-  const body = encoder.encode(text)
-  const packet = new Uint8Array(body.length + 1)
-  packet[0] = 2
-  packet.set(body, 1)
-  const result = room.send(packet, { delivery: 'reliable' })
+  const result = chatChannel.send(encoder.encode(text))
   const accepted = [...result.values()].filter((status) => status === 'accepted').length
   log('You (' + accepted + '/' + result.size + ' accepted): ' + text)
   el('message').value = ''
@@ -206,7 +206,7 @@ function leave() {
   cancelAnimationFrame(frame)
   frame = undefined
   room.leave()
-  room = manual = undefined
+  room = pointerChannel = chatChannel = manual = undefined
   replies.clear()
   pointers.clear()
   lastSequence.clear()
