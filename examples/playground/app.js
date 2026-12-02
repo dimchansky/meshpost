@@ -15,6 +15,7 @@ const peerPalette = ['#2563eb', '#7c3aed', '#db2777', '#ea580c', '#0891b2', '#4f
 let room
 let pointerChannel
 let chatChannel
+let directChannel
 let profileChannel
 let manual
 
@@ -183,9 +184,10 @@ function connectRoom(name) {
     handshakeTimeoutMs: useManual ? 180_000 : 35_000
   })
 
-  // Create three named logical channels over the room's underlying links.
+  // Create named logical channels over the room's underlying links.
   pointerChannel = createChannel(room, 'pointer', { delivery: 'unreliable' })
   chatChannel = createChannel(room, 'chat', { delivery: 'reliable' })
+  directChannel = createChannel(room, 'direct', { delivery: 'reliable' })
   profileChannel = createChannel(room, 'profile', { delivery: 'reliable' })
 
   // Subscribe to membership and discovery state changes.
@@ -232,6 +234,17 @@ function connectRoom(name) {
     })
   })
 
+  directChannel.onPacket((peerId, bytes) => {
+    appendMessage({
+      author: peerLabel(peerId),
+      meta: 'private',
+      color: peerColor(peerId),
+      text: decoder.decode(bytes),
+      mine: false,
+      direct: true
+    })
+  })
+
   // Build the shareable invite URL in memory, then strip room & password from the address bar.
   const params = new URLSearchParams({ room: name })
   if (useManual) params.set('mode', 'manual')
@@ -268,6 +281,7 @@ function leaveRoom() {
   room = undefined
   pointerChannel = undefined
   chatChannel = undefined
+  directChannel = undefined
   profileChannel = undefined
   manual = undefined
   directTarget = null
@@ -288,9 +302,9 @@ function leaveRoom() {
 // 4. UI rendering and manual-exchange helpers
 // ---------------------------------------------------------------------------
 
-function appendMessage({ author, meta, color, text, mine }) {
+function appendMessage({ author, meta, color, text, mine, direct = false }) {
   const item = document.createElement('li')
-  item.className = 'msg' + (mine ? ' mine' : '')
+  item.className = 'msg' + (mine ? ' mine' : '') + (direct ? ' direct' : '')
 
   const head = document.createElement('div')
   head.className = 'msg-head'
@@ -533,16 +547,24 @@ el('chat').onsubmit = (event) => {
   event.preventDefault()
   const text = el('message').value.trim()
   if (!text) return
-  // send() returns a ReadonlyMap<peerId, SendResult> immediately.
-  const options = directTarget ? { to: directTarget } : {}
-  const results = chatChannel.send(encoder.encode(text), options)
+  const payload = encoder.encode(text)
+  // Use a separate 'direct' channel for private messages so the recipient knows it was sent only to them.
+  const results = directTarget
+    ? directChannel.send(payload, { to: directTarget })
+    : chatChannel.send(payload)
   const accepted = [...results.values()].filter((status) => status === 'accepted').length
   const meta = directTarget
-    ? 'direct to ' + peerLabel(directTarget) + (accepted ? '' : ' (not delivered)')
+    ? 'private to ' + peerLabel(directTarget) + (accepted ? '' : ' (not delivered)')
     : results.size === 0
       ? 'no peers yet'
       : accepted + '/' + results.size + ' accepted'
-  appendMessage({ author: peerLabel(room.id), meta, text, mine: true })
+  appendMessage({
+    author: peerLabel(room.id),
+    meta,
+    text,
+    mine: true,
+    direct: Boolean(directTarget)
+  })
   el('message').value = ''
 }
 

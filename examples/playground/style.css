@@ -498,6 +498,11 @@ button.danger:hover {
   border-color: #c5e3dc;
 }
 
+.msg.direct {
+  background: #f5f3ff;
+  border-color: #ddd6fe;
+}
+
 .msg-head {
   display: flex;
   align-items: center;

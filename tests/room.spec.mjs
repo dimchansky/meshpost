@@ -448,6 +448,7 @@ test('playground auto-generates password, shares display names via profile chann
 
     await expect(bob.locator('#messages')).toContainText('Secret for Bob')
     await expect(bob.locator('#messages')).toContainText('Alice (')
+    await expect(bob.locator('#messages .msg.direct')).toContainText('private')
     expect(await carol.locator('#messages').innerText()).not.toContain('Secret for Bob')
   } finally {
     await first.close()
