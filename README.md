@@ -4,7 +4,7 @@ Meshpost connects browsers directly to send small binary packets (up to 16 KiB) 
 
 - **Direct peer-to-peer:** Browsers connect directly to each other. There is no host or central relay for your data.
 - **Two delivery modes:** Send fast unreliable packets (for cursors or game positions) or ordered reliable packets (for chat or commands).
-- **Resilient:** Connected peers keep talking even if the first participant leaves or signaling goes offline.
+- **Resilient:** Connected peers keep talking even if the first person leaves or the discovery server goes offline.
 - **Zero runtime dependencies:** TypeScript ES modules built on native browser WebRTC.
 
 ## Quick start: 2-browser chat in 30 lines
@@ -16,7 +16,7 @@ Meshpost connects browsers directly to send small binary packets (up to 16 KiB) 
    npm run build
    ```
 
-2. Import `joinRoom` and a signaling adapter in your browser app (or use `@dimchansky/meshpost` if installed as a package):
+2. Import `joinRoom` and a signaling adapter (used only to help browsers find each other) in your browser app, or use `@dimchansky/meshpost` if installed as a package:
 
    ```ts
    import { joinRoom, mqttSignaling } from './dist/index.js'
@@ -80,14 +80,14 @@ Meshpost connects browsers directly to send small binary packets (up to 16 KiB) 
 
 ## Choose a signaling adapter
 
-Browsers need a signaling adapter only to find peers and exchange initial connection metadata. After that, data travels directly between browsers.
+Browsers need a signaling adapter only to find each other and start the connection. After that, data travels directly between browsers.
 
-| Adapter                     | Best for                                                  | Server needed?     |
-| --------------------------- | --------------------------------------------------------- | ------------------ |
-| `mqttSignaling(options?)`   | Different browsers, devices, and networks out of the box  | No (public relays) |
-| `tabSignaling()`            | Multiple tabs in the same browser profile (works offline) | No                 |
-| `manualSignaling(outgoing)` | Fully offline or air-gapped browsers via copy-paste text  | No                 |
-| Custom `Signaling`          | Production apps with your own WebSocket or SSE backend    | Your server        |
+| Adapter                     | Best for                                                                       | Server needed?     |
+| --------------------------- | ------------------------------------------------------------------------------ | ------------------ |
+| `mqttSignaling(options?)`   | Different browsers, devices, and networks out of the box                       | No (public relays) |
+| `tabSignaling()`            | Multiple tabs in the same browser profile (works offline)                      | No                 |
+| `manualSignaling(outgoing)` | Completely offline browsers (no network needed) by copying and pasting text    | No                 |
+| Custom `Signaling`          | Production apps with your own server (such as WebSocket or Server-Sent Events) | Your server        |
 
 ### Local tabs (`tabSignaling`)
 
@@ -120,75 +120,75 @@ manual.accept(pastedTextFromPeer) // Paste incoming contact cards and replies he
 manual.forget(oldPeerId) // Optional: stop retrying an old contact.
 ```
 
-> **Password note:** Pass `password: 'secret'` to `joinRoom()` to isolate rooms. With `mqttSignaling()`, `password` encrypts signaling messages with AES-256-GCM. Browser encryption (`crypto.subtle`) requires a secure context (`https://` or `http://localhost` / `127.0.0.1`) and throws an error on `file://` or plain `http://<lan-ip>`.
+> **Password note:** Pass `password: 'secret'` to `joinRoom()` so only peers with the same password can join the room. With `mqttSignaling()`, this also encrypts setup messages. Browsers allow encryption only on `https://` pages or `http://localhost` (`127.0.0.1`). Using `password` on `file://` or plain `http://<lan-ip>` throws an error.
 
 ## Public API reference
 
 ### `joinRoom(name, options)`
 
-Creates a room, assigns a fresh random UUID (`room.id`), and starts peer discovery immediately.
+Creates a room, assigns a random ID (`room.id`), and immediately starts looking for other peers.
 
 - `name`: Room ID. Must match `^[a-zA-Z0-9_-]{1,64}$`.
-- Throws synchronously if `name`, `appId`, `password`, timeouts, `maxPeers`, or `rtcConfig` are invalid.
+- Throws an error immediately if `name`, `appId`, `password`, timeouts, `maxPeers`, or `rtcConfig` are invalid.
 
-| `RoomOptions` field     | Type                      | Default             | Purpose                                                         |
-| ----------------------- | ------------------------- | ------------------- | --------------------------------------------------------------- |
-| `signaling`             | `Signaling`               | _(required)_        | Discovery and SDP exchange adapter.                             |
-| `appId`                 | `string`                  | `'meshpost'`        | Isolates rooms across apps (`[a-zA-Z0-9._-]{1,64}`).            |
-| `password`              | `string`                  | `undefined`         | Optional non-empty shared secret for room isolation/encryption. |
-| `turnConfig`            | `readonly RTCIceServer[]` | `[]`                | Extra TURN/STUN servers appended to `defaultIceServers`.        |
-| `rtcConfig`             | `RTCConfiguration`        | `defaultIceServers` | Full WebRTC config override (pass `{ iceServers: [] }` offline) |
-| `handshakeTimeoutMs`    | `number`                  | `35_000`            | Max time per connection attempt before retrying.                |
-| `iceGatheringTimeoutMs` | `number`                  | `2_500`             | Soft cap for gathering network candidates before sending SDP.   |
-| `maxPeers`              | `number`                  | `32`                | Maximum simultaneous peer connections.                          |
+| `RoomOptions` field     | Type                      | Default             | Purpose                                                                                          |
+| ----------------------- | ------------------------- | ------------------- | ------------------------------------------------------------------------------------------------ |
+| `signaling`             | `Signaling`               | _(required)_        | Adapter that helps browsers find each other and start direct connections.                        |
+| `appId`                 | `string`                  | `'meshpost'`        | Keeps your app's rooms separate from other apps on the same relay (`[a-zA-Z0-9._-]{1,64}`).      |
+| `password`              | `string`                  | `undefined`         | Optional shared password. Keeps rooms separate and encrypts setup messages on MQTT.              |
+| `turnConfig`            | `readonly RTCIceServer[]` | `[]`                | Extra relay servers (TURN/STUN) for strict firewalls, added to `defaultIceServers`.              |
+| `rtcConfig`             | `RTCConfiguration`        | `defaultIceServers` | Replaces the full WebRTC config. Pass `{ iceServers: [] }` to avoid public servers when offline. |
+| `handshakeTimeoutMs`    | `number`                  | `35_000`            | Max time to wait per connection attempt before retrying.                                         |
+| `iceGatheringTimeoutMs` | `number`                  | `2_500`             | Max time to wait for network addresses before starting a connection.                             |
+| `maxPeers`              | `number`                  | `32`                | Maximum simultaneous peer connections.                                                           |
 
 ### `Room`
 
 | Member                                            | Description                                                                                             |
 | ------------------------------------------------- | ------------------------------------------------------------------------------------------------------- |
-| `room.id`                                         | Local session UUID (`string`). A page reload creates a new ID.                                          |
-| `room.peers`                                      | Snapshot array of currently connected peer IDs (`readonly string[]`).                                   |
+| `room.id`                                         | Local session ID (`string`). A page reload creates a new ID.                                            |
+| `room.peers`                                      | Current list of connected peer IDs (returns a fresh copy each time).                                    |
 | `room.signalingState`                             | Current adapter state: `'connecting' \| 'online' \| 'offline' \| 'closed'`.                             |
 | `room.send(bytes, { to?, delivery? })`            | Sends a `Uint8Array`. `delivery` defaults to `'unreliable'`. Returns `ReadonlyMap<string, SendResult>`. |
-| `room.onPacket((from, bytes, delivery) => ...)`   | Subscribes to incoming packets. Returns an unsubscribe function.                                        |
-| `room.onDrain((peerId, delivery) => ...)`         | Fires when a buffered channel drains below half its limit. Returns unsubscribe.                         |
-| `room.onPeerJoin((peerId) => ...)`                | Fires when both channels open for a peer. Returns unsubscribe.                                          |
-| `room.onPeerLeave((peerId) => ...)`               | Fires when a connected peer disconnects. Returns unsubscribe.                                           |
-| `room.onSignalingChange((state, reason?) => ...)` | Fires on future `signalingState` changes. Returns unsubscribe.                                          |
-| `room.leave()`                                    | Idempotent teardown. Stops sends, notifies peers, and closes all connections.                           |
+| `room.onPacket((from, bytes, delivery) => ...)`   | Runs when a packet arrives. Returns an unsubscribe function.                                            |
+| `room.onDrain((peerId, delivery) => ...)`         | Runs when a full send buffer has space again (after `send()` returned `'busy'`). Returns unsubscribe.   |
+| `room.onPeerJoin((peerId) => ...)`                | Runs when a peer finishes connecting and is ready to exchange packets. Returns unsubscribe.             |
+| `room.onPeerLeave((peerId) => ...)`               | Runs when a connected peer disconnects. Returns unsubscribe.                                            |
+| `room.onSignalingChange((state, reason?) => ...)` | Runs on future `signalingState` changes. Returns unsubscribe.                                           |
+| `room.leave()`                                    | Leaves the room, tells peers you left, and closes all connections. Safe to call more than once.         |
 
 ### `SendResult`
 
-`room.send()` and `channel.send()` return a `ReadonlyMap<string, SendResult>` immediately (no hidden send queue):
+`room.send()` and `channel.send()` return a `ReadonlyMap<string, SendResult>` immediately. Meshpost does not queue failed packets in the background:
 
-| Value           | Meaning                                                                                |
-| --------------- | -------------------------------------------------------------------------------------- |
-| `'accepted'`    | Browser queued the packet for sending on this channel.                                 |
-| `'busy'`        | Channel buffer is full (`64 KiB` unreliable / `256 KiB` reliable). Wait for `onDrain`. |
-| `'unavailable'` | Target peer is not connected, unknown, or is yourself.                                 |
-| `'too-large'`   | Packet exceeds 16,384 bytes (or a smaller peer SCTP limit).                            |
+| Value           | Meaning                                                                             |
+| --------------- | ----------------------------------------------------------------------------------- |
+| `'accepted'`    | Browser accepted the packet for sending.                                            |
+| `'busy'`        | Send buffer is full (`64 KiB` unreliable / `256 KiB` reliable). Wait for `onDrain`. |
+| `'unavailable'` | Target peer is not connected, unknown, or is yourself.                              |
+| `'too-large'`   | Packet is larger than 16,384 bytes (or larger than the other browser allows).       |
 
 ### `createChannel(room, name, options?)`
 
-Multiplexes named logical channels over the room's existing connections without creating extra WebRTC channels.
+Creates a named message stream (such as `'chat'` or `'cursor'`) on your existing room connections. Each channel only receives packets sent to its own name.
 
-- `name`: 1–64 UTF-8 bytes. Adds a `1 + nameBytes.length` byte prefix to each packet.
+- `name`: 1–64 UTF-8 bytes. Uses `1 + nameBytes.length` bytes of the 16,384-byte packet limit.
 - `options.delivery`: `'unreliable'` (default) or `'reliable'`.
 - Returns a `Channel` with `{ name, delivery, send(bytes, { to? }), onPacket((from, bytes) => ...) }`.
 
 ### Signaling exports
 
-- `mqttSignaling({ urls?, appId?, password?, handshakeTimeoutMs? })` — Multi-broker MQTT-over-WebSocket adapter. `defaultMqttRelays` lists the built-in public brokers.
-- `tabSignaling()` — Same-origin `BroadcastChannel` adapter.
-- `manualSignaling(outgoing)` — Returns `{ signaling, contact(), accept(text), forget(peer) }`.
-- `defaultIceServers` — Built-in Cloudflare and Google public STUN servers.
-- Custom adapter types and helpers: `Signaling`, `Discovery`, `SignalingSession`, `SignalingState`, `Signal`, `ManualSignaling`, `MqttSignalingOptions`, `isSignal`, `isUuid`, `withLoopbackFallback`.
+- `mqttSignaling({ urls?, appId?, password?, handshakeTimeoutMs? })` — Connects browsers across different devices and networks using built-in public MQTT relay servers (`defaultMqttRelays`).
+- `tabSignaling()` — Connects tabs open to the same site (same protocol, domain, and port) in the same browser. Works offline with no server.
+- `manualSignaling(outgoing)` — Connects completely offline browsers by copying and pasting text. Returns `{ signaling, contact(), accept(text), forget(peer) }`.
+- `defaultIceServers` — Built-in Cloudflare and Google public servers (STUN) that help browsers find their public network address.
+- Custom adapter types and helpers: `Signaling`, `Discovery`, `SignalingSession`, `SignalingState`, `Signal`, `ManualSignaling`, `MqttSignalingOptions`, `isSignal`, `isUuid`, and `withLoopbackFallback` (adds a local `127.0.0.1` fallback for same-machine connections).
 
-## Production NAT and TURN
+## Connecting through strict firewalls (TURN)
 
-- Meshpost includes public STUN servers (`defaultIceServers`) and automatic local loopback fallback. Most home and mobile networks connect directly.
-- Strict corporate firewalls or symmetric NATs require a TURN relay server.
-- Add your TURN credentials without replacing the default STUN servers:
+- Most home, mobile, and same-computer connections work out of the box using Meshpost's built-in public address servers (`defaultIceServers`) and local-device fallback.
+- Strict corporate firewalls and restrictive routers block direct connections. For those networks, add a TURN relay server (a server that forwards traffic when a direct link fails).
+- Add your TURN credentials without replacing the default servers:
 
 ```ts
 const room = joinRoom('lobby', {
@@ -222,11 +222,11 @@ Open **dist/playground.html** directly in two browsers (`file://`). Enter the sa
 
 - By default, `dist/playground.html` uses `mqttSignaling()` for automatic discovery.
 - For completely offline copy-paste exchange with zero network requests, open `dist/playground.html#mode=manual`.
-- On a static HTTPS host without `/events`, the playground falls back to `tabSignaling()`.
+- On a static website host without the demo's local relay server, the playground automatically switches to `tabSignaling()` (same-browser tabs only).
 
 ### Read the example code
 
-- [examples/playground/app.js](examples/playground/app.js) — Shows `joinRoom`, `createChannel('pointer')` (unreliable + sequence filtering), `createChannel('chat')` (reliable), checking `SendResult`, and manual exchange.
+- [examples/playground/app.js](examples/playground/app.js) — Shows `joinRoom`, `createChannel('pointer')` (unreliable packets, ignoring out-of-order updates), `createChannel('chat')` (reliable), checking `SendResult`, and manual exchange.
 - [examples/playground/relay.js](examples/playground/relay.js) — Shows how to write a custom `Signaling` adapter using Server-Sent Events with a fallback to `tabSignaling()`.
 - [examples/playground/index.html](examples/playground/index.html) — Minimal HTML markup for the playground.
 
@@ -237,7 +237,7 @@ Open **dist/playground.html** directly in two browsers (`file://`). Enter the sa
 | `src/`                 | Core room lifecycle, channels, and signaling adapters         |
 | `examples/playground/` | Interactive demo source                                       |
 | `examples/build.mjs`   | Bundles the playground into one portable HTML file            |
-| `examples/serve.mjs`   | Local dev server with SSE signaling relay                     |
+| `examples/serve.mjs`   | Local dev server with a Server-Sent Events signaling relay    |
 | `tests/`               | Playwright E2E tests using real browser WebRTC data channels  |
 | `dist/`                | Built ES modules, `.d.ts` declarations, and `playground.html` |
 

@@ -4,21 +4,21 @@ This document specifies limits, lifecycle rules, wire formats, and security boun
 
 ## Limits and timeouts
 
-| Parameter                    | Default / Limit                          | Notes                                                         |
-| ---------------------------- | ---------------------------------------- | ------------------------------------------------------------- |
-| Max packet size              | `16,384` bytes (16 KiB)                  | Or the smaller peer SCTP `maxMessageSize`.                    |
-| `createChannel` payload max  | `16,384 - (1 + nameBytes.length)` bytes  | `name` must be `1–64` UTF-8 bytes.                            |
-| Send buffer limit            | `64 KiB` unreliable / `256 KiB` reliable | Per peer and per channel. Exceeding returns `'busy'`.         |
-| `onDrain` threshold          | `32 KiB` unreliable / `128 KiB` reliable | Fires when `bufferedAmount` drops to half the channel limit.  |
-| `maxPeers`                   | `32`                                     | Simultaneous peer connections per room.                       |
-| `handshakeTimeoutMs`         | `35,000` ms (`180,000` ms manual demo)   | Deadline per connection attempt before retry.                 |
-| `iceGatheringTimeoutMs`      | `2,500` ms (up to `10,000` ms with TURN) | Soft cap before publishing SDP (capped at `timeout / 2`).     |
-| Disconnect grace period      | `8,000` ms                               | Wait time for transient `disconnected` state before dropping. |
-| Leave flush grace            | `750` ms                                 | Max wait for `meshpost/1/leave` to flush on `room.leave()`.   |
-| Early-packet buffer          | `64` packets or `256 KiB` per peer       | Holds packets arriving before both data channels open.        |
-| Discovery lease              | `30,000` ms (`5,000` ms heartbeat)       | Used by `tabSignaling()` and `mqttSignaling()`.               |
-| MQTT handshake timeout       | `10,000` ms                              | Deadline for `CONNECT -> CONNACK -> SUBACK` per broker.       |
-| MQTT replay window / MID TTL | `±60,000` ms / `120,000` ms              | Anti-replay window for password-encrypted MQTT signaling.     |
+| Parameter                    | Default / Limit                          | Notes                                                                                         |
+| ---------------------------- | ---------------------------------------- | --------------------------------------------------------------------------------------------- |
+| Max packet size              | `16,384` bytes (16 KiB)                  | Or the smaller peer SCTP `maxMessageSize`.                                                    |
+| `createChannel` payload max  | `16,384 - (1 + nameBytes.length)` bytes  | `name` must be `1–64` UTF-8 bytes.                                                            |
+| Send buffer limit            | `64 KiB` unreliable / `256 KiB` reliable | Per peer and per channel. Exceeding returns `'busy'`.                                         |
+| `onDrain` threshold          | `32 KiB` unreliable / `128 KiB` reliable | Fires when `bufferedAmount` drops to half the channel limit.                                  |
+| `maxPeers`                   | `32`                                     | Simultaneous peer connections per room.                                                       |
+| `handshakeTimeoutMs`         | `35,000` ms (`180,000` ms manual demo)   | Deadline per connection attempt before retry.                                                 |
+| `iceGatheringTimeoutMs`      | `2,500` ms (up to `10,000` ms with TURN) | Max wait for ICE candidates before publishing SDP (never more than `handshakeTimeoutMs / 2`). |
+| Disconnect grace period      | `8,000` ms                               | Wait time for transient `disconnected` state before dropping.                                 |
+| Leave flush grace            | `750` ms                                 | Max wait for `meshpost/1/leave` to flush on `room.leave()`.                                   |
+| Early-packet buffer          | `64` packets or `256 KiB` per peer       | Holds packets arriving before both data channels open.                                        |
+| Discovery lease              | `30,000` ms (`5,000` ms heartbeat)       | Peers send a heartbeat every 5,000 ms and expire from the roster after 30,000 ms of silence.  |
+| MQTT handshake timeout       | `10,000` ms                              | Deadline for `CONNECT -> CONNACK -> SUBACK` per broker.                                       |
+| MQTT replay window / MID TTL | `±60,000` ms / `120,000` ms              | Anti-replay window for password-encrypted MQTT signaling.                                     |
 
 ## Room lifecycle
 
@@ -33,16 +33,15 @@ This document specifies limits, lifecycle rules, wire formats, and security boun
 
 ### Roster and retries
 
-- The signaling roster is advisory.
-- Removing an ID from the roster stops future connection retries for that ID. Established links stay open.
-- Missing links retry with jittered exponential backoff (`350 ms` to `8 s`) while the peer stays advertised and signaling is `'online'`.
+- Meshpost uses the signaling roster only to start new connections. Removing a peer ID stops future retries, but does not close an already-open link.
+- Meshpost retries missing connections with increasing random delays (`350 ms` to `8 s`) while the peer remains in the roster and signaling is `'online'`.
 - When `signalingState` transitions back to `'online'`, Meshpost automatically resumes discovery for all advertised peers without an active link.
 
 ### Disconnects and `leave()`
 
 - A `failed` or `closed` connection drops immediately.
 - A transient `disconnected` state waits `8,000` ms before dropping.
-- `room.leave()` is idempotent.
+- Calling `room.leave()` more than once has no extra effect.
 - Local `room.send()` throws immediately after `leave()` starts.
 - `room.signalingState` changes to `'closed'` before `onPeerLeave` callbacks run.
 - `onSignalingChange` emits `'closed'` at most once.
@@ -77,7 +76,7 @@ This document specifies limits, lifecycle rules, wire formats, and security boun
 - Meshpost keeps no internal send queue. Check the returned `SendResult` map.
 - Subscribe to `room.onDrain(peerId, delivery)` to resume sending after `'busy'`.
 - Reliable delivery preserves order only within one live channel. A disconnect can drop unacknowledged packets.
-- Broadcast is a loop of point-to-point sends. It has no atomicity or shared order across peers or delivery modes.
+- Broadcast sends one independent packet to each peer. A send can succeed for one peer and fail for another, and peers can receive packets in different orders.
 - A return value of `'accepted'` never proves that the remote app processed the packet.
 
 ### Application patterns
@@ -87,9 +86,9 @@ This document specifies limits, lifecycle rules, wire formats, and security boun
 
 ## Wire protocol (v1)
 
-### Negotiation and glare prevention
+### Negotiation (avoiding simultaneous offers / glare)
 
-- The peer with the lexicographically smaller UUID creates the SDP offer.
+- When two peers discover each other at the same time, only the peer with the lexicographically smaller UUID creates the SDP offer.
 - The offerer assigns strictly increasing `attempt` numbers starting from a random 28-bit positive integer.
 - Stale offers, stale answers, and callbacks from replaced links cannot close a newer link.
 - Duplicate `answer` delivery is ignored once the first `answer` for an attempt is applied.
@@ -98,10 +97,10 @@ This document specifies limits, lifecycle rules, wire formats, and security boun
 
 - Each side waits to publish one complete SDP (no trickle ICE required by adapters).
 - Publication occurs when `iceGatheringState` reaches `'complete'` or when `iceGatheringTimeoutMs` elapses, whichever comes first.
-- If `iceGatheringTimeoutMs` is omitted and TURN servers or `iceTransportPolicy: 'relay'` are configured, gathering may wait up to `min(10,000 ms, handshakeTimeoutMs / 2)` for the first `relay` or `srflx` candidate.
+- When you configure TURN servers (or `iceTransportPolicy: 'relay'`) and omit `iceGatheringTimeoutMs`, Meshpost waits up to `min(10,000 ms, handshakeTimeoutMs / 2)` for the first `relay` or public (`srflx`) candidate.
 - By default, `defaultIceServers` provides public Cloudflare and Google STUN servers. Override with `rtcConfig.iceServers` or extend with `turnConfig`.
-- When applying a remote offer or answer (unless `iceTransportPolicy` is `'relay'`), Meshpost appends a priority-`1` `127.0.0.1` fallback for each UDP mDNS `.local` host candidate.
-- All original candidates remain intact, and the synthetic fallback is never transmitted.
+- To help two browsers on the same machine connect when mDNS `.local` names fail to resolve, Meshpost adds a low-priority (priority `1`) `127.0.0.1` candidate for each remote UDP `.local` candidate (unless `iceTransportPolicy` is `'relay'`).
+- Original candidates stay intact, and Meshpost never sends this local fallback over signaling.
 
 ### SCTP data channels
 
@@ -124,7 +123,7 @@ Each `RTCPeerConnection` creates two pre-negotiated channels with `protocol` set
 ### Logical channels (`createChannel`)
 
 - `createChannel(room, name, { delivery })` frames packets as `[nameLen (1 byte), ...utf8(name), ...payload]`.
-- `nameLen` is `1–64` bytes. Incoming frames are filtered by both `delivery` and exact prefix match, then delivered as a zero-copy `subarray`.
+- `nameLen` is `1–64` bytes. Meshpost filters incoming frames by delivery mode and exact name prefix, then passes a `subarray` view of the original `Uint8Array` (no copy).
 
 ## Signaling adapters
 
@@ -159,7 +158,7 @@ Each `RTCPeerConnection` creates two pre-negotiated channels with `protocol` set
 
 - Produces JSON envelopes with `{ v: 1, app, room, from, auth?, to?, signal? }`.
 - `auth` is a hash tag derived from `(appId, room, password)` when `password` is set; the raw password is never included.
-- Suppresses spurious `need` emission when directly accepting an `offer`, and deduplicates repeated `need` retries.
+- Does not emit a `need` signal when you accept an `offer` directly, and ignores duplicate `need` retries.
 - Provides `contact()`, `accept(text)` (max `128 KiB`), and `forget(peerId)`.
 
 ## Security model
@@ -167,6 +166,6 @@ Each `RTCPeerConnection` creates two pre-negotiated channels with `protocol` set
 - **In-transit data:** WebRTC DTLS encrypts all data channel traffic end-to-end between connected peers.
 - **Signaling integrity:** SDP contains the DTLS certificate fingerprint. An attacker who can modify signaling messages can MitM the handshake.
 - **Public MQTT without `password`:** Anyone on a public broker can observe room topics or tamper with unencrypted SDP. Use `password` or a trusted signaling server whenever confidentiality or authenticity matters.
-- **Public MQTT with `password`:** Signaling payloads are encrypted and authenticated with AES-256-GCM (PBKDF2-SHA256 100,000 iterations), bound to the MQTT topic via AAD, and checked against a `±60 s` timestamp window plus `120 s` `mid` deduplication. Requires a browser secure context (`crypto.subtle`).
+- **Public MQTT with `password`:** Meshpost encrypts and authenticates MQTT signaling payloads with AES-256-GCM (key derived via PBKDF2-SHA256, 100,000 iterations) and binds each message to its MQTT topic (AAD). To block replays, it rejects timestamps outside `±60 s` and tracks seen message IDs (`mid`) for `120 s`. Browser encryption (`crypto.subtle`) requires HTTPS or `localhost`.
 - **Manual signaling:** Exchange connection text only over a trusted channel with the intended peer.
 - **Application concerns:** Durable user identity, authorization, shared state, and game rules belong in the application layer.
