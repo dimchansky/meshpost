@@ -2,6 +2,8 @@
 
 [![CI](https://github.com/dimchansky/meshpost/actions/workflows/ci.yml/badge.svg)](https://github.com/dimchansky/meshpost/actions/workflows/ci.yml)
 
+**Live demo:** [dimchansky.github.io/meshpost](https://dimchansky.github.io/meshpost/) — open on two devices or browser tabs to test direct peer-to-peer cursors and chat.
+
 Meshpost connects browsers directly to send small binary packets (up to 16 KiB) with no backend server for app traffic.
 
 - **Direct peer-to-peer:** Browsers connect directly to each other. There is no host or central relay for your data.
@@ -240,9 +242,9 @@ npm run demo
 
 Open **dist/playground.html** directly in two browsers (`file://`). Enter the same room name and click **Join room**.
 
-- By default, `dist/playground.html` uses `mqttSignaling()` for automatic discovery.
+- By default, `dist/playground.html` uses `mqttSignaling()` when opened via `file://` or hosted on a public `https://` origin (such as GitHub Pages).
 - For completely offline copy-paste exchange with zero network requests, open `dist/playground.html#mode=manual` (or click **Offline mode** on the join screen).
-- When you host `dist/playground.html` over `http(s)://` on a static website without the demo's local relay server, it automatically switches to `tabSignaling()` (same-browser tabs only).
+- When hosted on `localhost` or a LAN host without the demo's local `/events` relay server, it automatically falls back to `tabSignaling()` (same-browser tabs only).
 
 ### Read the example code
 

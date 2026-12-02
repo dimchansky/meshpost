@@ -2,7 +2,17 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#0f6b64" />
+    <meta
+      name="description"
+      content="Live browser-to-browser WebRTC mesh playground powered by Meshpost."
+    />
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='16' fill='%230f6b64'/%3E%3Ctext x='32' y='44' text-anchor='middle' font-family='system-ui,sans-serif' font-size='36' font-weight='700' fill='%23ffffff'%3EM%3C/text%3E%3C/svg%3E"
+    />
     <title>Meshpost playground</title>
     <link rel="stylesheet" href="./style.css" />
     <script type="module" src="./app.js"></script>
@@ -11,10 +21,19 @@
     <main>
       <header class="brand">
         <div class="brand-mark" aria-hidden="true">M</div>
-        <div>
+        <div class="brand-copy">
           <h1>Meshpost</h1>
           <p class="subtitle">Direct browser-to-browser rooms</p>
         </div>
+        <a
+          class="github-link"
+          href="https://github.com/dimchansky/meshpost"
+          target="_blank"
+          rel="noopener"
+          aria-label="View Meshpost on GitHub"
+        >
+          GitHub
+        </a>
       </header>
 
       <section id="setupCard" class="card setup-card">
@@ -131,6 +150,7 @@
             <p id="myId" class="muted small"></p>
           </div>
           <div class="session-actions">
+            <button type="button" id="shareInvite" class="secondary" hidden>Share</button>
             <button type="button" id="copyInvite" class="secondary">Copy invite link</button>
             <a id="invite" class="button-link">Open another participant</a>
             <button type="button" id="leave" class="ghost danger">Leave room</button>
@@ -181,7 +201,7 @@
               <span class="pill-tag">Fast · Unreliable</span>
             </div>
             <p class="muted small">
-              Move or click inside the field to share your cursor in real time.
+              Move, tap, or drag inside the field to share your cursor in real time.
             </p>
             <div id="field" role="region" aria-label="Shared pointer field"></div>
           </section>
@@ -192,18 +212,19 @@
               <span class="pill-tag">Ordered · Reliable</span>
             </div>
             <p id="chatTarget" class="muted small" aria-live="polite">
-              Sending to everyone (click a peer above to send directly)
+              Sending to everyone (select a peer above to send directly)
             </p>
             <ol id="messages" aria-live="polite"></ol>
             <form id="chat" class="chat-form">
               <input
                 id="message"
                 aria-label="Message"
+                enterkeyhint="send"
                 maxlength="400"
                 placeholder="Write a message..."
                 required
               />
-              <button class="primary">Send to peers</button>
+              <button class="primary" aria-label="Send to peers">Send</button>
             </form>
           </section>
         </div>

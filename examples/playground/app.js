@@ -173,6 +173,21 @@ function isStaleSequence(seq, last) {
 // 3. Meshpost room setup
 // ---------------------------------------------------------------------------
 
+function isLocalHost(hostname) {
+  return (
+    hostname === 'localhost' ||
+    hostname.endsWith('.localhost') ||
+    hostname === '0.0.0.0' ||
+    hostname === '::1' ||
+    hostname === '[::1]' ||
+    hostname.endsWith('.local') ||
+    /^127\./.test(hostname) ||
+    /^10\./.test(hostname) ||
+    /^192\.168\./.test(hostname) ||
+    /^172\.(1[6-9]|2\d|3[01])\./.test(hostname)
+  )
+}
+
 function createSignaling(useManual, relayUrl) {
   if (useManual) {
     manual = manualSignaling(handleManualOutgoing)
@@ -182,7 +197,7 @@ function createSignaling(useManual, relayUrl) {
   if (relayUrl) {
     return mqttSignaling({ urls: [relayUrl] })
   }
-  if (location.protocol === 'file:') {
+  if (location.protocol === 'file:' || !isLocalHost(location.hostname)) {
     return mqttSignaling()
   }
   return autoSignaling()
@@ -290,6 +305,7 @@ function connectRoom(name) {
   el('invite').rel = 'noopener'
   el('invite').hidden = useManual
   el('copyInvite').hidden = useManual
+  el('shareInvite').hidden = useManual || typeof navigator.share !== 'function'
   el('lockBadge').hidden = !pass
   el('contact').value = manual?.contact() ?? ''
   el('roomTitle').textContent = name
@@ -472,8 +488,8 @@ function renderPeers() {
   restoreFocus?.focus()
 
   el('chatTarget').textContent = directTarget
-    ? 'Sending directly to ' + peerLabel(directTarget) + ' (click again for everyone)'
-    : 'Sending to everyone (click a peer above to send directly)'
+    ? 'Sending directly to ' + peerLabel(directTarget) + ' (select again for everyone)'
+    : 'Sending to everyone (select a peer above to send directly)'
 }
 
 function positionPointer(dot, x, y) {
@@ -615,6 +631,18 @@ el('recipient').onchange = syncOutgoingField
 el('copyContact').onclick = () => copyText(el('contact').value, 'copyContact', 'contact')
 el('copyOutgoing').onclick = () => copyText(el('outgoing').value, 'copyOutgoing', 'outgoing')
 el('copyInvite').onclick = () => copyText(inviteUrl, 'copyInvite')
+el('shareInvite').onclick = async () => {
+  if (!inviteUrl || typeof navigator.share !== 'function') return
+  try {
+    await navigator.share({
+      title: 'Meshpost room: ' + el('roomTitle').textContent,
+      url: inviteUrl
+    })
+  } catch (error) {
+    if (error && error.name === 'AbortError') return
+    await copyText(inviteUrl, 'shareInvite')
+  }
+}
 
 el('setup').onsubmit = (event) => {
   event.preventDefault()
@@ -651,7 +679,7 @@ function getFieldPoint(event) {
 }
 
 el('field').onpointermove = (event) => {
-  if (!room) return
+  if (!room || !event.isPrimary) return
   const point = getFieldPoint(event)
   if (!point) return
   pendingPoint = point
@@ -668,7 +696,12 @@ el('field').onpointermove = (event) => {
 }
 
 el('field').onpointerdown = (event) => {
-  if (!room) return
+  if (!room || !event.isPrimary) return
+  try {
+    event.currentTarget.setPointerCapture?.(event.pointerId)
+  } catch {
+    // Ignore pointer capture errors on synthetic or unsupported events.
+  }
   const point = getFieldPoint(event)
   if (!point) return
   const [x, y] = point

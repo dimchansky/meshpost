@@ -1072,3 +1072,55 @@ test('mqttSignaling deduplicates across multiple live brokers, splits unicast to
     await broker2.close()
   }
 })
+
+test('playground works cleanly on mobile viewports without horizontal overflow', async ({
+  browser
+}) => {
+  const ctxA = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true })
+  const ctxB = await browser.newContext({ viewport: { width: 320, height: 568 }, hasTouch: true })
+  try {
+    const a = await ctxA.newPage()
+    const b = await ctxB.newPage()
+    const checkNoOverflow = async (page) => {
+      const metrics = await page.evaluate(() => ({
+        scrollWidth: document.documentElement.scrollWidth,
+        innerWidth: window.innerWidth
+      }))
+      expect(metrics.scrollWidth).toBeLessThanOrEqual(metrics.innerWidth)
+    }
+
+    await a.goto(origin + '/#room=mobile-check')
+    await b.goto(origin + '/#room=mobile-check')
+    await checkNoOverflow(a)
+    await checkNoOverflow(b)
+
+    // Inputs must stay >= 16px on mobile to prevent iOS Safari auto-zoom on focus.
+    const inputFontSize = await a
+      .locator('#name')
+      .evaluate((el) => parseFloat(getComputedStyle(el).fontSize))
+    expect(inputFontSize).toBeGreaterThanOrEqual(16)
+
+    // Join with a max-length 24-char display name on the narrowest 320px screen.
+    await a.locator('#displayName').fill('MobileTesterAlpha')
+    await b.locator('#displayName').fill('VeryLongMobileDisplayNam')
+    await a.getByRole('button', { name: 'Join room' }).click()
+    await b.getByRole('button', { name: 'Join room' }).click()
+
+    await expect(a.locator('#status')).toContainText('Connected peers: 1', { timeout: 15_000 })
+    await expect(b.locator('#status')).toContainText('Connected peers: 1', { timeout: 15_000 })
+    await checkNoOverflow(a)
+    await checkNoOverflow(b)
+
+    // Verify touch interaction on the shared pointer field and sending a message.
+    await a.locator('#field').tap({ position: { x: 80, y: 80 } })
+    await expect(b.locator('#field .pointer')).toHaveCount(1)
+    await b.getByLabel('Message', { exact: true }).fill('Hello from mobile!')
+    await b.getByRole('button', { name: 'Send to peers' }).click()
+    await expect(a.locator('#messages')).toContainText('Hello from mobile!')
+    await checkNoOverflow(a)
+    await checkNoOverflow(b)
+  } finally {
+    await ctxA.close()
+    await ctxB.close()
+  }
+})
