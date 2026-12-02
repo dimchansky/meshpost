@@ -9,7 +9,7 @@ const el = (id) => document.getElementById(id)
 const query = new URLSearchParams(location.hash.slice(1))
 const encoder = new TextEncoder()
 const decoder = new TextDecoder()
-const peerPalette = ['#2563eb', '#7c3aed', '#db2777', '#ea580c', '#0891b2', '#4f46e5', '#15803d']
+const peerPalette = ['#2563eb', '#7c3aed', '#be185d', '#c2410c', '#0e7490', '#4338ca', '#15803d']
 
 // Active Meshpost session state.
 let room
@@ -36,8 +36,14 @@ const replies = new Map()
 const pointers = new Map()
 const pointerCoords = new Map()
 const lastSequence = new Map()
+const copyTimers = new Map()
 const minPointerSendIntervalMs = 20
 const statsPollIntervalMs = 2000
+
+function randomRoomSuffix() {
+  const bytes = crypto.getRandomValues(new Uint8Array(4))
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
+}
 
 function isManualMode() {
   return query.get('mode') === 'manual'
@@ -88,10 +94,25 @@ function saveName(name) {
   }
 }
 
+function updateModeToggleHref() {
+  const toggle = el('modeToggle')
+  const params = new URLSearchParams({
+    room: el('name').value.trim() || 'room-' + randomRoomSuffix()
+  })
+  if (query.get('relay')) params.set('relay', query.get('relay'))
+  if (isManualMode()) {
+    toggle.textContent = 'Back to automatic discovery'
+  } else {
+    params.set('mode', 'manual')
+    toggle.textContent = 'Offline mode (connect with text codes)'
+  }
+  toggle.href = '#' + params.toString()
+}
+
 function initSetupForm() {
   el('displayName').value = loadSavedName()
   const hasRoomInUrl = query.has('room')
-  el('name').value = query.get('room') || 'room-' + crypto.randomUUID().slice(0, 8)
+  el('name').value = query.get('room') || 'room-' + randomRoomSuffix()
 
   const passwordSupported = isManualMode() || canEncryptOverMqtt()
   if (query.has('pass')) {
@@ -111,14 +132,8 @@ function initSetupForm() {
     el('passwordNote').hidden = false
   }
 
-  const toggle = el('modeToggle')
-  if (isManualMode()) {
-    toggle.textContent = 'Back to automatic discovery'
-    toggle.href = '#room=' + encodeURIComponent(el('name').value)
-  } else {
-    toggle.textContent = 'Offline mode (connect with text codes)'
-    toggle.href = '#room=' + encodeURIComponent(el('name').value) + '&mode=manual'
-  }
+  updateModeToggleHref()
+  el('name').addEventListener('input', updateModeToggleHref)
 }
 
 initSetupForm()
@@ -310,7 +325,7 @@ function leaveRoom() {
   pointerCoords.clear()
   lastSequence.clear()
   for (const id of ['field', 'messages', 'recipient', 'peerList']) el(id).replaceChildren()
-  for (const id of ['outgoing', 'incoming', 'contact']) el(id).value = ''
+  for (const id of ['outgoing', 'incoming', 'contact', 'message']) el(id).value = ''
   el('manualHint').textContent = ''
   el('error').textContent = ''
   el('setupCard').hidden = false
@@ -420,6 +435,8 @@ async function refreshPeerStats() {
 
 function renderPeers() {
   const container = el('peerList')
+  const focusedPeerId =
+    document.activeElement instanceof HTMLElement ? document.activeElement.dataset.peerId : null
   container.replaceChildren()
 
   const selfPill = document.createElement('span')
@@ -430,11 +447,14 @@ function renderPeers() {
   selfPill.append(selfSwatch, ' ', peerLabel(room.id))
   container.append(selfPill)
 
+  let restoreFocus = null
   for (const peerId of room.peers) {
     const pill = document.createElement('button')
     pill.type = 'button'
     pill.dataset.peerId = peerId
-    pill.className = 'peer-pill' + (directTarget === peerId ? ' selected' : '')
+    const selected = directTarget === peerId
+    pill.className = 'peer-pill' + (selected ? ' selected' : '')
+    pill.setAttribute('aria-pressed', String(selected))
     const swatch = document.createElement('span')
     swatch.className = 'swatch'
     swatch.style.background = peerColor(peerId)
@@ -447,7 +467,9 @@ function renderPeers() {
       renderPeers()
     }
     container.append(pill)
+    if (peerId === focusedPeerId) restoreFocus = pill
   }
+  restoreFocus?.focus()
 
   el('chatTarget').textContent = directTarget
     ? 'Sending directly to ' + peerLabel(directTarget) + ' (click again for everyone)'
@@ -524,19 +546,45 @@ function handleManualOutgoing(peerId, text) {
   el('manualHint').textContent = 'Reply ready for ' + peerId.slice(0, 8)
 }
 
+function fallbackCopyText(text) {
+  const tmp = document.createElement('textarea')
+  tmp.value = text
+  tmp.setAttribute('readonly', '')
+  tmp.style.position = 'fixed'
+  tmp.style.opacity = '0'
+  document.body.append(tmp)
+  tmp.select()
+  let copied = false
+  try {
+    copied = document.execCommand('copy')
+  } catch {
+    copied = false
+  }
+  tmp.remove()
+  return copied
+}
+
 async function copyText(text, buttonId, fallbackFieldId) {
   if (!text) return
   const button = el(buttonId)
-  const original = button.textContent
+  button.dataset.label ??= button.textContent
+  let copied = false
   try {
     await navigator.clipboard.writeText(text)
-    button.textContent = 'Copied!'
-    setTimeout(() => {
-      button.textContent = original
-    }, 1500)
+    copied = true
   } catch {
-    if (fallbackFieldId) el(fallbackFieldId).select()
+    copied = fallbackCopyText(text)
+    if (!copied && fallbackFieldId) el(fallbackFieldId).select()
   }
+  clearTimeout(copyTimers.get(buttonId))
+  button.textContent = copied ? 'Copied!' : 'Copy failed'
+  copyTimers.set(
+    buttonId,
+    setTimeout(() => {
+      copyTimers.delete(buttonId)
+      button.textContent = button.dataset.label
+    }, 1500)
+  )
 }
 
 // ---------------------------------------------------------------------------

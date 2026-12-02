@@ -69,7 +69,13 @@ function readJson(req) {
 }
 
 const server = createServer(async (req, res) => {
-  const url = new URL(req.url ?? '/', 'http://localhost')
+  let url
+  try {
+    url = new URL(req.url ?? '/', 'http://localhost')
+  } catch {
+    res.writeHead(400).end('Bad request')
+    return
+  }
 
   if (url.pathname === '/' && (req.method === 'GET' || req.method === 'HEAD')) {
     try {

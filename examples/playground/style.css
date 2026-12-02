@@ -132,13 +132,32 @@ textarea {
     box-shadow 0.15s ease;
 }
 
+.field-group {
+  margin: 0 0 1rem;
+}
+
+.field-group .hint {
+  margin: 0.35rem 0 0;
+}
+
+.field-label {
+  display: inline-block;
+  margin: 0 0 0.35rem;
+}
+
 input:focus,
 select:focus,
 textarea:focus {
-  outline: none;
+  outline: 2px solid transparent;
   border-color: var(--accent);
   box-shadow: 0 0 0 3px rgba(15, 107, 100, 0.14);
   background: white;
+}
+
+button:focus-visible,
+a:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 input:disabled {
@@ -282,10 +301,19 @@ button.danger:hover {
   gap: 1rem;
 }
 
+.session-meta {
+  min-width: 0;
+}
+
 .room-heading {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 0.5rem;
+}
+
+#roomTitle {
+  overflow-wrap: anywhere;
 }
 
 .badge {
