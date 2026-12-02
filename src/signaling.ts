@@ -6,8 +6,10 @@ export type Signal =
 export type SignalingState = 'connecting' | 'online' | 'offline' | 'closed'
 
 export interface Discovery {
+  appId: string
   room: string
   self: string
+  password?: string
   roster(ids: string[]): void
   receive(from: string, signal: Signal): void
   status(state: SignalingState, reason?: string): void
@@ -19,6 +21,26 @@ export interface SignalingSession {
 }
 
 export type Signaling = (discovery: Discovery) => SignalingSession
+
+export const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+
+export function isUuid(value: unknown): value is string {
+  return typeof value === 'string' && uuidPattern.test(value)
+}
+
+/** Deterministic 64-bit hex hash (works even in non-secure contexts such as file://). */
+export function namespaceHash(input: string): string {
+  let h1 = 0xdeadbeef ^ input.length
+  let h2 = 0x41c6ce57 ^ input.length
+  for (let i = 0; i < input.length; i++) {
+    const ch = input.charCodeAt(i)
+    h1 = Math.imul(h1 ^ ch, 2654435761)
+    h2 = Math.imul(h2 ^ ch, 1597334677)
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909)
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909)
+  return (h2 >>> 0).toString(16).padStart(8, '0') + (h1 >>> 0).toString(16).padStart(8, '0')
+}
 
 export function isSignal(value: unknown): value is Signal {
   if (!value || typeof value !== 'object') return false
@@ -46,11 +68,12 @@ export function isSignal(value: unknown): value is Signal {
 /** Add a fallback for co-located endpoints when multicast DNS is unavailable.
  * Preserve the original candidate and its priority. Never transmit this local hint.
  */
-export function withLoopbackFallback(signal: Signal): Signal {
+export function withLoopbackFallback<T extends Signal>(signal: T): T {
   if (signal.kind === 'need') return signal
+  const eol = signal.sdp.includes('\r\n') ? '\r\n' : '\n'
   let index = 0
   const lines: string[] = []
-  for (const line of signal.sdp.split('\r\n')) {
+  for (const line of signal.sdp.split(eol)) {
     lines.push(line)
     const match = /^a=candidate:\S+ (\d+) udp \d+ [a-z0-9.-]+\.local (\d+) typ host(?: |$)/i.exec(
       line
@@ -58,5 +81,5 @@ export function withLoopbackFallback(signal: Signal): Signal {
     if (match)
       lines.push(`a=candidate:mp${++index} ${match[1]} udp 1 127.0.0.1 ${match[2]} typ host`)
   }
-  return index ? { ...signal, sdp: lines.join('\r\n') } : signal
+  return index ? { ...signal, sdp: lines.join(eol) } : signal
 }

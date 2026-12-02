@@ -1,10 +1,31 @@
-import type { Signal, Signaling, SignalingSession, SignalingState } from './signaling.js'
+import {
+  isSignal,
+  withLoopbackFallback,
+  type Signal,
+  type Signaling,
+  type SignalingSession,
+  type SignalingState
+} from './signaling.js'
+
+export const defaultIceServers: readonly RTCIceServer[] = [
+  { urls: 'stun:stun.cloudflare.com:3478' },
+  { urls: 'stun:stun.l.google.com:19302' },
+  { urls: 'stun:stun1.l.google.com:19302' }
+]
 
 export type Delivery = 'unreliable' | 'reliable'
 export interface RoomOptions {
   signaling: Signaling
+  /** Application namespace isolating rooms across different apps. Defaults to 'meshpost'. */
+  appId?: string
+  /** Optional shared password isolating/encrypting signaling for this room. */
+  password?: string
   rtcConfig?: RTCConfiguration
+  /** Additional TURN (or STUN) servers appended to rtcConfig.iceServers or defaultIceServers. */
+  turnConfig?: readonly RTCIceServer[]
   handshakeTimeoutMs?: number
+  iceGatheringTimeoutMs?: number
+  maxPeers?: number
 }
 export interface SendOptions {
   to?: string
@@ -17,6 +38,7 @@ export interface Room {
   readonly signalingState: SignalingState
   send(bytes: Uint8Array, options?: SendOptions): ReadonlyMap<string, SendResult>
   onPacket(fn: (from: string, bytes: Uint8Array, delivery: Delivery) => void): () => void
+  onDrain(fn: (id: string, delivery: Delivery) => void): () => void
   onPeerJoin(fn: (id: string) => void): () => void
   onPeerLeave(fn: (id: string) => void): () => void
   onSignalingChange(fn: (state: SignalingState, reason?: string) => void): () => void
@@ -50,6 +72,8 @@ function listeners<T extends unknown[]>() {
 const maxPacket = 16 * 1024
 const bufferLimit = { unreliable: 64 * 1024, reliable: 256 * 1024 }
 const establishTimeout = 35_000
+const gatherTimeoutDefault = 2_500
+const maxPeersDefault = 32
 const disconnectGrace = 8_000
 const leaveNotice = 'meshpost/1/leave'
 type Timer = ReturnType<typeof setTimeout>
@@ -58,7 +82,10 @@ type Link = {
   pc: RTCPeerConnection
   channels: Record<Delivery, RTCDataChannel>
   ready: boolean
+  published: boolean
+  answerApplied: boolean
   deadline?: Timer
+  gather?: Timer
   grace?: Timer
 }
 type Peer = {
@@ -73,34 +100,69 @@ type Peer = {
 /** Start discovery immediately. Membership becomes observable as peer links open. */
 export function joinRoom(name: string, options: RoomOptions): Room {
   if (!/^[a-zA-Z0-9_-]{1,64}$/.test(name)) throw new TypeError('Invalid room name')
+  const appId = options.appId ?? 'meshpost'
+  if (!/^[a-zA-Z0-9._-]{1,64}$/.test(appId)) throw new TypeError('Invalid appId')
+  const password = options.password
+  if (password !== undefined && (typeof password !== 'string' || password.length === 0))
+    throw new TypeError('Invalid password')
   const timeout = options.handshakeTimeoutMs ?? establishTimeout
   if (!Number.isSafeInteger(timeout) || timeout <= 0 || timeout > 2_147_483_647)
     throw new RangeError('Invalid handshake timeout')
+  const gatherTimeout =
+    options.iceGatheringTimeoutMs ??
+    Math.min(gatherTimeoutDefault, Math.max(1, Math.floor(timeout / 2)))
+  if (!Number.isSafeInteger(gatherTimeout) || gatherTimeout <= 0 || gatherTimeout > 2_147_483_647)
+    throw new RangeError('Invalid ICE gathering timeout')
+  const maxPeers = options.maxPeers ?? maxPeersDefault
+  if (!Number.isSafeInteger(maxPeers) || maxPeers <= 0)
+    throw new RangeError('Invalid maxPeers limit')
+  const baseIceServers = options.rtcConfig?.iceServers ?? defaultIceServers
+  const rtcConfig: RTCConfiguration = {
+    ...options.rtcConfig,
+    iceServers: [...baseIceServers, ...(options.turnConfig ?? [])]
+  }
+  // Fail fast on malformed browser RTC configuration instead of retrying silently.
+  new RTCPeerConnection(rtcConfig).close()
+
+  const needsRelay = rtcConfig.iceTransportPolicy === 'relay'
+  const hasTurn =
+    rtcConfig.iceServers?.some((server) => {
+      const urls = Array.isArray(server.urls) ? server.urls : [server.urls]
+      return urls.some((u) => /^turns?:/i.test(u))
+    }) ?? false
+
   const self = crypto.randomUUID()
   const peers = new Map<string, Peer>()
   const joins = listeners<[string]>()
   const leaves = listeners<[string]>()
   const packets = listeners<[string, Uint8Array, Delivery]>()
+  const drains = listeners<[string, Delivery]>()
   const status = listeners<[SignalingState, string?]>()
   let state: SignalingState = 'connecting'
-  let nextAttempt = 0
+  // Start attempt numbers from an unpredictable positive offset so observers cannot guess them.
+  let nextAttempt = (crypto.getRandomValues(new Uint32Array(1))[0]! & 0x0fffffff) + 1
   let stopped = false
-  let signaling: SignalingSession
+  let signaling: SignalingSession | undefined
+
+  const prepareRemoteSdp = (signal: Extract<Signal, { kind: 'offer' | 'answer' }>) =>
+    rtcConfig.iceTransportPolicy === 'relay' ? signal.sdp : withLoopbackFallback(signal).sdp
 
   function retry(peer: Peer) {
     if (stopped || state !== 'online' || !peer.advertised || peer.retry || peer.link) return
-    const delay = Math.min(8000, 350 * 2 ** Math.min(peer.failures++, 5))
+    const base = Math.min(8000, 350 * 2 ** Math.min(peer.failures++, 5))
+    const delay = Math.round(base * (0.75 + Math.random() * 0.5))
     peer.retry = setTimeout(() => {
       delete peer.retry
       discover(peer)
     }, delay)
   }
 
-  function drop(peer: Peer, link: Link, flushLeave = false) {
+  function drop(peer: Peer, link: Link, flushLeave = false, shouldRetry = true) {
     if (peer.link !== link) return
     delete peer.link
     peer.previous = link.attempt
     clearTimeout(link.deadline)
+    clearTimeout(link.gather)
     clearTimeout(link.grace)
     const reliable = link.channels.reliable
     if (flushLeave && reliable.readyState === 'open') {
@@ -124,13 +186,13 @@ export function joinRoom(name: string, options: RoomOptions): Room {
     } else link.pc.close()
     if (!peer.advertised) peers.delete(peer.id)
     if (link.ready) leaves.fire(peer.id)
-    retry(peer)
+    if (shouldRetry) retry(peer)
   }
 
   function createLink(peer: Peer, attempt: number): Link {
     clearTimeout(peer.retry)
     delete peer.retry
-    const pc = new RTCPeerConnection(options.rtcConfig)
+    const pc = new RTCPeerConnection(rtcConfig)
     // Fixed stream IDs let both endpoints create identical channels without glare.
     let channels: Link['channels']
     try {
@@ -151,7 +213,14 @@ export function joinRoom(name: string, options: RoomOptions): Room {
       pc.close()
       throw error
     }
-    const link: Link = { pc, channels, attempt, ready: false }
+    const link: Link = {
+      pc,
+      channels,
+      attempt,
+      ready: false,
+      published: false,
+      answerApplied: false
+    }
     peer.link = link
     link.deadline = setTimeout(() => drop(peer, link), timeout)
     pc.onconnectionstatechange = () => {
@@ -169,6 +238,10 @@ export function joinRoom(name: string, options: RoomOptions): Room {
     for (const delivery of ['unreliable', 'reliable'] as const) {
       const channel = channels[delivery]
       channel.binaryType = 'arraybuffer'
+      channel.bufferedAmountLowThreshold = Math.floor(bufferLimit[delivery] / 2)
+      channel.onbufferedamountlow = () => {
+        if (!stopped && peer.link === link && link.ready) drains.fire(peer.id, delivery)
+      }
       channel.onclose = () => drop(peer, link)
       channel.onerror = () => drop(peer, link)
       channel.onopen = () => {
@@ -192,11 +265,16 @@ export function joinRoom(name: string, options: RoomOptions): Room {
           drop(peer, link)
           return
         }
-        if (!(data instanceof ArrayBuffer) || data.byteLength > maxPacket) return
+        if (!(data instanceof ArrayBuffer)) return
+        if (data.byteLength > maxPacket) {
+          if (delivery === 'reliable') drop(peer, link)
+          return
+        }
         const bytes = new Uint8Array(data)
         if (link.ready) packets.fire(peer.id, bytes, delivery)
-        else if (early.length >= 64 || earlyBytes + bytes.byteLength > 256 * 1024) drop(peer, link)
-        else {
+        else if (early.length >= 64 || earlyBytes + bytes.byteLength > 256 * 1024) {
+          if (delivery === 'reliable') drop(peer, link)
+        } else {
           early.push([bytes, delivery])
           earlyBytes += bytes.byteLength
         }
@@ -206,7 +284,7 @@ export function joinRoom(name: string, options: RoomOptions): Room {
   }
 
   async function negotiate(peer: Peer, attempt: number, remoteOffer?: string) {
-    if (stopped || !peer.advertised) return
+    if (stopped || !peer.advertised || !signaling) return
     let link: Link | undefined
     try {
       link = createLink(peer, attempt)
@@ -217,20 +295,55 @@ export function joinRoom(name: string, options: RoomOptions): Room {
       const description =
         remoteOffer === undefined ? await pc.createOffer() : await pc.createAnswer()
       if (peer.link !== link) return
-      // Send one complete SDP. No candidate can overtake its description.
+      // Send one complete SDP. Publish early after gatherTimeout so unreachable STUN never stalls,
+      // while allowing extra time when relay/TURN candidates are required or configured.
       const current = link
-      let published = false
-      const publish = () => {
-        if (published || peer.link !== current || pc.iceGatheringState !== 'complete') return
+      let hasRelay = false
+      let hasSrflx = false
+      let softExpired = false
+      const publish = (force = false) => {
+        if (current.published || peer.link !== current) return
+        if (!force && pc.iceGatheringState !== 'complete') return
         const local = pc.localDescription
         if (!local || (local.type !== 'offer' && local.type !== 'answer')) return
-        published = true
-        if (!signaling.send(peer.id, { kind: local.type, attempt, sdp: local.sdp }))
+        clearTimeout(current.gather)
+        delete current.gather
+        current.published = true
+        if (!signaling?.send(peer.id, { kind: local.type, attempt, sdp: local.sdp }))
           drop(peer, current)
       }
-      pc.onicegatheringstatechange = publish
+      pc.onicecandidate = (event) => {
+        if (peer.link !== current || current.published) return
+        if (!event.candidate) {
+          publish(true)
+          return
+        }
+        const type = event.candidate.type
+        if (type === 'relay') hasRelay = true
+        else if (type === 'srflx') hasSrflx = true
+        if (softExpired && (hasRelay || (!needsRelay && hasSrflx))) {
+          publish(true)
+        }
+      }
+      pc.onicegatheringstatechange = () => publish(false)
       await pc.setLocalDescription(description)
-      publish()
+      if (peer.link !== current) return
+      publish(false)
+      if (!current.published) {
+        const extendedGather =
+          options.iceGatheringTimeoutMs === undefined
+            ? Math.min(10_000, Math.floor(timeout / 2))
+            : gatherTimeout
+        current.gather = setTimeout(() => {
+          softExpired = true
+          const waitingForRelay = (needsRelay && !hasRelay) || (hasTurn && !hasRelay && !hasSrflx)
+          if (waitingForRelay && extendedGather > gatherTimeout) {
+            current.gather = setTimeout(() => publish(true), extendedGather - gatherTimeout)
+          } else {
+            publish(true)
+          }
+        }, gatherTimeout)
+      }
     } catch {
       if (link) drop(peer, link)
       else retry(peer)
@@ -238,7 +351,8 @@ export function joinRoom(name: string, options: RoomOptions): Room {
   }
 
   function discover(peer: Peer) {
-    if (stopped || !peer.advertised || state !== 'online' || peer.link || peer.retry) return
+    if (stopped || !signaling || !peer.advertised || state !== 'online' || peer.link || peer.retry)
+      return
     if (self < peer.id) void negotiate(peer, ++nextAttempt)
     else {
       signaling.send(peer.id, { kind: 'need', previous: peer.previous })
@@ -247,36 +361,79 @@ export function joinRoom(name: string, options: RoomOptions): Room {
   }
 
   function receive(id: string, signal: Signal) {
+    if (!isSignal(signal)) return
     const peer = peers.get(id)
     if (stopped || !peer?.advertised) return
     const link = peer.link
     if (signal.kind === 'need') {
       if (self >= id) return
-      if (link && signal.previous === link.attempt) drop(peer, link)
-      discover(peer)
+      if (link) {
+        if (signal.previous === link.attempt) {
+          drop(peer, link, false, false)
+          discover(peer)
+        } else if (
+          !link.ready &&
+          !link.answerApplied &&
+          link.published &&
+          link.pc.signalingState === 'have-local-offer' &&
+          link.pc.localDescription?.type === 'offer'
+        ) {
+          if (
+            !signaling?.send(peer.id, {
+              kind: 'offer',
+              attempt: link.attempt,
+              sdp: link.pc.localDescription.sdp
+            })
+          )
+            drop(peer, link)
+        }
+      } else {
+        clearTimeout(peer.retry)
+        delete peer.retry
+        discover(peer)
+      }
     } else if (signal.kind === 'offer') {
       if (self <= id || signal.attempt <= (link?.attempt ?? peer.previous ?? 0)) return
-      if (link) drop(peer, link)
-      void negotiate(peer, signal.attempt, signal.sdp)
+      if (link) drop(peer, link, false, false)
+      void negotiate(peer, signal.attempt, prepareRemoteSdp(signal))
     } else if (
       self < id &&
-      link?.attempt === signal.attempt &&
+      link &&
+      !link.answerApplied &&
+      link.attempt === signal.attempt &&
       link.pc.signalingState === 'have-local-offer'
     ) {
+      link.answerApplied = true
       void link.pc
-        .setRemoteDescription({ type: 'answer', sdp: signal.sdp })
+        .setRemoteDescription({ type: 'answer', sdp: prepareRemoteSdp(signal) })
         .catch(() => drop(peer, link))
     }
   }
 
   signaling = options.signaling({
+    appId,
     room: name,
     self,
+    ...(password !== undefined ? { password } : {}),
     receive,
     status(next, reason) {
       if (stopped || next === state) return
       state = next
+      if (next !== 'online') {
+        for (const peer of peers.values()) {
+          clearTimeout(peer.retry)
+          delete peer.retry
+        }
+      }
       status.fire(next, reason)
+      if (!stopped && state === 'online') {
+        for (const peer of peers.values()) {
+          if (peer.advertised && !peer.link) {
+            peer.failures = 0
+            discover(peer)
+          }
+        }
+      }
     },
     roster(ids) {
       if (stopped) return
@@ -293,6 +450,7 @@ export function joinRoom(name: string, options: RoomOptions): Room {
         if (id === self) continue
         let peer = peers.get(id)
         if (!peer) {
+          if (peers.size >= maxPeers) continue
           peer = { id, advertised: true, previous: null, failures: 0 }
           peers.set(id, peer)
         }
@@ -300,6 +458,8 @@ export function joinRoom(name: string, options: RoomOptions): Room {
       }
     }
   })
+
+  for (const peer of peers.values()) discover(peer)
 
   const connected = () => [...peers.values()].filter((p) => p.link?.ready).map((p) => p.id)
 
@@ -312,6 +472,7 @@ export function joinRoom(name: string, options: RoomOptions): Room {
       return state
     },
     onPacket: packets.add,
+    onDrain: drains.add,
     onPeerJoin: joins.add,
     onPeerLeave: leaves.add,
     onSignalingChange: status.add,
@@ -354,16 +515,18 @@ export function joinRoom(name: string, options: RoomOptions): Room {
     leave() {
       if (stopped) return
       stopped = true
-      signaling.close()
+      const wasClosed = state === 'closed'
+      state = 'closed'
+      signaling?.close()
       for (const peer of peers.values()) {
         peer.advertised = false
         clearTimeout(peer.retry)
-        if (peer.link) drop(peer, peer.link, true)
+        delete peer.retry
+        if (peer.link) drop(peer, peer.link, true, false)
       }
       peers.clear()
-      state = 'closed'
-      status.fire(state)
-      for (const group of [joins, leaves, packets, status]) group.clear()
+      if (!wasClosed) status.fire('closed')
+      for (const group of [joins, leaves, packets, drains, status]) group.clear()
     }
   }
 }
