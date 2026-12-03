@@ -81,6 +81,32 @@ sequenceDiagram
 
 ---
 
+## HTTP API contract
+
+The Meshpost playground's **TURN broker URL** field expects an **HTTPS credential broker (resolver)** — not a raw `turn:` server URL. You can use this Cloudflare Worker or implement the same contract on any backend (Node.js, Go, Python, etc.):
+
+- **Preflight:** `OPTIONS <broker-url>` with `Origin` → `204 No Content` with `Access-Control-Allow-Origin`, `Access-Control-Allow-Methods: POST, OPTIONS`, `Access-Control-Allow-Headers: Authorization`.
+- **Request:** `POST <broker-url>` with `Origin` and (when **Access key** is non-empty) `Authorization: Bearer <ACCESS_KEY>`.
+- **Success (`200 OK`):** `Content-Type: application/json`, `Cache-Control: no-store`, `Access-Control-Allow-Origin: <origin>`:
+
+  ```json
+  {
+    "iceServers": [
+      {
+        "urls": ["turn:example.com:3478?transport=udp"],
+        "username": "1738495023:a1b2c3d4",
+        "credential": "base64-hmac-or-token"
+      }
+    ]
+  }
+  ```
+
+  Each entry in `iceServers` accepts `urls` as a string or array of strings (`stun:`, `stuns:`, `turn:`, or `turns:`; up to 16 entries) plus optional string `username` and `credential`.
+
+- **Errors:** `401` (invalid access key), `403` (disallowed origin), `405` (wrong method), `500` (misconfigured), `502` (upstream provider error). Return `Access-Control-Allow-Origin` on `401`/`5xx` responses for allowed origins so browsers can display the error status instead of an opaque CORS failure.
+
+---
+
 ## Security model (how your TURN quota is protected)
 
 | Layer                      | Where it lives                                    | What it protects against                                                                                                   |
@@ -202,7 +228,7 @@ Best if you run your own `coturn` server (on a VPS, Raspberry Pi, or a **Keeneti
 
 1. Open the playground (for example, `https://dimchansky.github.io/meshpost/`).
 2. Expand **Advanced (TURN relay)**.
-3. Paste your deployed Worker URL (`https://meshpost-turn-broker.<your-subdomain>.workers.dev`) into **TURN worker URL**.
+3. Paste your deployed Worker URL (`https://meshpost-turn-broker.<your-subdomain>.workers.dev`) into **TURN broker URL**.
 4. Paste your `ACCESS_KEY` into **Access key**.
 5. Optionally check **Remember TURN settings on this device** so new rooms you create reuse your TURN settings automatically.
 6. Click **Join room**.

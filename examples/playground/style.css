@@ -208,6 +208,16 @@ input[type='checkbox'] {
   padding: 0.25rem 0.75rem 0.75rem;
 }
 
+.advanced-hint {
+  margin: 0 0 0.75rem;
+  overflow-wrap: anywhere;
+}
+
+.advanced-hint code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.9em;
+}
+
 .advanced-body label:last-of-type {
   margin-bottom: 0;
 }

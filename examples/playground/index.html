@@ -130,8 +130,12 @@
           <details id="advanced" class="advanced-box">
             <summary id="advancedSummary">Advanced (TURN relay)</summary>
             <div class="advanced-body">
+              <p class="muted small advanced-hint">
+                HTTPS credential broker (<code>POST</code> → <code>{ iceServers }</code>), not a raw
+                <code>turn:</code> URL.
+              </p>
               <label>
-                TURN worker URL <span class="muted">(optional)</span>
+                TURN broker URL <span class="muted">(optional)</span>
                 <input
                   id="turnUrl"
                   type="url"

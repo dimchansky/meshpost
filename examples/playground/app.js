@@ -228,15 +228,15 @@ function validateTurnUrl(raw) {
   try {
     parsed = new URL(raw)
   } catch {
-    throw new Error('TURN worker URL must be a valid https:// URL')
+    throw new Error('TURN broker URL must be a valid https:// URL')
   }
   const isLocalHttp =
     parsed.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname)
   if (parsed.protocol !== 'https:' && !isLocalHttp) {
-    throw new Error('TURN worker URL must use https:// (or http://localhost for local testing)')
+    throw new Error('TURN broker URL must use https:// (or http://localhost for local testing)')
   }
   if (parsed.username || parsed.password) {
-    throw new Error('TURN worker URL must not include embedded credentials')
+    throw new Error('TURN broker URL must not include embedded credentials')
   }
   return parsed.toString()
 }
@@ -272,16 +272,16 @@ async function fetchTurnConfig(rawUrl, key, signal) {
   const headers = key ? { Authorization: 'Bearer ' + key } : {}
   const response = await fetch(url, { method: 'POST', headers, signal })
   if (response.status === 401) throw new Error('TURN access key rejected (401)')
-  if (response.status === 403) throw new Error('TURN worker rejected this origin (403)')
-  if (!response.ok) throw new Error('TURN worker failed with HTTP ' + response.status)
+  if (response.status === 403) throw new Error('TURN broker rejected this origin (403)')
+  if (!response.ok) throw new Error('TURN broker failed with HTTP ' + response.status)
   let data
   try {
     data = await response.json()
   } catch {
-    throw new Error('TURN worker returned invalid JSON')
+    throw new Error('TURN broker returned invalid JSON')
   }
   const servers = sanitizeIceServers(data?.iceServers)
-  if (servers.length === 0) throw new Error('TURN worker returned no valid ICE servers')
+  if (servers.length === 0) throw new Error('TURN broker returned no valid ICE servers')
   return servers
 }
 
