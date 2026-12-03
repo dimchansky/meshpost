@@ -127,7 +127,38 @@
             </div>
             <p id="passwordNote" class="hint" hidden></p>
           </div>
-          <button class="primary">Join room</button>
+          <details id="advanced" class="advanced-box">
+            <summary id="advancedSummary">Advanced (TURN relay)</summary>
+            <div class="advanced-body">
+              <label>
+                TURN worker URL <span class="muted">(optional)</span>
+                <input
+                  id="turnUrl"
+                  type="url"
+                  maxlength="256"
+                  spellcheck="false"
+                  autocomplete="off"
+                  placeholder="https://your-turn.workers.dev"
+                />
+              </label>
+              <label>
+                Access key <span class="muted">(optional)</span>
+                <input
+                  id="turnKey"
+                  type="password"
+                  maxlength="128"
+                  spellcheck="false"
+                  autocomplete="off"
+                  placeholder="Shared secret key"
+                />
+              </label>
+              <label class="checkbox-label">
+                <input id="rememberTurn" type="checkbox" />
+                <span>Remember TURN settings on this device</span>
+              </label>
+            </div>
+          </details>
+          <button id="joinBtn" class="primary">Join room</button>
           <p class="mode-switch">
             <a id="modeToggle" href="#mode=manual">Offline mode (connect with text codes)</a>
           </p>
@@ -142,6 +173,7 @@
             <div class="room-heading">
               <h2 id="roomTitle"></h2>
               <span id="lockBadge" class="badge" hidden>Protected</span>
+              <span id="turnBadge" class="badge" hidden>TURN</span>
             </div>
             <p class="status-line">
               <span id="statusDot" class="dot" aria-hidden="true"></span>

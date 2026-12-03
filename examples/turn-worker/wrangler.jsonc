@@ -1,0 +1,13 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "meshpost-turn-broker",
+  "main": "worker.js",
+  "compatibility_date": "2026-12-01",
+  "observability": {
+    "enabled": true
+  },
+  "vars": {
+    "ALLOWED_ORIGINS": "https://dimchansky.github.io",
+    "TURN_TTL_SECONDS": "3600"
+  }
+}

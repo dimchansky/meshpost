@@ -1,5 +1,6 @@
 import { test, expect } from '@playwright/test'
 import { build } from 'esbuild'
+import { createServer } from 'node:http'
 import { fileURLToPath } from 'node:url'
 import { startMqttBroker } from './mqtt-broker.mjs'
 
@@ -417,11 +418,14 @@ test('playground auto-generates password, shares display names via profile chann
     await alice.getByRole('button', { name: 'Join room' }).click()
     await expect(alice.locator('#lockBadge')).toBeVisible()
 
-    // Address bar no longer exposes room or password, while invite link keeps both.
+    // Address bar no longer exposes room or password, while invite link encodes them in #c=.
     expect(alice.url()).not.toContain('pass=')
     expect(alice.url()).not.toContain('room=')
+    expect(alice.url()).not.toContain('#c=')
     const inviteUrl = await alice.locator('#invite').getAttribute('href')
-    expect(inviteUrl).toContain('pass=' + encodeURIComponent(generatedPass))
+    expect(inviteUrl).toContain('#c=')
+    expect(inviteUrl).not.toContain('pass=')
+    expect(inviteUrl).not.toContain(generatedPass)
 
     const bob = await second.newPage()
     const carol = await third.newPage()
@@ -1276,5 +1280,154 @@ test('playground auto-rejoins active room on reload until explicit Leave room', 
   } finally {
     await ctxA.close()
     await ctxB.close()
+  }
+})
+
+test('playground fetches TURN credentials from protected worker, encodes #c= invite, and isolates localStorage', async ({
+  browser
+}) => {
+  const validKey = 'secret-turn-key-42'
+  const receivedAuth = []
+  const server = createServer((req, res) => {
+    const reqOrigin = req.headers.origin
+    const cors = {
+      'Access-Control-Allow-Origin': reqOrigin || origin,
+      Vary: 'Origin'
+    }
+    if (req.method === 'OPTIONS') {
+      res.writeHead(204, {
+        ...cors,
+        'Access-Control-Allow-Methods': 'POST, OPTIONS',
+        'Access-Control-Allow-Headers': 'Authorization'
+      })
+      res.end()
+      return
+    }
+    if (req.method !== 'POST') {
+      res.writeHead(405, { ...cors, 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ error: 'Method not allowed' }))
+      return
+    }
+    const auth = req.headers.authorization || ''
+    receivedAuth.push(auth)
+    if (auth !== `Bearer ${validKey}`) {
+      res.writeHead(401, { ...cors, 'Content-Type': 'application/json' })
+      res.end(JSON.stringify({ error: 'Invalid access key' }))
+      return
+    }
+    res.writeHead(200, { ...cors, 'Content-Type': 'application/json' })
+    res.end(
+      JSON.stringify({
+        iceServers: [
+          {
+            urls: ['turn:mock.turn.example:443?transport=tcp'],
+            username: 'temp-user',
+            credential: 'temp-pass'
+          }
+        ]
+      })
+    )
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const turnWorkerUrl = `http://127.0.0.1:${server.address().port}`
+
+  const ctxA = await browser.newContext()
+  const ctxB = await browser.newContext()
+  const ctxC = await browser.newContext()
+  try {
+    // Capture RTCPeerConnection configs on ctxA and ctxB to verify turnConfig injection.
+    for (const ctx of [ctxA, ctxB]) {
+      await ctx.addInitScript(() => {
+        window.__iceConfigs = []
+        const OrigPC = window.RTCPeerConnection
+        window.RTCPeerConnection = function (config, ...rest) {
+          window.__iceConfigs.push(config)
+          return new OrigPC(config, ...rest)
+        }
+        window.RTCPeerConnection.prototype = OrigPC.prototype
+      })
+    }
+
+    const a = await ctxA.newPage()
+    await a.goto(origin + '/')
+
+    // Expand Advanced, enter wrong access key -> 401 stays on setupCard with error.
+    await a.locator('#advancedSummary').click()
+    await a.locator('#turnUrl').fill(turnWorkerUrl)
+    await a.locator('#turnKey').fill('wrong-key')
+    await a.getByRole('button', { name: 'Join room' }).click()
+    await expect(a.locator('#error')).toContainText('401')
+    await expect(a.locator('#setupCard')).toBeVisible()
+
+    // Enter valid key, check Remember, join -> #turnBadge visible, compact #c= invite hides secrets.
+    await a.locator('#turnKey').fill(validKey)
+    await a.locator('#rememberTurn').check()
+    await a.getByRole('button', { name: 'Join room' }).click()
+    await expect(a.locator('#session')).toBeVisible()
+    await expect(a.locator('#turnBadge')).toBeVisible()
+    const inviteUrl = await a.locator('#invite').getAttribute('href')
+    expect(inviteUrl).toContain('#c=')
+    expect(inviteUrl).not.toContain(validKey)
+    expect(inviteUrl).not.toContain('pass=')
+
+    // Opening the #c= invite link in Peer B pre-fills TURN settings and connects with TURN injected.
+    const b = await ctxB.newPage()
+    await b.goto(inviteUrl)
+    await expect(b.locator('#advancedSummary')).toContainText('configured')
+    await b.getByRole('button', { name: 'Join room' }).click()
+    await expect(b.locator('#session')).toBeVisible()
+    await expect(b.locator('#turnBadge')).toBeVisible()
+    await expect(a.locator('#status')).toContainText('Connected peers: 1', { timeout: 15_000 })
+    await expect(b.locator('#status')).toContainText('Connected peers: 1', { timeout: 15_000 })
+
+    // Verify mock TURN iceServer was actually passed into RTCPeerConnection.
+    const hasTurnInPc = await b.evaluate(() =>
+      window.__iceConfigs.some((cfg) =>
+        cfg?.iceServers?.some((s) =>
+          (Array.isArray(s.urls) ? s.urls : [s.urls]).includes(
+            'turn:mock.turn.example:443?transport=tcp'
+          )
+        )
+      )
+    )
+    expect(hasTurnInPc).toBe(true)
+
+    // Reloading Peer A auto-rejoins by re-fetching TURN credentials from the worker.
+    const authCountBeforeReload = receivedAuth.length
+    await a.reload()
+    await expect(a.locator('#session')).toBeVisible()
+    await expect(a.locator('#turnBadge')).toBeVisible()
+    expect(receivedAuth.length).toBeGreaterThan(authCountBeforeReload)
+
+    // Security check: an invite with `tu` (no `tk`) must NOT leak personal localStorage key or wipe localStorage.
+    const c = await ctxC.newPage()
+    await c.goto(origin + '/')
+    await c.evaluate((saved) => localStorage.setItem('meshpost-turn', JSON.stringify(saved)), {
+      url: turnWorkerUrl,
+      key: 'personal-secret-do-not-leak'
+    })
+    const craftedPayload = Buffer.from(JSON.stringify({ r: 'crafted-room', tu: turnWorkerUrl }))
+      .toString('base64')
+      .replace(/\+/g, '-')
+      .replace(/\//g, '_')
+      .replace(/=+$/, '')
+    await c.goto(origin + '/#c=' + craftedPayload)
+    expect(await c.locator('#turnKey').inputValue()).toBe('')
+    await expect(c.locator('#rememberTurn')).not.toBeChecked()
+    await c.getByRole('button', { name: 'Join room' }).click()
+    await expect(c.locator('#error')).toContainText('401')
+    expect(receivedAuth).not.toContain('Bearer personal-secret-do-not-leak')
+    const stillSaved = await c.evaluate(() => JSON.parse(localStorage.getItem('meshpost-turn')))
+    expect(stillSaved).toEqual({ url: turnWorkerUrl, key: 'personal-secret-do-not-leak' })
+
+    // Malformed #c= hash does not crash the playground.
+    await c.goto(origin + '/#c=!!!not-valid-base64!!!')
+    await expect(c.locator('#setupCard')).toBeVisible()
+    expect(await c.locator('#name').inputValue()).toMatch(/^room-/)
+  } finally {
+    await ctxA.close()
+    await ctxB.close()
+    await ctxC.close()
+    await new Promise((resolve) => server.close(resolve))
   }
 })

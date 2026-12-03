@@ -24,8 +24,10 @@ let manual
 let myName = ''
 let inviteUrl = ''
 let directTarget = null
-let activeMode = query.get('mode') === 'manual'
-let activeRelay = query.get('relay') || null
+let activeMode = false
+let activeRelay = null
+let joining = false
+let connectAbort = null
 let frame
 let pendingPoint
 let lastSentAt = 0
@@ -52,6 +54,8 @@ const maxSegmentsPerPeer = 1500
 const minDrawStepPx = 2.5
 const drawOp = { segments: 1, clearMine: 2, clearAll: 3, snapshot: 4 }
 const sessionStorageKey = 'meshpost-session'
+const turnStorageKey = 'meshpost-turn'
+const iceUrlPattern = /^(stuns?|turns?):/i
 
 function randomRoomSuffix() {
   const bytes = crypto.getRandomValues(new Uint8Array(4))
@@ -103,6 +107,184 @@ function saveName(name) {
   }
 }
 
+function toBase64Url(text) {
+  const bytes = encoder.encode(text)
+  let binary = ''
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i])
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+}
+
+function fromBase64Url(encoded) {
+  const base64 = encoded.replace(/-/g, '+').replace(/_/g, '/')
+  const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4)
+  const binary = atob(padded)
+  const bytes = new Uint8Array(binary.length)
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
+  return decoder.decode(bytes)
+}
+
+function encodeInvite({ room: roomName, pass, mode, relay, turnUrl, turnKey }) {
+  const payload = { r: roomName }
+  if (pass) payload.p = pass
+  if (mode === 'manual') payload.m = 'manual'
+  if (relay) payload.rl = relay
+  if (turnUrl && mode !== 'manual') {
+    payload.tu = turnUrl
+    if (turnKey) payload.tk = turnKey
+  }
+  return 'c=' + toBase64Url(JSON.stringify(payload))
+}
+
+function decodeInvite(params) {
+  if (params.has('c')) {
+    const raw = params.get('c') || ''
+    if (!raw || raw.length > 2048) return null
+    try {
+      const parsed = JSON.parse(fromBase64Url(raw))
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
+      if (typeof parsed.r !== 'string' || parsed.r.length === 0 || parsed.r.length > 64) return null
+      if (parsed.p !== undefined && (typeof parsed.p !== 'string' || parsed.p.length > 64))
+        return null
+      if (parsed.m !== undefined && parsed.m !== 'manual') return null
+      if (parsed.rl !== undefined && (typeof parsed.rl !== 'string' || parsed.rl.length > 256))
+        return null
+      if (parsed.tu !== undefined && (typeof parsed.tu !== 'string' || parsed.tu.length > 256))
+        return null
+      if (parsed.tk !== undefined && (typeof parsed.tk !== 'string' || parsed.tk.length > 128))
+        return null
+      return {
+        room: parsed.r,
+        pass: parsed.p ?? '',
+        hasPass: parsed.p !== undefined,
+        mode: parsed.m === 'manual' ? 'manual' : undefined,
+        relay: parsed.rl || undefined,
+        hasTurn: typeof parsed.tu === 'string' && parsed.tu.length > 0,
+        turnUrl: parsed.tu || '',
+        turnKey: parsed.tu ? parsed.tk || '' : ''
+      }
+    } catch {
+      return null
+    }
+  }
+  const hasLegacy =
+    params.has('room') || params.has('mode') || params.has('relay') || params.has('pass')
+  if (!hasLegacy) return null
+  return {
+    room: params.get('room') || '',
+    hasRoom: params.has('room'),
+    pass: params.get('pass') || '',
+    hasPass: params.has('pass'),
+    mode: params.get('mode') === 'manual' ? 'manual' : undefined,
+    relay: params.get('relay') || undefined,
+    hasTurn: false,
+    turnUrl: '',
+    turnKey: ''
+  }
+}
+
+function clearSavedTurn() {
+  try {
+    localStorage.removeItem(turnStorageKey)
+  } catch {
+    // Ignore storage errors on restricted origins.
+  }
+}
+
+function saveTurnSettings(url, key) {
+  try {
+    if (url) localStorage.setItem(turnStorageKey, JSON.stringify({ url, key }))
+    else localStorage.removeItem(turnStorageKey)
+  } catch {
+    // Ignore storage errors on restricted origins.
+  }
+}
+
+function loadSavedTurn() {
+  try {
+    const raw = localStorage.getItem(turnStorageKey)
+    if (!raw) return null
+    const parsed = JSON.parse(raw)
+    if (
+      !parsed ||
+      typeof parsed !== 'object' ||
+      typeof parsed.url !== 'string' ||
+      parsed.url.length === 0 ||
+      parsed.url.length > 256 ||
+      typeof parsed.key !== 'string' ||
+      parsed.key.length > 128
+    ) {
+      clearSavedTurn()
+      return null
+    }
+    return { url: parsed.url, key: parsed.key }
+  } catch {
+    clearSavedTurn()
+    return null
+  }
+}
+
+function validateTurnUrl(raw) {
+  let parsed
+  try {
+    parsed = new URL(raw)
+  } catch {
+    throw new Error('TURN worker URL must be a valid https:// URL')
+  }
+  const isLocalHttp =
+    parsed.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname)
+  if (parsed.protocol !== 'https:' && !isLocalHttp) {
+    throw new Error('TURN worker URL must use https:// (or http://localhost for local testing)')
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('TURN worker URL must not include embedded credentials')
+  }
+  return parsed.toString()
+}
+
+function sanitizeIceServers(raw) {
+  if (!Array.isArray(raw)) return []
+  const valid = []
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object') continue
+    const urls =
+      typeof entry.urls === 'string'
+        ? iceUrlPattern.test(entry.urls)
+          ? entry.urls
+          : null
+        : Array.isArray(entry.urls)
+          ? entry.urls.filter((u) => typeof u === 'string' && iceUrlPattern.test(u))
+          : null
+    if (!urls || (Array.isArray(urls) && urls.length === 0)) continue
+    if (entry.username !== undefined && typeof entry.username !== 'string') continue
+    if (entry.credential !== undefined && typeof entry.credential !== 'string') continue
+    valid.push({
+      urls,
+      ...(entry.username !== undefined ? { username: entry.username } : {}),
+      ...(entry.credential !== undefined ? { credential: entry.credential } : {})
+    })
+    if (valid.length >= 16) break
+  }
+  return valid
+}
+
+async function fetchTurnConfig(rawUrl, key, signal) {
+  const url = validateTurnUrl(rawUrl)
+  const headers = key ? { Authorization: 'Bearer ' + key } : {}
+  const response = await fetch(url, { method: 'POST', headers, signal })
+  if (response.status === 401) throw new Error('TURN access key rejected (401)')
+  if (response.status === 403) throw new Error('TURN worker rejected this origin (403)')
+  if (!response.ok) throw new Error('TURN worker failed with HTTP ' + response.status)
+  let data
+  try {
+    data = await response.json()
+  } catch {
+    throw new Error('TURN worker returned invalid JSON')
+  }
+  const servers = sanitizeIceServers(data?.iceServers)
+  if (servers.length === 0) throw new Error('TURN worker returned no valid ICE servers')
+  return servers
+}
+
 function clearSession() {
   try {
     sessionStorage.removeItem(sessionStorageKey)
@@ -133,7 +315,11 @@ function loadSession() {
       typeof parsed.pass !== 'string' ||
       parsed.pass.length > 64 ||
       (parsed.mode !== undefined && parsed.mode !== 'manual') ||
-      (parsed.relay !== undefined && typeof parsed.relay !== 'string')
+      (parsed.relay !== undefined && typeof parsed.relay !== 'string') ||
+      (parsed.turnUrl !== undefined &&
+        (typeof parsed.turnUrl !== 'string' || parsed.turnUrl.length > 256)) ||
+      (parsed.turnKey !== undefined &&
+        (typeof parsed.turnKey !== 'string' || parsed.turnKey.length > 128))
     ) {
       clearSession()
       return null
@@ -142,12 +328,20 @@ function loadSession() {
       room: parsed.room,
       pass: parsed.pass,
       ...(parsed.mode === 'manual' ? { mode: 'manual' } : {}),
-      ...(parsed.relay ? { relay: parsed.relay } : {})
+      ...(parsed.relay ? { relay: parsed.relay } : {}),
+      ...(parsed.turnUrl ? { turnUrl: parsed.turnUrl, turnKey: parsed.turnKey || '' } : {})
     }
   } catch {
     clearSession()
     return null
   }
+}
+
+function updateAdvancedSummary() {
+  const configured = el('turnUrl').value.trim().length > 0
+  el('advancedSummary').textContent = configured
+    ? 'Advanced (TURN relay · configured)'
+    : 'Advanced (TURN relay)'
 }
 
 function updateModeToggleHref() {
@@ -163,6 +357,7 @@ function updateModeToggleHref() {
     toggle.textContent = 'Offline mode (connect with text codes)'
   }
   toggle.href = '#' + params.toString()
+  el('advanced').hidden = activeMode
 }
 
 function applyPasswordAvailability() {
@@ -187,13 +382,26 @@ function applySavedSessionToForm(saved) {
   el('name').value = saved.room
   const passwordSupported = applyPasswordAvailability()
   el('password').value = passwordSupported ? saved.pass : ''
+  if (saved.turnUrl) {
+    el('turnUrl').value = saved.turnUrl
+    el('turnKey').value = saved.turnKey || ''
+    const remembered = loadSavedTurn()
+    el('rememberTurn').checked = Boolean(
+      remembered && remembered.url === saved.turnUrl && remembered.key === (saved.turnKey || '')
+    )
+  } else {
+    el('turnUrl').value = ''
+    el('turnKey').value = ''
+    el('rememberTurn').checked = false
+  }
+  updateAdvancedSummary()
   updateModeToggleHref()
 }
 
-function tryAutoRejoin(saved) {
+async function tryAutoRejoin(saved) {
   applySavedSessionToForm(saved)
   try {
-    connectRoom(saved.room)
+    await connectRoom(saved.room)
   } catch (error) {
     clearSession()
     el('error').textContent = error.message
@@ -203,32 +411,63 @@ function tryAutoRejoin(saved) {
 function initSetupForm() {
   el('displayName').value = loadSavedName()
   el('name').addEventListener('input', updateModeToggleHref)
+  el('turnUrl').addEventListener('input', updateAdvancedSummary)
+  el('rememberTurn').addEventListener('change', () => {
+    if (!el('rememberTurn').checked) clearSavedTurn()
+  })
 
-  const hasUrlParams =
-    query.has('room') || query.has('mode') || query.has('relay') || query.has('pass')
-  if (!hasUrlParams) {
+  const invite = decodeInvite(query)
+  const hasRawUrlParams =
+    query.has('c') ||
+    query.has('room') ||
+    query.has('mode') ||
+    query.has('relay') ||
+    query.has('pass')
+
+  if (!hasRawUrlParams) {
     const saved = loadSession()
     if (saved) {
-      tryAutoRejoin(saved)
+      void tryAutoRejoin(saved)
       return
     }
   }
 
-  activeMode = query.get('mode') === 'manual'
-  activeRelay = query.get('relay') || null
-  const hasRoomInUrl = query.has('room')
-  el('name').value = query.get('room') || 'room-' + randomRoomSuffix()
+  activeMode = invite?.mode === 'manual'
+  activeRelay = invite?.relay || null
+  const hasRoomInUrl = Boolean(invite && (invite.hasRoom ?? Boolean(invite.room)))
+  el('name').value = invite?.room || 'room-' + randomRoomSuffix()
 
   const passwordSupported = applyPasswordAvailability()
   if (passwordSupported) {
-    if (query.has('pass')) {
-      el('password').value = query.get('pass')
+    if (invite?.hasPass) {
+      el('password').value = invite.pass
     } else if (!hasRoomInUrl && !activeMode && canEncryptOverMqtt()) {
       // Pre-fill a strong random password when creating a fresh room.
       el('password').value = generatePassword()
+    } else {
+      el('password').value = ''
     }
   }
 
+  // Atomic (turnUrl, turnKey) handling: invite tu/tk never mixes with localStorage key.
+  if (invite?.hasTurn) {
+    el('turnUrl').value = invite.turnUrl
+    el('turnKey').value = invite.turnKey
+    el('rememberTurn').checked = false
+  } else {
+    const remembered = loadSavedTurn()
+    if (remembered) {
+      el('turnUrl').value = remembered.url
+      el('turnKey').value = remembered.key
+      el('rememberTurn').checked = true
+    } else {
+      el('turnUrl').value = ''
+      el('turnKey').value = ''
+      el('rememberTurn').checked = false
+    }
+  }
+
+  updateAdvancedSummary()
   updateModeToggleHref()
 }
 
@@ -328,164 +567,219 @@ function createSignaling(useManual, relayUrl) {
   return autoSignaling()
 }
 
-function connectRoom(name) {
-  const useManual = activeMode
-  const relayUrl = activeRelay
-  const pass = el('password').disabled ? '' : el('password').value.trim()
-  myName = sanitizeName(el('displayName').value)
-  saveName(myName)
+async function connectRoom(name) {
+  if (joining || room) return
+  joining = true
+  const joinBtn = el('joinBtn')
+  const prevLabel = joinBtn.textContent
+  joinBtn.disabled = true
+  joinBtn.textContent = 'Joining...'
 
-  const signaling = createSignaling(useManual, relayUrl)
+  const controller = new AbortController()
+  connectAbort = controller
+  let timedOut = false
+  const timeoutId = setTimeout(() => {
+    timedOut = true
+    controller.abort()
+  }, 6000)
 
-  room = joinRoom(name, {
-    appId: 'meshpost-playground',
-    ...(pass ? { password: pass } : {}),
-    signaling,
-    handshakeTimeoutMs: useManual ? 180_000 : 35_000
-  })
-
-  saveSession({
-    room: name,
-    pass,
-    ...(useManual ? { mode: 'manual' } : {}),
-    ...(relayUrl ? { relay: relayUrl } : {})
-  })
-
-  // Create named logical channels over the room's underlying links.
-  pointerChannel = createChannel(room, 'pointer', { delivery: 'unreliable' })
-  drawChannel = createChannel(room, 'draw', { delivery: 'reliable' })
-  chatChannel = createChannel(room, 'chat', { delivery: 'reliable' })
-  directChannel = createChannel(room, 'direct', { delivery: 'reliable' })
-  profileChannel = createChannel(room, 'profile', { delivery: 'reliable' })
-
-  // Subscribe to membership and discovery state changes.
-  room.onSignalingChange(renderStatus)
-  room.onPeerJoin((peerId) => {
-    if (manual) el('manualHint').textContent = ''
-    if (myName) profileChannel.send(encoder.encode(myName), { to: peerId })
-    const mine = peerSegments.get(room.id)
-    if (mine && mine.length > 0) {
-      drawChannel.send(encodeSegments(drawOp.snapshot, mine), { to: peerId })
-    }
-    renderStatus()
-    if (!statsInitialTimer) {
-      statsInitialTimer = setTimeout(() => {
-        statsInitialTimer = undefined
-        void refreshPeerStats()
-      }, 500)
-    }
-  })
-  room.onPeerLeave((peerId) => {
-    pointers.get(peerId)?.remove()
-    pointers.delete(peerId)
-    pointerCoords.delete(peerId)
-    lastSequence.delete(peerId)
-    peerNames.delete(peerId)
-    peerStats.delete(peerId)
-    if (directTarget === peerId) directTarget = null
-    renderStatus()
-  })
-
-  // Share display names on top of Meshpost without any central server.
-  profileChannel.onPacket((peerId, bytes) => {
-    const clean = sanitizeName(decoder.decode(bytes))
-    if (clean) peerNames.set(peerId, clean)
-    else peerNames.delete(peerId)
-    const dot = pointers.get(peerId)
-    if (dot) dot.textContent = peerLabel(peerId)
-    renderPeers()
-  })
-
-  pointerChannel.onPacket((peerId, bytes) => {
-    const point = decodePointer(bytes)
-    if (!point || isStaleSequence(point.seq, lastSequence.get(peerId))) return
-    lastSequence.set(peerId, point.seq)
-    drawPointer(peerId, point.x, point.y)
-    if (point.click) drawRipple(point.x, point.y, peerColor(peerId))
-  })
-
-  drawChannel.onPacket((peerId, bytes) => {
-    if (bytes.length === 0) return
-    const op = bytes[0]
-    if (op === drawOp.segments && bytes.length >= 9 && (bytes.length - 1) % 8 === 0) {
-      appendPeerSegments(peerId, decodeSegments(bytes))
-    } else if (op === drawOp.snapshot && (bytes.length - 1) % 8 === 0) {
-      const incoming = decodeSegments(bytes)
-      if (incoming.length === 0) {
-        peerSegments.delete(peerId)
-      } else {
-        peerSegments.set(
-          peerId,
-          incoming.length > maxSegmentsPerPeer ? incoming.slice(-maxSegmentsPerPeer) : incoming
-        )
-      }
-      redrawCanvas()
-      updateDrawButtons()
-    } else if (op === drawOp.clearMine && bytes.length === 1) {
-      peerSegments.delete(peerId)
-      redrawCanvas()
-      updateDrawButtons()
-    } else if (op === drawOp.clearAll && bytes.length === 1) {
-      peerSegments.clear()
-      redrawCanvas()
-      updateDrawButtons()
-    }
-  })
-
-  chatChannel.onPacket((peerId, bytes) => {
-    appendMessage({
-      author: peerLabel(peerId),
-      color: peerColor(peerId),
-      text: decoder.decode(bytes),
-      mine: false
-    })
-  })
-
-  directChannel.onPacket((peerId, bytes) => {
-    appendMessage({
-      author: peerLabel(peerId),
-      meta: 'private',
-      color: peerColor(peerId),
-      text: decoder.decode(bytes),
-      mine: false,
-      direct: true
-    })
-  })
-
-  // Build the shareable invite URL in memory, then strip room & password from the address bar.
-  const params = new URLSearchParams({ room: name })
-  if (useManual) params.set('mode', 'manual')
-  if (relayUrl) params.set('relay', relayUrl)
-  if (pass) params.set('pass', pass)
-  const baseUrl = location.href.split('#')[0]
-  inviteUrl = baseUrl + '#' + params.toString()
   try {
-    history.replaceState(null, '', location.pathname + location.search)
-  } catch {
-    // Ignore history restrictions on opaque origins.
-  }
+    const useManual = activeMode
+    const relayUrl = activeRelay
+    const pass = el('password').disabled ? '' : el('password').value.trim()
+    const turnUrl = useManual ? '' : el('turnUrl').value.trim()
+    const turnKey = useManual || !turnUrl ? '' : el('turnKey').value.trim()
+    myName = sanitizeName(el('displayName').value)
+    saveName(myName)
 
-  el('invite').href = inviteUrl
-  el('invite').target = '_blank'
-  el('invite').rel = 'noopener'
-  el('invite').hidden = useManual
-  el('copyInvite').hidden = useManual
-  el('shareInvite').hidden = useManual || typeof navigator.share !== 'function'
-  el('lockBadge').hidden = !pass
-  el('contact').value = manual?.contact() ?? ''
-  el('roomTitle').textContent = name
-  el('myId').textContent = 'Your peer ID: ' + room.id
-  el('manual').hidden = !manual
-  el('setupCard').hidden = true
-  el('session').hidden = false
-  resizeCanvas()
-  updateDrawButtons()
-  statsTimer = setInterval(() => void refreshPeerStats(), statsPollIntervalMs)
-  renderStatus()
+    let turnConfig
+    if (turnUrl) {
+      try {
+        turnConfig = await fetchTurnConfig(turnUrl, turnKey, controller.signal)
+      } catch (error) {
+        if (timedOut) throw new Error('TURN credential request timed out')
+        if (controller.signal.aborted) return
+        throw error
+      }
+      if (controller.signal.aborted) return
+    }
+
+    if (!useManual && el('rememberTurn').checked) {
+      saveTurnSettings(turnUrl, turnKey)
+    }
+
+    const signaling = createSignaling(useManual, relayUrl)
+
+    room = joinRoom(name, {
+      appId: 'meshpost-playground',
+      ...(pass ? { password: pass } : {}),
+      ...(turnConfig ? { turnConfig } : {}),
+      signaling,
+      handshakeTimeoutMs: useManual ? 180_000 : 35_000
+    })
+
+    saveSession({
+      room: name,
+      pass,
+      ...(useManual ? { mode: 'manual' } : {}),
+      ...(relayUrl ? { relay: relayUrl } : {}),
+      ...(turnUrl ? { turnUrl, turnKey } : {})
+    })
+
+    // Create named logical channels over the room's underlying links.
+    pointerChannel = createChannel(room, 'pointer', { delivery: 'unreliable' })
+    drawChannel = createChannel(room, 'draw', { delivery: 'reliable' })
+    chatChannel = createChannel(room, 'chat', { delivery: 'reliable' })
+    directChannel = createChannel(room, 'direct', { delivery: 'reliable' })
+    profileChannel = createChannel(room, 'profile', { delivery: 'reliable' })
+
+    // Subscribe to membership and discovery state changes.
+    room.onSignalingChange(renderStatus)
+    room.onPeerJoin((peerId) => {
+      if (manual) el('manualHint').textContent = ''
+      if (myName) profileChannel.send(encoder.encode(myName), { to: peerId })
+      const mine = peerSegments.get(room.id)
+      if (mine && mine.length > 0) {
+        drawChannel.send(encodeSegments(drawOp.snapshot, mine), { to: peerId })
+      }
+      renderStatus()
+      if (!statsInitialTimer) {
+        statsInitialTimer = setTimeout(() => {
+          statsInitialTimer = undefined
+          void refreshPeerStats()
+        }, 500)
+      }
+    })
+    room.onPeerLeave((peerId) => {
+      pointers.get(peerId)?.remove()
+      pointers.delete(peerId)
+      pointerCoords.delete(peerId)
+      lastSequence.delete(peerId)
+      peerNames.delete(peerId)
+      peerStats.delete(peerId)
+      if (directTarget === peerId) directTarget = null
+      renderStatus()
+    })
+
+    // Share display names on top of Meshpost without any central server.
+    profileChannel.onPacket((peerId, bytes) => {
+      const clean = sanitizeName(decoder.decode(bytes))
+      if (clean) peerNames.set(peerId, clean)
+      else peerNames.delete(peerId)
+      const dot = pointers.get(peerId)
+      if (dot) dot.textContent = peerLabel(peerId)
+      renderPeers()
+    })
+
+    pointerChannel.onPacket((peerId, bytes) => {
+      const point = decodePointer(bytes)
+      if (!point || isStaleSequence(point.seq, lastSequence.get(peerId))) return
+      lastSequence.set(peerId, point.seq)
+      drawPointer(peerId, point.x, point.y)
+      if (point.click) drawRipple(point.x, point.y, peerColor(peerId))
+    })
+
+    drawChannel.onPacket((peerId, bytes) => {
+      if (bytes.length === 0) return
+      const op = bytes[0]
+      if (op === drawOp.segments && bytes.length >= 9 && (bytes.length - 1) % 8 === 0) {
+        appendPeerSegments(peerId, decodeSegments(bytes))
+      } else if (op === drawOp.snapshot && (bytes.length - 1) % 8 === 0) {
+        const incoming = decodeSegments(bytes)
+        if (incoming.length === 0) {
+          peerSegments.delete(peerId)
+        } else {
+          peerSegments.set(
+            peerId,
+            incoming.length > maxSegmentsPerPeer ? incoming.slice(-maxSegmentsPerPeer) : incoming
+          )
+        }
+        redrawCanvas()
+        updateDrawButtons()
+      } else if (op === drawOp.clearMine && bytes.length === 1) {
+        peerSegments.delete(peerId)
+        redrawCanvas()
+        updateDrawButtons()
+      } else if (op === drawOp.clearAll && bytes.length === 1) {
+        peerSegments.clear()
+        redrawCanvas()
+        updateDrawButtons()
+      }
+    })
+
+    chatChannel.onPacket((peerId, bytes) => {
+      appendMessage({
+        author: peerLabel(peerId),
+        color: peerColor(peerId),
+        text: decoder.decode(bytes),
+        mine: false
+      })
+    })
+
+    directChannel.onPacket((peerId, bytes) => {
+      appendMessage({
+        author: peerLabel(peerId),
+        meta: 'private',
+        color: peerColor(peerId),
+        text: decoder.decode(bytes),
+        mine: false,
+        direct: true
+      })
+    })
+
+    // Build the compact shareable invite URL in memory, then strip the hash from the address bar.
+    const baseUrl = location.href.split('#')[0]
+    inviteUrl =
+      baseUrl +
+      '#' +
+      encodeInvite({
+        room: name,
+        pass,
+        mode: useManual ? 'manual' : undefined,
+        relay: relayUrl,
+        turnUrl,
+        turnKey
+      })
+    try {
+      history.replaceState(null, '', location.pathname + location.search)
+    } catch {
+      // Ignore history restrictions on opaque origins.
+    }
+
+    el('invite').href = inviteUrl
+    el('invite').target = '_blank'
+    el('invite').rel = 'noopener'
+    el('invite').hidden = useManual
+    el('copyInvite').hidden = useManual
+    el('shareInvite').hidden = useManual || typeof navigator.share !== 'function'
+    el('lockBadge').hidden = !pass
+    el('turnBadge').hidden = !turnConfig
+    el('contact').value = manual?.contact() ?? ''
+    el('roomTitle').textContent = name
+    el('myId').textContent = 'Your peer ID: ' + room.id
+    el('manual').hidden = !manual
+    el('setupCard').hidden = true
+    el('session').hidden = false
+    resizeCanvas()
+    updateDrawButtons()
+    statsTimer = setInterval(() => void refreshPeerStats(), statsPollIntervalMs)
+    renderStatus()
+  } finally {
+    clearTimeout(timeoutId)
+    if (connectAbort === controller) connectAbort = null
+    joining = false
+    joinBtn.disabled = false
+    joinBtn.textContent = prevLabel
+  }
 }
 
 function leaveRoom() {
+  if (connectAbort) {
+    connectAbort.abort()
+    connectAbort = null
+  }
   if (!room) return
+  el('turnBadge').hidden = true
   cancelAnimationFrame(frame)
   frame = undefined
   discardPendingSegments()
@@ -960,11 +1254,11 @@ el('shareInvite').onclick = async () => {
   }
 }
 
-el('setup').onsubmit = (event) => {
+el('setup').onsubmit = async (event) => {
   event.preventDefault()
   el('error').textContent = ''
   try {
-    connectRoom(el('name').value)
+    await connectRoom(el('name').value)
   } catch (error) {
     el('error').textContent = error.message
   }
@@ -1106,9 +1400,9 @@ el('leave').onclick = () => {
 addEventListener('hashchange', () => location.reload())
 addEventListener('pagehide', leaveRoom)
 addEventListener('pageshow', (event) => {
-  if (event.persisted && !room) {
+  if (event.persisted && !room && !joining) {
     const saved = loadSession()
-    if (saved) tryAutoRejoin(saved)
+    if (saved) void tryAutoRejoin(saved)
   }
 })
 document.addEventListener('visibilitychange', () => {
