@@ -1,6 +1,7 @@
 const encoder = new TextEncoder()
 const cfKeyIdPattern = /^[a-zA-Z0-9_-]+$/
 const meteredAppPattern = /^[a-z0-9-]+$/i
+const coturnUrlPattern = /^(stuns?|turns?):[^\s]+$/i
 
 function parseAllowedOrigins(raw) {
   if (typeof raw !== 'string') return []
@@ -91,6 +92,34 @@ async function fetchMeteredTurn(env) {
   return { status: 200, iceServers }
 }
 
+async function generateCoturnCredentials(env) {
+  const urls = String(env.COTURN_URLS)
+    .split(',')
+    .map((item) => item.trim())
+    .filter(Boolean)
+  if (urls.length === 0 || urls.length > 8 || urls.some((url) => !coturnUrlPattern.test(url))) {
+    return { status: 500, error: 'Invalid COTURN_URLS configuration' }
+  }
+  const ttl = clampTtl(env.TURN_TTL_SECONDS)
+  const expiry = Math.floor(Date.now() / 1000) + ttl
+  const username = `${expiry}:${crypto.randomUUID().slice(0, 8)}`
+  const key = await crypto.subtle.importKey(
+    'raw',
+    encoder.encode(env.COTURN_SECRET),
+    { name: 'HMAC', hash: 'SHA-1' },
+    false,
+    ['sign']
+  )
+  const sig = new Uint8Array(await crypto.subtle.sign('HMAC', key, encoder.encode(username)))
+  let binary = ''
+  for (let i = 0; i < sig.length; i++) binary += String.fromCharCode(sig[i])
+  const credential = btoa(binary)
+  return {
+    status: 200,
+    iceServers: [{ urls, username, credential }]
+  }
+}
+
 export default {
   async fetch(request, env) {
     const allowedOrigins = parseAllowedOrigins(env.ALLOWED_ORIGINS)
@@ -143,6 +172,8 @@ export default {
         result = await fetchCloudflareTurn(env)
       } else if (env.METERED_APP && env.METERED_API_KEY) {
         result = await fetchMeteredTurn(env)
+      } else if (env.COTURN_URLS && env.COTURN_SECRET) {
+        result = await generateCoturnCredentials(env)
       } else {
         return jsonResponse({ error: 'TURN provider is not configured' }, 500, corsHeaders)
       }

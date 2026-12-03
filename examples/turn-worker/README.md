@@ -21,7 +21,7 @@ flowchart LR
   end
 
   subgraph Provider["TURN Provider (Metered or Cloudflare Realtime)"]
-    API["Provider REST API<br/>Generates temporary creds"]
+    API["Provider REST API<br/>Generates temporary creds<br/>(or local HMAC for coturn)"]
     Relay["TURN Relay Server<br/>UDP / TCP / TLS"]
   end
 
@@ -123,6 +123,14 @@ Best if you want **1,000 GB/month free** on Cloudflare's global Anycast network 
 2. Click **Create TURN key** and give it a name (e.g. `meshpost`).
 3. Copy the **TURN Key ID** (`CF_TURN_KEY_ID`) and **API Token** (`CF_TURN_API_TOKEN`).
 
+#### Option C — Self-hosted `coturn` (HMAC-SHA1, $0, zero external calls)
+
+Best if you run your own `coturn` server (on a VPS, Raspberry Pi, or a **Keenetic Titan** router via Entware):
+
+- The Worker signs time-limited `HMAC-SHA1` credentials (`<expiry>:<random>`) locally in `< 1 ms` with **zero outbound network requests** to your server.
+- Configure `COTURN_URLS` (comma-separated `turn:`/`turns:` URLs; no need to duplicate `stun:` since Meshpost already includes default STUN servers) and `COTURN_SECRET` (matching `static-auth-secret` in `turnserver.conf`).
+- See the full security-hardened setup guide for home routers: **[Keenetic Titan `coturn` Guide](./keenetic-titan.md)**.
+
 ---
 
 ## Configuration reference
@@ -130,14 +138,16 @@ Best if you want **1,000 GB/month free** on Cloudflare's global Anycast network 
 | Variable / Secret   | Where to set          | Required              | Description                                                                                      |
 | ------------------- | --------------------- | --------------------- | ------------------------------------------------------------------------------------------------ |
 | `ALLOWED_ORIGINS`   | `wrangler.jsonc`      | Yes                   | Comma-separated allowed browser origins (no trailing slash), e.g. `https://dimchansky.github.io` |
-| `TURN_TTL_SECONDS`  | `wrangler.jsonc`      | No (`3600` default)   | Credential lifetime in seconds for Cloudflare TURN (clamped to `60`–`86400`)                     |
+| `TURN_TTL_SECONDS`  | `wrangler.jsonc`      | No (`3600` default)   | Credential lifetime in seconds for Cloudflare TURN and `coturn` (clamped to `60`–`86400`)        |
 | `ACCESS_KEY`        | `wrangler secret put` | Yes                   | Shared secret you choose (e.g. generate with `openssl rand -base64 24`)                          |
 | `METERED_APP`       | `wrangler secret put` | Option A (Metered)    | Metered app subdomain only (e.g. `my-app` from `my-app.metered.live`)                            |
 | `METERED_API_KEY`   | `wrangler secret put` | Option A (Metered)    | Metered API key from Dashboard → Developers → API Keys                                           |
 | `CF_TURN_KEY_ID`    | `wrangler secret put` | Option B (Cloudflare) | Cloudflare Realtime TURN Key ID                                                                  |
 | `CF_TURN_API_TOKEN` | `wrangler secret put` | Option B (Cloudflare) | Cloudflare Realtime TURN Key API Token                                                           |
+| `COTURN_URLS`       | `wrangler secret put` | Option C (`coturn`)   | Comma-separated `turn:`/`turns:` URLs (e.g. `turn:myhome.keenetic.link:3478?transport=udp`)      |
+| `COTURN_SECRET`     | `wrangler secret put` | Option C (`coturn`)   | Shared `static-auth-secret` from `turnserver.conf` for local HMAC-SHA1 signing                   |
 
-> **Provider priority:** If both Cloudflare and Metered secrets are set, Cloudflare Realtime TURN is used. You can switch providers later by updating secrets without changing your Worker URL or playground code.
+> **Provider priority:** Cloudflare Realtime TURN → Metered → Self-hosted `coturn`. You can switch providers later by updating secrets without changing your Worker URL or playground code.
 
 ---
 
@@ -173,6 +183,13 @@ Best if you want **1,000 GB/month free** on Cloudflare's global Anycast network 
      npx wrangler secret put CF_TURN_API_TOKEN
      ```
 
+   - **Option C — Self-hosted `coturn` (see [Keenetic Titan Guide](./keenetic-titan.md)):**
+
+     ```sh
+     npx wrangler secret put COTURN_URLS
+     npx wrangler secret put COTURN_SECRET
+     ```
+
 5. Deploy the Worker:
 
    ```sh
@@ -198,5 +215,5 @@ Best if you want **1,000 GB/month free** on Cloudflare's global Anycast network 
 ## Operational notes
 
 - **Revoking access:** Run `npx wrangler secret put ACCESS_KEY` with a new secret. Every old `#c=` invite link containing the previous key immediately stops receiving new TURN credentials (`401`).
-- **Never commit secrets:** Keep `ACCESS_KEY`, `METERED_API_KEY`, and `CF_TURN_API_TOKEN` exclusively in `wrangler secret put` — never in `wrangler.jsonc`.
+- **Never commit secrets:** Keep `ACCESS_KEY`, `METERED_API_KEY`, `CF_TURN_API_TOKEN`, and `COTURN_SECRET` exclusively in `wrangler secret put` — never in `wrangler.jsonc`.
 - **`file://` limitation:** Local HTML files opened via `file://` send `Origin: null` and cannot call a CORS-protected Worker. Host the playground over `https://` (such as GitHub Pages) or `http://localhost` / `http://127.0.0.1`.

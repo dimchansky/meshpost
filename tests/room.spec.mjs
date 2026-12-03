@@ -1,8 +1,10 @@
 import { test, expect } from '@playwright/test'
 import { build } from 'esbuild'
+import { createHmac, timingSafeEqual } from 'node:crypto'
 import { createServer } from 'node:http'
 import { fileURLToPath } from 'node:url'
 import { startMqttBroker } from './mqtt-broker.mjs'
+import turnWorker from '../examples/turn-worker/worker.js'
 
 const library = (
   await build({
@@ -1429,5 +1431,108 @@ test('playground fetches TURN credentials from protected worker, encodes #c= inv
     await ctxB.close()
     await ctxC.close()
     await new Promise((resolve) => server.close(resolve))
+  }
+})
+
+test('turn-worker enforces Origin + ACCESS_KEY and signs RFC HMAC-SHA1 credentials for coturn', async () => {
+  const prevTimingSafeEqual = globalThis.crypto.subtle.timingSafeEqual
+  globalThis.crypto.subtle.timingSafeEqual = timingSafeEqual
+  try {
+    const baseEnv = {
+      ALLOWED_ORIGINS: 'https://dimchansky.github.io',
+      ACCESS_KEY: 'worker-secret-key',
+      TURN_TTL_SECONDS: '600',
+      COTURN_URLS:
+        'turn:myhome.keenetic.link:3478?transport=udp, turn:myhome.keenetic.link:3478?transport=tcp',
+      COTURN_SECRET: 'coturn-shared-hmac-secret'
+    }
+
+    // 1. Disallowed origin -> 403 without ACAO
+    const badOriginRes = await turnWorker.fetch(
+      new Request('https://worker.example/', {
+        method: 'POST',
+        headers: { Origin: 'https://evil.example', Authorization: 'Bearer worker-secret-key' }
+      }),
+      baseEnv
+    )
+    expect(badOriginRes.status).toBe(403)
+    expect(badOriginRes.headers.get('Access-Control-Allow-Origin')).toBeNull()
+
+    // 2. Valid CORS preflight -> 204
+    const preflightRes = await turnWorker.fetch(
+      new Request('https://worker.example/', {
+        method: 'OPTIONS',
+        headers: { Origin: 'https://dimchansky.github.io' }
+      }),
+      baseEnv
+    )
+    expect(preflightRes.status).toBe(204)
+    expect(preflightRes.headers.get('Access-Control-Allow-Origin')).toBe(
+      'https://dimchansky.github.io'
+    )
+
+    // 3. Wrong ACCESS_KEY -> 401 WITH ACAO so browser JS can read the error
+    const badKeyRes = await turnWorker.fetch(
+      new Request('https://worker.example/', {
+        method: 'POST',
+        headers: { Origin: 'https://dimchansky.github.io', Authorization: 'Bearer wrong-key' }
+      }),
+      baseEnv
+    )
+    expect(badKeyRes.status).toBe(401)
+    expect(badKeyRes.headers.get('Access-Control-Allow-Origin')).toBe(
+      'https://dimchansky.github.io'
+    )
+
+    // 4. Invalid COTURN_URLS -> 500
+    const badUrlRes = await turnWorker.fetch(
+      new Request('https://worker.example/', {
+        method: 'POST',
+        headers: {
+          Origin: 'https://dimchansky.github.io',
+          Authorization: 'Bearer worker-secret-key'
+        }
+      }),
+      { ...baseEnv, COTURN_URLS: 'https://not-a-turn-url.example' }
+    )
+    expect(badUrlRes.status).toBe(500)
+
+    // 5. Valid request -> 200 with RFC HMAC-SHA1 credentials and unique per-request username suffix
+    const before = Math.floor(Date.now() / 1000)
+    const okRes = await turnWorker.fetch(
+      new Request('https://worker.example/', {
+        method: 'POST',
+        headers: {
+          Origin: 'https://dimchansky.github.io',
+          Authorization: 'bearer worker-secret-key'
+        }
+      }),
+      baseEnv
+    )
+    const after = Math.floor(Date.now() / 1000)
+    expect(okRes.status).toBe(200)
+    expect(okRes.headers.get('Cache-Control')).toBe('no-store')
+    const data = await okRes.json()
+    expect(data.iceServers).toHaveLength(1)
+    const server = data.iceServers[0]
+    expect(server.urls).toEqual([
+      'turn:myhome.keenetic.link:3478?transport=udp',
+      'turn:myhome.keenetic.link:3478?transport=tcp'
+    ])
+    const [expiryStr, suffix] = server.username.split(':')
+    const expiry = Number(expiryStr)
+    expect(expiry).toBeGreaterThanOrEqual(before + 600)
+    expect(expiry).toBeLessThanOrEqual(after + 600)
+    expect(suffix).toMatch(/^[0-9a-f]{8}$/)
+    const expectedCred = createHmac('sha1', baseEnv.COTURN_SECRET)
+      .update(server.username)
+      .digest('base64')
+    expect(server.credential).toBe(expectedCred)
+  } finally {
+    if (prevTimingSafeEqual === undefined) {
+      delete globalThis.crypto.subtle.timingSafeEqual
+    } else {
+      globalThis.crypto.subtle.timingSafeEqual = prevTimingSafeEqual
+    }
   }
 })
