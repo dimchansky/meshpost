@@ -44,6 +44,7 @@ const peerNames = new Map()
 const peerStats = new Map()
 const peerSegments = new Map()
 const joinNotices = new Map()
+const joinNoticeTimers = new Map()
 const replies = new Map()
 const pointers = new Map()
 const pointerCoords = new Map()
@@ -643,7 +644,16 @@ async function connectRoom(name) {
       if (mine && mine.length > 0) {
         drawChannel.send(encodeSegments(drawOp.snapshot, mine), { to: peerId })
       }
-      joinNotices.set(peerId, appendSystemMessage(peerLabel(peerId) + ' joined'))
+      clearTimeout(joinNoticeTimers.get(peerId))
+      joinNoticeTimers.set(
+        peerId,
+        setTimeout(() => {
+          joinNoticeTimers.delete(peerId)
+          if (room && room.peers.includes(peerId) && !joinNotices.has(peerId)) {
+            joinNotices.set(peerId, appendSystemMessage(peerLabel(peerId) + ' joined'))
+          }
+        }, 150)
+      )
       renderStatus()
       if (!statsInitialTimer) {
         statsInitialTimer = setTimeout(() => {
@@ -654,6 +664,8 @@ async function connectRoom(name) {
     })
     room.onPeerLeave((peerId) => {
       const label = peerLabel(peerId)
+      clearTimeout(joinNoticeTimers.get(peerId))
+      joinNoticeTimers.delete(peerId)
       joinNotices.delete(peerId)
       pointers.get(peerId)?.remove()
       pointers.delete(peerId)
@@ -673,8 +685,14 @@ async function connectRoom(name) {
       else peerNames.delete(peerId)
       const dot = pointers.get(peerId)
       if (dot) dot.textContent = peerLabel(peerId)
-      const notice = joinNotices.get(peerId)
-      if (notice && notice.isConnected) notice.textContent = peerLabel(peerId) + ' joined'
+      if (joinNoticeTimers.has(peerId)) {
+        clearTimeout(joinNoticeTimers.get(peerId))
+        joinNoticeTimers.delete(peerId)
+        joinNotices.set(peerId, appendSystemMessage(peerLabel(peerId) + ' joined'))
+      } else {
+        const notice = joinNotices.get(peerId)
+        if (notice && notice.isConnected) notice.textContent = peerLabel(peerId) + ' joined'
+      }
       renderPeers()
     })
 
@@ -810,6 +828,8 @@ function leaveRoom() {
   peerNames.clear()
   peerStats.clear()
   peerSegments.clear()
+  for (const timer of joinNoticeTimers.values()) clearTimeout(timer)
+  joinNoticeTimers.clear()
   joinNotices.clear()
   replies.clear()
   pointers.clear()
