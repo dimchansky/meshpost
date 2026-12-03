@@ -1231,3 +1231,50 @@ test('playground collaborative canvas syncs strokes, clear mine, late-join snaps
     await ctxC.close()
   }
 })
+
+test('playground auto-rejoins active room on reload until explicit Leave room', async ({
+  browser
+}) => {
+  const ctxA = await browser.newContext()
+  const ctxB = await browser.newContext()
+  try {
+    const a = await ctxA.newPage()
+    const b = await ctxB.newPage()
+
+    for (const page of [a, b]) {
+      await page.goto(origin + '/#room=rejoin-room&pass=keep-me-123')
+      await page.getByRole('button', { name: 'Join room' }).click()
+    }
+    await expect(a.locator('#status')).toContainText('Connected peers: 1', { timeout: 15_000 })
+    await expect(b.locator('#status')).toContainText('Connected peers: 1', { timeout: 15_000 })
+
+    // Reloading Peer A (whose URL hash was stripped) automatically rejoins the same protected room.
+    await a.reload()
+    await expect(a.locator('#session')).toBeVisible()
+    await expect(a.locator('#roomTitle')).toHaveText('rejoin-room')
+    await expect(a.locator('#lockBadge')).toBeVisible()
+    await expect(a.locator('#status')).toContainText('Connected peers: 1', { timeout: 15_000 })
+    await expect(b.locator('#status')).toContainText('Connected peers: 1', { timeout: 15_000 })
+
+    // Navigating to a new invite URL takes precedence over the saved session.
+    await a.goto(origin + '/#room=other-room')
+    await expect(a.locator('#setupCard')).toBeVisible()
+    await expect(a.locator('#name')).toHaveValue('other-room')
+
+    // Returning to the bare URL still resumes the saved session until explicit Leave room.
+    await a.goto(origin + '/')
+    await expect(a.locator('#session')).toBeVisible()
+    await expect(a.locator('#roomTitle')).toHaveText('rejoin-room')
+
+    // Explicit Leave room clears sessionStorage; reload then offers a fresh random room.
+    await a.locator('#leave').click()
+    await expect(a.locator('#setupCard')).toBeVisible()
+    await a.reload()
+    await expect(a.locator('#setupCard')).toBeVisible()
+    await expect(a.locator('#session')).toBeHidden()
+    expect(await a.locator('#name').inputValue()).not.toBe('rejoin-room')
+  } finally {
+    await ctxA.close()
+    await ctxB.close()
+  }
+})

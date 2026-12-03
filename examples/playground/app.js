@@ -24,6 +24,8 @@ let manual
 let myName = ''
 let inviteUrl = ''
 let directTarget = null
+let activeMode = query.get('mode') === 'manual'
+let activeRelay = query.get('relay') || null
 let frame
 let pendingPoint
 let lastSentAt = 0
@@ -49,14 +51,11 @@ const statsPollIntervalMs = 2000
 const maxSegmentsPerPeer = 1500
 const minDrawStepPx = 2.5
 const drawOp = { segments: 1, clearMine: 2, clearAll: 3, snapshot: 4 }
+const sessionStorageKey = 'meshpost-session'
 
 function randomRoomSuffix() {
   const bytes = crypto.getRandomValues(new Uint8Array(4))
   return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
-}
-
-function isManualMode() {
-  return query.get('mode') === 'manual'
 }
 
 function canEncryptOverMqtt() {
@@ -104,13 +103,60 @@ function saveName(name) {
   }
 }
 
+function clearSession() {
+  try {
+    sessionStorage.removeItem(sessionStorageKey)
+  } catch {
+    // Ignore storage errors on restricted origins.
+  }
+}
+
+function saveSession(session) {
+  try {
+    sessionStorage.setItem(sessionStorageKey, JSON.stringify(session))
+  } catch {
+    // Ignore storage errors on restricted origins.
+  }
+}
+
+function loadSession() {
+  try {
+    const raw = sessionStorage.getItem(sessionStorageKey)
+    if (!raw) return null
+    const parsed = JSON.parse(raw)
+    if (
+      !parsed ||
+      typeof parsed !== 'object' ||
+      typeof parsed.room !== 'string' ||
+      parsed.room.length === 0 ||
+      parsed.room.length > 64 ||
+      typeof parsed.pass !== 'string' ||
+      parsed.pass.length > 64 ||
+      (parsed.mode !== undefined && parsed.mode !== 'manual') ||
+      (parsed.relay !== undefined && typeof parsed.relay !== 'string')
+    ) {
+      clearSession()
+      return null
+    }
+    return {
+      room: parsed.room,
+      pass: parsed.pass,
+      ...(parsed.mode === 'manual' ? { mode: 'manual' } : {}),
+      ...(parsed.relay ? { relay: parsed.relay } : {})
+    }
+  } catch {
+    clearSession()
+    return null
+  }
+}
+
 function updateModeToggleHref() {
   const toggle = el('modeToggle')
   const params = new URLSearchParams({
     room: el('name').value.trim() || 'room-' + randomRoomSuffix()
   })
-  if (query.get('relay')) params.set('relay', query.get('relay'))
-  if (isManualMode()) {
+  if (activeRelay) params.set('relay', activeRelay)
+  if (activeMode) {
     toggle.textContent = 'Back to automatic discovery'
   } else {
     params.set('mode', 'manual')
@@ -119,19 +165,8 @@ function updateModeToggleHref() {
   toggle.href = '#' + params.toString()
 }
 
-function initSetupForm() {
-  el('displayName').value = loadSavedName()
-  const hasRoomInUrl = query.has('room')
-  el('name').value = query.get('room') || 'room-' + randomRoomSuffix()
-
-  const passwordSupported = isManualMode() || canEncryptOverMqtt()
-  if (query.has('pass')) {
-    el('password').value = query.get('pass')
-  } else if (!hasRoomInUrl && !isManualMode() && canEncryptOverMqtt()) {
-    // Pre-fill a strong random password when creating a fresh room.
-    el('password').value = generatePassword()
-  }
-
+function applyPasswordAvailability() {
+  const passwordSupported = activeMode || canEncryptOverMqtt()
   el('password').disabled = !passwordSupported
   el('togglePassword').disabled = !passwordSupported
   el('regenPassword').disabled = !passwordSupported
@@ -140,13 +175,62 @@ function initSetupForm() {
     el('passwordNote').textContent =
       'Passwords over public relays require HTTPS or localhost (use npm run demo:tabs).'
     el('passwordNote').hidden = false
+  } else {
+    el('passwordNote').hidden = true
+  }
+  return passwordSupported
+}
+
+function applySavedSessionToForm(saved) {
+  activeMode = saved.mode === 'manual'
+  activeRelay = saved.relay || null
+  el('name').value = saved.room
+  const passwordSupported = applyPasswordAvailability()
+  el('password').value = passwordSupported ? saved.pass : ''
+  updateModeToggleHref()
+}
+
+function tryAutoRejoin(saved) {
+  applySavedSessionToForm(saved)
+  try {
+    connectRoom(saved.room)
+  } catch (error) {
+    clearSession()
+    el('error').textContent = error.message
+  }
+}
+
+function initSetupForm() {
+  el('displayName').value = loadSavedName()
+  el('name').addEventListener('input', updateModeToggleHref)
+
+  const hasUrlParams =
+    query.has('room') || query.has('mode') || query.has('relay') || query.has('pass')
+  if (!hasUrlParams) {
+    const saved = loadSession()
+    if (saved) {
+      tryAutoRejoin(saved)
+      return
+    }
+  }
+
+  activeMode = query.get('mode') === 'manual'
+  activeRelay = query.get('relay') || null
+  const hasRoomInUrl = query.has('room')
+  el('name').value = query.get('room') || 'room-' + randomRoomSuffix()
+
+  const passwordSupported = applyPasswordAvailability()
+  if (passwordSupported) {
+    if (query.has('pass')) {
+      el('password').value = query.get('pass')
+    } else if (!hasRoomInUrl && !activeMode && canEncryptOverMqtt()) {
+      // Pre-fill a strong random password when creating a fresh room.
+      el('password').value = generatePassword()
+    }
   }
 
   updateModeToggleHref()
-  el('name').addEventListener('input', updateModeToggleHref)
 }
-
-initSetupForm()
 
 // ---------------------------------------------------------------------------
 // 2. Binary encoding for pointer updates (9 bytes: uint32 seq, uint16 x, uint16 y, uint8 click)
@@ -245,8 +329,8 @@ function createSignaling(useManual, relayUrl) {
 }
 
 function connectRoom(name) {
-  const useManual = isManualMode()
-  const relayUrl = query.get('relay')
+  const useManual = activeMode
+  const relayUrl = activeRelay
   const pass = el('password').disabled ? '' : el('password').value.trim()
   myName = sanitizeName(el('displayName').value)
   saveName(myName)
@@ -258,6 +342,13 @@ function connectRoom(name) {
     ...(pass ? { password: pass } : {}),
     signaling,
     handshakeTimeoutMs: useManual ? 180_000 : 35_000
+  })
+
+  saveSession({
+    room: name,
+    pass,
+    ...(useManual ? { mode: 'manual' } : {}),
+    ...(relayUrl ? { relay: relayUrl } : {})
   })
 
   // Create named logical channels over the room's underlying links.
@@ -847,6 +938,7 @@ el('regenPassword').onclick = () => {
 
 el('modeToggle').onclick = (event) => {
   event.preventDefault()
+  clearSession()
   location.hash = el('modeToggle').getAttribute('href').slice(1)
   location.reload()
 }
@@ -1007,8 +1099,20 @@ el('chat').onsubmit = (event) => {
   el('message').value = ''
 }
 
-el('leave').onclick = leaveRoom
+el('leave').onclick = () => {
+  clearSession()
+  leaveRoom()
+}
+addEventListener('hashchange', () => location.reload())
 addEventListener('pagehide', leaveRoom)
+addEventListener('pageshow', (event) => {
+  if (event.persisted && !room) {
+    const saved = loadSession()
+    if (saved) tryAutoRejoin(saved)
+  }
+})
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible' && room) void refreshPeerStats()
 })
+
+initSetupForm()
