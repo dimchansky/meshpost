@@ -43,6 +43,7 @@ let statsPolling = false
 const peerNames = new Map()
 const peerStats = new Map()
 const peerSegments = new Map()
+const joinNotices = new Map()
 const replies = new Map()
 const pointers = new Map()
 const pointerCoords = new Map()
@@ -642,6 +643,7 @@ async function connectRoom(name) {
       if (mine && mine.length > 0) {
         drawChannel.send(encodeSegments(drawOp.snapshot, mine), { to: peerId })
       }
+      joinNotices.set(peerId, appendSystemMessage(peerLabel(peerId) + ' joined'))
       renderStatus()
       if (!statsInitialTimer) {
         statsInitialTimer = setTimeout(() => {
@@ -651,6 +653,8 @@ async function connectRoom(name) {
       }
     })
     room.onPeerLeave((peerId) => {
+      const label = peerLabel(peerId)
+      joinNotices.delete(peerId)
       pointers.get(peerId)?.remove()
       pointers.delete(peerId)
       pointerCoords.delete(peerId)
@@ -658,6 +662,7 @@ async function connectRoom(name) {
       peerNames.delete(peerId)
       peerStats.delete(peerId)
       if (directTarget === peerId) directTarget = null
+      appendSystemMessage(label + ' left')
       renderStatus()
     })
 
@@ -668,6 +673,8 @@ async function connectRoom(name) {
       else peerNames.delete(peerId)
       const dot = pointers.get(peerId)
       if (dot) dot.textContent = peerLabel(peerId)
+      const notice = joinNotices.get(peerId)
+      if (notice && notice.isConnected) notice.textContent = peerLabel(peerId) + ' joined'
       renderPeers()
     })
 
@@ -803,6 +810,7 @@ function leaveRoom() {
   peerNames.clear()
   peerStats.clear()
   peerSegments.clear()
+  joinNotices.clear()
   replies.clear()
   pointers.clear()
   pointerCoords.clear()
@@ -822,6 +830,15 @@ function leaveRoom() {
 // ---------------------------------------------------------------------------
 // 4. UI rendering and manual-exchange helpers
 // ---------------------------------------------------------------------------
+
+function appendSystemMessage(text) {
+  const item = document.createElement('li')
+  item.className = 'msg-system'
+  item.textContent = text
+  el('messages').prepend(item)
+  if (el('messages').children.length > 50) el('messages').lastChild.remove()
+  return item
+}
 
 function appendMessage({ author, meta, color, text, mine, direct = false }) {
   const item = document.createElement('li')

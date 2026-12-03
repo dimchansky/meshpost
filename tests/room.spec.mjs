@@ -466,6 +466,15 @@ test('playground auto-generates password, shares display names via profile chann
         }
       )
       .toMatch(/Direct P2P.*Sent .*Received /)
+
+    // Chat displays system join/leave notices with updated display names.
+    await expect(bob.locator('#messages .msg-system', { hasText: 'Alice (' })).toContainText(
+      'joined'
+    )
+    await alice.locator('#leave').click()
+    await expect(bob.locator('#messages .msg-system', { hasText: 'left' }).first()).toContainText(
+      'Alice ('
+    )
   } finally {
     await first.close()
     await second.close()

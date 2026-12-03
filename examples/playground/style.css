@@ -686,6 +686,16 @@ button.danger:hover:not(:disabled) {
   line-height: 1.35;
 }
 
+.msg-system {
+  align-self: center;
+  max-width: 100%;
+  padding: 0.15rem 0.6rem;
+  font-size: 0.78rem;
+  color: var(--muted);
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
 .chat-form {
   display: grid;
   grid-template-columns: 1fr auto;
