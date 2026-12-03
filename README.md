@@ -1,6 +1,7 @@
 # Meshpost
 
 [![CI](https://github.com/dimchansky/meshpost/actions/workflows/ci.yml/badge.svg)](https://github.com/dimchansky/meshpost/actions/workflows/ci.yml)
+[![npm](https://img.shields.io/npm/v/%40dimchansky%2Fmeshpost)](https://www.npmjs.com/package/@dimchansky/meshpost)
 
 **Live demo:** [dimchansky.github.io/meshpost](https://dimchansky.github.io/meshpost/) — open on two devices or browser tabs to test direct peer-to-peer cursors and chat.
 
@@ -31,7 +32,7 @@ Meshpost connects browsers directly to send small binary packets (up to 16 KiB) 
 2. Import `joinRoom` and a signaling adapter (used only to help browsers find each other) in your browser app (use `@dimchansky/meshpost` if installed as a package, or `./dist/index.js` from a local build):
 
    ```ts
-   import { joinRoom, mqttSignaling } from './dist/index.js'
+   import { joinRoom, mqttSignaling } from '@dimchansky/meshpost'
 
    const encoder = new TextEncoder()
    const decoder = new TextDecoder()
