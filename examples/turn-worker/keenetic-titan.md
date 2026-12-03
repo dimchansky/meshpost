@@ -115,7 +115,9 @@ Generate a strong 32-byte shared secret (keep a copy for Step 5):
 head -c 32 /dev/urandom | base64 | tr -d '=\n'; echo
 ```
 
-Write the hardened config to **`/opt/etc/turnserver/turnserver.conf`** (Entware's `S90turnserver` init script reads from the `turnserver/` subdirectory):
+Write the hardened config to **`/opt/etc/turnserver/turnserver.conf`** (Entware's `S90turnserver` init script reads from the `turnserver/` subdirectory).
+
+> **Before running the command below:** replace **`REPLACE_WITH_YOUR_RANDOM_SECRET`** with the secret you generated above, and replace **`myhome.keenetic.pro`** (in both `realm` and `server-name`) with your own KeenDNS domain or DNS hostname.
 
 ```sh
 cat <<'EOF' > /opt/etc/turnserver/turnserver.conf
