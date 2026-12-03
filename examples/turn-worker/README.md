@@ -2,58 +2,201 @@
 
 This zero-dependency Cloudflare Worker issues short-lived WebRTC TURN credentials to authorized Meshpost clients.
 
-It enforces two layers of access control:
+It acts **only** as a lightweight credential broker at room-join time — **no WebRTC traffic ever passes through the Worker itself**.
 
-1. **Origin allowlist (`ALLOWED_ORIGINS`)** — only allowed browser origins receive CORS access.
-2. **Shared secret (`ACCESS_KEY`)** — clients send `POST` with `Authorization: Bearer <ACCESS_KEY>` (never in the URL query string), verified in constant time using `SHA-256` and `crypto.subtle.timingSafeEqual`.
+---
 
-It supports two TURN providers out of the box (selected automatically by configured secrets):
+## How it works
 
-- **Metered Open Relay** — 20 GB/month free, no credit card required, supports TCP/TLS on port 443.
-- **Cloudflare Realtime TURN** — 1 TB/month free (card required to activate), global Anycast.
+### Architecture overview
 
-## Deploy in 3 minutes
+```mermaid
+flowchart LR
+  subgraph Client["User Browser (Meshpost Playground)"]
+    App["Meshpost App<br/>(room + turnConfig)"]
+  end
 
-1. Install Wrangler (or use `npx wrangler`) and sign in to Cloudflare:
+  subgraph CF["Cloudflare Edge (Free Workers Plan)"]
+    Worker["TURN Broker Worker<br/>Checks Origin + ACCESS_KEY<br/>Holds provider API secrets"]
+  end
+
+  subgraph Provider["TURN Provider (Metered or Cloudflare Realtime)"]
+    API["Provider REST API<br/>Generates temporary creds"]
+    Relay["TURN Relay Server<br/>UDP / TCP / TLS"]
+  end
+
+  Peer["Remote Browser<br/>(Peer B)"]
+
+  App -- "1. POST + Bearer ACCESS_KEY<br/>(once on room join)" --> Worker
+  Worker -- "2. Fetch temp creds<br/>(provider API key stays here)" --> API
+  API -- "3. Short-lived iceServers" --> Worker
+  Worker -- "4. { iceServers }" --> App
+
+  App <-- "5a. Direct WebRTC P2P<br/>(preferred, 0 bytes via TURN)" --> Peer
+  App <-- "5b. Fallback via TURN<br/>(DTLS end-to-end encrypted)" --> Relay
+  Relay <-- "DTLS encrypted" --> Peer
+```
+
+**Key takeaway:**
+
+- **Direct P2P first:** WebRTC always tries a direct peer-to-peer connection (LAN / STUN) first. When direct P2P works, **0 bytes** go through the TURN server.
+- **Encrypted fallback:** Only when firewalls or strict NATs block direct P2P does WebRTC fall back to the TURN relay. All data remains end-to-end encrypted by WebRTC DTLS — the TURN provider cannot read your messages or canvas strokes.
+- **Worker stays out of the data path:** The Worker handles one tiny JSON request when you join a room, then does nothing during the session.
+
+---
+
+### Connection & authentication sequence
+
+```mermaid
+sequenceDiagram
+  autonumber
+  actor User as Browser (Playground)
+  participant Worker as Cloudflare Worker
+  participant Provider as Metered / CF Realtime API
+  participant TURN as TURN Relay Server
+  participant Peer as Remote Peer
+
+  User->>Worker: OPTIONS / (CORS preflight + Origin)
+  Worker-->>User: 204 No Content (if Origin in ALLOWED_ORIGINS)
+
+  User->>Worker: POST / (Origin + Authorization: Bearer ACCESS_KEY)
+  Note over Worker: Check Origin allowlist<br/>Compare SHA-256(token) vs SHA-256(ACCESS_KEY)<br/>with crypto.subtle.timingSafeEqual
+
+  alt Invalid Origin or ACCESS_KEY
+    Worker-->>User: 403 / 401 JSON error
+  else Authorized
+    Worker->>Provider: Request temporary ICE credentials (with secret API token)
+    Provider-->>Worker: Temporary TURN username + credential (TTL)
+    Worker-->>User: 200 { iceServers: [...] } (Cache-Control: no-store)
+  end
+
+  User->>Peer: Exchange SDP via signaling (MQTT / SSE)
+  alt Direct NAT traversal succeeds
+    User<<->>Peer: Direct P2P WebRTC DataChannel (0 bytes via TURN)
+  else Strict NAT / Firewall blocks direct path
+    User<<->>TURN: Encrypted DTLS packets (UDP/TCP/TLS)
+    TURN<<->>Peer: Forward encrypted DTLS packets
+  end
+```
+
+---
+
+## Security model (how your TURN quota is protected)
+
+| Layer                      | Where it lives                                    | What it protects against                                                                                                   |
+| -------------------------- | ------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| **Provider API secret**    | Cloudflare Worker Secret only (`wrangler secret`) | Never sent to browsers or committed to Git. Even someone with your invite link cannot call Metered or Cloudflare directly. |
+| **`ALLOWED_ORIGINS`**      | `wrangler.jsonc` `vars`                           | Stops third-party websites from calling your Worker from users' browsers (fail-closed if unset).                           |
+| **`ACCESS_KEY`**           | Cloudflare Worker Secret + `Advanced` UI / `#c=`  | Stops unauthorized users from requesting TURN creds. Verified in constant time; rotate it to revoke old invite links.      |
+| **Short-lived TURN creds** | Returned in memory to `RTCPeerConnection`         | Credentials expire automatically (`TURN_TTL_SECONDS`, default `3600`s) and are never cached (`Cache-Control: no-store`).   |
+| **Compact `#c=` invites**  | URL fragment (`#...`), cleared after join         | Fragments are never sent to web servers or `Referer` headers, and `history.replaceState` clears them from the address bar. |
+| **WebRTC DTLS**            | Built into browsers                               | End-to-end encrypts all Meshpost traffic so the TURN relay only sees encrypted packets.                                    |
+
+---
+
+## What accounts and credentials you need
+
+You need **two** things: a free **Cloudflare Workers** account (to host this broker) and **one TURN provider** (Metered or Cloudflare Realtime TURN).
+
+### Service 1: Cloudflare Workers (required for hosting the broker)
+
+1. Create a free account at [dash.cloudflare.com](https://dash.cloudflare.com) (Workers Free Plan: 100,000 requests/day, no credit card required).
+2. During deploy, `npx wrangler login` opens your browser to authorize the CLI.
+3. After `npx wrangler deploy`, Wrangler prints your Worker URL, for example:
+   `https://meshpost-turn-broker.<your-subdomain>.workers.dev`
+
+### Service 2: Choose ONE TURN provider
+
+#### Option A — Metered Open Relay (20 GB/month free, no credit card, port 443)
+
+Best if you want **zero billing setup** and **port 443 TLS** (bypasses strict office/hotel firewalls):
+
+1. Sign up for a free account at [metered.ca](https://www.metered.ca/tools/openrelay/) and open [dashboard.metered.ca](https://dashboard.metered.ca).
+2. Create an app (or select the default app). Note its **subdomain** (for example, if your app domain is `my-app.metered.live`, your `METERED_APP` value is `my-app`).
+3. Open **Developers → API Keys** and copy your **API Key** (`METERED_API_KEY`).
+
+#### Option B — Cloudflare Realtime TURN (1 TB/month free, global Anycast)
+
+Best if you want **1,000 GB/month free** on Cloudflare's global Anycast network (Cloudflare requires a payment method on file to activate Realtime, though the first 1 TB/month is $0):
+
+1. Open [dash.cloudflare.com](https://dash.cloudflare.com) → **Realtime → TURN**.
+2. Click **Create TURN key** and give it a name (e.g. `meshpost`).
+3. Copy the **TURN Key ID** (`CF_TURN_KEY_ID`) and **API Token** (`CF_TURN_API_TOKEN`).
+
+---
+
+## Configuration reference
+
+| Variable / Secret   | Where to set          | Required              | Description                                                                                      |
+| ------------------- | --------------------- | --------------------- | ------------------------------------------------------------------------------------------------ |
+| `ALLOWED_ORIGINS`   | `wrangler.jsonc`      | Yes                   | Comma-separated allowed browser origins (no trailing slash), e.g. `https://dimchansky.github.io` |
+| `TURN_TTL_SECONDS`  | `wrangler.jsonc`      | No (`3600` default)   | Credential lifetime in seconds for Cloudflare TURN (clamped to `60`–`86400`)                     |
+| `ACCESS_KEY`        | `wrangler secret put` | Yes                   | Shared secret you choose (e.g. generate with `openssl rand -base64 24`)                          |
+| `METERED_APP`       | `wrangler secret put` | Option A (Metered)    | Metered app subdomain only (e.g. `my-app` from `my-app.metered.live`)                            |
+| `METERED_API_KEY`   | `wrangler secret put` | Option A (Metered)    | Metered API key from Dashboard → Developers → API Keys                                           |
+| `CF_TURN_KEY_ID`    | `wrangler secret put` | Option B (Cloudflare) | Cloudflare Realtime TURN Key ID                                                                  |
+| `CF_TURN_API_TOKEN` | `wrangler secret put` | Option B (Cloudflare) | Cloudflare Realtime TURN Key API Token                                                           |
+
+> **Provider priority:** If both Cloudflare and Metered secrets are set, Cloudflare Realtime TURN is used. You can switch providers later by updating secrets without changing your Worker URL or playground code.
+
+---
+
+## Deploy step by step
+
+1. Sign in to Cloudflare from `examples/turn-worker/`:
 
    ```sh
    cd examples/turn-worker
    npx wrangler login
    ```
 
-2. Edit `ALLOWED_ORIGINS` in [wrangler.jsonc](./wrangler.jsonc) if you host the playground on a different domain (comma-separated, no trailing slashes).
+2. Review `ALLOWED_ORIGINS` in [wrangler.jsonc](./wrangler.jsonc). Add your playground origin(s), comma-separated with no trailing slashes (for example, `https://dimchansky.github.io,http://127.0.0.1:4173` if you also test locally).
 
-3. Set your shared access key (never commit secrets into `wrangler.jsonc`):
+3. Set your shared access key (generate a strong random string):
 
    ```sh
    npx wrangler secret put ACCESS_KEY
    ```
 
-4. Configure **one** TURN provider using `wrangler secret put`:
-   - **Option A — Metered (no credit card, port 443):**
+4. Set the secrets for **one** provider:
+   - **Option A — Metered:**
 
      ```sh
-     npx wrangler secret put METERED_APP      # subdomain only, e.g. my-app (from my-app.metered.live)
+     npx wrangler secret put METERED_APP
      npx wrangler secret put METERED_API_KEY
      ```
 
-   - **Option B — Cloudflare Realtime TURN (1 TB/month free):**
+   - **Option B — Cloudflare Realtime TURN:**
 
      ```sh
      npx wrangler secret put CF_TURN_KEY_ID
      npx wrangler secret put CF_TURN_API_TOKEN
      ```
 
-5. Deploy:
+5. Deploy the Worker:
 
    ```sh
    npx wrangler deploy
    ```
 
-6. Open the Meshpost playground, expand **Advanced (TURN relay)**, enter your Worker URL (`https://meshpost-turn-broker.<account>.workers.dev`) and your `ACCESS_KEY`, and optionally check **Remember on this device**.
+---
 
-## Security notes
+## Use it in the Meshpost Playground
 
-- Always set `ACCESS_KEY`, `CF_TURN_API_TOKEN`, and `METERED_API_KEY` via `wrangler secret put` — never hardcode them in `wrangler.jsonc`.
-- Rotating `ACCESS_KEY` (`npx wrangler secret put ACCESS_KEY`) immediately revokes all previously shared `#c=` invite links that carried the old key.
-- Pages opened via `file://` send `Origin: null` and cannot call a CORS-protected TURN worker; host the playground over `https://` (such as GitHub Pages) or `http://localhost`.
+1. Open the playground (for example, `https://dimchansky.github.io/meshpost/`).
+2. Expand **Advanced (TURN relay)**.
+3. Paste your deployed Worker URL (`https://meshpost-turn-broker.<your-subdomain>.workers.dev`) into **TURN worker URL**.
+4. Paste your `ACCESS_KEY` into **Access key**.
+5. Optionally check **Remember TURN settings on this device** so new rooms you create reuse your TURN settings automatically.
+6. Click **Join room**.
+   - A **`TURN`** badge appears next to the room title once credentials are loaded.
+   - Click **Copy invite link** or **Share** to invite a friend — the compact `#c=...` link carries the TURN URL and access key so they connect in one tap without manual setup.
+   - Tap any connected peer's pill in **In this room:** to see whether WebRTC chose **`Direct P2P`** or **`Relayed (TURN)`**.
+
+---
+
+## Operational notes
+
+- **Revoking access:** Run `npx wrangler secret put ACCESS_KEY` with a new secret. Every old `#c=` invite link containing the previous key immediately stops receiving new TURN credentials (`401`).
+- **Never commit secrets:** Keep `ACCESS_KEY`, `METERED_API_KEY`, and `CF_TURN_API_TOKEN` exclusively in `wrangler secret put` — never in `wrangler.jsonc`.
+- **`file://` limitation:** Local HTML files opened via `file://` send `Origin: null` and cannot call a CORS-protected Worker. Host the playground over `https://` (such as GitHub Pages) or `http://localhost` / `http://127.0.0.1`.
