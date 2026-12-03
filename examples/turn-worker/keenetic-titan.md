@@ -65,37 +65,62 @@ For `coturn` alone (~3 MB installed, zero runtime writes once file logging is di
 ## Step 1: Enable OPKG and install Entware
 
 1. In the Keenetic Web UI, go to **Management → System Settings → Component options**.
-2. Install **Open Package support** (`OPKG`) — and **Ext2/Ext3/Ext4 file system support** if using a USB drive. Wait for the router to reboot.
-3. Download the official Entware installer archive matching your Titan model:
-   - **KN-1811 / KN-1812 (`aarch64`):** `aarch64-installer.tar.gz` from `https://bin.entware.net/aarch64-k3.10/installer/`
-   - **KN-1810 (`mipsel`):** `mipsel-installer.tar.gz` from `https://bin.entware.net/mipselsf-k3.4/installer/`
-4. Create a folder named `install` in the root of **Internal storage** (`storage`) — or your `ext4` USB drive — via SMB/file sharing, and copy the `.tar.gz` file into `install/`.
-5. Go to **Applications → OPKG Package Manager**, enable it, and select **Internal storage** (or your USB drive) in **Drive** → **Save**.
-   _(Alternatively, via Keenetic CLI: `opkg disk storage:/`)_
-6. Check **Diagnostics → System Log** until you see `Entware installed!`.
+2. Install **Open Package support** (`OPKG`) — and **Ext2/Ext3/Ext4 file system support** only if using an external USB drive. Wait for the router to reboot.
+3. Open the Keenetic Web CLI in your browser at `http://192.168.1.1/a` (use your router's LAN IP) and run these 3 commands to install Entware directly onto **Internal storage** (no USB drive or SMB needed):
+   - **For KN-1810 (`mipsel`):**
+
+     ```text
+     opkg disk storage: https://bin.entware.net/mipselsf-k3.4/installer/mipsel-installer.tar.gz
+     opkg initrc /opt/etc/init.d/rc.unslung
+     system configuration save
+     ```
+
+   - **For KN-1811 / KN-1812 (`aarch64`):**
+
+     ```text
+     opkg disk storage: https://bin.entware.net/aarch64-k3.10/installer/aarch64-installer.tar.gz
+     opkg initrc /opt/etc/init.d/rc.unslung
+     system configuration save
+     ```
+
+   _(Note: Do **not** unmount or detach `storage:` after installation — Entware, Dropbear SSH, and `coturn` live there, and the installer automatically deletes the `.tar.gz` archive after unpacking.)_
+
+4. Open **Management → Diagnostics → System Log** (click **Show log**) and wait ~30–60 seconds until you see `[5/5]` (`Entware installed!`).
 
 ---
 
 ## Step 2: Install and harden `coturn`
 
-Connect to Entware over SSH (default port **`222`**, user **`root`**, router admin password):
+Connect to Entware's Dropbear SSH server on port **`222`** (this is separate from the Keenetic Web UI `admin` account; the initial login is **`root`** with default password **`keenetic`**):
 
 ```sh
 ssh -p 222 root@192.168.1.1
-opkg update
-opkg install coturn
+```
+
+**Immediately change the default `root` password:**
+
+```sh
+passwd
+```
+
+Install `coturn`:
+
+```sh
+opkg update && opkg install coturn
 ```
 
 Generate a strong 32-byte shared secret (keep a copy for Step 5):
 
 ```sh
-head -c 32 /dev/urandom | base64 | tr -d '=\n'
+head -c 32 /dev/urandom | base64 | tr -d '=\n'; echo
 ```
 
-Create `/opt/etc/turnserver.conf` with strict security hardening:
+Write the hardened config to **`/opt/etc/turnserver/turnserver.conf`** (Entware's `S90turnserver` init script reads from the `turnserver/` subdirectory):
 
-```ini
+```sh
+cat <<'EOF' > /opt/etc/turnserver/turnserver.conf
 # --- Network & Ports ---
+listening-ip=0.0.0.0
 listening-port=3478
 min-port=49152
 max-port=49252
@@ -105,8 +130,8 @@ no-tls
 no-dtls
 
 # Set your public domain (KeenDNS Direct access or DNS A record).
-realm=myhome.keenetic.link
-server-name=myhome.keenetic.link
+realm=myhome.keenetic.pro
+server-name=myhome.keenetic.pro
 
 # If your ISP gives a static white IP, you can optionally pin it:
 # external-ip=203.0.113.10
@@ -148,12 +173,8 @@ max-bps=500000
 # --- Flash Wear Protection (essential on Internal storage) ---
 no-stdout-log
 log-file=/dev/null
-```
-
-Lock down file permissions so only `root` can read `static-auth-secret`:
-
-```sh
-chmod 600 /opt/etc/turnserver.conf
+EOF
+chmod 600 /opt/etc/turnserver/turnserver.conf
 ```
 
 ### Why each security setting matters
@@ -179,34 +200,23 @@ pkey=/opt/etc/coturn/privkey.pem
 
 ---
 
-## Step 3: Autostart script (and dynamic IP hook)
+## Step 3: Start `coturn` (autostart is built in)
 
-Check if Entware installed an init script in `/opt/etc/init.d/`. If not, create `/opt/etc/init.d/S99coturn`:
-
-```sh
-cat <<'EOF' > /opt/etc/init.d/S99coturn
-#!/bin/sh
-
-ENABLED=yes
-PROCS=turnserver
-ARGS="-c /opt/etc/turnserver.conf -o"
-PREARGS=""
-DESC=$PROCS
-PATH=/opt/sbin:/opt/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-
-. /opt/etc/init.d/rc.func
-EOF
-chmod +x /opt/etc/init.d/S99coturn
-/opt/etc/init.d/S99coturn start
-```
-
-Verify it is running:
+Entware's `coturn` package ships with `/opt/etc/init.d/S90turnserver` (already pointing to `/opt/etc/turnserver/turnserver.conf` with `ENABLED=yes`). Restart it and verify it binds to `0.0.0.0:3478` (both TCP and UDP):
 
 ```sh
-ps | grep turnserver
+/opt/etc/init.d/S90turnserver restart
+netstat -tulnp 2>/dev/null | grep 3478
 ```
 
-_(Note: If your ISP changes your white IP dynamically on PPPoE/DHCP reconnects, you can restart `coturn` automatically on WAN IP changes by adding a small hook script in `/opt/etc/ndm/ifipchanged.d/01-coturn.sh` that calls `/opt/etc/init.d/S99coturn restart`.)_
+Expected output:
+
+```text
+tcp        0      0 0.0.0.0:3478            0.0.0.0:*               LISTEN      .../turnserver
+udp        0      0 0.0.0.0:3478            0.0.0.0:*                           .../turnserver
+```
+
+_(Note: If your ISP changes your white IP dynamically on PPPoE/DHCP reconnects, you can restart `coturn` automatically on WAN IP changes by adding a small hook script in `/opt/etc/ndm/ifipchanged.d/01-coturn.sh` that calls `/opt/etc/init.d/S90turnserver restart`.)_
 
 ---
 
@@ -214,30 +224,42 @@ _(Note: If your ISP changes your white IP dynamically on PPPoE/DHCP reconnects, 
 
 Because `coturn` runs **directly on the router** (not on a LAN computer), use **Network Rules → Firewall** (not _Port Forwarding_):
 
-1. Open **Network Rules → Firewall** → select your WAN interface (for example, **Ethernet Cable** / **ISP**).
-2. Add **Permit** rules for incoming traffic to the router:
-   - **UDP** destination port **`3478`**
-   - **TCP** destination port **`3478`**
-   - **UDP** destination port range **`49152–49252`**
-   - _(Optional, only if TLS is enabled)_ **TCP** destination port **`5349`**
-3. _(Optional, for `Home` ↔ `Guest` Wi-Fi rooms behind the same router):_ Add matching **Permit** rules on the **Guest** interface for destination ports `3478` (UDP/TCP) and `49152–49252` (UDP) to the router — without opening access to your `Home` LAN.
+1. Open **Network Rules → Firewall** → **IPv4** → click **+ Add rule**.
+2. Create **3 rules** on your WAN interface (for example, **Ethernet ISP**), making sure **Enable rule** is checked on each:
+
+   | Name             | Interface    | Action | Source / Dest IP | Protocol | Destination port number       |
+   | ---------------- | ------------ | ------ | ---------------- | -------- | ----------------------------- |
+   | `TURN UDP 3478`  | Ethernet ISP | Permit | Any / Any        | UDP      | **Equals** → `3478`           |
+   | `TURN TCP 3478`  | Ethernet ISP | Permit | Any / Any        | TCP      | **Equals** → `3478`           |
+   | `TURN Relay UDP` | Ethernet ISP | Permit | Any / Any        | UDP      | **Range** → `49152` – `49252` |
+
+3. From an **external** network (not your home LAN or router VPN), verify port `3478` is reachable:
+
+   ```sh
+   nc -vz -w 4 myhome.keenetic.pro 3478
+   ```
+
+4. _(Optional, for `Home` ↔ `Guest` Wi-Fi rooms behind the same router):_ Add matching **Permit** rules on the **Guests** interface for ports `3478` (UDP/TCP) and `49152–49252` (UDP) — without opening access to your `Home` LAN.
 
 ---
 
 ## Step 5: Connect to Cloudflare Worker (Option C)
 
-From `examples/turn-worker/`, set the Option C secrets (remember: if Cloudflare or Metered secrets are also set, remove them with `wrangler secret delete` or Option C won't be selected):
+From `examples/turn-worker/`, deploy the Worker first (Wrangler requires the Worker to exist before setting secrets), then upload the 3 secrets:
 
 ```sh
 cd examples/turn-worker
+npx wrangler login
+npx wrangler deploy
 npx wrangler secret put ACCESS_KEY
 npx wrangler secret put COTURN_URLS
 # Example value (comma-separated, turn:/turns: only — Meshpost already includes default STUN):
-# turn:myhome.keenetic.link:3478?transport=udp,turn:myhome.keenetic.link:3478?transport=tcp
+# turn:myhome.keenetic.pro:3478?transport=udp,turn:myhome.keenetic.pro:3478?transport=tcp
 npx wrangler secret put COTURN_SECRET
-# Paste the exact static-auth-secret from /opt/etc/turnserver.conf
-npx wrangler deploy
+# Paste the exact static-auth-secret from /opt/etc/turnserver/turnserver.conf
 ```
+
+_(Generate a strong URL-safe `ACCESS_KEY` on macOS/Linux with `openssl rand -base64 24 | tr '+/' '-_' | tr -d '='`. If Cloudflare or Metered secrets were previously set, remove them with `npx wrangler secret delete` so Option C is selected.)\_
 
 ---
 
@@ -250,12 +272,12 @@ npx wrangler deploy
    - Join the same room from a second device on a different network (e.g., phone on cellular 4G/5G) using the `#c=` invite link.
    - Tap the remote peer's pill in **In this room:** — it will show **`Direct P2P`** when direct NAT traversal succeeds, or **`Relayed (TURN)`** when relayed through your Keenetic Titan.
 3. **Verify SSRF protection:**
-   - Confirm `/opt/etc/turnserver.conf` has `chmod 600` and all `denied-peer-ip` lines use hyphenated ranges (`start-end`).
+   - Confirm `/opt/etc/turnserver/turnserver.conf` has `chmod 600` and all `denied-peer-ip` lines use hyphenated ranges (`start-end`).
 
 ---
 
 ## Honest trade-offs & maintenance
 
 - **Home IP visibility:** Anyone who receives your invite link can see your KeenDNS hostname / home IP in the `turn:` URL. Share links only with people you trust.
-- **Secret rotation:** Rotate `ACCESS_KEY` (`wrangler secret put ACCESS_KEY`) to revoke old `#c=` invite links. Rotate `COTURN_SECRET` in both `/opt/etc/turnserver.conf` and `wrangler secret put COTURN_SECRET` if you suspect exposure.
+- **Secret rotation:** Rotate `ACCESS_KEY` (`wrangler secret put ACCESS_KEY`) to revoke old `#c=` invite links. Rotate `COTURN_SECRET` in both `/opt/etc/turnserver/turnserver.conf` and `wrangler secret put COTURN_SECRET` if you suspect exposure.
 - **Updates:** Periodically run `opkg update && opkg upgrade` over SSH to keep `coturn` patched.
