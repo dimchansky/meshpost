@@ -16,6 +16,12 @@ Meshpost connects browsers directly to send small binary packets (up to 16 KiB) 
 1. Install from npm, or clone and build from source (requires Node.js 22+):
 
    ```sh
+   npm install @dimchansky/meshpost
+   ```
+
+   Or build from source:
+
+   ```sh
    git clone https://github.com/dimchansky/meshpost.git
    cd meshpost
    npm ci
@@ -251,19 +257,19 @@ Open **dist/playground.html** directly in two browsers (`file://`). Enter the sa
 - [examples/playground/app.js](examples/playground/app.js) — Shows `joinRoom` (with auto-generated password and invite links), `createChannel('pointer')` (unreliable cursor and click ripples, ignoring out-of-order updates), `createChannel('draw')` (reliable collaborative canvas strokes, late-join snapshots, and clear actions), `createChannel('chat')` (group messages), `createChannel('direct')` (private messages to one peer), `createChannel('profile')` (display names without a server), `room.getStats()` (live ping and route tooltips), checking `SendResult`, and manual exchange.
 - [examples/playground/relay.js](examples/playground/relay.js) — Shows how to write a custom `Signaling` adapter using Server-Sent Events with a fallback to `tabSignaling()`.
 - [examples/playground/index.html](examples/playground/index.html) — Minimal HTML markup for the playground.
-- [examples/turn-worker/](examples/turn-worker/README.md) — Ready-to-deploy Cloudflare Worker template that issues short-lived TURN credentials (supporting Metered Open Relay and Cloudflare Realtime TURN) behind an `Origin` allowlist and shared access key.
+- [examples/turn-worker/](examples/turn-worker/README.md) — Ready-to-deploy Cloudflare Worker template that issues short-lived TURN credentials (supporting Metered Open Relay, Cloudflare Realtime TURN, and self-hosted `coturn`) behind an `Origin` allowlist and shared access key.
 
 ## Project layout and tests
 
-| Path                    | Purpose                                                            |
-| ----------------------- | ------------------------------------------------------------------ |
-| `src/`                  | Core room lifecycle, channels, and signaling adapters              |
-| `examples/playground/`  | Interactive demo source                                            |
-| `examples/turn-worker/` | Optional Cloudflare Worker credential broker for Metered / CF TURN |
-| `examples/build.mjs`    | Bundles the playground into one portable HTML file                 |
-| `examples/serve.mjs`    | Local dev server with a Server-Sent Events signaling relay         |
-| `tests/`                | Playwright E2E tests using real browser WebRTC data channels       |
-| `dist/`                 | Built ES modules, `.d.ts` declarations, and `playground.html`      |
+| Path                    | Purpose                                                                        |
+| ----------------------- | ------------------------------------------------------------------------------ |
+| `src/`                  | Core room lifecycle, channels, and signaling adapters                          |
+| `examples/playground/`  | Interactive demo source                                                        |
+| `examples/turn-worker/` | Optional Cloudflare Worker credential broker for Metered, CF TURN, or `coturn` |
+| `examples/build.mjs`    | Bundles the playground into one portable HTML file                             |
+| `examples/serve.mjs`    | Local dev server with a Server-Sent Events signaling relay                     |
+| `tests/`                | Playwright E2E tests using real browser WebRTC data channels                   |
+| `dist/`                 | Built ES modules, `.d.ts` declarations, and `playground.html`                  |
 
 Run the test suite:
 

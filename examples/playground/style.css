@@ -388,6 +388,10 @@ button.danger:hover:not(:disabled) {
   text-align: center;
 }
 
+#error:empty {
+  display: none;
+}
+
 .session-bar {
   display: flex;
   flex-wrap: wrap;
@@ -722,7 +726,15 @@ button.danger:hover:not(:disabled) {
 
   button,
   .button-link,
-  .github-link {
+  .github-link,
+  .advanced-box summary,
+  .checkbox-label {
+    min-height: 2.75rem;
+  }
+
+  .mode-switch a {
+    display: inline-flex;
+    align-items: center;
     min-height: 2.75rem;
   }
 

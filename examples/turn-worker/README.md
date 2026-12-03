@@ -122,7 +122,7 @@ The Meshpost playground's **TURN broker URL** field expects an **HTTPS credentia
 
 ## What accounts and credentials you need
 
-You need **two** things: a free **Cloudflare Workers** account (to host this broker) and **one TURN provider** (Metered or Cloudflare Realtime TURN).
+You need **two** things: a free **Cloudflare Workers** account (to host this broker) and **one TURN provider** (Metered, Cloudflare Realtime TURN, or self-hosted `coturn`).
 
 ### Service 1: Cloudflare Workers (required for hosting the broker)
 
@@ -188,13 +188,19 @@ Best if you run your own `coturn` server (on a VPS, Raspberry Pi, or a **Keeneti
 
 2. Review `ALLOWED_ORIGINS` in [wrangler.jsonc](./wrangler.jsonc). Add your playground origin(s), comma-separated with no trailing slashes (for example, `https://dimchansky.github.io,http://127.0.0.1:4173` if you also test locally).
 
-3. Set your shared access key (generate a strong random string):
+3. Deploy the Worker first (Wrangler requires the Worker to exist before setting secrets; until secrets are configured, it fails closed with `500`):
+
+   ```sh
+   npx wrangler deploy
+   ```
+
+4. Set your shared access key (generate a strong random string):
 
    ```sh
    npx wrangler secret put ACCESS_KEY
    ```
 
-4. Set the secrets for **one** provider:
+5. Set the secrets for **one** provider:
    - **Option A — Metered:**
 
      ```sh
@@ -215,12 +221,6 @@ Best if you run your own `coturn` server (on a VPS, Raspberry Pi, or a **Keeneti
      npx wrangler secret put COTURN_URLS
      npx wrangler secret put COTURN_SECRET
      ```
-
-5. Deploy the Worker:
-
-   ```sh
-   npx wrangler deploy
-   ```
 
 ---
 

@@ -17,6 +17,7 @@ function jsonResponse(body, status, extraHeaders = {}) {
     headers: {
       'Content-Type': 'application/json',
       'Cache-Control': 'no-store',
+      'X-Content-Type-Options': 'nosniff',
       ...extraHeaders
     }
   })
@@ -163,7 +164,10 @@ export default {
     const match = /^Bearer\s+(.+)$/i.exec(authHeader)
     const token = match ? match[1].trim() : ''
     if (!token || !(await constantTimeEqual(token, env.ACCESS_KEY))) {
-      return jsonResponse({ error: 'Invalid access key' }, 401, corsHeaders)
+      return jsonResponse({ error: 'Invalid access key' }, 401, {
+        ...corsHeaders,
+        'WWW-Authenticate': 'Bearer'
+      })
     }
 
     try {

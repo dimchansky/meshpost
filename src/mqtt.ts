@@ -15,13 +15,13 @@ export const defaultMqttRelays: readonly string[] = Object.freeze([
 ])
 
 export interface MqttSignalingOptions {
-  /** MQTT-over-WebSocket broker URLs to connect to in parallel for redundancy. */
+  /** MQTT-over-WebSocket broker URLs to connect to in parallel for redundancy. @default defaultMqttRelays */
   urls?: readonly string[]
   /** Application namespace mixed into the hashed room topic. */
   appId?: string
   /** Optional shared password to encrypt signaling payloads with AES-256-GCM (requires secure context). */
   password?: string
-  /** Maximum time in milliseconds to wait for CONNECT -> CONNACK -> SUBACK per broker. Defaults to 10000. */
+  /** Maximum time in milliseconds to wait for CONNECT -> CONNACK -> SUBACK per broker. @default 10000 */
   handshakeTimeoutMs?: number
 }
 
@@ -163,7 +163,11 @@ function parseMqttFrames(buffer: Uint8Array, handlers: FrameHandlers): Uint8Arra
     }
     offset = end
   }
-  return offset === 0 ? buffer : buffer.subarray(offset)
+  return offset === 0
+    ? buffer
+    : offset === buffer.length
+      ? new Uint8Array(0)
+      : buffer.subarray(offset)
 }
 
 async function deriveKey(password: string, salt: string): Promise<CryptoKey> {
@@ -335,8 +339,13 @@ export function mqttSignaling(options: MqttSignalingOptions = {}): Signaling {
       const plain = encoder.encode(
         JSON.stringify({ ...body, from: discovery.self, mid, ts: Date.now() })
       )
-      const key = resolvedKey ?? (keyPromise ? await keyPromise : undefined)
-      const payload = key ? await sealPayload(key, plain, targetTopic) : plain
+      let payload: Uint8Array
+      try {
+        const key = resolvedKey ?? (keyPromise ? await keyPromise : undefined)
+        payload = key ? await sealPayload(key, plain, targetTopic) : plain
+      } catch {
+        return
+      }
       if (closed) return
       const frame = buildPublish(targetTopic, payload)
       for (const ws of targetSockets ?? readySockets) {
@@ -352,8 +361,14 @@ export function mqttSignaling(options: MqttSignalingOptions = {}): Signaling {
 
     const handlePayload = async (msgTopic: string, raw: Uint8Array) => {
       if (closed) return
-      const key = resolvedKey ?? (keyPromise ? await keyPromise : undefined)
-      const plain = key ? await openPayload(key, raw, msgTopic) : raw
+      let key: CryptoKey | undefined
+      let plain: Uint8Array | null
+      try {
+        key = resolvedKey ?? (keyPromise ? await keyPromise : undefined)
+        plain = key ? await openPayload(key, raw, msgTopic) : raw
+      } catch {
+        return
+      }
       if (!plain || closed) return
       let data: Partial<MqttMessage> | null = null
       try {
@@ -509,6 +524,7 @@ export function mqttSignaling(options: MqttSignalingOptions = {}): Signaling {
             awaitingPong = false
           },
           onPublish(msg) {
+            if (!subscribed) return
             if (msg.topic === roomTopic || msg.topic === inboxTopic) {
               void handlePayload(msg.topic, msg.payload)
             }

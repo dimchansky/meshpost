@@ -1016,7 +1016,7 @@ test('mqttSignaling deduplicates across multiple live brokers, splits unicast to
           const room = (window.room = Meshpost.joinRoom(roomName, {
             signaling: Meshpost.mqttSignaling({ urls, password }),
             rtcConfig: { iceServers: [] },
-            turnConfig: [{ urls: 'stun:stun.cloudflare.com:3478' }],
+            turnConfig: [{ urls: 'stun:192.0.2.1:3478' }],
             iceGatheringTimeoutMs: 500
           }))
           room.onPeerJoin((id) => lifecycle.push(['join', id]))

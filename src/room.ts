@@ -105,7 +105,7 @@ function listeners<T extends unknown[]>() {
         try {
           fn(...args)
         } catch (error) {
-          globalThis.reportError(error)
+          globalThis.reportError?.(error)
         }
       }
     },

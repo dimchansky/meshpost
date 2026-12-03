@@ -196,8 +196,8 @@ If you want `turns:` over TLS (helpful on strict networks that inspect port `347
 tls-listening-port=5349
 no-tlsv1
 no-tlsv1_1
-cert=/opt/etc/coturn/fullchain.pem
-pkey=/opt/etc/coturn/privkey.pem
+cert=/opt/etc/turnserver/fullchain.pem
+pkey=/opt/etc/turnserver/privkey.pem
 ```
 
 ---

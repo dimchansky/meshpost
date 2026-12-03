@@ -554,6 +554,21 @@ function isLocalHost(hostname) {
   )
 }
 
+function validateRelayUrl(raw) {
+  let parsed
+  try {
+    parsed = new URL(raw)
+  } catch {
+    throw new Error('Relay URL must be a valid wss:// URL')
+  }
+  const isLocalWs =
+    parsed.protocol === 'ws:' && ['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname)
+  if (parsed.protocol !== 'wss:' && !isLocalWs) {
+    throw new Error('Relay URL must use wss:// (or ws://localhost for local testing)')
+  }
+  return parsed.toString()
+}
+
 function createSignaling(useManual, relayUrl) {
   if (useManual) {
     manual = manualSignaling(handleManualOutgoing)
@@ -561,7 +576,7 @@ function createSignaling(useManual, relayUrl) {
   }
   manual = undefined
   if (relayUrl) {
-    return mqttSignaling({ urls: [relayUrl] })
+    return mqttSignaling({ urls: [validateRelayUrl(relayUrl)] })
   }
   if (location.protocol === 'file:' || !isLocalHost(location.hostname)) {
     return mqttSignaling()
@@ -586,6 +601,9 @@ async function connectRoom(name) {
   }, 6000)
 
   try {
+    if (!/^[a-zA-Z0-9_-]{1,64}$/.test(name)) {
+      throw new Error('Room name must be 1 to 64 letters, digits, hyphens, or underscores')
+    }
     const useManual = activeMode
     const relayUrl = activeRelay
     const pass = el('password').disabled ? '' : el('password').value.trim()
@@ -1071,16 +1089,17 @@ function resizeCanvas() {
   const canvas = el('canvas')
   const w = canvas.clientWidth
   const h = canvas.clientHeight
-  if (!w || !h) return
+  if (!w || !h) return false
   const dpr = Math.min(window.devicePixelRatio || 1, 2)
   const targetW = Math.round(w * dpr)
   const targetH = Math.round(h * dpr)
-  if (canvas.width === targetW && canvas.height === targetH) return
+  if (canvas.width === targetW && canvas.height === targetH) return false
   canvas.width = targetW
   canvas.height = targetH
   const ctx = canvas.getContext('2d')
   if (ctx) ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
   redrawCanvas()
+  return true
 }
 
 function updateDrawButtons() {
@@ -1109,10 +1128,10 @@ function appendPeerSegments(peerId, segments) {
     list.splice(0, list.length - maxSegmentsPerPeer)
     evicted = true
   }
-  resizeCanvas()
+  const resized = resizeCanvas()
   if (evicted) {
-    redrawCanvas()
-  } else {
+    if (!resized) redrawCanvas()
+  } else if (!resized) {
     const canvas = el('canvas')
     const w = canvas.clientWidth
     const h = canvas.clientHeight
@@ -1213,9 +1232,12 @@ function fallbackCopyText(text) {
   tmp.value = text
   tmp.setAttribute('readonly', '')
   tmp.style.position = 'fixed'
+  tmp.style.top = '0'
+  tmp.style.left = '0'
   tmp.style.opacity = '0'
   document.body.append(tmp)
   tmp.select()
+  tmp.setSelectionRange(0, text.length)
   let copied = false
   try {
     copied = document.execCommand('copy')

@@ -1,6 +1,7 @@
 {
   "name": "@dimchansky/meshpost",
   "version": "0.1.0",
+  "author": "Dmitrij Koniajev",
   "license": "MIT",
   "type": "module",
   "sideEffects": false,
