@@ -1,0 +1,118 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - name: Verify tag matches package.json and package-lock.json
+        run: |
+          node - <<'EOF'
+          const fs = require('node:fs');
+          const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
+          const lock = JSON.parse(fs.readFileSync('package-lock.json', 'utf8'));
+          const tag = process.env.GITHUB_REF_NAME;
+          if ('v' + pkg.version !== tag) {
+            throw new Error('Tag ' + tag + ' does not match package.json version ' + pkg.version);
+          }
+          if (lock.version !== pkg.version || lock.packages?.['']?.version !== pkg.version) {
+            throw new Error('package-lock.json version does not match package.json version ' + pkg.version);
+          }
+          EOF
+      - run: npm ci
+      - run: npm run format:check
+      - run: npm run build
+      - run: npm run check:pkg
+      - run: npx playwright install --with-deps chromium
+      - run: npm test
+
+  publish:
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+      - name: Verify npm version supports OIDC Trusted Publishing (>= 11.5.1)
+        run: |
+          NPM_VER="$(npm --version)"
+          echo "npm version: $NPM_VER"
+          NPM_VER="$NPM_VER" node <<'EOF'
+          const ver = process.env.NPM_VER ?? '';
+          const [maj, min, pat] = ver.split('-')[0].split('.').map(Number);
+          const ok = maj > 11 || (maj === 11 && (min > 5 || (min === 5 && pat >= 1)));
+          if (!ok) {
+            throw new Error('npm >= 11.5.1 required for OIDC Trusted Publishing, got ' + ver);
+          }
+          EOF
+      - run: npm ci
+      - name: Verify tarball contents
+        run: |
+          npm run clean
+          npm run build
+          PACK_JSON="$(npm pack --dry-run --json --ignore-scripts)"
+          PACK_JSON="$PACK_JSON" node <<'EOF'
+          const info = JSON.parse(process.env.PACK_JSON);
+          const files = info[0].files.map((f) => f.path);
+          console.log('Tarball files:', files);
+          const required = ['dist/index.js', 'dist/index.d.ts', 'docs/behavior.md', 'README.md', 'LICENSE'];
+          for (const req of required) {
+            if (!files.includes(req)) throw new Error('Missing required file in tarball: ' + req);
+          }
+          const forbidden = files.filter(
+            (f) => f === 'dist/playground.html' || f.startsWith('ai-context/') || f.startsWith('tests/')
+          );
+          if (forbidden.length > 0) {
+            throw new Error('Forbidden files in tarball: ' + forbidden.join(', '));
+          }
+          EOF
+      - name: Publish to npm
+        run: |
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            npm publish --provenance --access public --tag next
+          else
+            npm publish --provenance --access public
+          fi
+
+  github-release:
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "Release $GITHUB_REF_NAME already exists"
+          elif [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes --prerelease
+          else
+            gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes
+          fi
