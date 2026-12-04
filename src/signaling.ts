@@ -1,7 +1,18 @@
+/** Individual ICE candidate entry carried inside a Trickle ICE `'ice'` signal. */
+export interface IceCandidatePayload {
+  /** SDP candidate attribute string (`''` signals end-of-candidates). */
+  readonly candidate: string
+  /** Optional media stream identification tag. */
+  readonly sdpMid?: string | null
+  /** Optional zero-based media description index. */
+  readonly sdpMLineIndex?: number | null
+}
+
 /** Discovery supplies peer IDs. Only the two endpoints interpret the signal payload. */
 export type Signal =
   | { kind: 'need'; previous: number | null }
   | { kind: 'offer' | 'answer'; attempt: number; sdp: string }
+  | { kind: 'ice'; attempt: number; candidates: readonly IceCandidatePayload[] }
 
 /** Connection state reported by a signaling adapter. */
 export type SignalingState = 'connecting' | 'online' | 'offline' | 'closed'
@@ -31,6 +42,8 @@ export interface Discovery {
 
 /** Active signaling handle returned by a `Signaling` adapter factory. */
 export interface SignalingSession {
+  /** Set `true` if this adapter supports incremental Trickle ICE (`{ kind: 'ice' }`) messages. */
+  readonly trickle?: boolean
   /** Send a signal to a peer. Return `true` if accepted, or `false` if signaling is unavailable. */
   send(to: string, signal: Signal): boolean
   /** Shut down the signaling adapter and release all sockets/timers. */
@@ -72,7 +85,29 @@ export function namespaceHash(input: string): string {
   return (h2 >>> 0).toString(16).padStart(8, '0') + (h1 >>> 0).toString(16).padStart(8, '0')
 }
 
-/** Type guard validating a parsed signaling payload (`need`, `offer`, or `answer`). */
+function isIceCandidatePayload(value: unknown): value is IceCandidatePayload {
+  if (!value || typeof value !== 'object') return false
+  const c = value as Record<string, unknown>
+  if (typeof c.candidate !== 'string' || c.candidate.length > 1024) return false
+  if (
+    c.sdpMid !== undefined &&
+    c.sdpMid !== null &&
+    (typeof c.sdpMid !== 'string' || c.sdpMid.length > 64)
+  )
+    return false
+  if (
+    c.sdpMLineIndex !== undefined &&
+    c.sdpMLineIndex !== null &&
+    (typeof c.sdpMLineIndex !== 'number' ||
+      !Number.isSafeInteger(c.sdpMLineIndex) ||
+      c.sdpMLineIndex < 0 ||
+      c.sdpMLineIndex > 65535)
+  )
+    return false
+  return true
+}
+
+/** Type guard validating a parsed signaling payload (`need`, `offer`, `answer`, or `ice`). */
 export function isSignal(value: unknown): value is Signal {
   if (!value || typeof value !== 'object') return false
   if (!('kind' in value)) return false
@@ -84,6 +119,20 @@ export function isSignal(value: unknown): value is Signal {
           Number.isSafeInteger(value.previous) &&
           value.previous > 0 &&
           value.previous <= maxAttemptNumber))
+    )
+  }
+  if (value.kind === 'ice') {
+    return (
+      'attempt' in value &&
+      typeof value.attempt === 'number' &&
+      Number.isSafeInteger(value.attempt) &&
+      value.attempt > 0 &&
+      value.attempt <= maxAttemptNumber &&
+      'candidates' in value &&
+      Array.isArray(value.candidates) &&
+      value.candidates.length > 0 &&
+      value.candidates.length <= 32 &&
+      value.candidates.every(isIceCandidatePayload)
     )
   }
   return (
@@ -99,11 +148,30 @@ export function isSignal(value: unknown): value is Signal {
   )
 }
 
+const localMdnsCandidatePattern =
+  /^(?:a=)?candidate:\S+ (\d+) udp \d+ [a-z0-9.-]+\.local (\d+) typ host(?: |$)/i
+
 /** Add a fallback for co-located endpoints when multicast DNS is unavailable.
  * Preserve the original candidate and its priority. Never transmit this local hint.
  */
 export function withLoopbackFallback<T extends Signal>(signal: T): T {
   if (signal.kind === 'need') return signal
+  if (signal.kind === 'ice') {
+    let index = 0
+    const out: IceCandidatePayload[] = []
+    for (const item of signal.candidates) {
+      out.push(item)
+      const match = localMdnsCandidatePattern.exec(item.candidate)
+      if (match) {
+        out.push({
+          candidate: `candidate:mp${++index} ${match[1]} udp 1 127.0.0.1 ${match[2]} typ host`,
+          ...(item.sdpMid !== undefined ? { sdpMid: item.sdpMid } : {}),
+          ...(item.sdpMLineIndex !== undefined ? { sdpMLineIndex: item.sdpMLineIndex } : {})
+        })
+      }
+    }
+    return index ? ({ ...signal, candidates: out } as T) : signal
+  }
   const eol = signal.sdp.includes('\r\n') ? '\r\n' : '\n'
   let index = 0
   const lines: string[] = []

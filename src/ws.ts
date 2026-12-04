@@ -251,6 +251,7 @@ export function wsSignaling(url: string, options: WsSignalingOptions = {}): Sign
     queueMicrotask(connect)
 
     return {
+      trickle: true,
       send(to: string, signal: Signal) {
         return sendJson({ type: 'signal', to, signal })
       },

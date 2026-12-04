@@ -115,13 +115,14 @@ Note: on public MQTT topics, `roomTopic` hashes `(appId, room)` without `passwor
 - Stale offers, stale answers, invalid SDPs, extreme attempt jumps (`> 1024` above a known baseline), and callbacks from replaced links cannot poison `previous` or close a newer link.
 - Duplicate `answer` delivery is ignored once the first `answer` for an attempt is applied.
 
-### ICE gathering and loopback fallback
+### ICE gathering, opt-in Trickle ICE, and loopback fallback
 
-- Each side waits to publish one complete SDP (no trickle ICE required by adapters).
-- Publication occurs when `iceGatheringState` reaches `'complete'` or when `iceGatheringTimeoutMs` elapses, whichever comes first.
-- When you configure TURN servers (or `iceTransportPolicy: 'relay'`) and omit `iceGatheringTimeoutMs`, Meshpost waits up to `min(10,000 ms, handshakeTimeoutMs / 2)` for the first `relay` or public (`srflx`) candidate.
+- Adapters can opt in to **Trickle ICE** by setting `trickle: true` on their returned `SignalingSession` (enabled by default in `tabSignaling()`, `wsSignaling()`, and `mqttSignaling()`, and in `combineSignaling()` when every child session sets `trickle: true`).
+- When `trickle` is `true`, Meshpost publishes `offer` and `answer` immediately after `setLocalDescription()` without waiting for `iceGatheringTimeoutMs`, batches outgoing ICE candidates over a `50 ms` window (up to `16` per batch, capped at `64` per link), and buffers incoming candidates that arrive before `setRemoteDescription()` resolves (including early candidates arriving before the `offer` on the answerer).
+- When `trickle` is omitted or `false` (such as `manualSignaling()` or simple custom adapters), each side waits to publish one complete SDP (no trickle ICE required). Publication occurs when `iceGatheringState` reaches `'complete'` or when `iceGatheringTimeoutMs` elapses, whichever comes first.
+- In non-trickle mode, when you configure TURN servers (or `iceTransportPolicy: 'relay'`) and omit `iceGatheringTimeoutMs`, Meshpost waits up to `min(10,000 ms, handshakeTimeoutMs / 2)` for the first `relay` or public (`srflx`) candidate.
 - By default, `defaultIceServers` provides public Cloudflare and Google STUN servers. Override with `rtcConfig.iceServers` or extend with `turnConfig`.
-- To help two browsers on the same machine connect when mDNS `.local` names fail to resolve, Meshpost adds a low-priority (priority `1`) `127.0.0.1` candidate for each remote UDP `.local` candidate (unless `iceTransportPolicy` is `'relay'`).
+- To help two browsers on the same machine connect when mDNS `.local` names fail to resolve, Meshpost adds a low-priority (priority `1`) `127.0.0.1` candidate for each remote UDP `.local` candidate in both SDP (`offer`/`answer`) and Trickle ICE (`ice`) signals (unless `iceTransportPolicy` is `'relay'`).
 - Original candidates stay intact, and Meshpost never sends this local fallback over signaling.
 
 ### SCTP data channels
@@ -157,11 +158,12 @@ Each `RTCPeerConnection` creates two pre-negotiated channels with `protocol` set
 - Deliver a roster containing a sender before calling `receive(from, signal)`.
 - Isolate rooms by `(appId, room)` (and `password` if used).
 
-| `Signal`                           | Purpose                                                                                                |
-| ---------------------------------- | ------------------------------------------------------------------------------------------------------ |
-| `{ kind: 'need', previous }`       | Answerer requests an offer. Matching `previous` starts a new attempt; otherwise pending offer resends. |
-| `{ kind: 'offer', attempt, sdp }`  | Offerer publishes its complete SDP offer.                                                              |
-| `{ kind: 'answer', attempt, sdp }` | Answerer replies to the named attempt.                                                                 |
+| `Signal`                               | Purpose                                                                                                |
+| -------------------------------------- | ------------------------------------------------------------------------------------------------------ |
+| `{ kind: 'need', previous }`           | Answerer requests an offer. Matching `previous` starts a new attempt; otherwise pending offer resends. |
+| `{ kind: 'offer', attempt, sdp }`      | Offerer publishes its SDP offer (complete in non-trickle mode, immediate in trickle mode).             |
+| `{ kind: 'answer', attempt, sdp }`     | Answerer replies to the named attempt.                                                                 |
+| `{ kind: 'ice', attempt, candidates }` | Batched Trickle ICE candidates (`1..32` `IceCandidatePayload` items) for the named attempt.            |
 
 ### `tabSignaling()`
 
@@ -192,6 +194,7 @@ Each `RTCPeerConnection` creates two pre-negotiated channels with `protocol` set
 - Pre-initializes all child states as `'connecting'` and buffers synchronous startup callbacks until every child factory returns without throwing (closing already-started children if any factory throws).
 - Aggregate `SignalingState` is `'online'` if any child is `'online'`, `'connecting'` if none is `'online'` and any is `'connecting'`, `'offline'` if none is `'online'`/`'connecting'` and any is `'offline'`, and `'closed'` when all children are `'closed'`.
 - Maintains per-child peer sets, publishes their union to `Discovery.roster`, clears a child's entries when that child goes `'offline'`/`'closed'` (preserving already-open WebRTC links), routes `send(to, signal)` to every online child advertising `to`, and forwards child `error` reports.
+- Advertises `trickle: true` only when every child session advertises `trickle === true`, and deduplicates incoming `{ kind: 'ice' }` candidates per `(from, attempt)` across child adapters.
 
 ### `manualSignaling(outgoing)`
 

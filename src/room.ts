@@ -2,6 +2,7 @@ import {
   isSignal,
   randomUuid,
   withLoopbackFallback,
+  type IceCandidatePayload,
   type Signal,
   type Signaling,
   type SignalingErrorCode,
@@ -262,6 +263,9 @@ const gatherTimeoutDefault = 2_500
 const maxPeersDefault = 32
 const disconnectGrace = 8_000
 const leaveNotice = 'meshpost/1/leave'
+const trickleBatchMs = 50
+const trickleBatchSize = 16
+const maxTrickleCandidates = 64
 type Timer = ReturnType<typeof setTimeout>
 type Link = {
   attempt: number
@@ -271,8 +275,11 @@ type Link = {
   accepted: boolean
   published: boolean
   answerApplied: boolean
+  remoteDescApplied: boolean
+  pendingCandidates: IceCandidatePayload[]
   deadline?: Timer
   gather?: Timer
+  iceFlush?: Timer
   grace?: Timer
 }
 type Peer = {
@@ -281,6 +288,7 @@ type Peer = {
   previous: number | null
   failures: number
   iceFailedReported?: boolean
+  earlyIce?: { attempt: number; candidates: IceCandidatePayload[] }
   retry?: Timer
   link?: Link
 }
@@ -335,9 +343,26 @@ export function joinRoom(name: string, options: RoomOptions): Room {
   let nextAttempt = (crypto.getRandomValues(new Uint32Array(1))[0]! & 0x0fffffff) + 1
   let stopped = false
   let signaling: SignalingSession | undefined
+  let useTrickle = false
 
   const prepareRemoteSdp = (signal: Extract<Signal, { kind: 'offer' | 'answer' }>) =>
     rtcConfig.iceTransportPolicy === 'relay' ? signal.sdp : withLoopbackFallback(signal).sdp
+
+  const prepareRemoteCandidates = (signal: Extract<Signal, { kind: 'ice' }>) =>
+    rtcConfig.iceTransportPolicy === 'relay'
+      ? signal.candidates
+      : withLoopbackFallback(signal).candidates
+
+  const applyRemoteCandidates = (
+    peer: Peer,
+    link: Link,
+    candidates: readonly IceCandidatePayload[]
+  ) => {
+    for (const item of candidates) {
+      if (stopped || peer.link !== link) return
+      void link.pc.addIceCandidate(item).catch(() => {})
+    }
+  }
 
   function retry(peer: Peer) {
     if (stopped || state !== 'online' || !peer.advertised || peer.retry || peer.link) return
@@ -353,8 +378,10 @@ export function joinRoom(name: string, options: RoomOptions): Room {
     if (peer.link !== link) return
     delete peer.link
     if (link.accepted) peer.previous = link.attempt
+    if (peer.earlyIce?.attempt === link.attempt) delete peer.earlyIce
     clearTimeout(link.deadline)
     clearTimeout(link.gather)
+    clearTimeout(link.iceFlush)
     clearTimeout(link.grace)
     const reliable = link.channels.reliable
     if (flushLeave && reliable.readyState === 'open') {
@@ -414,7 +441,9 @@ export function joinRoom(name: string, options: RoomOptions): Room {
       ready: false,
       accepted: false,
       published: false,
-      answerApplied: false
+      answerApplied: false,
+      remoteDescApplied: false,
+      pendingCandidates: []
     }
     const reportIceFailed = (message: string) => {
       const wasReady = link.ready
@@ -452,6 +481,8 @@ export function joinRoom(name: string, options: RoomOptions): Room {
         if (stopped || peer.link !== link || link.ready) return
         if (Object.values(channels).every((c) => c.readyState === 'open')) {
           clearTimeout(link.deadline)
+          clearTimeout(link.iceFlush)
+          delete link.iceFlush
           link.ready = true
           peer.failures = 0
           peer.iceFailedReported = false
@@ -497,17 +528,22 @@ export function joinRoom(name: string, options: RoomOptions): Room {
       if (remoteOffer !== undefined) {
         await pc.setRemoteDescription({ type: 'offer', sdp: remoteOffer })
         if (peer.link !== link) return
+        link.remoteDescApplied = true
+        if (peer.earlyIce?.attempt === attempt) {
+          const earlyCandidates = peer.earlyIce.candidates
+          delete peer.earlyIce
+          applyRemoteCandidates(peer, link, earlyCandidates)
+        }
+        if (link.pendingCandidates.length > 0) {
+          const queued = link.pendingCandidates.splice(0)
+          applyRemoteCandidates(peer, link, queued)
+        }
       }
       link.accepted = true
       const description =
         remoteOffer === undefined ? await pc.createOffer() : await pc.createAnswer()
       if (peer.link !== link) return
-      // Send one complete SDP. Publish early after gatherTimeout so unreachable STUN never stalls,
-      // while allowing extra time when relay/TURN candidates are required or configured.
       const current = link
-      let hasRelay = false
-      let hasSrflx = false
-      let softExpired = false
       const publish = (force = false) => {
         if (current.published || peer.link !== current) return
         if (!force && pc.iceGatheringState !== 'complete') return
@@ -519,37 +555,91 @@ export function joinRoom(name: string, options: RoomOptions): Room {
         if (!signaling?.send(peer.id, { kind: local.type, attempt, sdp: local.sdp }))
           drop(peer, current)
       }
-      pc.onicecandidate = (event) => {
-        if (peer.link !== current || current.published) return
-        if (!event.candidate) {
-          publish(true)
-          return
+      if (useTrickle) {
+        const outgoing: IceCandidatePayload[] = []
+        let totalQueued = 0
+        let gatheringDone = false
+        const flushIce = () => {
+          clearTimeout(current.iceFlush)
+          delete current.iceFlush
+          if (!current.published || peer.link !== current || current.ready || stopped) return
+          while (outgoing.length > 0) {
+            const batch = outgoing.splice(0, trickleBatchSize)
+            signaling?.send(peer.id, { kind: 'ice', attempt, candidates: batch })
+          }
         }
-        const type = event.candidate.type
-        if (type === 'relay') hasRelay = true
-        else if (type === 'srflx') hasSrflx = true
-        if (softExpired && (hasRelay || (!needsRelay && hasSrflx))) {
-          publish(true)
+        const scheduleFlush = (immediate = false) => {
+          if (!current.published || peer.link !== current || current.ready || stopped) return
+          if (immediate || outgoing.length >= trickleBatchSize) {
+            flushIce()
+          } else if (!current.iceFlush) {
+            current.iceFlush = setTimeout(flushIce, trickleBatchMs)
+          }
         }
-      }
-      pc.onicegatheringstatechange = () => publish(false)
-      await pc.setLocalDescription(description)
-      if (peer.link !== current) return
-      publish(false)
-      if (!current.published) {
-        const extendedGather =
-          options.iceGatheringTimeoutMs === undefined
-            ? Math.min(10_000, Math.floor(timeout / 2))
-            : gatherTimeout
-        current.gather = setTimeout(() => {
-          softExpired = true
-          const waitingForRelay = (needsRelay && !hasRelay) || (hasTurn && !hasRelay && !hasSrflx)
-          if (waitingForRelay && extendedGather > gatherTimeout) {
-            current.gather = setTimeout(() => publish(true), extendedGather - gatherTimeout)
-          } else {
+        pc.onicecandidate = (event) => {
+          if (peer.link !== current || current.ready || stopped) return
+          if (!event.candidate) {
+            gatheringDone = true
+            if (totalQueued < maxTrickleCandidates) {
+              outgoing.push({ candidate: '' })
+              totalQueued++
+            }
+            scheduleFlush(true)
+            return
+          }
+          if (totalQueued >= maxTrickleCandidates) return
+          outgoing.push({
+            candidate: event.candidate.candidate,
+            ...(event.candidate.sdpMid !== null ? { sdpMid: event.candidate.sdpMid } : {}),
+            ...(event.candidate.sdpMLineIndex !== null
+              ? { sdpMLineIndex: event.candidate.sdpMLineIndex }
+              : {})
+          })
+          totalQueued++
+          scheduleFlush(false)
+        }
+        await pc.setLocalDescription(description)
+        if (peer.link !== current) return
+        publish(true)
+        if (outgoing.length > 0) scheduleFlush(gatheringDone)
+      } else {
+        // Send one complete SDP. Publish early after gatherTimeout so unreachable STUN never stalls,
+        // while allowing extra time when relay/TURN candidates are required or configured.
+        let hasRelay = false
+        let hasSrflx = false
+        let softExpired = false
+        pc.onicecandidate = (event) => {
+          if (peer.link !== current || current.published) return
+          if (!event.candidate) {
+            publish(true)
+            return
+          }
+          const type = event.candidate.type
+          if (type === 'relay') hasRelay = true
+          else if (type === 'srflx') hasSrflx = true
+          if (softExpired && (hasRelay || (!needsRelay && hasSrflx))) {
             publish(true)
           }
-        }, gatherTimeout)
+        }
+        pc.onicegatheringstatechange = () => publish(false)
+        await pc.setLocalDescription(description)
+        if (peer.link !== current) return
+        publish(false)
+        if (!current.published) {
+          const extendedGather =
+            options.iceGatheringTimeoutMs === undefined
+              ? Math.min(10_000, Math.floor(timeout / 2))
+              : gatherTimeout
+          current.gather = setTimeout(() => {
+            softExpired = true
+            const waitingForRelay = (needsRelay && !hasRelay) || (hasTurn && !hasRelay && !hasSrflx)
+            if (waitingForRelay && extendedGather > gatherTimeout) {
+              current.gather = setTimeout(() => publish(true), extendedGather - gatherTimeout)
+            } else {
+              publish(true)
+            }
+          }, gatherTimeout)
+        }
       }
     } catch {
       if (link) drop(peer, link)
@@ -606,7 +696,37 @@ export function joinRoom(name: string, options: RoomOptions): Room {
       if (baseline > 0 && signal.attempt - baseline > 1024) return
       if (link) drop(peer, link, false, false)
       void negotiate(peer, signal.attempt, prepareRemoteSdp(signal))
+    } else if (signal.kind === 'ice') {
+      if (link && signal.attempt === link.attempt) {
+        const candidates = prepareRemoteCandidates(signal)
+        if (link.remoteDescApplied) {
+          applyRemoteCandidates(peer, link, candidates)
+        } else {
+          for (const item of candidates) {
+            if (link.pendingCandidates.length >= maxTrickleCandidates) break
+            link.pendingCandidates.push(item)
+          }
+        }
+      } else {
+        const baseline = link?.attempt ?? peer.previous ?? 0
+        if (
+          self > id &&
+          signal.attempt > baseline &&
+          (baseline === 0 || signal.attempt - baseline <= 1024)
+        ) {
+          if (!peer.earlyIce || signal.attempt > peer.earlyIce.attempt) {
+            peer.earlyIce = { attempt: signal.attempt, candidates: [] }
+          }
+          if (peer.earlyIce.attempt === signal.attempt) {
+            for (const item of prepareRemoteCandidates(signal)) {
+              if (peer.earlyIce.candidates.length >= maxTrickleCandidates) break
+              peer.earlyIce.candidates.push(item)
+            }
+          }
+        }
+      }
     } else if (
+      signal.kind === 'answer' &&
       self < id &&
       link &&
       !link.answerApplied &&
@@ -616,6 +736,14 @@ export function joinRoom(name: string, options: RoomOptions): Room {
       link.answerApplied = true
       void link.pc
         .setRemoteDescription({ type: 'answer', sdp: prepareRemoteSdp(signal) })
+        .then(() => {
+          if (stopped || peer.link !== link) return
+          link.remoteDescApplied = true
+          if (link.pendingCandidates.length > 0) {
+            const queued = link.pendingCandidates.splice(0)
+            applyRemoteCandidates(peer, link, queued)
+          }
+        })
         .catch(() => drop(peer, link))
     }
   }
@@ -693,6 +821,8 @@ export function joinRoom(name: string, options: RoomOptions): Room {
       }
     }
   })
+
+  useTrickle = signaling.trickle === true
 
   for (const peer of peers.values()) discover(peer)
 

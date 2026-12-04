@@ -22,6 +22,23 @@ function isValidSignal(signal) {
         signal.previous > 0)
     )
   }
+  if (signal.kind === 'ice') {
+    return (
+      typeof signal.attempt === 'number' &&
+      Number.isSafeInteger(signal.attempt) &&
+      signal.attempt > 0 &&
+      Array.isArray(signal.candidates) &&
+      signal.candidates.length > 0 &&
+      signal.candidates.length <= 32 &&
+      signal.candidates.every(
+        (c) =>
+          c &&
+          typeof c === 'object' &&
+          typeof c.candidate === 'string' &&
+          c.candidate.length <= 1024
+      )
+    )
+  }
   return (
     (signal.kind === 'offer' || signal.kind === 'answer') &&
     typeof signal.attempt === 'number' &&

@@ -581,6 +581,7 @@ export function mqttSignaling(options: MqttSignalingOptions = {}): Signaling {
     })
 
     return {
+      trickle: true,
       send(to, signal) {
         if (closed || readySockets.size === 0) return false
         void publishRaw({ type: 'signal', to, signal })

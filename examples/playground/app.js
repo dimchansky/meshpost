@@ -49,8 +49,10 @@ let pendingSegments = []
 let statsTimer
 let statsInitialTimer
 let statsPolling = false
+let roomJoinedAt = 0
 const peerNames = new Map()
 const peerStats = new Map()
+const peerConnectMs = new Map()
 const peerSegments = new Map()
 const joinNotices = new Map()
 const joinNoticeTimers = new Map()
@@ -659,6 +661,7 @@ async function connectRoom(name) {
 
     const signaling = createSignaling(useManual, relayUrl, wsUrl)
 
+    roomJoinedAt = performance.now()
     room = joinRoom(name, {
       appId: 'meshpost-playground',
       ...(pass ? { password: pass } : {}),
@@ -705,6 +708,8 @@ async function connectRoom(name) {
     }, listen)
     room.onPeerJoin((peerId) => {
       if (manual) el('manualHint').textContent = ''
+      const elapsedMs = Math.max(0, Math.round(performance.now() - roomJoinedAt))
+      if (!manual && elapsedMs < 30_000) peerConnectMs.set(peerId, elapsedMs)
       if (myName) profileChannel.send(encoder.encode(myName), { to: peerId })
       const mine = peerSegments.get(room.id)
       if (mine && mine.length > 0) {
@@ -739,6 +744,7 @@ async function connectRoom(name) {
       lastSequence.delete(peerId)
       peerNames.delete(peerId)
       peerStats.delete(peerId)
+      peerConnectMs.delete(peerId)
       if (directTarget === peerId) directTarget = null
       appendSystemMessage(label + ' left')
       renderStatus()
@@ -898,6 +904,7 @@ function leaveRoom() {
   directTarget = null
   peerNames.clear()
   peerStats.clear()
+  peerConnectMs.clear()
   peerSegments.clear()
   for (const timer of joinNoticeTimers.values()) clearTimeout(timer)
   joinNoticeTimers.clear()
@@ -979,8 +986,11 @@ function formatPeerMeta(stats) {
   return parts.length ? ' · ' + parts.join(' · ') : ''
 }
 
-function formatPeerTitle(stats) {
-  if (!stats) return 'Measuring connection...'
+function formatPeerTitle(stats, peerId) {
+  const connectMs = peerId ? peerConnectMs.get(peerId) : undefined
+  if (!stats) {
+    return connectMs !== undefined ? 'Connected in ' + connectMs + ' ms' : 'Measuring connection...'
+  }
   const route =
     stats.route === 'direct'
       ? 'Direct P2P'
@@ -989,16 +999,17 @@ function formatPeerTitle(stats) {
         : 'Connected'
   const parts = [route]
   if (stats.rttMs !== null) parts.push(stats.rttMs + ' ms')
+  if (connectMs !== undefined) parts.push('Joined in ' + connectMs + ' ms')
   parts.push('Sent ' + formatBytes(stats.bytesSent))
   parts.push('Received ' + formatBytes(stats.bytesReceived))
   return parts.join(' · ')
 }
 
-function applyPeerStats(pill, stats) {
+function applyPeerStats(pill, stats, peerId) {
   const meta = pill.querySelector('.peer-meta')
   const nextMeta = formatPeerMeta(stats)
   if (meta && meta.textContent !== nextMeta) meta.textContent = nextMeta
-  const nextTitle = formatPeerTitle(stats)
+  const nextTitle = formatPeerTitle(stats, peerId)
   if (pill.title !== nextTitle) pill.title = nextTitle
 }
 
@@ -1009,7 +1020,8 @@ function renderPeerDetails() {
     if (details.textContent) details.textContent = ''
     return
   }
-  const next = peerLabel(directTarget) + ' · ' + formatPeerTitle(peerStats.get(directTarget))
+  const next =
+    peerLabel(directTarget) + ' · ' + formatPeerTitle(peerStats.get(directTarget), directTarget)
   if (details.textContent !== next) details.textContent = next
   details.hidden = false
 }
@@ -1033,7 +1045,7 @@ async function refreshPeerStats() {
     }
     for (const pill of el('peerList').querySelectorAll('button[data-peer-id]')) {
       const id = pill.dataset.peerId
-      if (id) applyPeerStats(pill, peerStats.get(id))
+      if (id) applyPeerStats(pill, peerStats.get(id), id)
     }
     renderPeerDetails()
   } finally {
@@ -1069,7 +1081,7 @@ function renderPeers() {
     const meta = document.createElement('span')
     meta.className = 'peer-meta'
     pill.append(swatch, ' ', peerLabel(peerId), meta)
-    applyPeerStats(pill, peerStats.get(peerId))
+    applyPeerStats(pill, peerStats.get(peerId), peerId)
     pill.onclick = () => {
       directTarget = directTarget === peerId ? null : peerId
       renderPeers()

@@ -2114,3 +2114,178 @@ test('combineSignaling merges rosters, preserves links on child offline, and cle
   expect(result.sentB).toEqual([['00000000-0000-4000-8000-000000000002', 'need']])
   expect(result.forwardedErrors).toEqual([['signaling-error', 'B down']])
 })
+
+test('opt-in Trickle ICE accelerates connection, handles out-of-order candidates, and respects combineSignaling/non-trickle', async ({
+  context
+}) => {
+  // 1. withLoopbackFallback on 'ice' signals (candidate: without a= prefix) + combineSignaling trickle/dedupe rules
+  const page = await context.newPage()
+  await page.goto(origin)
+  await page.addScriptTag({ content: library })
+
+  const unitResult = await page.evaluate(() => {
+    const iceSignal = {
+      kind: 'ice',
+      attempt: 1,
+      candidates: [
+        {
+          candidate:
+            'candidate:1 1 udp 2122260223 abcdef12-3456-7890-abcd-ef1234567890.local 54321 typ host',
+          sdpMid: '0',
+          sdpMLineIndex: 0
+        }
+      ]
+    }
+    const valid = Meshpost.isSignal(iceSignal)
+    const augmented = Meshpost.withLoopbackFallback(iceSignal)
+
+    // combineSignaling: mixed trickle + non-trickle -> trickle === false
+    const trickleAdapter = (d) => {
+      d.status('online')
+      return { trickle: true, send: () => true, close() {} }
+    }
+    const nonTrickleAdapter = (d) => {
+      d.status('online')
+      return { send: () => true, close() {} }
+    }
+    const mixedSession = Meshpost.combineSignaling(
+      trickleAdapter,
+      nonTrickleAdapter
+    )({
+      appId: 'a',
+      room: 'r',
+      self: '00000000-0000-4000-8000-000000000099',
+      status() {},
+      roster() {},
+      receive() {}
+    })
+    const mixedTrickle = mixedSession.trickle
+    mixedSession.close()
+
+    // combineSignaling: all-trickle -> trickle === true and deduplicates identical ICE batches
+    let d1
+    let d2
+    const receivedIce = []
+    const allTrickleSession = Meshpost.combineSignaling(
+      (d) => {
+        d1 = d
+        d.status('online')
+        return { trickle: true, send: () => true, close() {} }
+      },
+      (d) => {
+        d2 = d
+        d.status('online')
+        return { trickle: true, send: () => true, close() {} }
+      }
+    )({
+      appId: 'a',
+      room: 'r',
+      self: '00000000-0000-4000-8000-000000000099',
+      status() {},
+      roster() {},
+      receive(_from, sig) {
+        if (sig.kind === 'ice') receivedIce.push(sig.candidates.length)
+      }
+    })
+    const remote = '00000000-0000-4000-8000-000000000001'
+    d1.receive(remote, iceSignal)
+    d2.receive(remote, iceSignal) // exact duplicate should be dropped completely
+    const allTrickle = allTrickleSession.trickle
+    allTrickleSession.close()
+
+    return {
+      valid,
+      augmentedCount: augmented.candidates.length,
+      loopbackCandidate: augmented.candidates[1]?.candidate ?? null,
+      loopbackMid: augmented.candidates[1]?.sdpMid ?? null,
+      mixedTrickle,
+      allTrickle,
+      receivedIce
+    }
+  })
+
+  expect(unitResult.valid).toBe(true)
+  expect(unitResult.augmentedCount).toBe(2)
+  expect(unitResult.loopbackCandidate).toBe('candidate:mp1 1 udp 1 127.0.0.1 54321 typ host')
+  expect(unitResult.loopbackMid).toBe('0')
+  expect(unitResult.mixedTrickle).toBe(false)
+  expect(unitResult.allTrickle).toBe(true)
+  expect(unitResult.receivedIce).toEqual([1])
+
+  // 2. Real browser Trickle ICE with unreachable STUN + out-of-order 'ice' before 'offer'
+  const [pA, pB] = await Promise.all([context.newPage(), context.newPage()])
+  await Promise.all([pA.goto(origin), pB.goto(origin)])
+  await Promise.all([pA.addScriptTag({ content: library }), pB.addScriptTag({ content: library })])
+
+  const start = Date.now()
+  for (const [idx, p] of [pA, pB].entries()) {
+    await p.evaluate((delayOffer) => {
+      const base = Meshpost.tabSignaling()
+      window.sawIceSignal = false
+      const signaling = (discovery) => {
+        const session = base(discovery)
+        return {
+          trickle: true,
+          send(to, signal) {
+            if (signal.kind === 'ice') window.sawIceSignal = true
+            // Delay the first offer slightly so early trickle 'ice' arrives before 'offer' on the answerer
+            if (delayOffer && signal.kind === 'offer') {
+              setTimeout(() => session.send(to, signal), 120)
+              return true
+            }
+            return session.send(to, signal)
+          },
+          close: () => session.close()
+        }
+      }
+      window.room = Meshpost.joinRoom('trickle-room', {
+        signaling,
+        // Unreachable STUN + long iceGatheringTimeoutMs: Trickle ICE must still connect quickly!
+        iceGatheringTimeoutMs: 10_000,
+        rtcConfig: { iceServers: [{ urls: 'stun:192.0.2.1:3478' }] }
+      })
+    }, idx === 0)
+  }
+
+  await Promise.all([count(pA, 1), count(pB, 1)])
+  const elapsed = Date.now() - start
+  expect(elapsed).toBeLessThan(5000)
+  const sawIce = await Promise.all([
+    pA.evaluate(() => window.sawIceSignal),
+    pB.evaluate(() => window.sawIceSignal)
+  ])
+  expect(sawIce.some(Boolean)).toBe(true)
+
+  // 3. Dedicated non-trickle adapter (trickle omitted) still respects iceGatheringTimeoutMs and never emits 'ice'
+  const [pC, pD] = await Promise.all([context.newPage(), context.newPage()])
+  await Promise.all([pC.goto(origin), pD.goto(origin)])
+  await Promise.all([pC.addScriptTag({ content: library }), pD.addScriptTag({ content: library })])
+
+  for (const p of [pC, pD]) {
+    await p.evaluate(() => {
+      const base = Meshpost.tabSignaling()
+      window.sawIce = false
+      const nonTrickle = (discovery) => {
+        const session = base(discovery)
+        return {
+          send(to, signal) {
+            if (signal.kind === 'ice') window.sawIce = true
+            return session.send(to, signal)
+          },
+          close: () => session.close()
+        }
+      }
+      window.room = Meshpost.joinRoom('nontrickle-room', {
+        signaling: nonTrickle,
+        iceGatheringTimeoutMs: 400,
+        rtcConfig: { iceServers: [{ urls: 'stun:192.0.2.1:3478' }] }
+      })
+    })
+  }
+
+  await Promise.all([count(pC, 1), count(pD, 1)])
+  expect(await pC.evaluate(() => window.sawIce)).toBe(false)
+  expect(await pD.evaluate(() => window.sawIce)).toBe(false)
+
+  await Promise.all([pA, pB, pC, pD].map((p) => p.evaluate(() => window.room.leave())))
+})

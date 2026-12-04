@@ -24,6 +24,7 @@ export { combineSignaling } from './combine.js'
 export { isSignal, isUuid, withLoopbackFallback } from './signaling.js'
 export type {
   Discovery,
+  IceCandidatePayload,
   Signal,
   Signaling,
   SignalingErrorCode,

@@ -68,6 +68,7 @@ export function tabSignaling(): Signaling {
       post({ type: 'hello' })
     })
     return {
+      trickle: true,
       send(to, signal) {
         if (closed) return false
         post({ type: 'signal', to, signal })

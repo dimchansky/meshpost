@@ -37,6 +37,7 @@ export function autoSignaling() {
       }
     })
     return {
+      trickle: session.trickle,
       send(to, signal) {
         if (abandoned) return false
         return session.send(to, signal)
