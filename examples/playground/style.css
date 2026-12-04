@@ -475,13 +475,87 @@ button.confirming {
   margin-top: 0.25rem;
 }
 
+.msg-img-btn {
+  max-width: 100%;
+  padding: 0;
+  border: none;
+  background: transparent;
+  cursor: zoom-in;
+  align-self: flex-start;
+  border-radius: 8px;
+  line-height: 0;
+}
+
+.msg-img-btn:active {
+  transform: none;
+}
+
 .msg-img {
+  display: block;
   max-width: 100%;
   max-height: 220px;
   border-radius: 8px;
   object-fit: contain;
-  align-self: flex-start;
   border: 1px solid var(--border);
+}
+
+.lightbox {
+  padding: 0.75rem;
+  border: 1px solid var(--border);
+  border-radius: 1rem;
+  background: var(--surface);
+  color: var(--text);
+  max-width: 96vw;
+  max-height: 94vh;
+  margin: auto;
+  box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
+}
+
+.lightbox[open] {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+  align-items: center;
+}
+
+.lightbox::backdrop {
+  background: rgba(0, 0, 0, 0.78);
+  backdrop-filter: blur(4px);
+}
+
+.lightbox-bar {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+
+.lightbox-caption {
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.lightbox-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  flex: none;
+}
+
+.lightbox-img {
+  display: block;
+  width: auto;
+  height: auto;
+  max-width: calc(96vw - 1.5rem);
+  max-height: calc(94vh - 4.75rem);
+  object-fit: contain;
+  border-radius: 0.5rem;
 }
 
 .msg-file-link {
@@ -1032,6 +1106,10 @@ button.confirming {
   .width-btn {
     min-width: 2.25rem;
     min-height: 2.25rem;
+  }
+
+  .msg-img-btn {
+    min-height: 0;
   }
 }
 

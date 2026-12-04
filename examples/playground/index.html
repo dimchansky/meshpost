@@ -398,5 +398,23 @@
         </div>
       </section>
     </main>
+
+    <dialog id="lightbox" class="lightbox" aria-label="Image preview">
+      <div class="lightbox-bar">
+        <span id="lightboxCaption" class="lightbox-caption"></span>
+        <div class="lightbox-actions">
+          <a id="lightboxDownload" class="button-link small-btn" download>Download</a>
+          <button
+            type="button"
+            id="lightboxClose"
+            class="ghost icon-btn lightbox-close"
+            aria-label="Close image preview"
+          >
+            ✕
+          </button>
+        </div>
+      </div>
+      <img id="lightboxImg" class="lightbox-img" alt="" />
+    </dialog>
   </body>
 </html>

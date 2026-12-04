@@ -2489,6 +2489,23 @@ test('playground shares a >16 KiB file P2P over createBlobChannel with sanitized
   })
   await expect(b.locator('#messages .msg-file-link')).toHaveAttribute('download', 'report-32k.txt')
 
+  // Send a valid 1x1 PNG image and verify clicking its preview opens and closes the lightbox.
+  const png1x1 = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
+    'base64'
+  )
+  await a.locator('#fileInput').setInputFiles({
+    name: 'pixel.png',
+    mimeType: 'image/png',
+    buffer: png1x1
+  })
+  await expect(b.locator('#messages .msg-img-btn')).toBeVisible({ timeout: 15_000 })
+  await b.locator('#messages .msg-img-btn').click()
+  await expect(b.locator('#lightbox')).toHaveAttribute('open', '')
+  await expect(b.locator('#lightboxCaption')).toHaveText('pixel.png')
+  await b.locator('#lightboxClose').click()
+  await expect(b.locator('#lightbox')).not.toHaveAttribute('open', '')
+
   await Promise.all([a.locator('#leave').click(), b.locator('#leave').click()])
 })
 

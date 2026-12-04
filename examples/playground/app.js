@@ -53,6 +53,7 @@ let statsInitialTimer
 let statsPolling = false
 let incomingTransferPeer = null
 let incomingTransferTimer
+let lightboxUrl = null
 const baseTitle = document.title || 'Meshpost playground'
 
 const peerNames = new Map()
@@ -559,6 +560,7 @@ function leaveRoom() {
   joinNoticeTimers.clear()
   joinNotices.clear()
   replies.clear()
+  closeLightbox()
   for (const url of activeObjectUrls) URL.revokeObjectURL(url)
   activeObjectUrls.clear()
   hideTransferProgress()
@@ -602,6 +604,7 @@ function pruneMessages() {
     if (!old) break
     const url = messageObjectUrls.get(old)
     if (url) {
+      if (url === lightboxUrl) closeLightbox()
       URL.revokeObjectURL(url)
       activeObjectUrls.delete(url)
       messageObjectUrls.delete(old)
@@ -656,11 +659,18 @@ function appendFileMessage({ author, meta, color, name, type, data, mine, direct
   messageObjectUrls.set(item, blobUrl)
 
   if (safePreviewTypes.has(safeType)) {
+    const imgBtn = document.createElement('button')
+    imgBtn.type = 'button'
+    imgBtn.className = 'msg-img-btn'
+    imgBtn.title = 'View full size'
+    imgBtn.setAttribute('aria-label', 'View ' + name + ' full size')
     const img = document.createElement('img')
     img.className = 'msg-img'
     img.src = blobUrl
     img.alt = name
-    wrap.append(img)
+    imgBtn.append(img)
+    imgBtn.onclick = () => openLightbox(blobUrl, name)
+    wrap.append(imgBtn)
   }
   const link = document.createElement('a')
   link.className = 'msg-file-link'
@@ -1155,6 +1165,47 @@ chatPanel.addEventListener('paste', (event) => {
       return
     }
   }
+})
+
+function openLightbox(blobUrl, name) {
+  const dialog = el('lightbox')
+  lightboxUrl = blobUrl
+  el('lightboxImg').src = blobUrl
+  el('lightboxImg').alt = name
+  el('lightboxCaption').textContent = name
+  const dl = el('lightboxDownload')
+  dl.href = blobUrl
+  dl.download = name
+  if (typeof dialog.showModal === 'function') {
+    if (!dialog.open) dialog.showModal()
+  } else {
+    dialog.setAttribute('open', '')
+  }
+}
+
+function closeLightbox() {
+  const dialog = el('lightbox')
+  lightboxUrl = null
+  if (dialog.open) {
+    if (typeof dialog.close === 'function') dialog.close()
+    else dialog.removeAttribute('open')
+  }
+  el('lightboxImg').removeAttribute('src')
+  el('lightboxImg').alt = ''
+  el('lightboxCaption').textContent = ''
+  el('lightboxDownload').removeAttribute('href')
+}
+
+el('lightboxClose').onclick = closeLightbox
+el('lightbox').addEventListener('close', () => {
+  lightboxUrl = null
+  el('lightboxImg').removeAttribute('src')
+  el('lightboxImg').alt = ''
+  el('lightboxCaption').textContent = ''
+  el('lightboxDownload').removeAttribute('href')
+})
+el('lightbox').addEventListener('click', (event) => {
+  if (event.target === el('lightbox')) closeLightbox()
 })
 
 el('leave').onclick = () => {
