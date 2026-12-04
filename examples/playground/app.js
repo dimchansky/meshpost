@@ -53,9 +53,12 @@ let statsTimer
 let statsInitialTimer
 let statsPolling = false
 let roomJoinedAt = 0
+let localVoiceStream = null
+let voiceMuted = false
 const peerNames = new Map()
 const peerStats = new Map()
 const peerConnectMs = new Map()
+const peerAudio = new Map()
 const peerSegments = new Map()
 const joinNotices = new Map()
 const joinNoticeTimers = new Map()
@@ -749,8 +752,37 @@ async function connectRoom(name) {
             ? 'Connection to ' + who + ' failed'
             : 'Direct connection to ' + who + ' failed — try configuring TURN in Advanced settings'
         )
-      } else if (err.code === 'signaling-error') {
+      } else if (err.code === 'signaling-error' || err.code === 'media-error') {
         appendSystemMessage(err.message)
+      }
+    }, listen)
+    room.onPeerStream((peerId, stream) => {
+      if (stream.getAudioTracks().length === 0) return
+      let byPeer = peerAudio.get(peerId)
+      if (!byPeer) {
+        byPeer = new Map()
+        peerAudio.set(peerId, byPeer)
+      }
+      if (byPeer.has(stream.id)) return
+      const audio = document.createElement('audio')
+      audio.autoplay = true
+      audio.playsInline = true
+      audio.srcObject = stream
+      audio.hidden = true
+      document.body.append(audio)
+      void audio.play().catch(() => {})
+      byPeer.set(stream.id, audio)
+      renderPeers()
+    }, listen)
+    room.onPeerStreamEnd((peerId, stream) => {
+      const byPeer = peerAudio.get(peerId)
+      const audio = byPeer?.get(stream.id)
+      if (audio) {
+        audio.srcObject = null
+        audio.remove()
+        byPeer.delete(stream.id)
+        if (byPeer.size === 0) peerAudio.delete(peerId)
+        renderPeers()
       }
     }, listen)
     room.onPeerJoin((peerId) => {
@@ -987,6 +1019,14 @@ function leaveRoom() {
     sessionAbort.abort()
     sessionAbort = null
   }
+  stopLocalVoice(false)
+  for (const byPeer of peerAudio.values()) {
+    for (const audio of byPeer.values()) {
+      audio.srcObject = null
+      audio.remove()
+    }
+  }
+  peerAudio.clear()
   snapshotChannel?.close()
   fileChannel?.close()
   room.leave()
@@ -1136,11 +1176,13 @@ function formatBytes(bytes) {
   return (bytes / (1024 * 1024)).toFixed(1) + ' MiB'
 }
 
-function formatPeerMeta(stats) {
-  if (!stats) return ''
+function formatPeerMeta(stats, peerId) {
   const parts = []
-  if (stats.rttMs !== null) parts.push(stats.rttMs + ' ms')
-  if (stats.route === 'relay') parts.push('relay')
+  if (peerId && peerAudio.has(peerId)) parts.push('🔊')
+  if (stats) {
+    if (stats.rttMs !== null) parts.push(stats.rttMs + ' ms')
+    if (stats.route === 'relay') parts.push('relay')
+  }
   return parts.length ? ' · ' + parts.join(' · ') : ''
 }
 
@@ -1165,7 +1207,7 @@ function formatPeerTitle(stats, peerId) {
 
 function applyPeerStats(pill, stats, peerId) {
   const meta = pill.querySelector('.peer-meta')
-  const nextMeta = formatPeerMeta(stats)
+  const nextMeta = formatPeerMeta(stats, peerId)
   if (meta && meta.textContent !== nextMeta) meta.textContent = nextMeta
   const nextTitle = formatPeerTitle(stats, peerId)
   if (pill.title !== nextTitle) pill.title = nextTitle
@@ -1731,6 +1773,64 @@ el('fileInput').onchange = async () => {
     statusEl.hidden = true
     statusEl.textContent = ''
   }
+}
+
+function updateVoiceButtons() {
+  const inVoice = Boolean(localVoiceStream)
+  el('voiceToggle').textContent = inVoice ? 'Leave voice' : 'Join voice'
+  el('muteToggle').hidden = !inVoice
+  el('muteToggle').textContent = voiceMuted ? 'Unmute' : 'Mute'
+}
+
+function stopLocalVoice(detachFromRoom = true) {
+  if (!localVoiceStream) {
+    voiceMuted = false
+    updateVoiceButtons()
+    return
+  }
+  const stream = localVoiceStream
+  localVoiceStream = null
+  voiceMuted = false
+  if (detachFromRoom && room) room.removeStream(stream)
+  for (const track of stream.getTracks()) track.stop()
+  updateVoiceButtons()
+}
+
+el('voiceToggle').onclick = async () => {
+  if (!room) return
+  if (localVoiceStream) {
+    stopLocalVoice(true)
+    appendSystemMessage('Left voice chat')
+    return
+  }
+  if (!navigator.mediaDevices?.getUserMedia) {
+    appendSystemMessage('Microphone access requires HTTPS or localhost')
+    return
+  }
+  const activeRoom = room
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+    if (room !== activeRoom) {
+      for (const track of stream.getTracks()) track.stop()
+      return
+    }
+    localVoiceStream = stream
+    voiceMuted = false
+    room.addStream(stream)
+    updateVoiceButtons()
+    appendSystemMessage('Joined voice chat')
+  } catch {
+    appendSystemMessage('Could not access microphone (check browser permissions)')
+  }
+}
+
+el('muteToggle').onclick = () => {
+  if (!localVoiceStream) return
+  voiceMuted = !voiceMuted
+  for (const track of localVoiceStream.getAudioTracks()) {
+    track.enabled = !voiceMuted
+  }
+  updateVoiceButtons()
 }
 
 el('leave').onclick = () => {

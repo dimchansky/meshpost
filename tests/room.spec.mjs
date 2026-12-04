@@ -2373,3 +2373,81 @@ test('createBlobChannel transfers 0-byte, small, and large (512 KiB) blobs with 
   await c.evaluate(() => window.blobCh.close())
   await Promise.all([a, b, c].map((p) => p.evaluate(() => room.leave())))
 })
+
+test('MediaStream support: offline in-band renegotiation, glare collision, removeStream, late-joiner, and selective per-peer stream', async ({
+  context
+}) => {
+  const [a, b] = await Promise.all([peer(context, 'voice-room'), peer(context, 'voice-room')])
+  await Promise.all([count(a, 1), count(b, 1)])
+
+  const initVoiceHelpers = async (p) => {
+    await p.evaluate(() => {
+      window.remoteStreams = []
+      window.endedStreams = []
+      window.makeAudioStream = () => {
+        const ctx = new AudioContext()
+        const osc = ctx.createOscillator()
+        const dest = ctx.createMediaStreamDestination()
+        osc.connect(dest)
+        osc.start()
+        window._audioCtxs = window._audioCtxs || []
+        window._audioCtxs.push(ctx)
+        return dest.stream
+      }
+      room.onPeerStream((peerId, stream) => {
+        window.remoteStreams.push([peerId, stream.id, stream.getAudioTracks().length])
+      })
+      room.onPeerStreamEnd((peerId, stream) => {
+        window.endedStreams.push([peerId, stream.id])
+      })
+    })
+  }
+  await Promise.all([initVoiceHelpers(a), initVoiceHelpers(b)])
+
+  // 1. Pause discovery on both peers to prove mid-session renegotiation works completely offline!
+  await Promise.all([a.evaluate(() => pauseDiscovery()), b.evaluate(() => pauseDiscovery())])
+
+  // 2. Simultaneous addStream glare collision (both peers add a broadcast audio stream at once)
+  await Promise.all([
+    a.evaluate(() => {
+      window.myStream = window.makeAudioStream()
+      room.addStream(window.myStream)
+    }),
+    b.evaluate(() => {
+      window.myStream = window.makeAudioStream()
+      room.addStream(window.myStream)
+    })
+  ])
+
+  await Promise.all([
+    expect.poll(() => a.evaluate(() => window.remoteStreams.length)).toBe(1),
+    expect.poll(() => b.evaluate(() => window.remoteStreams.length)).toBe(1)
+  ])
+  expect(await a.evaluate(() => window.remoteStreams[0][2])).toBe(1)
+  expect(await b.evaluate(() => window.remoteStreams[0][2])).toBe(1)
+
+  // 3. removeStream on b fires onPeerStreamEnd on a while data channels keep working
+  await b.evaluate(() => room.removeStream(window.myStream))
+  await expect.poll(() => a.evaluate(() => window.endedStreams.length)).toBe(1)
+  await send(b, [7, 8, 9], { delivery: 'reliable' })
+  await expect.poll(() => records(a)).toHaveLength(1)
+
+  // 4. Resume discovery and join a 3rd peer (c): c automatically receives a's active broadcast stream
+  await Promise.all([a.evaluate(() => resumeDiscovery()), b.evaluate(() => resumeDiscovery())])
+  const c = await peer(context, 'voice-room')
+  await initVoiceHelpers(c)
+  await Promise.all([count(a, 2), count(b, 2), count(c, 2)])
+  await expect.poll(() => c.evaluate(() => window.remoteStreams.length)).toBe(1)
+
+  // 5. Selective per-peer stream: b sends a targeted stream ONLY to c (a must not receive a new stream)
+  const cId = await self(c)
+  const aBefore = await a.evaluate(() => window.remoteStreams.length)
+  await b.evaluate((targetId) => {
+    window.directStream = window.makeAudioStream()
+    room.addStream(window.directStream, targetId)
+  }, cId)
+  await expect.poll(() => c.evaluate(() => window.remoteStreams.length)).toBe(2)
+  expect(await a.evaluate(() => window.remoteStreams.length)).toBe(aBefore)
+
+  await Promise.all([a, b, c].map((p) => p.evaluate(() => room.leave())))
+})

@@ -69,7 +69,7 @@ export interface PeerStats {
 }
 
 /** Structured error codes emitted via `room.onError()`. */
-export type RoomErrorCode = 'room-full' | 'ice-failed' | SignalingErrorCode
+export type RoomErrorCode = 'room-full' | 'ice-failed' | 'media-error' | SignalingErrorCode
 
 /** Structured diagnostic error emitted via `room.onError()`. */
 export interface RoomError {
@@ -115,6 +115,20 @@ export interface Room {
   ): () => void
   /** Subscribe to structured room and signaling errors. Returns an unsubscribe function. */
   onError(fn: (error: RoomError) => void, options?: ListenOptions): () => void
+  /** Attach a local MediaStream to all connected/future peers, or to one specific peer (`to`). */
+  addStream(stream: MediaStream, to?: string): void
+  /** Detach a previously added local MediaStream from all peers, or from one specific peer (`to`). */
+  removeStream(stream: MediaStream, to?: string): void
+  /** Subscribe to incoming remote MediaStreams. Fires strictly after `onPeerJoin`. */
+  onPeerStream(
+    fn: (peerId: string, stream: MediaStream) => void,
+    options?: ListenOptions
+  ): () => void
+  /** Subscribe to remote MediaStream removals (explicit removal or peer disconnect). */
+  onPeerStreamEnd(
+    fn: (peerId: string, stream: MediaStream) => void,
+    options?: ListenOptions
+  ): () => void
   /** Leave the room, notify peers, and close all connections. Safe to call more than once. */
   leave(): void
 }
@@ -263,6 +277,8 @@ const gatherTimeoutDefault = 2_500
 const maxPeersDefault = 32
 const disconnectGrace = 8_000
 const leaveNotice = 'meshpost/1/leave'
+const rtcControlPrefix = 'meshpost/1/rtc:'
+const maxRtcControlBytes = 64 * 1024
 const trickleBatchMs = 50
 const trickleBatchSize = 16
 const maxTrickleCandidates = 64
@@ -277,6 +293,10 @@ type Link = {
   answerApplied: boolean
   remoteDescApplied: boolean
   pendingCandidates: IceCandidatePayload[]
+  rtcQueue: Promise<void>
+  renegotiateQueued: boolean
+  senders: Map<MediaStream, RTCRtpSender[]>
+  remoteStreams: Map<string, MediaStream>
   deadline?: Timer
   gather?: Timer
   iceFlush?: Timer
@@ -332,12 +352,16 @@ export function joinRoom(name: string, options: RoomOptions): Room {
   const self = randomUuid()
   const peers = new Map<string, Peer>()
   const rejectedFull = new Set<string>()
+  const broadcastStreams = new Set<MediaStream>()
+  const peerStreams = new Map<string, Set<MediaStream>>()
   const joins = listeners<[string]>()
   const leaves = listeners<[string]>()
   const packets = listeners<[string, Uint8Array, Delivery]>()
   const drains = listeners<[string, Delivery]>()
   const status = listeners<[SignalingState, string?]>()
   const errors = listeners<[RoomError]>()
+  const peerStreamListeners = listeners<[string, MediaStream]>()
+  const peerStreamEndListeners = listeners<[string, MediaStream]>()
   let state: SignalingState = 'connecting'
   // Start attempt numbers from an unpredictable positive offset so observers cannot guess them.
   let nextAttempt = (crypto.getRandomValues(new Uint32Array(1))[0]! & 0x0fffffff) + 1
@@ -362,6 +386,160 @@ export function joinRoom(name: string, options: RoomOptions): Room {
       if (stopped || peer.link !== link) return
       void link.pc.addIceCandidate(item).catch(() => {})
     }
+  }
+
+  const desiredStreamsFor = (peerId: string): Set<MediaStream> => {
+    const set = new Set<MediaStream>(broadcastStreams)
+    const targeted = peerStreams.get(peerId)
+    if (targeted) {
+      for (const s of targeted) set.add(s)
+    }
+    return set
+  }
+
+  const sendRtcControl = (link: Link, payload: object): boolean => {
+    const reliable = link.channels.reliable
+    if (reliable.readyState !== 'open') return false
+    try {
+      reliable.send(rtcControlPrefix + JSON.stringify(payload))
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  const attachStreamToLink = (link: Link, stream: MediaStream): boolean => {
+    if (link.senders.has(stream)) return false
+    const tracks = stream.getTracks()
+    if (tracks.length === 0) return false
+    const added: RTCRtpSender[] = []
+    for (const track of tracks) {
+      added.push(link.pc.addTrack(track, stream))
+    }
+    link.senders.set(stream, added)
+    return true
+  }
+
+  const detachStreamFromLink = (link: Link, stream: MediaStream): boolean => {
+    const added = link.senders.get(stream)
+    if (!added) return false
+    link.senders.delete(stream)
+    for (const sender of added) {
+      try {
+        link.pc.removeTrack(sender)
+      } catch {
+        // Ignore if connection is closing.
+      }
+    }
+    if (link.ready) sendRtcControl(link, { kind: 'stream-end', id: stream.id })
+    return true
+  }
+
+  const enqueueRenegotiate = (peer: Peer, link: Link) => {
+    link.renegotiateQueued = true
+    link.rtcQueue = link.rtcQueue.then(async () => {
+      if (
+        stopped ||
+        peer.link !== link ||
+        !link.ready ||
+        !link.renegotiateQueued ||
+        link.channels.reliable.readyState !== 'open'
+      )
+        return
+      if (link.pc.signalingState !== 'stable') return
+      link.renegotiateQueued = false
+      try {
+        const offer = await link.pc.createOffer()
+        if (stopped || peer.link !== link) return
+        await link.pc.setLocalDescription(offer)
+        if (stopped || peer.link !== link || !link.pc.localDescription) return
+        sendRtcControl(link, { kind: 'offer', sdp: link.pc.localDescription.sdp })
+      } catch {
+        if (!stopped && peer.link === link) {
+          errors.fire({
+            code: 'media-error',
+            peerId: peer.id,
+            message: 'Failed to negotiate media tracks'
+          })
+        }
+      }
+    })
+  }
+
+  const handleRtcControl = (peer: Peer, link: Link, raw: string) => {
+    if (raw.length > maxRtcControlBytes) return
+    let msg: Record<string, unknown> | null
+    try {
+      const parsed: unknown = JSON.parse(raw.slice(rtcControlPrefix.length))
+      msg = parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null
+    } catch {
+      return
+    }
+    if (!msg || typeof msg.kind !== 'string') return
+
+    if (msg.kind === 'stream-end' && typeof msg.id === 'string') {
+      if (link.ready) {
+        const stream = link.remoteStreams.get(msg.id)
+        if (stream) {
+          link.remoteStreams.delete(msg.id)
+          peerStreamEndListeners.fire(peer.id, stream)
+        }
+      }
+      return
+    }
+
+    if ((msg.kind !== 'offer' && msg.kind !== 'answer') || typeof msg.sdp !== 'string') return
+    const kind = msg.kind
+    const sdp = msg.sdp
+    const polite = self > peer.id
+
+    link.rtcQueue = link.rtcQueue.then(async () => {
+      if (stopped || peer.link !== link || !link.ready) return
+      if (kind === 'offer') {
+        const collision = link.pc.signalingState !== 'stable'
+        if (!polite && collision) return
+        try {
+          if (polite && collision) {
+            await link.pc.setLocalDescription({ type: 'rollback' })
+            link.renegotiateQueued = true
+          }
+          await link.pc.setRemoteDescription({ type: 'offer', sdp })
+          if (stopped || peer.link !== link) return
+          const answer = await link.pc.createAnswer()
+          if (stopped || peer.link !== link) return
+          await link.pc.setLocalDescription(answer)
+          if (stopped || peer.link !== link || !link.pc.localDescription) return
+          sendRtcControl(link, { kind: 'answer', sdp: link.pc.localDescription.sdp })
+        } catch {
+          if (!stopped && peer.link === link) {
+            errors.fire({
+              code: 'media-error',
+              peerId: peer.id,
+              message: 'Failed to apply media offer'
+            })
+          }
+        }
+        if (!stopped && peer.link === link && link.renegotiateQueued) {
+          enqueueRenegotiate(peer, link)
+        }
+      } else {
+        if (link.pc.signalingState !== 'have-local-offer') return
+        try {
+          await link.pc.setRemoteDescription({ type: 'answer', sdp })
+        } catch {
+          if (!stopped && peer.link === link) {
+            errors.fire({
+              code: 'media-error',
+              peerId: peer.id,
+              message: 'Failed to apply media answer'
+            })
+          }
+        }
+        if (!stopped && peer.link === link && link.renegotiateQueued) {
+          enqueueRenegotiate(peer, link)
+        }
+      }
+    })
   }
 
   function retry(peer: Peer) {
@@ -404,7 +582,17 @@ export function joinRoom(name: string, options: RoomOptions): Room {
       }
     } else link.pc.close()
     if (!peer.advertised) peers.delete(peer.id)
-    if (link.ready) leaves.fire(peer.id)
+    if (link.ready) {
+      for (const stream of [...link.remoteStreams.values()]) {
+        peerStreamEndListeners.fire(peer.id, stream)
+      }
+      link.remoteStreams.clear()
+      link.senders.clear()
+      leaves.fire(peer.id)
+    } else {
+      link.remoteStreams.clear()
+      link.senders.clear()
+    }
     if (shouldRetry) retry(peer)
   }
 
@@ -443,7 +631,26 @@ export function joinRoom(name: string, options: RoomOptions): Room {
       published: false,
       answerApplied: false,
       remoteDescApplied: false,
-      pendingCandidates: []
+      pendingCandidates: [],
+      rtcQueue: Promise.resolve(),
+      renegotiateQueued: false,
+      senders: new Map(),
+      remoteStreams: new Map()
+    }
+    // Attach active local streams before initial createOffer() on the offerer for 0-RTT media setup.
+    if (self < peer.id) {
+      for (const stream of desiredStreamsFor(peer.id)) {
+        attachStreamToLink(link, stream)
+      }
+    }
+    const earlyStreams: MediaStream[] = []
+    pc.ontrack = (event) => {
+      if (stopped || peer.link !== link) return
+      const stream = event.streams[0] ?? new MediaStream([event.track])
+      if (link.remoteStreams.has(stream.id)) return
+      link.remoteStreams.set(stream.id, stream)
+      if (link.ready) peerStreamListeners.fire(peer.id, stream)
+      else earlyStreams.push(stream)
     }
     const reportIceFailed = (message: string) => {
       const wasReady = link.ready
@@ -467,6 +674,7 @@ export function joinRoom(name: string, options: RoomOptions): Room {
       }
     }
     const early: [Uint8Array, Delivery][] = []
+    const earlyRtc: string[] = []
     let earlyBytes = 0
     for (const delivery of ['unreliable', 'reliable'] as const) {
       const channel = channels[delivery]
@@ -487,11 +695,29 @@ export function joinRoom(name: string, options: RoomOptions): Room {
           peer.failures = 0
           peer.iceFailedReported = false
           joins.fire(peer.id)
+          for (const stream of earlyStreams) {
+            if (peer.link !== link || stopped) break
+            peerStreamListeners.fire(peer.id, stream)
+          }
+          earlyStreams.length = 0
+          for (const raw of earlyRtc) {
+            if (peer.link !== link || stopped) break
+            handleRtcControl(peer, link, raw)
+          }
+          earlyRtc.length = 0
           for (const [bytes, mode] of early) {
             if (peer.link !== link || stopped) break
             packets.fire(peer.id, bytes, mode)
           }
           early.length = 0
+          // Sync any desired local streams not yet attached (e.g. on answerer or added mid-handshake).
+          if (!stopped && peer.link === link) {
+            let needsRenegotiate = false
+            for (const stream of desiredStreamsFor(peer.id)) {
+              if (attachStreamToLink(link, stream)) needsRenegotiate = true
+            }
+            if (needsRenegotiate) enqueueRenegotiate(peer, link)
+          }
         }
       }
       channel.onmessage = ({ data }) => {
@@ -499,6 +725,15 @@ export function joinRoom(name: string, options: RoomOptions): Room {
         if (data === leaveNotice && delivery === 'reliable') {
           peer.advertised = false
           drop(peer, link)
+          return
+        }
+        if (
+          typeof data === 'string' &&
+          delivery === 'reliable' &&
+          data.startsWith(rtcControlPrefix)
+        ) {
+          if (link.ready) handleRtcControl(peer, link, data)
+          else if (earlyRtc.length < 16 && data.length <= maxRtcControlBytes) earlyRtc.push(data)
           return
         }
         if (!(data instanceof ArrayBuffer)) return
@@ -842,6 +1077,58 @@ export function joinRoom(name: string, options: RoomOptions): Room {
     onPeerLeave: leaves.add,
     onSignalingChange: status.add,
     onError: errors.add,
+    onPeerStream: peerStreamListeners.add,
+    onPeerStreamEnd: peerStreamEndListeners.add,
+    addStream(stream, to) {
+      if (stopped) throw new Error('Room is closed')
+      if (!stream || typeof stream.getTracks !== 'function')
+        throw new TypeError('Expected a MediaStream')
+      if (to === undefined) {
+        broadcastStreams.add(stream)
+        for (const peer of peers.values()) {
+          const link = peer.link
+          if (link?.ready && attachStreamToLink(link, stream)) {
+            enqueueRenegotiate(peer, link)
+          }
+        }
+      } else {
+        if (to === self) return
+        let set = peerStreams.get(to)
+        if (!set) {
+          set = new Set()
+          peerStreams.set(to, set)
+        }
+        set.add(stream)
+        const peer = peers.get(to)
+        const link = peer?.link
+        if (peer && link?.ready && attachStreamToLink(link, stream)) {
+          enqueueRenegotiate(peer, link)
+        }
+      }
+    },
+    removeStream(stream, to) {
+      if (stopped || !stream) return
+      if (to === undefined) {
+        if (!broadcastStreams.delete(stream)) return
+        for (const peer of peers.values()) {
+          if (peerStreams.get(peer.id)?.has(stream)) continue
+          const link = peer.link
+          if (link?.ready && detachStreamFromLink(link, stream)) {
+            enqueueRenegotiate(peer, link)
+          }
+        }
+      } else {
+        const set = peerStreams.get(to)
+        if (!set?.delete(stream)) return
+        if (set.size === 0) peerStreams.delete(to)
+        if (broadcastStreams.has(stream)) return
+        const peer = peers.get(to)
+        const link = peer?.link
+        if (peer && link?.ready && detachStreamFromLink(link, stream)) {
+          enqueueRenegotiate(peer, link)
+        }
+      }
+    },
     async getStats(peerId) {
       if (stopped || peerId === self) return null
       const peer = peers.get(peerId)
@@ -909,8 +1196,20 @@ export function joinRoom(name: string, options: RoomOptions): Room {
       }
       peers.clear()
       rejectedFull.clear()
+      broadcastStreams.clear()
+      peerStreams.clear()
       if (!wasClosed) status.fire('closed')
-      for (const group of [joins, leaves, packets, drains, status, errors]) group.clear()
+      for (const group of [
+        joins,
+        leaves,
+        packets,
+        drains,
+        status,
+        errors,
+        peerStreamListeners,
+        peerStreamEndListeners
+      ])
+        group.clear()
     }
   }
 }

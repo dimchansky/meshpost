@@ -57,6 +57,7 @@ This document specifies limits, lifecycle rules, wire formats, and security boun
 | ------------------- | --------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
 | `'room-full'`       | An advertised remote peer cannot be tracked because `peers.size >= maxPeers`. Includes `peerId`.                | Emitted at most once per peer ID while that peer stays in the roster.           |
 | `'ice-failed'`      | A non-ready link fails (`connectionState === 'failed'`) or hits `handshakeTimeoutMs`. Includes `peerId`.        | Emitted at most once per peer until it connects (`ready`) or leaves the roster. |
+| `'media-error'`     | In-band WebRTC media renegotiation fails on a live link. Includes `peerId`. Healthy data channels stay open.    | Emitted per failed renegotiation operation.                                     |
 | `'decrypt-failed'`  | A password-protected signaling adapter fails to decrypt an incoming frame (e.g. wrong password on MQTT).        | Rate-limited to at most once every `15,000` ms per MQTT session.                |
 | `'signaling-error'` | A signaling adapter reports a transport-level failure (e.g. all MQTT relays disconnected or failed on startup). | Emitted once per offline transition in `mqttSignaling()`.                       |
 
@@ -137,7 +138,10 @@ Each `RTCPeerConnection` creates two pre-negotiated channels with `protocol` set
 ### Framing and early packets
 
 - Application messages on both channels are raw binary `ArrayBuffer` frames. `room.send()` adds no library header.
-- A text message `'meshpost/1/leave'` on stream `1` signals graceful departure. Other text messages are ignored.
+- A text message `'meshpost/1/leave'` on stream `1` signals graceful departure.
+- Text messages prefixed with `'meshpost/1/rtc:'` (max `64 KiB`) on stream `1` carry in-band JSON control frames for media renegotiation (`{ kind: 'offer' | 'answer', sdp }` and `{ kind: 'stream-end', id }`). Other text messages are ignored.
+- Mid-session `addStream()` / `removeStream()` renegotiation runs entirely in-band over stream `1` using Perfect Negotiation (deterministic polite role `self > peerId`, serialized per link), so voice/media works even when the signaling server is offline or with `manualSignaling()`.
+- Active local streams on the initial offerer (`self < peerId`) are attached before initial `createOffer()` for 0-RTT media setup; remote streams received before `link.ready` are buffered and fire via `onPeerStream` strictly after `onPeerJoin`. On disconnect, `onPeerStreamEnd` fires for active remote streams before `onPeerLeave`.
 - Incoming binary packets larger than `16,384` bytes are ignored on stream `0` and close the link on stream `1`.
 - Packets arriving before both channels open are buffered up to `64` packets and `256 KiB` per peer.
 - Exceeding the early buffer drops excess unreliable packets or closes the incomplete link on a reliable packet.
