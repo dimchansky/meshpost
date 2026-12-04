@@ -1,6 +1,7 @@
 export { defaultIceServers, joinRoom } from './room.js'
 export type {
   Delivery,
+  ListenOptions,
   PeerRoute,
   PeerStats,
   Room,

@@ -66,6 +66,14 @@ export interface PeerStats {
   readonly bufferedReliable: number
 }
 
+/** Options for subscribing to room or channel events. */
+export interface ListenOptions {
+  /** Automatically unsubscribe after the listener is invoked once. */
+  once?: boolean
+  /** Automatically unsubscribe when the given AbortSignal aborts. */
+  signal?: AbortSignal
+}
+
 export interface Room {
   /** Local peer ID (random UUID v4). A page reload creates a new peer ID. */
   readonly id: string
@@ -78,39 +86,63 @@ export interface Room {
   /** Read current ping, route, byte counts, and buffer sizes for a connected peer, or `null` if unavailable. */
   getStats(peerId: string): Promise<PeerStats | null>
   /** Subscribe to incoming binary packets. Returns an unsubscribe function. */
-  onPacket(fn: (from: string, bytes: Uint8Array, delivery: Delivery) => void): () => void
+  onPacket(
+    fn: (from: string, bytes: Uint8Array, delivery: Delivery) => void,
+    options?: ListenOptions
+  ): () => void
   /** Subscribe to send-buffer drain events (fires after `'busy'` clears). Returns an unsubscribe function. */
-  onDrain(fn: (id: string, delivery: Delivery) => void): () => void
+  onDrain(fn: (id: string, delivery: Delivery) => void, options?: ListenOptions): () => void
   /** Subscribe to peer connection events. Returns an unsubscribe function. */
-  onPeerJoin(fn: (id: string) => void): () => void
+  onPeerJoin(fn: (id: string) => void, options?: ListenOptions): () => void
   /** Subscribe to peer disconnection events. Returns an unsubscribe function. */
-  onPeerLeave(fn: (id: string) => void): () => void
+  onPeerLeave(fn: (id: string) => void, options?: ListenOptions): () => void
   /** Subscribe to future signaling state changes. Returns an unsubscribe function. */
-  onSignalingChange(fn: (state: SignalingState, reason?: string) => void): () => void
+  onSignalingChange(
+    fn: (state: SignalingState, reason?: string) => void,
+    options?: ListenOptions
+  ): () => void
   /** Leave the room, notify peers, and close all connections. Safe to call more than once. */
   leave(): void
 }
 
 function listeners<T extends unknown[]>() {
-  const handlers = new Set<(...args: T) => void>()
+  type Entry = {
+    fn: (...args: T) => void
+    once: boolean
+    off: () => void
+  }
+  const entries = new Set<Entry>()
+  let closed = false
   return {
-    add(fn: (...args: T) => void) {
-      handlers.add(fn)
-      return () => {
-        handlers.delete(fn)
+    add(fn: (...args: T) => void, options?: ListenOptions) {
+      const signal = options?.signal
+      if (closed || signal?.aborted) return () => {}
+      const entry: Entry = {
+        fn,
+        once: Boolean(options?.once),
+        off() {
+          if (!entries.delete(entry)) return
+          signal?.removeEventListener('abort', entry.off)
+        }
       }
+      entries.add(entry)
+      signal?.addEventListener('abort', entry.off, { once: true })
+      return entry.off
     },
     fire(...args: T) {
-      for (const fn of [...handlers]) {
+      for (const entry of [...entries]) {
+        if (!entries.has(entry)) continue
+        if (entry.once) entry.off()
         try {
-          fn(...args)
+          entry.fn(...args)
         } catch (error) {
           globalThis.reportError?.(error)
         }
       }
     },
     clear() {
-      handlers.clear()
+      closed = true
+      for (const entry of [...entries]) entry.off()
     }
   }
 }

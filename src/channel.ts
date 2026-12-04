@@ -1,4 +1,4 @@
-import type { Delivery, Room, SendResult } from './room.js'
+import type { Delivery, ListenOptions, Room, SendResult } from './room.js'
 
 export interface ChannelOptions {
   /** Delivery mode for this logical channel. @default 'unreliable' */
@@ -19,7 +19,7 @@ export interface Channel {
   /** Send a binary packet on this named channel synchronously. Returns a per-recipient result map. */
   send(bytes: Uint8Array, options?: ChannelSendOptions): ReadonlyMap<string, SendResult>
   /** Subscribe to packets sent to this channel name. Returns an unsubscribe function. */
-  onPacket(fn: (from: string, bytes: Uint8Array) => void): () => void
+  onPacket(fn: (from: string, bytes: Uint8Array) => void, options?: ListenOptions): () => void
 }
 
 const encoder = new TextEncoder()
@@ -56,14 +56,20 @@ export function createChannel(room: Room, name: string, options: ChannelOptions 
         sendOptions.to === undefined ? { delivery } : { to: sendOptions.to, delivery }
       )
     },
-    onPacket(fn) {
-      return room.onPacket((from, bytes, mode) => {
+    onPacket(fn, options) {
+      if (options?.signal?.aborted) return () => {}
+      const once = Boolean(options?.once)
+      const roomOptions = options?.signal ? { signal: options.signal } : undefined
+      let off = () => {}
+      off = room.onPacket((from, bytes, mode) => {
         if (mode !== delivery || bytes.byteLength < prefix.length) return
         for (let i = 0; i < prefix.length; i++) {
           if (bytes[i] !== prefix[i]) return
         }
+        if (once) off()
         fn(from, bytes.subarray(prefix.length))
-      })
+      }, roomOptions)
+      return off
     }
   }
 }

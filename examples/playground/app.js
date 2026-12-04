@@ -28,6 +28,7 @@ let activeMode = false
 let activeRelay = null
 let joining = false
 let connectAbort = null
+let sessionAbort = null
 let frame
 let pendingPoint
 let lastSentAt = 0
@@ -654,7 +655,9 @@ async function connectRoom(name) {
     profileChannel = createChannel(room, 'profile', { delivery: 'reliable' })
 
     // Subscribe to membership and discovery state changes.
-    room.onSignalingChange(renderStatus)
+    sessionAbort = new AbortController()
+    const listen = { signal: sessionAbort.signal }
+    room.onSignalingChange(renderStatus, listen)
     room.onPeerJoin((peerId) => {
       if (manual) el('manualHint').textContent = ''
       if (myName) profileChannel.send(encoder.encode(myName), { to: peerId })
@@ -679,7 +682,7 @@ async function connectRoom(name) {
           void refreshPeerStats()
         }, 500)
       }
-    })
+    }, listen)
     room.onPeerLeave((peerId) => {
       const label = peerLabel(peerId)
       clearTimeout(joinNoticeTimers.get(peerId))
@@ -694,7 +697,7 @@ async function connectRoom(name) {
       if (directTarget === peerId) directTarget = null
       appendSystemMessage(label + ' left')
       renderStatus()
-    })
+    }, listen)
 
     // Share display names on top of Meshpost without any central server.
     profileChannel.onPacket((peerId, bytes) => {
@@ -712,7 +715,7 @@ async function connectRoom(name) {
         if (notice && notice.isConnected) notice.textContent = peerLabel(peerId) + ' joined'
       }
       renderPeers()
-    })
+    }, listen)
 
     pointerChannel.onPacket((peerId, bytes) => {
       const point = decodePointer(bytes)
@@ -720,7 +723,7 @@ async function connectRoom(name) {
       lastSequence.set(peerId, point.seq)
       drawPointer(peerId, point.x, point.y)
       if (point.click) drawRipple(point.x, point.y, peerColor(peerId))
-    })
+    }, listen)
 
     drawChannel.onPacket((peerId, bytes) => {
       if (bytes.length === 0) return
@@ -748,7 +751,7 @@ async function connectRoom(name) {
         redrawCanvas()
         updateDrawButtons()
       }
-    })
+    }, listen)
 
     chatChannel.onPacket((peerId, bytes) => {
       appendMessage({
@@ -757,7 +760,7 @@ async function connectRoom(name) {
         text: decoder.decode(bytes),
         mine: false
       })
-    })
+    }, listen)
 
     directChannel.onPacket((peerId, bytes) => {
       appendMessage({
@@ -768,7 +771,7 @@ async function connectRoom(name) {
         mine: false,
         direct: true
       })
-    })
+    }, listen)
 
     // Build the compact shareable invite URL in memory, then strip the hash from the address bar.
     const baseUrl = location.href.split('#')[0]
@@ -834,6 +837,10 @@ function leaveRoom() {
   clearTimeout(statsInitialTimer)
   statsInitialTimer = undefined
   statsPolling = false
+  if (sessionAbort) {
+    sessionAbort.abort()
+    sessionAbort = null
+  }
   room.leave()
   room = undefined
   pointerChannel = undefined

@@ -6,3 +6,5 @@ _site/
 test-results/
 playwright-report/
 .DS_Store
+ai-context/
+.idea/

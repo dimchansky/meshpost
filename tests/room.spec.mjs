@@ -1545,3 +1545,151 @@ test('turn-worker enforces Origin + ACCESS_KEY and signs RFC HMAC-SHA1 credentia
     }
   }
 })
+
+test('ListenOptions ({ once, signal }) on Room and Channel subscriptions', async ({ context }) => {
+  const [a, b] = await Promise.all([peer(context, 'listen-opts'), peer(context, 'listen-opts')])
+  await Promise.all([count(a, 1), count(b, 1)])
+
+  await b.evaluate(() => {
+    window.oncePackets = []
+    window.signalPackets = []
+    window.preAbortedCalls = 0
+    window.chatOnce = []
+    window.chatSignal = []
+    window.otherChan = []
+    window.abortOrder = []
+
+    // 1. Room-level once
+    room.onPacket((_from, bytes) => window.oncePackets.push([...bytes]), { once: true })
+
+    // 2. Room-level AbortSignal
+    window.roomCtrl = new AbortController()
+    room.onPacket((_from, bytes) => window.signalPackets.push([...bytes]), {
+      signal: window.roomCtrl.signal
+    })
+
+    // 3. Pre-aborted signal never attaches or fires
+    const dead = new AbortController()
+    dead.abort()
+    let deadAddCount = 0
+    const origAdd = dead.signal.addEventListener.bind(dead.signal)
+    dead.signal.addEventListener = (...args) => {
+      deadAddCount++
+      return origAdd(...args)
+    }
+    room.onPacket(() => window.preAbortedCalls++, { signal: dead.signal })
+    window.deadAddCount = deadAddCount
+
+    // 4. Channel-level once must ignore packets on other channels/deliveries
+    const chat = Meshpost.createChannel(room, 'chat', { delivery: 'reliable' })
+    const other = Meshpost.createChannel(room, 'other', { delivery: 'reliable' })
+    const chatUnrel = Meshpost.createChannel(room, 'chat', { delivery: 'unreliable' })
+    chat.onPacket((_from, bytes) => window.chatOnce.push([...bytes]), { once: true })
+    window.chatCtrl = new AbortController()
+    chat.onPacket((_from, bytes) => window.chatSignal.push([...bytes]), {
+      signal: window.chatCtrl.signal
+    })
+    other.onPacket((_from, bytes) => window.otherChan.push([...bytes]))
+    chatUnrel.onPacket(() => {})
+
+    // 5. Same-tick abort: listener A aborts shared controller before listener B runs
+    const shared = new AbortController()
+    room.onPacket(
+      () => {
+        window.abortOrder.push('A')
+        shared.abort()
+      },
+      { signal: shared.signal }
+    )
+    room.onPacket(() => window.abortOrder.push('B'), { signal: shared.signal })
+
+    // 6. Detach abort listener on explicit unsubscribe and on room.leave()
+    const detachCtrl = new AbortController()
+    let removedCount = 0
+    const origRemove = detachCtrl.signal.removeEventListener.bind(detachCtrl.signal)
+    detachCtrl.signal.removeEventListener = (...args) => {
+      removedCount++
+      return origRemove(...args)
+    }
+    const unsub = room.onPacket(() => {}, { signal: detachCtrl.signal })
+    unsub()
+    unsub() // idempotent
+    window.explicitRemovedCount = removedCount
+
+    window.leaveCtrl = new AbortController()
+    window.leaveRemovedCount = 0
+    const origLeaveRemove = window.leaveCtrl.signal.removeEventListener.bind(
+      window.leaveCtrl.signal
+    )
+    window.leaveCtrl.signal.removeEventListener = (...args) => {
+      window.leaveRemovedCount++
+      return origLeaveRemove(...args)
+    }
+    room.onPeerLeave(() => {}, { signal: window.leaveCtrl.signal })
+  })
+
+  // Send on 'other' channel first, then unreliable 'chat', then two reliable 'chat' packets
+  await a.evaluate(() => {
+    const other = Meshpost.createChannel(room, 'other', { delivery: 'reliable' })
+    const chatUnrel = Meshpost.createChannel(room, 'chat', { delivery: 'unreliable' })
+    const chat = Meshpost.createChannel(room, 'chat', { delivery: 'reliable' })
+    other.send(Uint8Array.from([1]))
+    chatUnrel.send(Uint8Array.from([2]))
+    chat.send(Uint8Array.from([3]))
+    chat.send(Uint8Array.from([4]))
+  })
+
+  await expect.poll(() => b.evaluate(() => window.chatSignal.length)).toBe(2)
+
+  // Now abort both roomCtrl and chatCtrl and send another packet
+  const beforeAbortSend = await b.evaluate(() => {
+    window.roomCtrl.abort()
+    window.chatCtrl.abort()
+    return received.length
+  })
+  await a.evaluate(() => {
+    const chat = Meshpost.createChannel(room, 'chat', { delivery: 'reliable' })
+    chat.send(Uint8Array.from([5]))
+  })
+  await expect
+    .poll(() => b.evaluate(() => received.length))
+    .toBeGreaterThanOrEqual(beforeAbortSend + 1)
+
+  const results = await b.evaluate(() => {
+    room.leave()
+    // Subscribing after leave() must not attach an abort listener
+    const postLeaveCtrl = new AbortController()
+    let postLeaveAdd = 0
+    postLeaveCtrl.signal.addEventListener = () => {
+      postLeaveAdd++
+    }
+    room.onPacket(() => {}, { signal: postLeaveCtrl.signal })
+    return {
+      onceCount: window.oncePackets.length,
+      signalCount: window.signalPackets.length,
+      preAbortedCalls: window.preAbortedCalls,
+      deadAddCount: window.deadAddCount,
+      chatOnce: window.chatOnce,
+      chatSignal: window.chatSignal,
+      otherChan: window.otherChan,
+      abortOrder: window.abortOrder,
+      explicitRemovedCount: window.explicitRemovedCount,
+      leaveRemovedCount: window.leaveRemovedCount,
+      postLeaveAdd
+    }
+  })
+
+  expect(results.onceCount).toBe(1)
+  expect(results.signalCount).toBeGreaterThanOrEqual(3)
+  expect(results.preAbortedCalls).toBe(0)
+  expect(results.deadAddCount).toBe(0)
+  expect(results.chatOnce).toEqual([[3]])
+  expect(results.chatSignal).toEqual([[3], [4]])
+  expect(results.otherChan).toEqual([[1]])
+  expect(results.abortOrder).toEqual(['A'])
+  expect(results.explicitRemovedCount).toBe(1)
+  expect(results.leaveRemovedCount).toBe(1)
+  expect(results.postLeaveAdd).toBe(0)
+
+  await a.evaluate(() => room.leave())
+})

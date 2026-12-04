@@ -157,19 +157,21 @@ Creates a room, assigns a random peer ID (`room.id`), and immediately starts loo
 
 ### `Room`
 
-| Member                                            | Description                                                                                                                                                                                     |
-| ------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `room.id`                                         | Your peer ID (`string`). A page reload creates a new peer ID.                                                                                                                                   |
-| `room.peers`                                      | Current list of connected peer IDs (returns a fresh copy each time).                                                                                                                            |
-| `room.signalingState`                             | Current adapter state: `'connecting' \| 'online' \| 'offline' \| 'closed'`.                                                                                                                     |
-| `room.send(bytes, options?: SendOptions)`         | Sends a `Uint8Array`. `options` accepts `{ to?: string, delivery?: Delivery }` (`Delivery` is `'unreliable' \| 'reliable'`, default `'unreliable'`). Returns `ReadonlyMap<string, SendResult>`. |
-| `room.getStats(peerId)`                           | Returns `Promise<PeerStats \| null>` with ping, route, byte counts, and send buffer sizes (`null` if not connected).                                                                            |
-| `room.onPacket((from, bytes, delivery) => ...)`   | Runs when a packet arrives. Returns an unsubscribe function.                                                                                                                                    |
-| `room.onDrain((peerId, delivery) => ...)`         | Runs when a full send buffer has space again (after `send()` returned `'busy'`). Returns unsubscribe.                                                                                           |
-| `room.onPeerJoin((peerId) => ...)`                | Runs when a peer finishes connecting and is ready to exchange packets. Returns unsubscribe.                                                                                                     |
-| `room.onPeerLeave((peerId) => ...)`               | Runs when a connected peer disconnects. Returns unsubscribe.                                                                                                                                    |
-| `room.onSignalingChange((state, reason?) => ...)` | Runs on future `signalingState` changes. Returns unsubscribe.                                                                                                                                   |
-| `room.leave()`                                    | Leaves the room, tells peers you left, and closes all connections. Safe to call more than once.                                                                                                 |
+| Member                                                | Description                                                                                                                                                                                     |
+| ----------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `room.id`                                             | Your peer ID (`string`). A page reload creates a new peer ID.                                                                                                                                   |
+| `room.peers`                                          | Current list of connected peer IDs (returns a fresh copy each time).                                                                                                                            |
+| `room.signalingState`                                 | Current adapter state: `'connecting' \| 'online' \| 'offline' \| 'closed'`.                                                                                                                     |
+| `room.send(bytes, options?: SendOptions)`             | Sends a `Uint8Array`. `options` accepts `{ to?: string, delivery?: Delivery }` (`Delivery` is `'unreliable' \| 'reliable'`, default `'unreliable'`). Returns `ReadonlyMap<string, SendResult>`. |
+| `room.getStats(peerId)`                               | Returns `Promise<PeerStats \| null>` with ping, route, byte counts, and send buffer sizes (`null` if not connected).                                                                            |
+| `room.onPacket(fn, options?: ListenOptions)`          | Runs when a packet arrives (`(from, bytes, delivery) => ...`). Returns an unsubscribe function.                                                                                                 |
+| `room.onDrain(fn, options?: ListenOptions)`           | Runs when a full send buffer has space again (`(peerId, delivery) => ...`, after `send()` returned `'busy'`). Returns unsubscribe.                                                              |
+| `room.onPeerJoin(fn, options?: ListenOptions)`        | Runs when a peer finishes connecting and is ready to exchange packets (`(peerId) => ...`). Returns unsubscribe.                                                                                 |
+| `room.onPeerLeave(fn, options?: ListenOptions)`       | Runs when a connected peer disconnects (`(peerId) => ...`). Returns unsubscribe.                                                                                                                |
+| `room.onSignalingChange(fn, options?: ListenOptions)` | Runs on future `signalingState` changes (`(state, reason?) => ...`). Returns unsubscribe.                                                                                                       |
+| `room.leave()`                                        | Leaves the room, tells peers you left, and closes all connections. Safe to call more than once.                                                                                                 |
+
+All `on*` methods (on both `Room` and `Channel`) optionally accept `ListenOptions` (`{ once?: boolean, signal?: AbortSignal }`) to auto-unsubscribe after the first invocation or when an `AbortSignal` aborts.
 
 ### `SendResult`
 
@@ -201,7 +203,7 @@ Creates a named message stream (such as `'chat'` or `'cursor'`) on your existing
 
 - `name`: 1–64 UTF-8 bytes. Uses `1 + nameBytes.length` bytes of the 16,384-byte packet limit.
 - `options` (`ChannelOptions`): `{ delivery?: Delivery }`. Defaults to `'unreliable'`.
-- Returns a `Channel` with `{ name, delivery, send(bytes, options?: ChannelSendOptions), onPacket((from, bytes) => ...) }` (`ChannelSendOptions` is `{ to?: string }`).
+- Returns a `Channel` with `{ name, delivery, send(bytes, options?: ChannelSendOptions), onPacket((from, bytes) => ..., options?: ListenOptions) }` (`ChannelSendOptions` is `{ to?: string }`).
 
 ### Signaling exports
 
