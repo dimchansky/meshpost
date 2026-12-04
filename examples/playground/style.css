@@ -386,8 +386,25 @@ button.danger:hover:not(:disabled) {
 }
 
 .voice-muted {
+  background: var(--danger-soft) !important;
   color: var(--danger) !important;
   border-color: rgba(185, 28, 28, 0.35) !important;
+}
+
+.audio-unlock-banner {
+  width: 100%;
+  margin-bottom: 1rem;
+  padding: 0.65rem 1rem;
+  border-radius: 1rem;
+  border: 1px solid rgba(15, 118, 110, 0.35);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+  font-size: 0.9rem;
+}
+
+.audio-unlock-banner:hover {
+  background: #d2eae5;
 }
 
 .peer-pill.speaking {

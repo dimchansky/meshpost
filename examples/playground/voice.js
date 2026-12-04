@@ -1,22 +1,116 @@
-// P2P Voice Chat helper: local mic capture, mute toggle, remote <audio> playback,
-// and a single shared lazy AudioContext + AnalyserNode speaking indicator.
+// P2P Voice Chat helper: always-on remote <audio> playback with Autoplay Policy
+// recovery, 3-state local mic toggle (Mic: OFF / ON / Muted) + hardware release,
+// layout-independent `M` shortcut, and a shared lazy AudioContext speaking meter.
 
-export function createVoiceController({ voiceBtn, muteBtn, getMesh, onStatusMessage, onChange }) {
+const GESTURE_EVENTS = ['pointerdown', 'click', 'keydown']
+const CAPTURE_OPTS = { capture: true }
+
+function isEditableTarget(target) {
+  return (
+    target instanceof HTMLElement &&
+    (target.isContentEditable ||
+      Boolean(target.closest('input, textarea, select, [contenteditable]')))
+  )
+}
+
+export function createVoiceController({
+  voiceBtn,
+  stopMicBtn,
+  audioUnlockBtn,
+  getMesh,
+  onStatusMessage,
+  onChange
+}) {
   let localStream = null
   let muted = false
   let requesting = false
   let audioCtx = null
   let meterTimer
+  let autoplayBlocked = false
+  let gestureListenersAttached = false
+  let unlocking = false
   const remotePeers = new Map() // peerId -> Map<streamId, { audio, analyser, source, data }>
   const speakingPeers = new Set()
 
   function updateButtons() {
-    const inVoice = Boolean(localStream)
-    voiceBtn.textContent = inVoice ? 'Leave voice' : 'Join voice'
-    voiceBtn.classList.toggle('voice-active', inVoice)
-    muteBtn.hidden = !inVoice
-    muteBtn.textContent = muted ? 'Unmute' : 'Mute'
-    muteBtn.classList.toggle('voice-muted', muted)
+    const live = Boolean(localStream) && !muted
+    const softMuted = Boolean(localStream) && muted
+    voiceBtn.textContent = live ? 'Mic: ON' : softMuted ? 'Mic: Muted' : 'Mic: OFF'
+    voiceBtn.classList.toggle('voice-active', live)
+    voiceBtn.classList.toggle('voice-muted', softMuted)
+    if (!localStream && document.activeElement === stopMicBtn) voiceBtn.focus()
+    stopMicBtn.hidden = !localStream
+  }
+
+  function hasPausedRemoteAudio() {
+    for (const streams of remotePeers.values()) {
+      for (const entry of streams.values()) {
+        if (entry.audio.paused) return true
+      }
+    }
+    return false
+  }
+
+  function attachGestureListeners() {
+    if (gestureListenersAttached) return
+    gestureListenersAttached = true
+    for (const type of GESTURE_EVENTS) {
+      window.addEventListener(type, unlockAudio, CAPTURE_OPTS)
+    }
+  }
+
+  function detachGestureListeners() {
+    if (!gestureListenersAttached) return
+    gestureListenersAttached = false
+    for (const type of GESTURE_EVENTS) {
+      window.removeEventListener(type, unlockAudio, CAPTURE_OPTS)
+    }
+  }
+
+  function markAutoplayBlocked() {
+    autoplayBlocked = true
+    audioUnlockBtn.hidden = false
+    attachGestureListeners()
+  }
+
+  function clearAutoplayBlocked() {
+    autoplayBlocked = false
+    audioUnlockBtn.hidden = true
+    detachGestureListeners()
+  }
+
+  function reconcileAudioUnlockState() {
+    if (autoplayBlocked && !hasPausedRemoteAudio()) {
+      autoplayBlocked = false
+      audioUnlockBtn.hidden = true
+    }
+    if (!autoplayBlocked && (!audioCtx || audioCtx.state !== 'suspended')) {
+      detachGestureListeners()
+    }
+  }
+
+  function unlockAudio() {
+    if (unlocking) return
+    const tasks = []
+    if (audioCtx?.state === 'suspended') {
+      tasks.push(audioCtx.resume())
+    }
+    for (const streams of remotePeers.values()) {
+      for (const entry of streams.values()) {
+        if (entry.audio.paused) {
+          tasks.push(entry.audio.play())
+        }
+      }
+    }
+    if (tasks.length === 0) {
+      reconcileAudioUnlockState()
+      return
+    }
+    unlocking = true
+    void Promise.allSettled(tasks).finally(() => {
+      unlocking = false
+      reconcileAudioUnlockState()
+    })
   }
 
   function ensureMeter() {
@@ -61,13 +155,17 @@ export function createVoiceController({ voiceBtn, muteBtn, getMesh, onStatusMess
       audioCtx = null
       void ctx.close().catch(() => {})
     }
+    clearAutoplayBlocked()
   }
 
   function createAnalyser(stream) {
     if (typeof AudioContext !== 'function') return {}
     try {
       audioCtx ??= new AudioContext()
-      if (audioCtx.state === 'suspended') void audioCtx.resume().catch(() => {})
+      if (audioCtx.state === 'suspended') {
+        void audioCtx.resume().catch(() => {})
+        attachGestureListeners()
+      }
       const source = audioCtx.createMediaStreamSource(stream)
       const analyser = audioCtx.createAnalyser()
       analyser.fftSize = 256
@@ -93,12 +191,13 @@ export function createVoiceController({ voiceBtn, muteBtn, getMesh, onStatusMess
     updateButtons()
   }
 
-  voiceBtn.onclick = async () => {
+  async function toggleMic() {
     const activeMesh = getMesh()
     if (!activeMesh || requesting) return
     if (localStream) {
-      stopLocal(true)
-      onStatusMessage('Left voice chat')
+      muted = !muted
+      for (const track of localStream.getAudioTracks()) track.enabled = !muted
+      updateButtons()
       return
     }
     if (!navigator.mediaDevices?.getUserMedia) {
@@ -108,16 +207,34 @@ export function createVoiceController({ voiceBtn, muteBtn, getMesh, onStatusMess
     requesting = true
     voiceBtn.disabled = true
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true
+        }
+      })
       if (getMesh() !== activeMesh) {
         for (const track of stream.getTracks()) track.stop()
         return
       }
       localStream = stream
       muted = false
+      for (const track of stream.getAudioTracks()) {
+        track.addEventListener(
+          'ended',
+          () => {
+            if (localStream !== stream) return
+            stopLocal(true)
+            onStatusMessage('Microphone disconnected', true)
+          },
+          { once: true }
+        )
+      }
       activeMesh.addStream(stream)
+      unlockAudio()
       updateButtons()
-      onStatusMessage('Joined voice chat')
+      onStatusMessage('Microphone on')
     } catch {
       onStatusMessage('Could not access microphone (check browser permissions)', true)
     } finally {
@@ -126,12 +243,27 @@ export function createVoiceController({ voiceBtn, muteBtn, getMesh, onStatusMess
     }
   }
 
-  muteBtn.onclick = () => {
-    if (!localStream) return
-    muted = !muted
-    for (const track of localStream.getAudioTracks()) track.enabled = !muted
-    updateButtons()
+  voiceBtn.onclick = () => {
+    void toggleMic()
   }
+
+  stopMicBtn.onclick = () => {
+    if (!localStream) return
+    stopLocal(true)
+    onStatusMessage('Microphone off')
+  }
+
+  audioUnlockBtn.onclick = () => {
+    unlockAudio()
+  }
+
+  window.addEventListener('keydown', (e) => {
+    if (!getMesh()) return
+    if (e.repeat || e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return
+    if (e.code !== 'KeyM') return
+    if (isEditableTarget(e.target)) return
+    void toggleMic()
+  })
 
   return {
     hasRemoteAudio: (peerId) => remotePeers.has(peerId),
@@ -150,9 +282,14 @@ export function createVoiceController({ voiceBtn, muteBtn, getMesh, onStatusMess
       audio.srcObject = stream
       audio.hidden = true
       document.body.append(audio)
-      void audio.play().catch(() => {})
       const meter = createAnalyser(stream)
-      byPeer.set(stream.id, { audio, ...meter })
+      const entry = { audio, ...meter }
+      byPeer.set(stream.id, entry)
+      void audio.play().catch((err) => {
+        if (err?.name !== 'NotAllowedError') return
+        if (remotePeers.get(peerId)?.get(stream.id) !== entry) return
+        markAutoplayBlocked()
+      })
       ensureMeter()
       onChange()
     },
@@ -169,6 +306,7 @@ export function createVoiceController({ voiceBtn, muteBtn, getMesh, onStatusMess
         speakingPeers.delete(peerId)
       }
       stopMeterIfEmpty()
+      reconcileAudioUnlockState()
       onChange()
     },
     reset() {

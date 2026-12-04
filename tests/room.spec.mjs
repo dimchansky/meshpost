@@ -2656,3 +2656,101 @@ test('v0.2 audit regressions: blob timeout/disconnect/ListenOptions/flood, combi
   await expect.poll(() => b.evaluate(() => window.ended.length)).toBe(2)
   await b.evaluate(() => room.leave())
 })
+
+test('playground voice UX: 3-state mic toggle, KeyM shortcut, Stop mic, and autoplay-blocked unlock', async ({
+  context
+}) => {
+  const [a, b] = await Promise.all([context.newPage(), context.newPage()])
+  const url = `${origin}/#room=voice-ux-demo&pass=demo-secret`
+
+  // Mock getUserMedia on page `a` with a real Web Audio MediaStream and capture constraints.
+  await a.addInitScript(() => {
+    window.__micConstraints = null
+    window.__micTrack = null
+    const mockGetUserMedia = async (constraints) => {
+      window.__micConstraints = constraints
+      const ctx = new AudioContext()
+      const osc = ctx.createOscillator()
+      const dest = ctx.createMediaStreamDestination()
+      osc.connect(dest)
+      osc.start()
+      window.__micTrack = dest.stream.getAudioTracks()[0]
+      return dest.stream
+    }
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: { getUserMedia: mockGetUserMedia }
+    })
+  })
+
+  // Simulate browser Autoplay Policy blocking the first audio.play() on page `b`.
+  await b.addInitScript(() => {
+    const origPlay = HTMLMediaElement.prototype.play
+    window.__playAttempts = 0
+    HTMLMediaElement.prototype.play = function (...args) {
+      window.__playAttempts++
+      if (window.__playAttempts === 1) {
+        this.pause()
+        return Promise.reject(new DOMException('Autoplay blocked', 'NotAllowedError'))
+      }
+      return origPlay.apply(this, args)
+    }
+  })
+
+  await Promise.all([a.goto(url), b.goto(url)])
+  await Promise.all([a.locator('#joinBtn').click(), b.locator('#joinBtn').click()])
+  await Promise.all([
+    expect(a.locator('#status')).toContainText('Connected peers: 1', { timeout: 15_000 }),
+    expect(b.locator('#status')).toContainText('Connected peers: 1', { timeout: 15_000 })
+  ])
+
+  await expect(a.locator('#voiceToggle')).toHaveText('Mic: OFF')
+  await expect(a.locator('#stopMic')).toBeHidden()
+  await expect(b.locator('#audioUnlock')).toBeHidden()
+
+  // First click on Mic: OFF acquires mic with voice constraints and starts streaming.
+  await a.locator('#voiceToggle').click()
+  await expect(a.locator('#voiceToggle')).toHaveText('Mic: ON')
+  await expect(a.locator('#stopMic')).toBeVisible()
+  const constraints = await a.evaluate(() => window.__micConstraints)
+  expect(constraints).toEqual({
+    audio: {
+      echoCancellation: true,
+      noiseSuppression: true,
+      autoGainControl: true
+    }
+  })
+
+  // Page `b` receives the remote stream, hits NotAllowedError, and shows the unlock banner.
+  await expect(b.locator('#audioUnlock')).toBeVisible({ timeout: 15_000 })
+
+  // Clicking the unlock banner retries audio.play() and hides the banner once playback starts.
+  await b.locator('#audioUnlock').click()
+  await expect(b.locator('#audioUnlock')).toBeHidden({ timeout: 10_000 })
+  expect(await b.evaluate(() => window.__playAttempts)).toBeGreaterThanOrEqual(2)
+
+  // KeyM soft-mutes local mic without releasing hardware.
+  await a.keyboard.press('KeyM')
+  await expect(a.locator('#voiceToggle')).toHaveText('Mic: Muted')
+  await expect(a.locator('#stopMic')).toBeVisible()
+  expect(await a.evaluate(() => window.__micTrack.enabled)).toBe(false)
+
+  // KeyM inside text input does not toggle mic.
+  await a.locator('#message').focus()
+  await a.keyboard.press('KeyM')
+  await expect(a.locator('#voiceToggle')).toHaveText('Mic: Muted')
+  await a.locator('#message').blur()
+
+  // KeyM outside input unmutes local mic.
+  await a.keyboard.press('KeyM')
+  await expect(a.locator('#voiceToggle')).toHaveText('Mic: ON')
+  expect(await a.evaluate(() => window.__micTrack.enabled)).toBe(true)
+
+  // Stop mic releases hardware track and resets to Mic: OFF.
+  await a.locator('#stopMic').click()
+  await expect(a.locator('#voiceToggle')).toHaveText('Mic: OFF')
+  await expect(a.locator('#stopMic')).toBeHidden()
+  expect(await a.evaluate(() => window.__micTrack.readyState)).toBe('ended')
+
+  await Promise.all([a.locator('#leave').click(), b.locator('#leave').click()])
+})

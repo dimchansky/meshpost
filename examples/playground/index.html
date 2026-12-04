@@ -199,14 +199,22 @@
             <p id="myId" class="muted small"></p>
           </div>
           <div class="session-actions">
-            <button type="button" id="voiceToggle" class="secondary">Join voice</button>
-            <button type="button" id="muteToggle" class="ghost" hidden>Mute</button>
+            <button type="button" id="voiceToggle" class="secondary" title="Toggle microphone (M)">
+              Mic: OFF
+            </button>
+            <button type="button" id="stopMic" class="ghost" hidden title="Release microphone">
+              Stop mic
+            </button>
             <button type="button" id="shareInvite" class="secondary" hidden>Share</button>
             <button type="button" id="copyInvite" class="secondary">Copy invite link</button>
             <a id="invite" class="button-link">Open another participant</a>
             <button type="button" id="leave" class="ghost danger">Leave room</button>
           </div>
         </div>
+
+        <button type="button" id="audioUnlock" class="audio-unlock-banner" hidden>
+          🔊 Click anywhere to enable voice audio
+        </button>
 
         <section id="manual" class="card manual-card" hidden>
           <div class="section-head">

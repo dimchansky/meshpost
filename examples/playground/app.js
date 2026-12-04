@@ -88,7 +88,8 @@ const canvas = createPlaygroundCanvas({
 
 const voice = createVoiceController({
   voiceBtn: el('voiceToggle'),
-  muteBtn: el('muteToggle'),
+  stopMicBtn: el('stopMic'),
+  audioUnlockBtn: el('audioUnlock'),
   getMesh: () => mesh,
   onStatusMessage: (text, isError = false) => appendSystemMessage(text, isError),
   onChange: () => {
