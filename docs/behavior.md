@@ -148,6 +148,16 @@ Each `RTCPeerConnection` creates two pre-negotiated channels with `protocol` set
 - `createChannel(room, name, { delivery })` frames packets as `[nameLen (1 byte), ...utf8(name), ...payload]`.
 - `nameLen` is `1–64` bytes. Meshpost filters incoming frames by delivery mode and exact name prefix, then passes a `subarray` view of the original `Uint8Array` (no copy).
 
+### Chunked transfers (`createBlobChannel`)
+
+- `createBlobChannel(room, name, options?)` layers chunked transfers strictly on top of `createChannel(room, name, { delivery: 'reliable' })` and `room.onDrain` without changing core `Room` packet limits.
+- Wire opcodes inside the logical channel:
+  - `0x01` `START`: `[0x01, transferId (u32 BE), totalBytes (u32 BE), ...chunk0]` (blobs `<= chunkSize`, including `0`-byte blobs, complete in one packet).
+  - `0x02` `DATA`: `[0x02, transferId (u32 BE), ...chunkN]` (non-empty ordered payload chunks).
+  - `0x03` `ABORT`: `[0x03, transferId (u32 BE)]` (sent best-effort on sender `AbortSignal` cancellation).
+- Senders pace every recipient independently (`channel.send(frame, { to: peerId })`) using `room.onDrain` so one slow peer never stalls another during broadcast.
+- Receivers reject `START` frames exceeding `maxReceiveBytes` (`4 MiB` default) or `maxConcurrentPerPeer` (`4` default) without allocating, accumulate incoming chunks incrementally in `Uint8Array[]`, and allocate the final `Uint8Array(totalBytes)` only when `receivedBytes === totalBytes` (preventing upfront memory-amplification DoS). Incomplete transfers are discarded after `receiveTimeoutMs` (`30 s` default), on `ABORT`, on `onPeerLeave`, or on `close()`.
+
 ## Signaling adapters
 
 ### Custom `Signaling` contract

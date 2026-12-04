@@ -1,5 +1,6 @@
 import {
   combineSignaling,
+  createBlobChannel,
   createChannel,
   joinRoom,
   manualSignaling,
@@ -23,6 +24,8 @@ const peerPalette = ['#2563eb', '#7c3aed', '#be185d', '#c2410c', '#0e7490', '#43
 let room
 let pointerChannel
 let drawChannel
+let snapshotChannel
+let fileChannel
 let chatChannel
 let directChannel
 let profileChannel
@@ -63,7 +66,11 @@ const lastSequence = new Map()
 const copyTimers = new Map()
 const minPointerSendIntervalMs = 20
 const statsPollIntervalMs = 2000
-const maxSegmentsPerPeer = 1500
+const maxSegmentsPerPeer = 10_000
+const maxFileBytes = 8 * 1024 * 1024
+const safePreviewTypes = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
+const messageObjectUrls = new WeakMap()
+const activeObjectUrls = new Set()
 const minDrawStepPx = 2.5
 const drawOp = { segments: 1, clearMine: 2, clearAll: 3, snapshot: 4 }
 const sessionStorageKey = 'meshpost-session'
@@ -101,6 +108,44 @@ function peerLabel(peerId) {
 
 function sanitizeName(raw) {
   return raw.replace(/\s+/g, ' ').trim().slice(0, 24)
+}
+
+function sanitizeFileName(raw) {
+  if (typeof raw !== 'string') return 'file'
+  const clean = raw
+    .replace(/[\x00-\x1f\x7f/\\]/g, '_')
+    .trim()
+    .slice(0, 128)
+  return clean || 'file'
+}
+
+function encodeFileEnvelope(meta, fileBytes) {
+  const metaBytes = encoder.encode(JSON.stringify(meta))
+  if (metaBytes.byteLength > 0xffff) throw new Error('File metadata too large')
+  const out = new Uint8Array(2 + metaBytes.byteLength + fileBytes.byteLength)
+  out[0] = (metaBytes.byteLength >>> 8) & 0xff
+  out[1] = metaBytes.byteLength & 0xff
+  out.set(metaBytes, 2)
+  out.set(fileBytes, 2 + metaBytes.byteLength)
+  return out
+}
+
+function decodeFileEnvelope(bytes) {
+  if (bytes.byteLength < 2) return null
+  const metaLen = (bytes[0] << 8) | bytes[1]
+  if (bytes.byteLength < 2 + metaLen) return null
+  try {
+    const meta = JSON.parse(decoder.decode(bytes.subarray(2, 2 + metaLen)))
+    if (!meta || typeof meta !== 'object') return null
+    return {
+      name: sanitizeFileName(meta.name),
+      type: typeof meta.type === 'string' ? meta.type.slice(0, 128) : 'application/octet-stream',
+      direct: Boolean(meta.direct),
+      data: bytes.subarray(2 + metaLen)
+    }
+  } catch {
+    return null
+  }
 }
 
 function loadSavedName() {
@@ -682,6 +727,8 @@ async function connectRoom(name) {
     // Create named logical channels over the room's underlying links.
     pointerChannel = createChannel(room, 'pointer', { delivery: 'unreliable' })
     drawChannel = createChannel(room, 'draw', { delivery: 'reliable' })
+    snapshotChannel = createBlobChannel(room, 'draw-snap', { maxReceiveBytes: 2 * 1024 * 1024 })
+    fileChannel = createBlobChannel(room, 'file', { maxReceiveBytes: maxFileBytes + 4096 })
     chatChannel = createChannel(room, 'chat', { delivery: 'reliable' })
     directChannel = createChannel(room, 'direct', { delivery: 'reliable' })
     profileChannel = createChannel(room, 'profile', { delivery: 'reliable' })
@@ -713,7 +760,7 @@ async function connectRoom(name) {
       if (myName) profileChannel.send(encoder.encode(myName), { to: peerId })
       const mine = peerSegments.get(room.id)
       if (mine && mine.length > 0) {
-        drawChannel.send(encodeSegments(drawOp.snapshot, mine), { to: peerId })
+        void snapshotChannel.send(encodeSegments(drawOp.snapshot, mine), { to: peerId })
       }
       clearTimeout(joinNoticeTimers.get(peerId))
       joinNoticeTimers.set(
@@ -802,6 +849,53 @@ async function connectRoom(name) {
         redrawCanvas()
         updateDrawButtons()
       }
+    }, listen)
+
+    snapshotChannel.onBlob((peerId, bytes) => {
+      if (bytes.length === 0 || bytes[0] !== drawOp.snapshot || (bytes.length - 1) % 8 !== 0) return
+      const incoming = decodeSegments(bytes)
+      if (incoming.length === 0) {
+        peerSegments.delete(peerId)
+      } else {
+        peerSegments.set(
+          peerId,
+          incoming.length > maxSegmentsPerPeer ? incoming.slice(-maxSegmentsPerPeer) : incoming
+        )
+      }
+      redrawCanvas()
+      updateDrawButtons()
+    }, listen)
+
+    fileChannel.onProgress((peerId, progress) => {
+      const pct = Math.min(100, Math.round((progress.receivedBytes / progress.totalBytes) * 100))
+      const statusEl = el('transferStatus')
+      statusEl.textContent =
+        'Receiving from ' +
+        peerLabel(peerId) +
+        '… ' +
+        pct +
+        '% (' +
+        formatBytes(progress.totalBytes) +
+        ')'
+      statusEl.hidden = false
+    }, listen)
+
+    fileChannel.onBlob((peerId, bytes) => {
+      el('transferStatus').hidden = true
+      const decoded = decodeFileEnvelope(bytes)
+      if (!decoded) return
+      appendFileMessage({
+        author: peerLabel(peerId),
+        meta: decoded.direct
+          ? 'private · ' + formatBytes(decoded.data.byteLength)
+          : formatBytes(decoded.data.byteLength),
+        color: peerColor(peerId),
+        name: decoded.name,
+        type: decoded.type,
+        data: decoded.data,
+        mine: false,
+        direct: decoded.direct
+      })
     }, listen)
 
     chatChannel.onPacket((peerId, bytes) => {
@@ -893,15 +987,23 @@ function leaveRoom() {
     sessionAbort.abort()
     sessionAbort = null
   }
+  snapshotChannel?.close()
+  fileChannel?.close()
   room.leave()
   room = undefined
   pointerChannel = undefined
   drawChannel = undefined
+  snapshotChannel = undefined
+  fileChannel = undefined
   chatChannel = undefined
   directChannel = undefined
   profileChannel = undefined
   manual = undefined
   directTarget = null
+  for (const url of activeObjectUrls) URL.revokeObjectURL(url)
+  activeObjectUrls.clear()
+  el('transferStatus').hidden = true
+  el('transferStatus').textContent = ''
   peerNames.clear()
   peerStats.clear()
   peerConnectMs.clear()
@@ -929,13 +1031,69 @@ function leaveRoom() {
 // 4. UI rendering and manual-exchange helpers
 // ---------------------------------------------------------------------------
 
+function pruneMessages() {
+  const list = el('messages')
+  while (list.children.length > 50) {
+    const old = list.lastChild
+    if (!old) break
+    const url = messageObjectUrls.get(old)
+    if (url) {
+      URL.revokeObjectURL(url)
+      activeObjectUrls.delete(url)
+      messageObjectUrls.delete(old)
+    }
+    old.remove()
+  }
+}
+
 function appendSystemMessage(text) {
   const item = document.createElement('li')
   item.className = 'msg-system'
   item.textContent = text
   el('messages').prepend(item)
-  if (el('messages').children.length > 50) el('messages').lastChild.remove()
+  pruneMessages()
   return item
+}
+
+function appendFileMessage({ author, meta, color, name, type, data, mine, direct = false }) {
+  const item = document.createElement('li')
+  item.className = 'msg' + (mine ? ' mine' : '') + (direct ? ' direct' : '')
+
+  const head = document.createElement('div')
+  head.className = 'msg-head'
+  const who = document.createElement('span')
+  who.textContent = author
+  if (color) who.style.color = color
+  head.append(who)
+  if (meta) {
+    const info = document.createElement('span')
+    info.textContent = '· ' + meta
+    head.append(info)
+  }
+
+  const wrap = document.createElement('div')
+  wrap.className = 'msg-file'
+  const blobUrl = URL.createObjectURL(new Blob([data], { type }))
+  activeObjectUrls.add(blobUrl)
+  messageObjectUrls.set(item, blobUrl)
+
+  if (safePreviewTypes.has(type)) {
+    const img = document.createElement('img')
+    img.className = 'msg-img'
+    img.src = blobUrl
+    img.alt = name
+    wrap.append(img)
+  }
+  const link = document.createElement('a')
+  link.className = 'msg-file-link'
+  link.href = blobUrl
+  link.download = name
+  link.textContent = name
+  wrap.append(link)
+
+  item.append(head, wrap)
+  el('messages').prepend(item)
+  pruneMessages()
 }
 
 function appendMessage({ author, meta, color, text, mine, direct = false }) {
@@ -960,7 +1118,7 @@ function appendMessage({ author, meta, color, text, mine, direct = false }) {
 
   item.append(head, body)
   el('messages').prepend(item)
-  if (el('messages').children.length > 50) el('messages').lastChild.remove()
+  pruneMessages()
 }
 
 function renderStatus() {
@@ -1515,6 +1673,64 @@ el('chat').onsubmit = (event) => {
     direct: Boolean(directTarget)
   })
   el('message').value = ''
+}
+
+el('attachFile').onclick = () => {
+  if (!room || !fileChannel) return
+  el('fileInput').click()
+}
+
+el('fileInput').onchange = async () => {
+  const input = el('fileInput')
+  const file = input.files?.[0]
+  input.value = ''
+  if (!file || !room || !fileChannel) return
+  if (file.size > maxFileBytes) {
+    appendSystemMessage('File is too large (max ' + formatBytes(maxFileBytes) + ')')
+    return
+  }
+  const cleanName = sanitizeFileName(file.name)
+  const mime = file.type || 'application/octet-stream'
+  const data = new Uint8Array(await file.arrayBuffer())
+  if (!room || !fileChannel) return
+  const target = directTarget
+  const envelope = encodeFileEnvelope(
+    { name: cleanName, type: mime, direct: Boolean(target) },
+    data
+  )
+  const statusEl = el('transferStatus')
+  statusEl.textContent = 'Sending ' + cleanName + '… 0%'
+  statusEl.hidden = false
+  try {
+    const results = await fileChannel.send(envelope, {
+      ...(target ? { to: target } : {}),
+      signal: sessionAbort?.signal,
+      onProgress(_peerId, sentBytes, totalBytes) {
+        const pct = totalBytes > 0 ? Math.min(100, Math.round((sentBytes / totalBytes) * 100)) : 100
+        statusEl.textContent = 'Sending ' + cleanName + '… ' + pct + '%'
+      }
+    })
+    const sent = [...results.values()].filter((s) => s === 'sent').length
+    const meta = target
+      ? 'private to ' +
+        peerLabel(target) +
+        (sent ? ' · ' + formatBytes(data.byteLength) : ' (not delivered)')
+      : results.size === 0
+        ? 'no peers yet · ' + formatBytes(data.byteLength)
+        : sent + '/' + results.size + ' sent · ' + formatBytes(data.byteLength)
+    appendFileMessage({
+      author: peerLabel(room.id),
+      meta,
+      name: cleanName,
+      type: mime,
+      data,
+      mine: true,
+      direct: Boolean(target)
+    })
+  } finally {
+    statusEl.hidden = true
+    statusEl.textContent = ''
+  }
 }
 
 el('leave').onclick = () => {

@@ -208,6 +208,14 @@ Creates a named message stream (such as `'chat'` or `'cursor'`) on your existing
 - `options` (`ChannelOptions`): `{ delivery?: Delivery }`. Defaults to `'unreliable'`.
 - Returns a `Channel` with `{ name, delivery, send(bytes, options?: ChannelSendOptions), onPacket((from, bytes) => ..., options?: ListenOptions) }` (`ChannelSendOptions` is `{ to?: string }`).
 
+### `createBlobChannel(room, name, options?: BlobChannelOptions)`
+
+Creates an opt-in chunked reliable transfer helper for payloads larger than Meshpost's `16,384`-byte packet limit (such as files, images, or large state snapshots). Built strictly on top of `createChannel(room, name, { delivery: 'reliable' })` and `room.onDrain`.
+
+- `options` (`BlobChannelOptions`): `{ maxReceiveBytes?, chunkSize?, receiveTimeoutMs?, maxConcurrentPerPeer? }`. Defaults: `4 MiB` max receive, `15 KiB` chunk size, `30 s` receive timeout, `4` concurrent incoming transfers per peer.
+- Returns a `BlobChannel` with `{ name, send(bytes, options?: BlobSendOptions), onBlob((from, bytes) => ..., options?: ListenOptions), onProgress((from, progress) => ..., options?: ListenOptions), close() }`.
+- `send(bytes, { to?, onProgress?, signal? })` paces each recipient independently using `room.onDrain` and resolves to `ReadonlyMap<string, BlobSendStatus>` (`'sent' | 'aborted' | 'unavailable' | 'too-large'`).
+
 ### Signaling exports
 
 - `mqttSignaling({ urls?, appId?, password?, handshakeTimeoutMs? })` — Connects browsers across different devices and networks using built-in public MQTT relay servers (`defaultMqttRelays`).
@@ -262,7 +270,7 @@ Open **dist/playground.html** directly in two browsers (`file://`). Enter the sa
 
 ### Read the example code
 
-- [examples/playground/app.js](examples/playground/app.js) — Shows `joinRoom` (with auto-generated password and invite links), `createChannel('pointer')` (unreliable cursor and click ripples, ignoring out-of-order updates), `createChannel('draw')` (reliable collaborative canvas strokes, late-join snapshots, and clear actions), `createChannel('chat')` (group messages), `createChannel('direct')` (private messages to one peer), `createChannel('profile')` (display names without a server), `room.getStats()` (live ping and route tooltips), checking `SendResult`, and manual exchange.
+- [examples/playground/app.js](examples/playground/app.js) — Shows `joinRoom` (with auto-generated password and invite links), `createChannel('pointer')` (unreliable cursor and click ripples, ignoring out-of-order updates), `createChannel('draw')` + `createBlobChannel('draw-snap')` (reliable collaborative canvas strokes and chunked late-join snapshots), `createBlobChannel('file')` (P2P file and image sharing with progress), `createChannel('chat')` (group messages), `createChannel('direct')` (private messages to one peer), `createChannel('profile')` (display names without a server), `room.getStats()` (live ping and route tooltips), `room.onError()` diagnostics, and manual exchange.
 - [examples/playground/relay.js](examples/playground/relay.js) — Shows how to compose `tabSignaling()` and `wsSignaling()` via `combineSignaling()`, with a silent fallback to `tabSignaling()` on plain static localhost servers.
 - [examples/playground/index.html](examples/playground/index.html) — Minimal HTML markup for the playground.
 - [examples/turn-worker/](examples/turn-worker/README.md) — Ready-to-deploy Cloudflare Worker template that issues short-lived TURN credentials (supporting Metered Open Relay, Cloudflare Realtime TURN, and self-hosted `coturn`) behind an `Origin` allowlist and shared access key.

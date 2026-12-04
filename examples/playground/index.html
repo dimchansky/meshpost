@@ -270,8 +270,24 @@
             <p id="chatTarget" class="muted small" aria-live="polite">
               Sending to everyone (select a peer above to send directly)
             </p>
+            <p
+              id="transferStatus"
+              class="muted small transfer-status"
+              aria-live="polite"
+              hidden
+            ></p>
             <ol id="messages" aria-live="polite"></ol>
             <form id="chat" class="chat-form">
+              <input id="fileInput" type="file" hidden />
+              <button
+                type="button"
+                id="attachFile"
+                class="ghost icon-btn"
+                title="Share a file or image (up to 8 MiB)"
+                aria-label="Share a file or image"
+              >
+                📎
+              </button>
               <input
                 id="message"
                 aria-label="Message"

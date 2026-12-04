@@ -13,6 +13,14 @@ export type {
 } from './room.js'
 export { createChannel } from './channel.js'
 export type { Channel, ChannelOptions, ChannelSendOptions } from './channel.js'
+export { createBlobChannel } from './blob.js'
+export type {
+  BlobChannel,
+  BlobChannelOptions,
+  BlobProgress,
+  BlobSendOptions,
+  BlobSendStatus
+} from './blob.js'
 export { tabSignaling } from './tabs.js'
 export { manualSignaling } from './manual.js'
 export type { ManualSignaling } from './manual.js'

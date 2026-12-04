@@ -353,6 +353,33 @@ button.danger:hover:not(:disabled) {
   min-width: 2.55rem;
 }
 
+.transfer-status {
+  margin: -0.25rem 0 0.5rem;
+}
+
+.msg-file {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  margin-top: 0.25rem;
+}
+
+.msg-img {
+  max-width: 100%;
+  max-height: 220px;
+  border-radius: 8px;
+  object-fit: contain;
+  align-self: flex-start;
+  border: 1px solid var(--border);
+}
+
+.msg-file-link {
+  font-size: 0.85rem;
+  color: var(--accent);
+  text-decoration: underline;
+  overflow-wrap: anywhere;
+}
+
 .field-row label {
   margin-bottom: 0;
 }

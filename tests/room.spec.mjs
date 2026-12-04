@@ -2289,3 +2289,87 @@ test('opt-in Trickle ICE accelerates connection, handles out-of-order candidates
 
   await Promise.all([pA, pB, pC, pD].map((p) => p.evaluate(() => window.room.leave())))
 })
+
+test('createBlobChannel transfers 0-byte, small, and large (512 KiB) blobs with backpressure, maxReceiveBytes, and AbortSignal', async ({
+  context
+}) => {
+  const [a, b, c] = await Promise.all([
+    peer(context, 'blob-room'),
+    peer(context, 'blob-room'),
+    peer(context, 'blob-room')
+  ])
+  await Promise.all([count(a, 2), count(b, 2), count(c, 2)])
+
+  // b accepts up to 1 MiB; c caps at 64 KiB
+  await b.evaluate(() => {
+    window.blobs = []
+    window.progresses = []
+    window.blobCh = Meshpost.createBlobChannel(room, 'files', { maxReceiveBytes: 1024 * 1024 })
+    window.blobCh.onBlob((from, bytes) =>
+      window.blobs.push([from, bytes.byteLength, bytes[0], bytes[bytes.byteLength - 1]])
+    )
+    window.blobCh.onProgress((from, p) =>
+      window.progresses.push([from, p.receivedBytes, p.totalBytes])
+    )
+  })
+  await c.evaluate(() => {
+    window.blobs = []
+    window.blobCh = Meshpost.createBlobChannel(room, 'files', { maxReceiveBytes: 64 * 1024 })
+    window.blobCh.onBlob((from, bytes) => window.blobs.push([from, bytes.byteLength]))
+  })
+
+  // 1. 0-byte blob + 512 KiB broadcast blob (triggers reliable backpressure drain!)
+  const sendOutcome = await a.evaluate(async () => {
+    const ch = Meshpost.createBlobChannel(room, 'files')
+    window.blobCh = ch
+    const emptyRes = Object.fromEntries(await ch.send(new Uint8Array(0)))
+
+    const big = new Uint8Array(512 * 1024)
+    for (let i = 0; i < big.length; i++) big[i] = i & 0xff
+    const progressPeers = new Set()
+    const bigRes = Object.fromEntries(
+      await ch.send(big, {
+        onProgress(peerId) {
+          progressPeers.add(peerId)
+        }
+      })
+    )
+    return { emptyRes, bigRes, progressCount: progressPeers.size }
+  })
+
+  expect(Object.values(sendOutcome.emptyRes)).toEqual(['sent', 'sent'])
+  expect(Object.values(sendOutcome.bigRes)).toEqual(['sent', 'sent'])
+  expect(sendOutcome.progressCount).toBe(2)
+
+  // b receives both 0-byte and 512 KiB blobs intact
+  await expect.poll(() => b.evaluate(() => window.blobs.length)).toBe(2)
+  const bBlobs = await b.evaluate(() => window.blobs)
+  expect(bBlobs[0][1]).toBe(0)
+  expect(bBlobs[1][1]).toBe(512 * 1024)
+  expect(bBlobs[1][2]).toBe(0)
+  expect(bBlobs[1][3]).toBe(255)
+  expect(await b.evaluate(() => window.progresses.length)).toBeGreaterThan(5)
+
+  // c receives only the 0-byte blob (512 KiB exceeded its 64 KiB maxReceiveBytes)
+  await expect.poll(() => c.evaluate(() => window.blobs.length)).toBe(1)
+  expect(await c.evaluate(() => window.blobs[0][1])).toBe(0)
+
+  // 2. AbortSignal cancellation mid-transfer
+  const abortRes = await a.evaluate(async () => {
+    const ctrl = new AbortController()
+    const huge = new Uint8Array(512 * 1024)
+    const res = await window.blobCh.send(huge, {
+      signal: ctrl.signal,
+      onProgress(_peerId, sentBytes) {
+        if (sentBytes > 0) ctrl.abort()
+      }
+    })
+    return Object.fromEntries(res)
+  })
+  expect(Object.values(abortRes)).toEqual(['aborted', 'aborted'])
+
+  // 3. Clean teardown
+  await b.evaluate(() => window.blobCh.close())
+  await c.evaluate(() => window.blobCh.close())
+  await Promise.all([a, b, c].map((p) => p.evaluate(() => room.leave())))
+})
