@@ -177,6 +177,22 @@ Each `RTCPeerConnection` creates two pre-negotiated channels with `protocol` set
 - Deduplicates messages across brokers using `${from}:${mid}` with a `120 s` TTL (and reuses one startup `mid` for initial `hello`).
 - Transitions to `'offline'` if all brokers fail on startup or disconnect later, then reconnects with jittered backoff.
 
+### `wsSignaling(url, options?)`
+
+- Zero-dependency JSON-over-WebSocket signaling adapter (`ws://` or `wss://`).
+- Isolates rooms using `roomKey = namespaceHash(appId:room[:password])`; raw passwords are never sent to the server.
+- Client sends `{ type: 'join', room, id }` on open, `{ type: 'signal', to, signal }` for peer signaling, `{ type: 'ping' }` every `pingIntervalMs` (`25,000` ms default), and `{ type: 'leave' }` on close.
+- Server sends `{ type: 'roster', peers: string[] }` (validated UUIDs, capped at `256`), `{ type: 'signal', from, signal }`, and `{ type: 'pong' }`. Incoming frames larger than `128 KiB` are ignored.
+- Tracks `awaitingPong`: if no `{ type: 'pong' }` (or other valid server message) arrives before the next ping interval, the socket is closed to trigger reconnect.
+- Reconnects with jittered exponential backoff (`500 ms` to `10 s`, `±25%` jitter) when `reconnect` is `true` (default), emitting `'offline'` and `'signaling-error'` once per offline transition.
+
+### `combineSignaling(...adapters)`
+
+- Composes one or more `Signaling` adapters into a single adapter (returning the single adapter directly when given one).
+- Pre-initializes all child states as `'connecting'` and buffers synchronous startup callbacks until every child factory returns without throwing (closing already-started children if any factory throws).
+- Aggregate `SignalingState` is `'online'` if any child is `'online'`, `'connecting'` if none is `'online'` and any is `'connecting'`, `'offline'` if none is `'online'`/`'connecting'` and any is `'offline'`, and `'closed'` when all children are `'closed'`.
+- Maintains per-child peer sets, publishes their union to `Discovery.roster`, clears a child's entries when that child goes `'offline'`/`'closed'` (preserving already-open WebRTC links), routes `send(to, signal)` to every online child advertising `to`, and forwards child `error` reports.
+
 ### `manualSignaling(outgoing)`
 
 - Produces JSON envelopes with `{ v: 1, app, room, from, auth?, to?, signal? }`.
@@ -190,5 +206,6 @@ Each `RTCPeerConnection` creates two pre-negotiated channels with `protocol` set
 - **Signaling integrity:** SDP contains the DTLS certificate fingerprint. An attacker who can modify signaling messages can intercept and alter the handshake (MitM).
 - **Public MQTT without `password`:** Anyone on a public broker can observe room topics or tamper with unencrypted SDP. Use `password` or a trusted signaling server whenever confidentiality or authenticity matters.
 - **Public MQTT with `password`:** Meshpost encrypts and authenticates MQTT signaling payloads with AES-256-GCM (key derived via PBKDF2-SHA256, 100,000 iterations) and binds each message to its MQTT topic as additional authenticated data (AAD). To block replays, it rejects timestamps outside `±60 s` and tracks seen message IDs (`mid`) for `120 s`. Browser encryption (`crypto.subtle`) requires HTTPS or `localhost`.
+- **WebSocket signaling (`wsSignaling`):** Relies on `wss://` TLS transport and a trusted signaling server. Because rooms are isolated by `namespaceHash(appId:room[:password])` without requiring `crypto.subtle`, `wsSignaling` supports `password` even on non-secure origins (e.g. `http://<lan-ip>`).
 - **Manual signaling:** Exchange connection text only over a trusted channel with the intended peer.
 - **Application concerns:** Durable user identity, authorization, shared state, and game rules belong in the application layer.

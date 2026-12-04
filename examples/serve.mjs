@@ -1,6 +1,7 @@
 // Local development server for the playground: serves the single-file HTML and relays
-// room discovery/SDP over SSE + POST so any two browsers (even different engines or profiles)
-// can find each other. Application data packets still travel peer-to-peer over WebRTC.
+// room discovery/SDP over WebSocket (/ws) and SSE + POST (/events, /signal) so any two browsers
+// (even different engines or profiles) can find each other. Application data travels P2P over WebRTC.
+import { createHash } from 'node:crypto'
 import { createServer } from 'node:http'
 import { readFile } from 'node:fs/promises'
 
@@ -176,6 +177,197 @@ const server = createServer(async (req, res) => {
   }
 
   res.writeHead(404).end()
+})
+
+// Minimal zero-dependency RFC 6455 WebSocket signaling endpoint (/ws).
+const wsGuid = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
+/** @type {Map<string, Map<string, (msg: unknown) => void>>} */
+const wsRooms = new Map()
+
+function wsFrame(opcode, payload) {
+  const len = payload.length
+  let header
+  if (len < 126) {
+    header = Buffer.from([0x80 | opcode, len])
+  } else if (len < 65536) {
+    header = Buffer.alloc(4)
+    header[0] = 0x80 | opcode
+    header[1] = 126
+    header.writeUInt16BE(len, 2)
+  } else {
+    header = Buffer.alloc(10)
+    header[0] = 0x80 | opcode
+    header[1] = 127
+    header.writeBigUInt64BE(BigInt(len), 2)
+  }
+  return Buffer.concat([header, payload])
+}
+
+function broadcastWsRoster(room) {
+  const members = wsRooms.get(room)
+  if (!members) return
+  const peers = [...members.keys()]
+  for (const send of members.values()) send({ type: 'roster', peers })
+}
+
+server.on('upgrade', (req, socket, head) => {
+  let url
+  try {
+    url = new URL(req.url ?? '/', 'http://localhost')
+  } catch {
+    socket.destroy()
+    return
+  }
+  const key = req.headers['sec-websocket-key']
+  if (url.pathname !== '/ws' || typeof key !== 'string' || !key) {
+    socket.write('HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n')
+    socket.destroy()
+    return
+  }
+  const accept = createHash('sha1')
+    .update(key + wsGuid)
+    .digest('base64')
+  socket.write(
+    'HTTP/1.1 101 Switching Protocols\r\n' +
+      'Upgrade: websocket\r\n' +
+      'Connection: Upgrade\r\n' +
+      `Sec-WebSocket-Accept: ${accept}\r\n\r\n`
+  )
+  if (head.length > 0) socket.unshift(head)
+
+  let joinedRoom = null
+  let joinedId = null
+  let buf = Buffer.alloc(0)
+  const sendJson = (msg) => {
+    if (!socket.destroyed) socket.write(wsFrame(0x1, Buffer.from(JSON.stringify(msg), 'utf8')))
+  }
+  const cleanup = () => {
+    if (!joinedRoom || !joinedId) return
+    const members = wsRooms.get(joinedRoom)
+    if (members?.get(joinedId) === sendJson) {
+      members.delete(joinedId)
+      if (members.size === 0) wsRooms.delete(joinedRoom)
+      else broadcastWsRoster(joinedRoom)
+    }
+    joinedRoom = null
+    joinedId = null
+  }
+  const closeWs = (code = 1000) => {
+    cleanup()
+    if (!socket.destroyed) {
+      const payload = Buffer.alloc(2)
+      payload.writeUInt16BE(code, 0)
+      socket.end(wsFrame(0x8, payload))
+    }
+  }
+
+  socket.on('data', (chunk) => {
+    if (buf.length + chunk.length > maxBodyBytes + 14) {
+      closeWs(1009)
+      return
+    }
+    buf = Buffer.concat([buf, chunk])
+    while (buf.length >= 2) {
+      const b0 = buf[0]
+      const b1 = buf[1]
+      const fin = (b0 & 0x80) !== 0
+      const opcode = b0 & 0x0f
+      const masked = (b1 & 0x80) !== 0
+      if (!masked || !fin) {
+        closeWs(1002)
+        return
+      }
+      let len = b1 & 0x7f
+      let offset = 2
+      if (len === 126) {
+        if (buf.length < 4) return
+        len = buf.readUInt16BE(2)
+        offset = 4
+      } else if (len === 127) {
+        if (buf.length < 10) return
+        const big = buf.readBigUInt64BE(2)
+        if (big > BigInt(maxBodyBytes)) {
+          closeWs(1009)
+          return
+        }
+        len = Number(big)
+        offset = 10
+      }
+      if (len > maxBodyBytes) {
+        closeWs(1009)
+        return
+      }
+      if (buf.length < offset + 4 + len) return
+      const mask = buf.subarray(offset, offset + 4)
+      const payload = Buffer.allocUnsafe(len)
+      for (let i = 0; i < len; i++) payload[i] = buf[offset + 4 + i] ^ mask[i & 3]
+      buf = buf.subarray(offset + 4 + len)
+
+      if (opcode === 0x8) {
+        closeWs(1000)
+        return
+      }
+      if (opcode === 0x9) {
+        if (!socket.destroyed) socket.write(wsFrame(0xa, payload))
+        continue
+      }
+      if (opcode === 0xa) continue
+      if (opcode !== 0x1) continue
+
+      let msg
+      try {
+        msg = JSON.parse(payload.toString('utf8'))
+      } catch {
+        continue
+      }
+      if (!msg || typeof msg !== 'object') continue
+
+      if (msg.type === 'ping') {
+        sendJson({ type: 'pong' })
+      } else if (msg.type === 'leave') {
+        closeWs(1000)
+        return
+      } else if (
+        msg.type === 'join' &&
+        typeof msg.room === 'string' &&
+        roomName.test(msg.room) &&
+        typeof msg.id === 'string' &&
+        uuid.test(msg.id)
+      ) {
+        cleanup()
+        let members = wsRooms.get(msg.room)
+        if (!members) {
+          if (wsRooms.size >= maxRooms) {
+            closeWs(1013)
+            return
+          }
+          members = new Map()
+          wsRooms.set(msg.room, members)
+        }
+        if (members.has(msg.id) || members.size >= maxMembersPerRoom) {
+          closeWs(1013)
+          return
+        }
+        joinedRoom = msg.room
+        joinedId = msg.id
+        members.set(msg.id, sendJson)
+        broadcastWsRoster(msg.room)
+      } else if (
+        msg.type === 'signal' &&
+        joinedRoom &&
+        joinedId &&
+        typeof msg.to === 'string' &&
+        uuid.test(msg.to) &&
+        isValidSignal(msg.signal)
+      ) {
+        const target = wsRooms.get(joinedRoom)?.get(msg.to)
+        if (target) target({ type: 'signal', from: joinedId, signal: msg.signal })
+      }
+    }
+  })
+
+  socket.on('close', cleanup)
+  socket.on('error', cleanup)
 })
 
 const host = process.env.HOST ?? '127.0.0.1'

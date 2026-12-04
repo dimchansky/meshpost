@@ -1,108 +1,52 @@
-import { isSignal, tabSignaling } from '../../dist/index.js'
-
-// Hash (appId, room, password) into a URL-safe key so the local relay never sees raw passwords.
-function scopeKey(discovery) {
-  const input =
-    discovery.appId +
-    ':' +
-    discovery.room +
-    (discovery.password !== undefined ? ':' + discovery.password : '')
-  let h1 = 0xdeadbeef ^ input.length
-  let h2 = 0x41c6ce57 ^ input.length
-  for (let i = 0; i < input.length; i++) {
-    const ch = input.charCodeAt(i)
-    h1 = Math.imul(h1 ^ ch, 2654435761)
-    h2 = Math.imul(h2 ^ ch, 1597334677)
-  }
-  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909)
-  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909)
-  return (h2 >>> 0).toString(16).padStart(8, '0') + (h1 >>> 0).toString(16).padStart(8, '0')
-}
+import { combineSignaling, tabSignaling, wsSignaling } from '../../dist/index.js'
 
 /**
- * Automatic discovery for http(s) pages:
- * - Connects to the local SSE signaling relay (/events + /signal) so any two browsers
- *   (different engines, profiles, incognito, or devices on the same LAN) discover each other.
- * - Falls back transparently to BroadcastChannel tabSignaling() on plain static hosts without /events.
+ * Automatic discovery for localhost / LAN pages:
+ * - Combines `tabSignaling()` (instant same-browser tabs) with `wsSignaling('./ws')`
+ *   so different browsers, profiles, or LAN devices discover each other via `examples/serve.mjs`.
+ * - If `/ws` is absent (plain static localhost server), silently closes the WS child and
+ *   suppresses `'signaling-error'` so `tabSignaling()` continues cleanly without reconnect spam.
  */
 export function autoSignaling() {
-  return (discovery) => {
-    let closed = false
-    let established = false
-    let fallback
-    const roomKey = scopeKey(discovery)
-    const eventsUrl = new URL('./events', location.href)
-    eventsUrl.searchParams.set('room', roomKey)
-    eventsUrl.searchParams.set('id', discovery.self)
-    const signalUrl = new URL('./signal', location.href)
-    const source = new EventSource(eventsUrl)
+  const wsUrl = new URL('./ws', location.href)
+  wsUrl.protocol = wsUrl.protocol === 'https:' ? 'wss:' : 'ws:'
+  const baseWs = wsSignaling(wsUrl.toString(), { handshakeTimeoutMs: 2500 })
 
-    const fallbackToTabs = () => {
-      if (closed || fallback) return
-      source.close()
-      fallback = tabSignaling()(discovery)
-    }
-
-    source.onopen = () => {
-      if (closed) return
-      established = true
-      discovery.status('online')
-    }
-
-    source.addEventListener('roster', (event) => {
-      if (closed) return
-      try {
-        const ids = JSON.parse(event.data)
-        if (Array.isArray(ids)) discovery.roster(ids)
-      } catch {
-        // Ignore malformed server events.
-      }
-    })
-
-    source.addEventListener('signal', (event) => {
-      if (closed) return
-      try {
-        const payload = JSON.parse(event.data)
-        if (payload && typeof payload.from === 'string' && isSignal(payload.signal)) {
-          discovery.receive(payload.from, payload.signal)
+  const optionalLocalWs = (discovery) => {
+    let everOnline = false
+    let abandoned = false
+    let session
+    session = baseWs({
+      ...discovery,
+      status(state, reason) {
+        if (abandoned) return
+        if (state === 'online') {
+          everOnline = true
+          discovery.status(state, reason)
+        } else if (state === 'offline' && !everOnline) {
+          abandoned = true
+          session?.close()
+          discovery.status('closed')
+        } else {
+          discovery.status(state, reason)
         }
-      } catch {
-        // Ignore malformed server events.
+      },
+      error(code, message) {
+        if (abandoned || !everOnline) return
+        discovery.error?.(code, message)
       }
     })
-
-    source.onerror = () => {
-      if (closed) return
-      if (!established && source.readyState === EventSource.CLOSED) {
-        fallbackToTabs()
-      } else if (established) {
-        discovery.status('offline', 'Discovery server disconnected')
-      }
-    }
-
     return {
       send(to, signal) {
-        if (closed) return false
-        if (fallback) return fallback.send(to, signal)
-        if (source.readyState !== EventSource.OPEN) return false
-        void fetch(signalUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            room: roomKey,
-            from: discovery.self,
-            to,
-            signal
-          })
-        }).catch(() => {})
-        return true
+        if (abandoned) return false
+        return session.send(to, signal)
       },
       close() {
-        if (closed) return
-        closed = true
-        source.close()
-        fallback?.close()
+        abandoned = true
+        session.close()
       }
     }
   }
+
+  return combineSignaling(tabSignaling(), optionalLocalWs)
 }

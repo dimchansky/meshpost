@@ -18,6 +18,9 @@ export { manualSignaling } from './manual.js'
 export type { ManualSignaling } from './manual.js'
 export { defaultMqttRelays, mqttSignaling } from './mqtt.js'
 export type { MqttSignalingOptions } from './mqtt.js'
+export { wsSignaling } from './ws.js'
+export type { WsSignalingOptions } from './ws.js'
+export { combineSignaling } from './combine.js'
 export { isSignal, isUuid, withLoopbackFallback } from './signaling.js'
 export type {
   Discovery,

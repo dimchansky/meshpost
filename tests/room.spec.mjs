@@ -1816,3 +1816,301 @@ test('room.onError reports room-full, ice-failed, decrypt-failed, and signaling-
     await broker.close()
   }
 })
+
+test('wsSignaling connects peers, recovers on disconnect/missed pong, and reports signaling-error', async ({
+  context
+}) => {
+  const { createHash } = await import('node:crypto')
+  const wsGuid = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
+  let respondToPing = true
+  const sockets = new Set()
+  const wsRooms = new Map()
+
+  function makeFrame(opcode, payload) {
+    const len = payload.length
+    const header =
+      len < 126
+        ? Buffer.from([0x80 | opcode, len])
+        : Buffer.from([0x80 | opcode, 126, (len >> 8) & 0xff, len & 0xff])
+    return Buffer.concat([header, payload])
+  }
+
+  const srv = createServer((_req, res) => res.writeHead(404).end())
+  srv.on('upgrade', (req, socket) => {
+    const key = req.headers['sec-websocket-key']
+    const accept = createHash('sha1')
+      .update(key + wsGuid)
+      .digest('base64')
+    socket.write(
+      'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n' +
+        `Sec-WebSocket-Accept: ${accept}\r\n\r\n`
+    )
+    sockets.add(socket)
+    let roomKey = null
+    let peerId = null
+    let buf = Buffer.alloc(0)
+    const sendJson = (msg) => {
+      if (!socket.destroyed) socket.write(makeFrame(0x1, Buffer.from(JSON.stringify(msg), 'utf8')))
+    }
+    const broadcast = (r) => {
+      const m = wsRooms.get(r)
+      if (!m) return
+      const peers = [...m.keys()]
+      for (const fn of m.values()) fn({ type: 'roster', peers })
+    }
+    const cleanup = () => {
+      sockets.delete(socket)
+      if (roomKey && peerId) {
+        const m = wsRooms.get(roomKey)
+        if (m?.get(peerId) === sendJson) {
+          m.delete(peerId)
+          if (m.size === 0) wsRooms.delete(roomKey)
+          else broadcast(roomKey)
+        }
+      }
+      roomKey = null
+      peerId = null
+    }
+    socket.on('data', (chunk) => {
+      buf = Buffer.concat([buf, chunk])
+      while (buf.length >= 2) {
+        const opcode = buf[0] & 0x0f
+        let len = buf[1] & 0x7f
+        let off = 2
+        if (len === 126) {
+          if (buf.length < 4) return
+          len = buf.readUInt16BE(2)
+          off = 4
+        }
+        if (buf.length < off + 4 + len) return
+        const mask = buf.subarray(off, off + 4)
+        const payload = Buffer.allocUnsafe(len)
+        for (let i = 0; i < len; i++) payload[i] = buf[off + 4 + i] ^ mask[i & 3]
+        buf = buf.subarray(off + 4 + len)
+        if (opcode === 0x8) {
+          cleanup()
+          socket.end()
+          return
+        }
+        if (opcode !== 0x1) continue
+        const msg = JSON.parse(payload.toString('utf8'))
+        if (msg.type === 'ping') {
+          if (respondToPing) sendJson({ type: 'pong' })
+        } else if (msg.type === 'join') {
+          roomKey = msg.room
+          peerId = msg.id
+          let m = wsRooms.get(roomKey)
+          if (!m) {
+            m = new Map()
+            wsRooms.set(roomKey, m)
+          }
+          m.set(peerId, sendJson)
+          broadcast(roomKey)
+        } else if (msg.type === 'signal' && roomKey && peerId) {
+          wsRooms.get(roomKey)?.get(msg.to)?.({ type: 'signal', from: peerId, signal: msg.signal })
+        }
+      }
+    })
+    socket.on('close', cleanup)
+    socket.on('error', cleanup)
+  })
+
+  await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve))
+  const wsUrl = `ws://127.0.0.1:${srv.address().port}/ws`
+
+  try {
+    const [pA, pB] = await Promise.all([context.newPage(), context.newPage()])
+    await Promise.all([pA.goto(origin), pB.goto(origin)])
+    await Promise.all([
+      pA.addScriptTag({ content: library }),
+      pB.addScriptTag({ content: library })
+    ])
+
+    for (const p of [pA, pB]) {
+      await p.evaluate((url) => {
+        window.received = []
+        window.states = []
+        window.errors = []
+        window.room = Meshpost.joinRoom('ws-room', {
+          appId: 'ws-app',
+          password: 'ws-secret',
+          rtcConfig: { iceServers: [] },
+          signaling: Meshpost.wsSignaling(url, { pingIntervalMs: 150 })
+        })
+        window.room.onPacket((from, bytes, mode) => window.received.push([from, [...bytes], mode]))
+        window.room.onSignalingChange((s) => window.states.push(s))
+        window.room.onError((e) => window.errors.push(e))
+      }, wsUrl)
+    }
+
+    await Promise.all([count(pA, 1), count(pB, 1)])
+    await pA.evaluate(() => window.room.send(Uint8Array.from([42, 99]), { delivery: 'reliable' }))
+    await expect.poll(() => pB.evaluate(() => window.received.length)).toBe(1)
+    expect(await pB.evaluate(() => window.received[0][1])).toEqual([42, 99])
+
+    // Stop responding to pings -> awaitingPong triggers disconnect -> reconnects automatically
+    respondToPing = false
+    await expect.poll(() => pA.evaluate(() => window.states.includes('offline'))).toBe(true)
+    respondToPing = true
+    await expect.poll(() => pA.evaluate(() => window.room.signalingState)).toBe('online')
+    expect(await pA.evaluate(() => window.errors.some((e) => e.code === 'signaling-error'))).toBe(
+      true
+    )
+
+    // Existing P2P link survived signaling blip
+    expect(await pA.evaluate(() => window.room.peers.length)).toBe(1)
+
+    await Promise.all([
+      pA.evaluate(() => window.room.leave()),
+      pB.evaluate(() => window.room.leave())
+    ])
+  } finally {
+    for (const s of sockets) s.destroy()
+    await new Promise((resolve) => srv.close(resolve))
+  }
+})
+
+test('combineSignaling merges rosters, preserves links on child offline, and cleans up on startup throw', async ({
+  context
+}) => {
+  const page = await context.newPage()
+  await page.goto(origin)
+  await page.addScriptTag({ content: library })
+
+  const result = await page.evaluate(() => {
+    // 1. Startup throw cleans up already-started child without mutating parent Discovery
+    let childAClosed = false
+    let parentMutated = false
+    const childA = (d) => {
+      d.status('online')
+      d.roster(['00000000-0000-4000-8000-000000000001'])
+      return {
+        send: () => true,
+        close() {
+          childAClosed = true
+        }
+      }
+    }
+    const childB = () => {
+      throw new Error('boom')
+    }
+    let threw = false
+    try {
+      Meshpost.combineSignaling(
+        childA,
+        childB
+      )({
+        appId: 'a',
+        room: 'r',
+        self: '00000000-0000-4000-8000-000000000099',
+        status() {
+          parentMutated = true
+        },
+        roster() {
+          parentMutated = true
+        },
+        receive() {
+          parentMutated = true
+        },
+        error() {
+          parentMutated = true
+        }
+      })
+    } catch {
+      threw = true
+    }
+
+    // 2. Roster merge, state aggregation, selective send routing, and child offline cleanup
+    const states = []
+    const rosters = []
+    const forwardedErrors = []
+    const sentA = []
+    const sentB = []
+    let dA
+    let dB
+
+    const composite = Meshpost.combineSignaling(
+      (d) => {
+        dA = d
+        d.status('online')
+        d.roster(['00000000-0000-4000-8000-000000000001'])
+        return {
+          send(to, sig) {
+            sentA.push([to, sig.kind])
+            return true
+          },
+          close() {}
+        }
+      },
+      (d) => {
+        dB = d
+        d.status('online')
+        d.roster(['00000000-0000-4000-8000-000000000002'])
+        return {
+          send(to, sig) {
+            sentB.push([to, sig.kind])
+            return true
+          },
+          close() {}
+        }
+      }
+    )
+
+    const session = composite({
+      appId: 'a',
+      room: 'r',
+      self: '00000000-0000-4000-8000-000000000099',
+      status: (s) => states.push(s),
+      roster: (r) => rosters.push([...r].sort()),
+      receive() {},
+      error: (code, msg) => forwardedErrors.push([code, msg])
+    })
+
+    const send1 = session.send('00000000-0000-4000-8000-000000000001', {
+      kind: 'need',
+      previous: null
+    })
+    const send2 = session.send('00000000-0000-4000-8000-000000000002', {
+      kind: 'need',
+      previous: null
+    })
+
+    // Child B goes offline -> composite stays 'online', peer 2 removed from merged roster, error forwarded
+    dB.status('offline', 'B down')
+    dB.error('signaling-error', 'B down')
+    const stateAfterBOffline = states[states.length - 1]
+    // Child A also goes offline -> composite transitions to 'offline'
+    dA.status('offline', 'A down')
+    session.close()
+
+    return {
+      threw,
+      childAClosed,
+      parentMutated,
+      states,
+      rosters,
+      sentA,
+      sentB,
+      send1,
+      send2,
+      stateAfterBOffline,
+      forwardedErrors
+    }
+  })
+
+  expect(result.threw).toBe(true)
+  expect(result.childAClosed).toBe(true)
+  expect(result.parentMutated).toBe(false)
+  expect(result.states).toEqual(['online', 'offline'])
+  expect(result.stateAfterBOffline).toBe('online')
+  expect(result.rosters).toEqual([
+    ['00000000-0000-4000-8000-000000000001', '00000000-0000-4000-8000-000000000002'],
+    ['00000000-0000-4000-8000-000000000001'],
+    []
+  ])
+  expect(result.send1).toBe(true)
+  expect(result.send2).toBe(true)
+  expect(result.sentA).toEqual([['00000000-0000-4000-8000-000000000001', 'need']])
+  expect(result.sentB).toEqual([['00000000-0000-4000-8000-000000000002', 'need']])
+  expect(result.forwardedErrors).toEqual([['signaling-error', 'B down']])
+})

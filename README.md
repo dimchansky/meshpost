@@ -95,12 +95,14 @@ Meshpost connects browsers directly to send small binary packets (up to 16 KiB) 
 
 Browsers need a signaling adapter only to find each other and start the connection. After that, data travels directly between browsers.
 
-| Adapter                     | Best for                                                                       | Server needed?     |
-| --------------------------- | ------------------------------------------------------------------------------ | ------------------ |
-| `mqttSignaling(options?)`   | Different browsers, devices, and networks out of the box                       | No (public relays) |
-| `tabSignaling()`            | Multiple tabs in the same browser profile (works offline)                      | No                 |
-| `manualSignaling(outgoing)` | Completely offline browsers (no network needed) by copying and pasting text    | No                 |
-| Custom `Signaling`          | Production apps with your own server (such as WebSocket or Server-Sent Events) | Your server        |
+| Adapter                      | Best for                                                                      | Server needed?     |
+| ---------------------------- | ----------------------------------------------------------------------------- | ------------------ |
+| `mqttSignaling(options?)`    | Different browsers, devices, and networks out of the box                      | No (public relays) |
+| `wsSignaling(url, options?)` | Production apps with your own WebSocket signaling server (`wss://`)           | Your WS server     |
+| `tabSignaling()`             | Multiple tabs in the same browser profile (works offline)                     | No                 |
+| `manualSignaling(outgoing)`  | Completely offline browsers (no network needed) by copying and pasting text   | No                 |
+| `combineSignaling(...list)`  | Composing multiple adapters (e.g. instant local tabs + remote MQTT/WebSocket) | Depends on list    |
+| Custom `Signaling`           | Custom transports (such as Server-Sent Events or an existing backend channel) | Your server        |
 
 ### Local tabs (`tabSignaling`)
 
@@ -209,10 +211,12 @@ Creates a named message stream (such as `'chat'` or `'cursor'`) on your existing
 ### Signaling exports
 
 - `mqttSignaling({ urls?, appId?, password?, handshakeTimeoutMs? })` — Connects browsers across different devices and networks using built-in public MQTT relay servers (`defaultMqttRelays`).
+- `wsSignaling(url, { reconnect?, handshakeTimeoutMs?, pingIntervalMs? })` — Connects browsers through your own WebSocket (`ws://` / `wss://`) signaling server with automatic reconnect and keepalive ping/pong dead-connection detection.
+- `combineSignaling(...adapters)` — Combines multiple `Signaling` adapters, merging peer rosters and keeping discovery online as long as any child adapter is online.
 - `tabSignaling()` — Connects tabs open to the same site (same protocol, domain, and port) in the same browser. Works offline with no server.
 - `manualSignaling(outgoing)` — Connects completely offline browsers by copying and pasting text. Returns `{ signaling, contact(), accept(text), forget(peerId) }`.
 - `defaultIceServers` — Built-in Cloudflare and Google public servers (STUN) that help browsers find their public network address.
-- Custom adapter types and helpers: `Signaling`, `Discovery`, `SignalingSession`, `SignalingState`, `SignalingErrorCode`, `Signal`, `RoomError`, `RoomErrorCode`, `ListenOptions`, `ManualSignaling`, `MqttSignalingOptions`, `isSignal`, `isUuid`, and `withLoopbackFallback` (adds a local `127.0.0.1` fallback for same-machine connections).
+- Custom adapter types and helpers: `Signaling`, `Discovery`, `SignalingSession`, `SignalingState`, `SignalingErrorCode`, `Signal`, `RoomError`, `RoomErrorCode`, `ListenOptions`, `ManualSignaling`, `MqttSignalingOptions`, `WsSignalingOptions`, `isSignal`, `isUuid`, and `withLoopbackFallback` (adds a local `127.0.0.1` fallback for same-machine connections).
 
 ## Connecting through strict firewalls (TURN)
 
@@ -259,7 +263,7 @@ Open **dist/playground.html** directly in two browsers (`file://`). Enter the sa
 ### Read the example code
 
 - [examples/playground/app.js](examples/playground/app.js) — Shows `joinRoom` (with auto-generated password and invite links), `createChannel('pointer')` (unreliable cursor and click ripples, ignoring out-of-order updates), `createChannel('draw')` (reliable collaborative canvas strokes, late-join snapshots, and clear actions), `createChannel('chat')` (group messages), `createChannel('direct')` (private messages to one peer), `createChannel('profile')` (display names without a server), `room.getStats()` (live ping and route tooltips), checking `SendResult`, and manual exchange.
-- [examples/playground/relay.js](examples/playground/relay.js) — Shows how to write a custom `Signaling` adapter using Server-Sent Events with a fallback to `tabSignaling()`.
+- [examples/playground/relay.js](examples/playground/relay.js) — Shows how to compose `tabSignaling()` and `wsSignaling()` via `combineSignaling()`, with a silent fallback to `tabSignaling()` on plain static localhost servers.
 - [examples/playground/index.html](examples/playground/index.html) — Minimal HTML markup for the playground.
 - [examples/turn-worker/](examples/turn-worker/README.md) — Ready-to-deploy Cloudflare Worker template that issues short-lived TURN credentials (supporting Metered Open Relay, Cloudflare Realtime TURN, and self-hosted `coturn`) behind an `Origin` allowlist and shared access key.
 

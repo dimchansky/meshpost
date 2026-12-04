@@ -1,4 +1,12 @@
-import { createChannel, joinRoom, manualSignaling, mqttSignaling } from '../../dist/index.js'
+import {
+  combineSignaling,
+  createChannel,
+  joinRoom,
+  manualSignaling,
+  mqttSignaling,
+  tabSignaling,
+  wsSignaling
+} from '../../dist/index.js'
 import { autoSignaling } from './relay.js'
 
 // ---------------------------------------------------------------------------
@@ -126,11 +134,12 @@ function fromBase64Url(encoded) {
   return decoder.decode(bytes)
 }
 
-function encodeInvite({ room: roomName, pass, mode, relay, turnUrl, turnKey }) {
+function encodeInvite({ room: roomName, pass, mode, relay, wsUrl, turnUrl, turnKey }) {
   const payload = { r: roomName }
   if (pass) payload.p = pass
   if (mode === 'manual') payload.m = 'manual'
   if (relay) payload.rl = relay
+  if (wsUrl && mode !== 'manual') payload.ws = wsUrl
   if (turnUrl && mode !== 'manual') {
     payload.tu = turnUrl
     if (turnKey) payload.tk = turnKey
@@ -151,6 +160,8 @@ function decodeInvite(params) {
       if (parsed.m !== undefined && parsed.m !== 'manual') return null
       if (parsed.rl !== undefined && (typeof parsed.rl !== 'string' || parsed.rl.length > 256))
         return null
+      if (parsed.ws !== undefined && (typeof parsed.ws !== 'string' || parsed.ws.length > 256))
+        return null
       if (parsed.tu !== undefined && (typeof parsed.tu !== 'string' || parsed.tu.length > 256))
         return null
       if (parsed.tk !== undefined && (typeof parsed.tk !== 'string' || parsed.tk.length > 128))
@@ -161,6 +172,7 @@ function decodeInvite(params) {
         hasPass: parsed.p !== undefined,
         mode: parsed.m === 'manual' ? 'manual' : undefined,
         relay: parsed.rl || undefined,
+        wsUrl: parsed.ws || '',
         hasTurn: typeof parsed.tu === 'string' && parsed.tu.length > 0,
         turnUrl: parsed.tu || '',
         turnKey: parsed.tu ? parsed.tk || '' : ''
@@ -179,6 +191,7 @@ function decodeInvite(params) {
     hasPass: params.has('pass'),
     mode: params.get('mode') === 'manual' ? 'manual' : undefined,
     relay: params.get('relay') || undefined,
+    wsUrl: '',
     hasTurn: false,
     turnUrl: '',
     turnKey: ''
@@ -319,6 +332,8 @@ function loadSession() {
       parsed.pass.length > 64 ||
       (parsed.mode !== undefined && parsed.mode !== 'manual') ||
       (parsed.relay !== undefined && typeof parsed.relay !== 'string') ||
+      (parsed.wsUrl !== undefined &&
+        (typeof parsed.wsUrl !== 'string' || parsed.wsUrl.length > 256)) ||
       (parsed.turnUrl !== undefined &&
         (typeof parsed.turnUrl !== 'string' || parsed.turnUrl.length > 256)) ||
       (parsed.turnKey !== undefined &&
@@ -332,6 +347,7 @@ function loadSession() {
       pass: parsed.pass,
       ...(parsed.mode === 'manual' ? { mode: 'manual' } : {}),
       ...(parsed.relay ? { relay: parsed.relay } : {}),
+      ...(parsed.wsUrl ? { wsUrl: parsed.wsUrl } : {}),
       ...(parsed.turnUrl ? { turnUrl: parsed.turnUrl, turnKey: parsed.turnKey || '' } : {})
     }
   } catch {
@@ -341,10 +357,10 @@ function loadSession() {
 }
 
 function updateAdvancedSummary() {
-  const configured = el('turnUrl').value.trim().length > 0
+  const configured = el('turnUrl').value.trim().length > 0 || el('wsUrl').value.trim().length > 0
   el('advancedSummary').textContent = configured
-    ? 'Advanced (TURN relay · configured)'
-    : 'Advanced (TURN relay)'
+    ? 'Advanced (TURN & WebSocket · configured)'
+    : 'Advanced (TURN & WebSocket)'
 }
 
 function updateModeToggleHref() {
@@ -385,6 +401,7 @@ function applySavedSessionToForm(saved) {
   el('name').value = saved.room
   const passwordSupported = applyPasswordAvailability()
   el('password').value = passwordSupported ? saved.pass : ''
+  el('wsUrl').value = saved.wsUrl || ''
   if (saved.turnUrl) {
     el('turnUrl').value = saved.turnUrl
     el('turnKey').value = saved.turnKey || ''
@@ -415,6 +432,7 @@ function initSetupForm() {
   el('displayName').value = loadSavedName()
   el('name').addEventListener('input', updateModeToggleHref)
   el('turnUrl').addEventListener('input', updateAdvancedSummary)
+  el('wsUrl').addEventListener('input', updateAdvancedSummary)
   el('rememberTurn').addEventListener('change', () => {
     if (!el('rememberTurn').checked) clearSavedTurn()
   })
@@ -451,6 +469,8 @@ function initSetupForm() {
       el('password').value = ''
     }
   }
+
+  el('wsUrl').value = invite?.wsUrl || ''
 
   // Atomic (turnUrl, turnKey) handling: invite tu/tk never mixes with localStorage key.
   if (invite?.hasTurn) {
@@ -570,17 +590,24 @@ function validateRelayUrl(raw) {
   return parsed.toString()
 }
 
-function createSignaling(useManual, relayUrl) {
+function createSignaling(useManual, relayUrl, wsUrl) {
   if (useManual) {
     manual = manualSignaling(handleManualOutgoing)
     return manual.signaling
   }
   manual = undefined
+  if (wsUrl) {
+    const ws = wsSignaling(validateRelayUrl(wsUrl))
+    return location.protocol === 'file:' ? ws : combineSignaling(tabSignaling(), ws)
+  }
   if (relayUrl) {
     return mqttSignaling({ urls: [validateRelayUrl(relayUrl)] })
   }
-  if (location.protocol === 'file:' || !isLocalHost(location.hostname)) {
+  if (location.protocol === 'file:') {
     return mqttSignaling()
+  }
+  if (!isLocalHost(location.hostname)) {
+    return combineSignaling(tabSignaling(), mqttSignaling())
   }
   return autoSignaling()
 }
@@ -607,6 +634,7 @@ async function connectRoom(name) {
     }
     const useManual = activeMode
     const relayUrl = activeRelay
+    const wsUrl = useManual ? '' : el('wsUrl').value.trim()
     const pass = el('password').disabled ? '' : el('password').value.trim()
     const turnUrl = useManual ? '' : el('turnUrl').value.trim()
     const turnKey = useManual || !turnUrl ? '' : el('turnKey').value.trim()
@@ -629,7 +657,7 @@ async function connectRoom(name) {
       saveTurnSettings(turnUrl, turnKey)
     }
 
-    const signaling = createSignaling(useManual, relayUrl)
+    const signaling = createSignaling(useManual, relayUrl, wsUrl)
 
     room = joinRoom(name, {
       appId: 'meshpost-playground',
@@ -644,6 +672,7 @@ async function connectRoom(name) {
       pass,
       ...(useManual ? { mode: 'manual' } : {}),
       ...(relayUrl ? { relay: relayUrl } : {}),
+      ...(wsUrl ? { wsUrl } : {}),
       ...(turnUrl ? { turnUrl, turnKey } : {})
     })
 
@@ -799,6 +828,7 @@ async function connectRoom(name) {
         pass,
         mode: useManual ? 'manual' : undefined,
         relay: relayUrl,
+        wsUrl,
         turnUrl,
         turnKey
       })

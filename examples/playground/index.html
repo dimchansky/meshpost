@@ -128,11 +128,23 @@
             <p id="passwordNote" class="hint" hidden></p>
           </div>
           <details id="advanced" class="advanced-box">
-            <summary id="advancedSummary">Advanced (TURN relay)</summary>
+            <summary id="advancedSummary">Advanced (TURN &amp; WebSocket)</summary>
             <div class="advanced-body">
+              <label>
+                Signaling WebSocket URL <span class="muted">(optional)</span>
+                <input
+                  id="wsUrl"
+                  type="text"
+                  inputmode="url"
+                  maxlength="256"
+                  spellcheck="false"
+                  autocomplete="off"
+                  placeholder="wss://your-relay.example/ws"
+                />
+              </label>
               <p class="muted small advanced-hint">
-                HTTPS credential broker (<code>POST</code> → <code>{ iceServers }</code>), not a raw
-                <code>turn:</code> URL.
+                TURN broker: HTTPS endpoint (<code>POST</code> → <code>{ iceServers }</code>), not a
+                raw <code>turn:</code> URL.
               </p>
               <label>
                 TURN broker URL <span class="muted">(optional)</span>
