@@ -250,7 +250,7 @@
           <section class="card panel">
             <div class="section-head">
               <h3>Live canvas</h3>
-              <span class="pill-tag">Unreliable cursors · Reliable ink</span>
+              <span class="pill-tag">Unreliable cursors · Reliable ink · Chunked snapshots</span>
             </div>
             <p class="muted small">
               Move to share your cursor. Hold and drag (or draw with a finger) to sketch together.
@@ -264,20 +264,18 @@
             </div>
           </section>
 
-          <section class="card panel chat-panel">
+          <section id="chatPanel" class="card panel chat-panel">
             <div class="section-head">
               <h3>Messages</h3>
-              <span class="pill-tag">Ordered · Reliable</span>
+              <span class="pill-tag">Reliable chat · Chunked files (8 MiB)</span>
             </div>
             <p id="chatTarget" class="muted small" aria-live="polite">
               Sending to everyone (select a peer above to send directly)
             </p>
-            <p
-              id="transferStatus"
-              class="muted small transfer-status"
-              aria-live="polite"
-              hidden
-            ></p>
+            <div id="transferStatus" class="transfer-status" aria-live="polite" hidden>
+              <span id="transferLabel" class="muted small"></span>
+              <div class="transfer-bar"><div id="transferFill" class="transfer-fill"></div></div>
+            </div>
             <ol id="messages" aria-live="polite"></ol>
             <form id="chat" class="chat-form">
               <input id="fileInput" type="file" hidden />

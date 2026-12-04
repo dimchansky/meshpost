@@ -270,12 +270,19 @@ Open **dist/playground.html** directly in two browsers (`file://`). Enter the sa
 
 - By default, `dist/playground.html` uses `mqttSignaling()` when opened via `file://` or hosted on a public `https://` origin (such as GitHub Pages).
 - For completely offline copy-paste exchange with zero network requests, open `dist/playground.html#mode=manual` (or click **Offline mode** on the join screen).
-- When hosted on `localhost` or a LAN host without the demo's local `/events` relay server, it automatically falls back to `tabSignaling()` (same-browser tabs only).
+- When hosted on `localhost` or a LAN host without the demo's local `/ws` relay server, it automatically falls back to `tabSignaling()` (same-browser tabs only).
 
 ### Read the example code
 
-- [examples/playground/app.js](examples/playground/app.js) — Shows `joinRoom` (with auto-generated password and invite links), `createChannel('pointer')` (unreliable cursor and click ripples, ignoring out-of-order updates), `createChannel('draw')` + `createBlobChannel('draw-snap')` (reliable collaborative canvas strokes and chunked late-join snapshots), `createBlobChannel('file')` (P2P file and image sharing with progress), `room.addStream()` / `room.onPeerStream()` (P2P voice chat with mute/unmute), `createChannel('chat')` (group messages), `createChannel('direct')` (private messages to one peer), `createChannel('profile')` (display names without a server), `room.getStats()` (live ping and route tooltips), `room.onError()` diagnostics, and manual exchange.
-- [examples/playground/relay.js](examples/playground/relay.js) — Shows how to compose `tabSignaling()` and `wsSignaling()` via `combineSignaling()`, with a silent fallback to `tabSignaling()` on plain static localhost servers.
+All `@dimchansky/meshpost` usage in the playground is intentionally concentrated in **one file** so you can learn the full API in one place:
+
+- [examples/playground/mesh.js](examples/playground/mesh.js) — **Start here.** Single facade wiring `joinRoom()`, signaling adapters (`combineSignaling`, `mqttSignaling`, `wsSignaling`, `tabSignaling`, `manualSignaling`), `createChannel()` (`pointer`, `draw`, `chat`, `direct`, `profile`), `createBlobChannel()` (`draw-snap`, `file`), `ListenOptions` (`{ signal }`), `room.onError()`, `room.getStats()`, and `room.addStream()` / `onPeerStream()`.
+- [examples/playground/relay.js](examples/playground/relay.js) — `autoSignaling()` composing `tabSignaling()` and `wsSignaling()` with a silent fallback to `tabSignaling()` on plain static localhost servers.
+- [examples/playground/codec.js](examples/playground/codec.js) — Pure binary codecs for pointer updates, canvas strokes, and file metadata envelopes.
+- [examples/playground/canvas.js](examples/playground/canvas.js) — Collaborative 2D drawing canvas and remote cursor/ripple overlays.
+- [examples/playground/voice.js](examples/playground/voice.js) — Local microphone capture, mute toggle, remote `<audio>` playback, and `AnalyserNode` speaking indicator.
+- [examples/playground/session.js](examples/playground/session.js) — Compact `#c=` invite URLs, `sessionStorage` auto-rejoin, and TURN credential broker fetch.
+- [examples/playground/app.js](examples/playground/app.js) — Thin UI controller connecting DOM controls to `mesh.js` and the helper modules.
 - [examples/playground/index.html](examples/playground/index.html) — Minimal HTML markup for the playground.
 - [examples/turn-worker/](examples/turn-worker/README.md) — Ready-to-deploy Cloudflare Worker template that issues short-lived TURN credentials (supporting Metered Open Relay, Cloudflare Realtime TURN, and self-hosted `coturn`) behind an `Origin` allowlist and shared access key.
 
@@ -287,7 +294,7 @@ Open **dist/playground.html** directly in two browsers (`file://`). Enter the sa
 | `examples/playground/`  | Interactive demo source                                                        |
 | `examples/turn-worker/` | Optional Cloudflare Worker credential broker for Metered, CF TURN, or `coturn` |
 | `examples/build.mjs`    | Bundles the playground into one portable HTML file                             |
-| `examples/serve.mjs`    | Local dev server with a Server-Sent Events signaling relay                     |
+| `examples/serve.mjs`    | Local dev server with WebSocket (`/ws`) and SSE signaling relays               |
 | `tests/`                | Playwright E2E tests using real browser WebRTC data channels                   |
 | `dist/`                 | Built ES modules, `.d.ts` declarations, and `playground.html`                  |
 

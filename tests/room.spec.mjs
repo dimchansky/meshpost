@@ -2451,3 +2451,30 @@ test('MediaStream support: offline in-band renegotiation, glare collision, remov
 
   await Promise.all([a, b, c].map((p) => p.evaluate(() => room.leave())))
 })
+
+test('playground shares a >16 KiB file P2P over createBlobChannel with sanitized filename', async ({
+  context
+}) => {
+  const [a, b] = await Promise.all([context.newPage(), context.newPage()])
+  const url = `${origin}/#room=file-demo&pass=demo-secret`
+  await Promise.all([a.goto(url), b.goto(url)])
+  await Promise.all([a.locator('#joinBtn').click(), b.locator('#joinBtn').click()])
+  await Promise.all([
+    expect(a.locator('#status')).toContainText('Connected peers: 1', { timeout: 15_000 }),
+    expect(b.locator('#status')).toContainText('Connected peers: 1', { timeout: 15_000 })
+  ])
+
+  const payload = Buffer.alloc(32 * 1024, 0x61)
+  await a.locator('#fileInput').setInputFiles({
+    name: 'report-32k.txt',
+    mimeType: 'text/plain',
+    buffer: payload
+  })
+
+  await expect(b.locator('#messages .msg-file-link')).toHaveText('report-32k.txt', {
+    timeout: 15_000
+  })
+  await expect(b.locator('#messages .msg-file-link')).toHaveAttribute('download', 'report-32k.txt')
+
+  await Promise.all([a.locator('#leave').click(), b.locator('#leave').click()])
+})
