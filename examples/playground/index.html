@@ -25,15 +25,26 @@
           <h1>Meshpost</h1>
           <p class="subtitle">Direct browser-to-browser rooms</p>
         </div>
-        <a
-          class="github-link"
-          href="https://github.com/dimchansky/meshpost"
-          target="_blank"
-          rel="noopener"
-          aria-label="View Meshpost on GitHub"
-        >
-          GitHub
-        </a>
+        <div class="header-actions">
+          <button
+            type="button"
+            id="themeToggle"
+            class="ghost icon-btn"
+            aria-label="Toggle dark mode"
+            title="Toggle light or dark theme"
+          >
+            ☾
+          </button>
+          <a
+            class="github-link"
+            href="https://github.com/dimchansky/meshpost"
+            target="_blank"
+            rel="noopener"
+            aria-label="View Meshpost on GitHub"
+          >
+            GitHub
+          </a>
+        </div>
       </header>
 
       <section id="setupCard" class="card setup-card">
@@ -251,21 +262,85 @@
         <div class="card peers-bar">
           <span class="peers-label">In this room:</span>
           <div id="peerList" class="peer-pills"></div>
-          <p id="peerDetails" class="muted small peer-details" hidden></p>
+          <form id="renameForm" class="rename-row" hidden>
+            <input
+              id="renameInput"
+              aria-label="Your display name"
+              maxlength="24"
+              placeholder="Your name (optional)"
+            />
+            <button type="submit" class="secondary small-btn">Save</button>
+            <button type="button" id="renameCancel" class="ghost small-btn">Cancel</button>
+          </form>
+          <div id="peerDetails" class="peer-details" hidden>
+            <span id="peerDetailsText" class="muted small"></span>
+            <button type="button" id="messagePeerBtn" class="ghost small-btn">
+              Message directly
+            </button>
+          </div>
         </div>
 
-        <div class="workspace">
+        <div id="workspace" class="workspace">
           <section class="card panel">
             <div class="section-head">
               <h3>Live canvas</h3>
               <span class="pill-tag">Unreliable cursors · Reliable ink · Chunked snapshots</span>
             </div>
             <p class="muted small">
-              Move to share your cursor. Hold and drag (or draw with a finger) to sketch together.
+              Move to share your cursor. Click for a dot or drag to sketch together.
             </p>
-            <div class="canvas-actions">
-              <button type="button" id="clearMine" class="ghost" disabled>Clear mine</button>
-              <button type="button" id="clearAll" class="ghost danger" disabled>Clear all</button>
+            <div class="canvas-toolbar">
+              <div class="brush-controls">
+                <div
+                  id="colorPicker"
+                  class="color-picker"
+                  role="group"
+                  aria-label="Brush color"
+                ></div>
+                <div
+                  id="widthPicker"
+                  class="width-picker"
+                  role="group"
+                  aria-label="Brush size"
+                ></div>
+              </div>
+              <div class="canvas-actions">
+                <button
+                  type="button"
+                  id="undoStroke"
+                  class="ghost small-btn"
+                  title="Undo (Ctrl+Z)"
+                  disabled
+                >
+                  Undo
+                </button>
+                <button
+                  type="button"
+                  id="redoStroke"
+                  class="ghost small-btn"
+                  title="Redo (Ctrl+Shift+Z)"
+                  disabled
+                >
+                  Redo
+                </button>
+                <button type="button" id="savePng" class="ghost small-btn" disabled>
+                  Save PNG
+                </button>
+                <button
+                  type="button"
+                  id="expandCanvas"
+                  class="ghost small-btn"
+                  aria-pressed="false"
+                >
+                  Expand
+                </button>
+                <button type="button" id="clearMine" class="ghost small-btn" disabled>
+                  Clear mine
+                </button>
+                <button type="button" id="clearAll" class="ghost danger small-btn" disabled>
+                  Clear all
+                </button>
+              </div>
             </div>
             <div id="field" role="region" aria-label="Shared pointer and drawing canvas">
               <canvas id="canvas" aria-hidden="true"></canvas>
@@ -277,9 +352,12 @@
               <h3>Messages</h3>
               <span class="pill-tag">Reliable chat · Chunked files (8 MiB)</span>
             </div>
-            <p id="chatTarget" class="muted small" aria-live="polite">
-              Sending to everyone (select a peer above to send directly)
-            </p>
+            <div id="chatTargetBar" class="chat-target-bar">
+              <label for="chatTargetSelect" class="chat-target-label">To:</label>
+              <select id="chatTargetSelect" class="chat-target-select" aria-label="Send message to">
+                <option value="">Everyone</option>
+              </select>
+            </div>
             <div id="transferStatus" class="transfer-status" hidden>
               <span id="transferLabel" class="muted small"></span>
               <div

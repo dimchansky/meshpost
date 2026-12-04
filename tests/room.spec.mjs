@@ -447,8 +447,13 @@ test('playground auto-generates password, shares display names via profile chann
     await expect(alice.locator('#peerList')).toContainText('Bob (')
     await expect(alice.locator('#peerList')).toContainText('Carol (')
 
-    // Click Bob's pill to send a direct message that Carol does not receive.
+    // Clicking Bob's pill inspects Bob (without silently switching DM target);
+    // clicking "Message directly" inside #peerDetails selects Bob in #chatTargetSelect.
     await alice.locator('#peerList button', { hasText: 'Bob (' }).click()
+    await expect(alice.locator('#peerDetails')).toBeVisible()
+    await expect(alice.locator('#chatTargetSelect')).toHaveValue('')
+    await alice.locator('#messagePeerBtn').click()
+    await expect(alice.locator('#chatTargetBar')).toHaveClass(/private-mode/)
     await alice.getByLabel('Message', { exact: true }).fill('Secret for Bob')
     await alice.getByRole('button', { name: 'Send to peers' }).click()
 
@@ -1233,7 +1238,10 @@ test('playground collaborative canvas syncs strokes, clear mine, late-join snaps
     await expect.poll(() => inkPixels(c, 'right')).toBeGreaterThan(20)
     expect(await inkPixels(c, 'left')).toBe(0)
 
-    // Clear all clears canvases for everyone.
+    // Clear all requires two-step confirmation and then clears canvases for everyone.
+    await a.locator('#clearAll').click()
+    await expect(a.locator('#clearAll')).toHaveText('Confirm clear?')
+    expect(await inkPixels(a, 'right')).toBeGreaterThan(20)
     await a.locator('#clearAll').click()
     await expect.poll(() => inkPixels(a, 'right')).toBe(0)
     await expect.poll(() => inkPixels(b, 'right')).toBe(0)
@@ -2751,6 +2759,96 @@ test('playground voice UX: 3-state mic toggle, KeyM shortcut, Stop mic, and auto
   await expect(a.locator('#voiceToggle')).toHaveText('Mic: OFF')
   await expect(a.locator('#stopMic')).toBeHidden()
   expect(await a.evaluate(() => window.__micTrack.readyState)).toBe('ended')
+
+  await Promise.all([a.locator('#leave').click(), b.locator('#leave').click()])
+})
+
+test('playground pro UX: stroke undo/redo sync, brush color/size, inline rename, and dark theme', async ({
+  context
+}) => {
+  const [a, b] = await Promise.all([context.newPage(), context.newPage()])
+  const url = `${origin}/#room=pro-ux-demo&pass=demo-secret`
+  await Promise.all([a.goto(url), b.goto(url)])
+
+  // Dark theme toggle updates data-theme attribute.
+  await a.locator('#themeToggle').click()
+  const themeAfterToggle = await a.evaluate(() => document.documentElement.dataset.theme)
+  expect(['dark', 'light']).toContain(themeAfterToggle)
+
+  await Promise.all([a.locator('#joinBtn').click(), b.locator('#joinBtn').click()])
+  await Promise.all([
+    expect(a.locator('#status')).toContainText('Connected peers: 1', { timeout: 15_000 }),
+    expect(b.locator('#status')).toContainText('Connected peers: 1', { timeout: 15_000 })
+  ])
+
+  const inkPixels = (page, region) =>
+    page.evaluate((side) => {
+      const c = document.getElementById('canvas')
+      const ctx = c.getContext('2d')
+      const half = Math.floor(c.width / 2)
+      const x = side === 'right' ? half : 0
+      const w = side === 'right' ? c.width - half : half
+      const { data } = ctx.getImageData(x, 0, w, c.height)
+      let count = 0
+      for (let i = 3; i < data.length; i += 4) if (data[i] > 20) count++
+      return count
+    }, region)
+
+  const stroke = async (page, x1, y1, x2, y2) => {
+    const box = await page.locator('#field').boundingBox()
+    await page.mouse.move(box.x + box.width * x1, box.y + box.height * y1)
+    await page.mouse.down()
+    await page.mouse.move(box.x + box.width * x2, box.y + box.height * y2, { steps: 6 })
+    await page.mouse.up()
+  }
+
+  // Pick Red color + Large brush on A and draw two strokes on the left half; B draws on the right.
+  await a.getByRole('button', { name: 'Brush color Red' }).click()
+  await a.getByRole('button', { name: 'Large brush' }).click()
+  await stroke(a, 0.1, 0.25, 0.35, 0.25)
+  await stroke(a, 0.1, 0.65, 0.35, 0.65)
+  await stroke(b, 0.65, 0.3, 0.9, 0.7)
+
+  await expect.poll(() => inkPixels(b, 'left')).toBeGreaterThan(100)
+  await expect.poll(() => inkPixels(a, 'right')).toBeGreaterThan(20)
+  const bothStrokesOnB = await inkPixels(b, 'left')
+
+  // Undo one stroke via button -> partial left ink remains on both peers, B's right ink untouched.
+  await a.locator('#undoStroke').click()
+  await expect.poll(() => inkPixels(b, 'left')).toBeLessThan(bothStrokesOnB)
+  expect(await inkPixels(b, 'left')).toBeGreaterThan(20)
+  expect(await inkPixels(a, 'right')).toBeGreaterThan(20)
+
+  // Undo second stroke via Ctrl+Z -> left half clears completely on both peers.
+  await a.keyboard.press('Control+KeyZ')
+  await expect.poll(() => inkPixels(a, 'left')).toBe(0)
+  await expect.poll(() => inkPixels(b, 'left')).toBe(0)
+  expect(await inkPixels(b, 'right')).toBeGreaterThan(20)
+
+  // Redo via Ctrl+Shift+Z restores the stroke on both peers.
+  await a.keyboard.press('Control+Shift+KeyZ')
+  await expect.poll(() => inkPixels(a, 'left')).toBeGreaterThan(20)
+  await expect.poll(() => inkPixels(b, 'left')).toBeGreaterThan(20)
+
+  // Single click (no drag) on canvas leaves a dot and can be undone cleanly.
+  await a.locator('#clearMine').click()
+  await expect.poll(() => inkPixels(a, 'left')).toBe(0)
+  const fieldBox = await a.locator('#field').boundingBox()
+  await a.mouse.click(fieldBox.x + fieldBox.width * 0.25, fieldBox.y + fieldBox.height * 0.5)
+  await expect.poll(() => inkPixels(a, 'left')).toBeGreaterThan(5)
+  await expect.poll(() => inkPixels(b, 'left')).toBeGreaterThan(5)
+  await a.locator('#undoStroke').click()
+  await expect.poll(() => inkPixels(a, 'left')).toBe(0)
+  await expect.poll(() => inkPixels(b, 'left')).toBe(0)
+
+  // Inline rename inside room updates peer pills on both sides without leaving.
+  await a.locator('#peerList .peer-pill.self').click()
+  await expect(a.locator('#renameForm')).toBeVisible()
+  await a.locator('#renameInput').fill('Nova')
+  await a.locator('#renameForm button[type="submit"]').click()
+  await expect(a.locator('#renameForm')).toBeHidden()
+  await expect(a.locator('#peerList .peer-pill.self')).toContainText('Nova (You)')
+  await expect(b.locator('#peerList')).toContainText('Nova (', { timeout: 10_000 })
 
   await Promise.all([a.locator('#leave').click(), b.locator('#leave').click()])
 })

@@ -1,9 +1,11 @@
 // P2P Voice Chat helper: always-on remote <audio> playback with Autoplay Policy
 // recovery, 3-state local mic toggle (Mic: OFF / ON / Muted) + hardware release,
-// layout-independent `M` shortcut, and a shared lazy AudioContext speaking meter.
+// layout-independent `M` shortcut, and a shared lazy AudioContext speaking meter
+// for both remote peers and the local microphone.
 
 const GESTURE_EVENTS = ['pointerdown', 'click', 'keydown']
 const CAPTURE_OPTS = { capture: true }
+const SPEAKING_THRESHOLD = 0.03
 
 function isEditableTarget(target) {
   return (
@@ -11,6 +13,17 @@ function isEditableTarget(target) {
     (target.isContentEditable ||
       Boolean(target.closest('input, textarea, select, [contenteditable]')))
   )
+}
+
+function isAnalyserActive(analyser, data) {
+  if (!analyser || !data) return false
+  analyser.getByteTimeDomainData(data)
+  let sum = 0
+  for (let i = 0; i < data.length; i++) {
+    const d = (data[i] - 128) / 128
+    sum += d * d
+  }
+  return Math.sqrt(sum / data.length) > SPEAKING_THRESHOLD
 }
 
 export function createVoiceController({
@@ -22,6 +35,8 @@ export function createVoiceController({
   onChange
 }) {
   let localStream = null
+  let localMeter = null
+  let selfSpeaking = false
   let muted = false
   let requesting = false
   let audioCtx = null
@@ -76,7 +91,9 @@ export function createVoiceController({
   function clearAutoplayBlocked() {
     autoplayBlocked = false
     audioUnlockBtn.hidden = true
-    detachGestureListeners()
+    if (!audioCtx || audioCtx.state !== 'suspended') {
+      detachGestureListeners()
+    }
   }
 
   function reconcileAudioUnlockState() {
@@ -114,20 +131,13 @@ export function createVoiceController({
   }
 
   function ensureMeter() {
-    if (meterTimer || remotePeers.size === 0) return
+    if (meterTimer || (remotePeers.size === 0 && !localMeter)) return
     meterTimer = setInterval(() => {
       let changed = false
       for (const [peerId, streams] of remotePeers) {
         let active = false
         for (const entry of streams.values()) {
-          if (!entry.analyser || !entry.data) continue
-          entry.analyser.getByteTimeDomainData(entry.data)
-          let sum = 0
-          for (let i = 0; i < entry.data.length; i++) {
-            const d = (entry.data[i] - 128) / 128
-            sum += d * d
-          }
-          if (Math.sqrt(sum / entry.data.length) > 0.03) {
+          if (isAnalyserActive(entry.analyser, entry.data)) {
             active = true
             break
           }
@@ -141,21 +151,32 @@ export function createVoiceController({
           changed = true
         }
       }
+
+      const nextSelf =
+        Boolean(localStream) && !muted && isAnalyserActive(localMeter?.analyser, localMeter?.data)
+      if (nextSelf !== selfSpeaking) {
+        selfSpeaking = nextSelf
+        changed = true
+      }
+
       if (changed) onChange()
     }, 180)
   }
 
   function stopMeterIfEmpty() {
-    if (remotePeers.size > 0) return
+    if (remotePeers.size === 0) {
+      speakingPeers.clear()
+      clearAutoplayBlocked()
+    }
+    if (remotePeers.size > 0 || localMeter) return
     clearInterval(meterTimer)
     meterTimer = undefined
-    speakingPeers.clear()
     if (audioCtx) {
       const ctx = audioCtx
       audioCtx = null
       void ctx.close().catch(() => {})
     }
-    clearAutoplayBlocked()
+    detachGestureListeners()
   }
 
   function createAnalyser(stream) {
@@ -177,9 +198,17 @@ export function createVoiceController({
   }
 
   function stopLocal(detachFromRoom = true) {
+    const wasSpeaking = selfSpeaking
+    selfSpeaking = false
+    if (localMeter) {
+      localMeter.source?.disconnect()
+      localMeter = null
+    }
     if (!localStream) {
       muted = false
       updateButtons()
+      stopMeterIfEmpty()
+      if (wasSpeaking) onChange()
       return
     }
     const stream = localStream
@@ -189,6 +218,8 @@ export function createVoiceController({
     if (detachFromRoom && mesh) mesh.removeStream(stream)
     for (const track of stream.getTracks()) track.stop()
     updateButtons()
+    stopMeterIfEmpty()
+    if (wasSpeaking) onChange()
   }
 
   async function toggleMic() {
@@ -197,6 +228,10 @@ export function createVoiceController({
     if (localStream) {
       muted = !muted
       for (const track of localStream.getAudioTracks()) track.enabled = !muted
+      if (muted && selfSpeaking) {
+        selfSpeaking = false
+        onChange()
+      }
       updateButtons()
       return
     }
@@ -220,6 +255,9 @@ export function createVoiceController({
       }
       localStream = stream
       muted = false
+      const meter = createAnalyser(stream)
+      localMeter = meter.analyser ? meter : null
+      ensureMeter()
       for (const track of stream.getAudioTracks()) {
         track.addEventListener(
           'ended',
@@ -268,6 +306,7 @@ export function createVoiceController({
   return {
     hasRemoteAudio: (peerId) => remotePeers.has(peerId),
     isSpeaking: (peerId) => speakingPeers.has(peerId),
+    isSelfSpeaking: () => selfSpeaking,
     addRemoteStream(peerId, stream) {
       if (stream.getAudioTracks().length === 0) return
       let byPeer = remotePeers.get(peerId)

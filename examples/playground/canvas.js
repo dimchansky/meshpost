@@ -1,30 +1,58 @@
-// Collaborative 2D drawing canvas + live remote cursor & click-ripple overlays.
+// Collaborative 2D drawing canvas with stroke-based Undo/Redo, brush colors &
+// widths, click-to-dot, HiDPI PNG export, expand toggle, and live remote cursors.
 
 import {
+  brushColors,
+  brushWidths,
   decodePointer,
-  decodeSegments,
+  decodeStrokeChunk,
+  decodeStrokeSnapshot,
+  decodeUndoStroke,
   drawOp,
   encodePointer,
-  encodeSegments,
-  isStaleSequence
+  encodeStrokeChunk,
+  encodeStrokeSnapshot,
+  encodeUndoStroke,
+  isStaleSequence,
+  sanitizeFileName
 } from './codec.js'
 
 const minPointerSendIntervalMs = 20
 const maxSegmentsPerPeer = 10_000
+const maxStrokesPerPeer = 500
+const maxRedoStrokes = 100
+const maxChunkSegments = 1500
 const minDrawStepPx = 2.5
+
+function isEditableTarget(target) {
+  return (
+    target instanceof HTMLElement &&
+    (target.isContentEditable ||
+      Boolean(target.closest('input, textarea, select, [contenteditable]')))
+  )
+}
 
 export function createPlaygroundCanvas({
   fieldEl,
   canvasEl,
+  workspaceEl,
+  colorPickerEl,
+  widthPickerEl,
+  undoBtn,
+  redoBtn,
+  savePngBtn,
+  expandBtn,
   clearMineBtn,
   clearAllBtn,
   getSelfId,
+  getRoomName,
   peerLabel,
   peerColor,
   onSendPointer,
   onSendDraw
 }) {
-  const peerSegments = new Map()
+  const peerStrokes = new Map() // peerId -> Array<{ id, colorIdx, widthIdx, segments }>
+  const localRedoStack = []
   const pointers = new Map()
   const pointerCoords = new Map()
   const lastSequence = new Map()
@@ -33,13 +61,20 @@ export function createPlaygroundCanvas({
   let pendingPoint
   let lastSentAt = 0
   let sequence = 0
+  let nextStrokeId = 1
+  let selectedColorIdx = 0
+  let selectedWidthIdx = 1
   let drawing = false
   let activePointerId = null
+  let activeStrokeId = 0
+  let strokeStartPoint = null
+  let strokeHasSegments = false
   let lastDrawPoint = null
   let drawFrame
   let pendingSegments = []
-
-  const strokeColor = (peerId) => (peerId === getSelfId() ? '#0f6b64' : peerColor(peerId))
+  let clearAllConfirmTimer
+  let clearAllArmed = false
+  let expanded = false
 
   function positionPointer(dot, x, y) {
     const px = Math.round(x * fieldEl.clientWidth * 10) / 10
@@ -71,14 +106,25 @@ export function createPlaygroundCanvas({
     setTimeout(() => ring.remove(), 600)
   }
 
-  function drawSegment(ctx, w, h, color, [x1, y1, x2, y2]) {
+  function drawSegment(ctx, w, h, color, width, [x1, y1, x2, y2]) {
+    const px1 = x1 * w
+    const py1 = y1 * h
+    const px2 = x2 * w
+    const py2 = y2 * h
+    if (px1 === px2 && py1 === py2) {
+      ctx.fillStyle = color
+      ctx.beginPath()
+      ctx.arc(px1, py1, width / 2, 0, Math.PI * 2)
+      ctx.fill()
+      return
+    }
     ctx.strokeStyle = color
-    ctx.lineWidth = 3
+    ctx.lineWidth = width
     ctx.lineCap = 'round'
     ctx.lineJoin = 'round'
     ctx.beginPath()
-    ctx.moveTo(x1 * w, y1 * h)
-    ctx.lineTo(x2 * w, y2 * h)
+    ctx.moveTo(px1, py1)
+    ctx.lineTo(px2, py2)
     ctx.stroke()
   }
 
@@ -91,9 +137,12 @@ export function createPlaygroundCanvas({
     const dpr = Math.min(window.devicePixelRatio || 1, 2)
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
     ctx.clearRect(0, 0, w, h)
-    for (const [peerId, list] of peerSegments) {
-      const color = strokeColor(peerId)
-      for (const seg of list) drawSegment(ctx, w, h, color, seg)
+    for (const strokes of peerStrokes.values()) {
+      for (const stroke of strokes) {
+        const color = brushColors[stroke.colorIdx] ?? brushColors[0]
+        const width = brushWidths[stroke.widthIdx] ?? brushWidths[1]
+        for (const seg of stroke.segments) drawSegment(ctx, w, h, color, width, seg)
+      }
     }
   }
 
@@ -113,33 +162,78 @@ export function createPlaygroundCanvas({
     return true
   }
 
+  function disarmClearAll() {
+    clearTimeout(clearAllConfirmTimer)
+    clearAllConfirmTimer = undefined
+    if (clearAllArmed) {
+      clearAllArmed = false
+      clearAllBtn.textContent = 'Clear all'
+      clearAllBtn.classList.remove('confirming')
+    }
+  }
+
   function updateButtons() {
     const selfId = getSelfId()
-    const hasMine = Boolean(selfId && peerSegments.get(selfId)?.length)
+    const myStrokes = selfId ? peerStrokes.get(selfId) : undefined
+    const hasMine = Boolean(myStrokes && myStrokes.length > 0)
     let hasAny = false
-    for (const list of peerSegments.values()) {
-      if (list.length > 0) {
+    for (const strokes of peerStrokes.values()) {
+      if (strokes.length > 0) {
         hasAny = true
         break
       }
     }
+    undoBtn.disabled = !hasMine
+    redoBtn.disabled = localRedoStack.length === 0
+    savePngBtn.disabled = !hasAny
     clearMineBtn.disabled = !hasMine
     clearAllBtn.disabled = !hasAny
+    if (!hasAny) disarmClearAll()
   }
 
-  function appendPeerSegments(peerId, segments) {
-    if (segments.length === 0) return
-    let list = peerSegments.get(peerId)
-    if (!list) {
-      list = []
-      peerSegments.set(peerId, list)
-    }
-    list.push(...segments)
+  function enforcePeerCaps(strokes) {
     let evicted = false
-    if (list.length > maxSegmentsPerPeer) {
-      list.splice(0, list.length - maxSegmentsPerPeer)
+    if (strokes.length > maxStrokesPerPeer) {
+      strokes.splice(0, strokes.length - maxStrokesPerPeer)
       evicted = true
     }
+    let totalSegments = 0
+    for (const s of strokes) totalSegments += s.segments.length
+    while (totalSegments > maxSegmentsPerPeer && strokes.length > 0) {
+      const oldest = strokes[0]
+      const excess = totalSegments - maxSegmentsPerPeer
+      if (oldest.segments.length <= excess) {
+        totalSegments -= oldest.segments.length
+        strokes.shift()
+      } else {
+        oldest.segments.splice(0, excess)
+        totalSegments -= excess
+      }
+      evicted = true
+    }
+    return evicted
+  }
+
+  function appendStrokeChunk(peerId, strokeId, colorIdx, widthIdx, segments) {
+    if (segments.length === 0) return
+    let strokes = peerStrokes.get(peerId)
+    if (!strokes) {
+      strokes = []
+      peerStrokes.set(peerId, strokes)
+    }
+    let target = null
+    for (let i = strokes.length - 1; i >= 0; i--) {
+      if (strokes[i].id === strokeId) {
+        target = strokes[i]
+        break
+      }
+    }
+    if (!target) {
+      target = { id: strokeId, colorIdx, widthIdx, segments: [] }
+      strokes.push(target)
+    }
+    target.segments.push(...segments)
+    const evicted = enforcePeerCaps(strokes)
     const resized = resize()
     if (evicted) {
       if (!resized) redraw()
@@ -148,11 +242,19 @@ export function createPlaygroundCanvas({
       const h = canvasEl.clientHeight
       const ctx = canvasEl.getContext('2d')
       if (w && h && ctx) {
-        const color = strokeColor(peerId)
-        for (const seg of segments) drawSegment(ctx, w, h, color, seg)
+        const color = brushColors[target.colorIdx] ?? brushColors[0]
+        const width = brushWidths[target.widthIdx] ?? brushWidths[1]
+        for (const seg of segments) drawSegment(ctx, w, h, color, width, seg)
       }
     }
     updateButtons()
+  }
+
+  function sendStrokeChunks(strokeId, colorIdx, widthIdx, segments) {
+    for (let i = 0; i < segments.length; i += maxChunkSegments) {
+      const slice = segments.slice(i, i + maxChunkSegments)
+      onSendDraw(encodeStrokeChunk(strokeId, colorIdx, widthIdx, slice))
+    }
   }
 
   function flushPendingSegments() {
@@ -169,7 +271,7 @@ export function createPlaygroundCanvas({
         ? pendingSegments.slice(-maxSegmentsPerPeer)
         : pendingSegments
     pendingSegments = []
-    onSendDraw(encodeSegments(drawOp.segments, batch))
+    sendStrokeChunks(activeStrokeId, selectedColorIdx, selectedWidthIdx, batch)
   }
 
   function discardPendingSegments() {
@@ -182,10 +284,115 @@ export function createPlaygroundCanvas({
 
   function stopDrawing() {
     if (!drawing) return
+    const selfId = getSelfId()
+    if (selfId && !strokeHasSegments && strokeStartPoint) {
+      const [x, y] = strokeStartPoint
+      const dotSeg = [x, y, x, y]
+      strokeHasSegments = true
+      localRedoStack.length = 0
+      appendStrokeChunk(selfId, activeStrokeId, selectedColorIdx, selectedWidthIdx, [dotSeg])
+      pendingSegments.push(dotSeg)
+    }
     drawing = false
     activePointerId = null
     lastDrawPoint = null
+    strokeStartPoint = null
     flushPendingSegments()
+  }
+
+  function undo() {
+    const selfId = getSelfId()
+    if (!selfId) return
+    stopDrawing()
+    const strokes = peerStrokes.get(selfId)
+    if (!strokes || strokes.length === 0) return
+    const popped = strokes.pop()
+    if (strokes.length === 0) peerStrokes.delete(selfId)
+    localRedoStack.push(popped)
+    if (localRedoStack.length > maxRedoStrokes) localRedoStack.shift()
+    redraw()
+    updateButtons()
+    onSendDraw(encodeUndoStroke(popped.id))
+  }
+
+  function redo() {
+    const selfId = getSelfId()
+    if (!selfId || localRedoStack.length === 0) return
+    stopDrawing()
+    const restored = localRedoStack.pop()
+    appendStrokeChunk(selfId, restored.id, restored.colorIdx, restored.widthIdx, restored.segments)
+    sendStrokeChunks(restored.id, restored.colorIdx, restored.widthIdx, restored.segments)
+  }
+
+  function savePng() {
+    if (!canvasEl.width || !canvasEl.height) return
+    const out = document.createElement('canvas')
+    out.width = canvasEl.width
+    out.height = canvasEl.height
+    const ctx = out.getContext('2d')
+    if (!ctx) return
+    ctx.fillStyle = '#ffffff'
+    ctx.fillRect(0, 0, out.width, out.height)
+    ctx.drawImage(canvasEl, 0, 0)
+    const link = document.createElement('a')
+    const base = sanitizeFileName(getRoomName?.() || 'meshpost')
+    link.download = base + '-canvas.png'
+    link.href = out.toDataURL('image/png')
+    link.click()
+  }
+
+  const colorButtons = []
+  const widthButtons = []
+
+  function syncBrushControls() {
+    colorButtons.forEach((btn, idx) => {
+      const active = idx === selectedColorIdx
+      btn.classList.toggle('active', active)
+      btn.setAttribute('aria-pressed', String(active))
+    })
+    widthButtons.forEach((btn, idx) => {
+      const active = idx === selectedWidthIdx
+      btn.classList.toggle('active', active)
+      btn.setAttribute('aria-pressed', String(active))
+    })
+  }
+
+  function initBrushControls() {
+    const colorNames = ['Teal', 'Blue', 'Red', 'Amber', 'Violet', 'Charcoal']
+    colorPickerEl.replaceChildren()
+    brushColors.forEach((hex, idx) => {
+      const btn = document.createElement('button')
+      btn.type = 'button'
+      btn.className = 'color-swatch'
+      btn.style.background = hex
+      btn.setAttribute('aria-label', 'Brush color ' + (colorNames[idx] ?? idx + 1))
+      btn.title = colorNames[idx] ?? hex
+      btn.onclick = () => {
+        selectedColorIdx = idx
+        syncBrushControls()
+      }
+      colorButtons.push(btn)
+      colorPickerEl.append(btn)
+    })
+
+    const widthLabels = ['S', 'M', 'L']
+    const widthNames = ['Small brush', 'Medium brush', 'Large brush']
+    widthPickerEl.replaceChildren()
+    brushWidths.forEach((px, idx) => {
+      const btn = document.createElement('button')
+      btn.type = 'button'
+      btn.className = 'width-btn'
+      btn.textContent = widthLabels[idx] ?? String(px)
+      btn.setAttribute('aria-label', widthNames[idx] ?? px + 'px brush')
+      btn.title = (widthNames[idx] ?? 'Brush') + ' (' + px + 'px)'
+      btn.onclick = () => {
+        selectedWidthIdx = idx
+        syncBrushControls()
+      }
+      widthButtons.push(btn)
+      widthPickerEl.append(btn)
+    })
+    syncBrushControls()
   }
 
   function getFieldPoint(event) {
@@ -198,7 +405,25 @@ export function createPlaygroundCanvas({
     ]
   }
 
+  initBrushControls()
+
   // Wire DOM interactions once.
+  undoBtn.onclick = undo
+  redoBtn.onclick = redo
+  savePngBtn.onclick = savePng
+
+  expandBtn.onclick = () => {
+    expanded = !expanded
+    workspaceEl.classList.toggle('canvas-expanded', expanded)
+    expandBtn.textContent = expanded ? 'Collapse' : 'Expand'
+    expandBtn.setAttribute('aria-pressed', String(expanded))
+    resize()
+    for (const [id, [x, y]] of pointerCoords) {
+      const dot = pointers.get(id)
+      if (dot) positionPointer(dot, x, y)
+    }
+  }
+
   clearMineBtn.onclick = () => {
     const selfId = getSelfId()
     if (!selfId) return
@@ -206,24 +431,54 @@ export function createPlaygroundCanvas({
     drawing = false
     activePointerId = null
     lastDrawPoint = null
-    if (!peerSegments.delete(selfId)) return
+    strokeStartPoint = null
+    localRedoStack.length = 0
+    if (!peerStrokes.delete(selfId)) return
     redraw()
     updateButtons()
     onSendDraw(new Uint8Array([drawOp.clearMine]))
   }
 
   clearAllBtn.onclick = () => {
-    if (!getSelfId()) return
+    if (!getSelfId() || peerStrokes.size === 0) return
+    if (!clearAllArmed) {
+      clearAllArmed = true
+      clearAllBtn.textContent = 'Confirm clear?'
+      clearAllBtn.classList.add('confirming')
+      clearTimeout(clearAllConfirmTimer)
+      clearAllConfirmTimer = setTimeout(disarmClearAll, 3000)
+      return
+    }
+    disarmClearAll()
     discardPendingSegments()
     drawing = false
     activePointerId = null
     lastDrawPoint = null
-    if (peerSegments.size === 0) return
-    peerSegments.clear()
+    strokeStartPoint = null
+    localRedoStack.length = 0
+    peerStrokes.clear()
     redraw()
     updateButtons()
     onSendDraw(new Uint8Array([drawOp.clearAll]))
   }
+
+  window.addEventListener('keydown', (e) => {
+    if (!getSelfId()) return
+    if (e.isComposing || e.altKey) return
+    if (isEditableTarget(e.target)) return
+    const mod = e.ctrlKey || e.metaKey
+    if (!mod) return
+    if (e.code === 'KeyZ' && !e.shiftKey) {
+      e.preventDefault()
+      undo()
+    } else if (
+      (e.code === 'KeyZ' && e.shiftKey) ||
+      (e.code === 'KeyY' && e.ctrlKey && !e.metaKey)
+    ) {
+      e.preventDefault()
+      redo()
+    }
+  })
 
   fieldEl.onpointermove = (event) => {
     const selfId = getSelfId()
@@ -237,7 +492,9 @@ export function createPlaygroundCanvas({
       if (Math.hypot(dx, dy) >= minDrawStepPx) {
         const seg = [lastDrawPoint[0], lastDrawPoint[1], point[0], point[1]]
         lastDrawPoint = point
-        appendPeerSegments(selfId, [seg])
+        strokeHasSegments = true
+        localRedoStack.length = 0
+        appendStrokeChunk(selfId, activeStrokeId, selectedColorIdx, selectedWidthIdx, [seg])
         pendingSegments.push(seg)
         drawFrame ??= requestAnimationFrame(flushPendingSegments)
       }
@@ -271,9 +528,12 @@ export function createPlaygroundCanvas({
     const [x, y] = point
     drawing = true
     activePointerId = event.pointerId
+    activeStrokeId = nextStrokeId++ >>> 0
+    strokeStartPoint = point
+    strokeHasSegments = false
     lastDrawPoint = point
     drawPointer(selfId, x, y)
-    drawRipple(x, y, 'var(--accent)')
+    drawRipple(x, y, brushColors[selectedColorIdx] ?? 'var(--accent)')
     onSendPointer(encodePointer(++sequence, x, y, true))
   }
 
@@ -302,8 +562,8 @@ export function createPlaygroundCanvas({
     updateButtons,
     getMySnapshot() {
       const selfId = getSelfId()
-      const mine = selfId ? peerSegments.get(selfId) : undefined
-      return mine && mine.length > 0 ? encodeSegments(drawOp.snapshot, mine) : null
+      const mine = selfId ? peerStrokes.get(selfId) : undefined
+      return mine && mine.length > 0 ? encodeStrokeSnapshot(mine) : null
     },
     updatePeerLabel(peerId) {
       const dot = pointers.get(peerId)
@@ -319,30 +579,43 @@ export function createPlaygroundCanvas({
     handleRemoteDraw(peerId, bytes) {
       if (bytes.length === 0) return
       const op = bytes[0]
-      if (op === drawOp.segments && bytes.length >= 9 && (bytes.length - 1) % 8 === 0) {
-        appendPeerSegments(peerId, decodeSegments(bytes))
-      } else if (op === drawOp.snapshot && (bytes.length - 1) % 8 === 0) {
+      if (op === drawOp.strokeChunk) {
+        const chunk = decodeStrokeChunk(bytes)
+        if (chunk) {
+          appendStrokeChunk(peerId, chunk.id, chunk.colorIdx, chunk.widthIdx, chunk.segments)
+        }
+      } else if (op === drawOp.undoStroke) {
+        const strokeId = decodeUndoStroke(bytes)
+        if (strokeId === null) return
+        const strokes = peerStrokes.get(peerId)
+        if (!strokes) return
+        const idx = strokes.findIndex((s) => s.id === strokeId)
+        if (idx === -1) return
+        strokes.splice(idx, 1)
+        if (strokes.length === 0) peerStrokes.delete(peerId)
+        redraw()
+        updateButtons()
+      } else if (op === drawOp.snapshot) {
         this.applyRemoteSnapshot(peerId, bytes)
       } else if (op === drawOp.clearMine && bytes.length === 1) {
-        peerSegments.delete(peerId)
+        peerStrokes.delete(peerId)
         redraw()
         updateButtons()
       } else if (op === drawOp.clearAll && bytes.length === 1) {
-        peerSegments.clear()
+        peerStrokes.clear()
+        localRedoStack.length = 0
         redraw()
         updateButtons()
       }
     },
     applyRemoteSnapshot(peerId, bytes) {
-      if (bytes.length === 0 || bytes[0] !== drawOp.snapshot || (bytes.length - 1) % 8 !== 0) return
-      const incoming = decodeSegments(bytes)
+      const incoming = decodeStrokeSnapshot(bytes)
+      if (!incoming) return
       if (incoming.length === 0) {
-        peerSegments.delete(peerId)
+        peerStrokes.delete(peerId)
       } else {
-        peerSegments.set(
-          peerId,
-          incoming.length > maxSegmentsPerPeer ? incoming.slice(-maxSegmentsPerPeer) : incoming
-        )
+        enforcePeerCaps(incoming)
+        peerStrokes.set(peerId, incoming)
       }
       redraw()
       updateButtons()
@@ -354,16 +627,26 @@ export function createPlaygroundCanvas({
       lastSequence.delete(peerId)
     },
     reset() {
+      disarmClearAll()
       cancelAnimationFrame(frame)
       frame = undefined
       discardPendingSegments()
       drawing = false
       activePointerId = null
       lastDrawPoint = null
-      peerSegments.clear()
+      strokeStartPoint = null
+      strokeHasSegments = false
+      localRedoStack.length = 0
+      peerStrokes.clear()
       pointers.clear()
       pointerCoords.clear()
       lastSequence.clear()
+      if (expanded) {
+        expanded = false
+        workspaceEl.classList.remove('canvas-expanded')
+        expandBtn.textContent = 'Expand'
+        expandBtn.setAttribute('aria-pressed', 'false')
+      }
       fieldEl.replaceChildren(canvasEl)
       redraw()
       updateButtons()

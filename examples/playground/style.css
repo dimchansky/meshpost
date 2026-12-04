@@ -3,18 +3,52 @@
   --bg: #f3f6f4;
   --surface: #ffffff;
   --surface-soft: #f7faf8;
+  --input-focus-bg: #ffffff;
   --border: #dce5e1;
   --text: #162a2c;
   --muted: #5a7174;
   --accent: #0f6b64;
   --accent-hover: #0b5650;
+  --on-accent: #ffffff;
   --accent-soft: #e4f2ef;
+  --accent-soft-hover: #d2eae5;
   --danger: #b42318;
   --danger-soft: #fef2f2;
+  --danger-border: #f3d0ce;
+  --mine-border: #c5e3dc;
+  --direct-bg: #f5f3ff;
+  --direct-border: #ddd6fe;
+  --led-idle: #9aa8aa;
+  --led-speaking: #16a34a;
   --shadow: 0 8px 24px rgba(22, 42, 44, 0.06);
   font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
   color: var(--text);
   background: var(--bg);
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --bg: #0e1416;
+  --surface: #162024;
+  --surface-soft: #1d2a2f;
+  --input-focus-bg: #131c1f;
+  --border: #2b3b41;
+  --text: #e6f0f1;
+  --muted: #93abb0;
+  --accent: #2dd4bf;
+  --accent-hover: #14b8a6;
+  --on-accent: #062825;
+  --accent-soft: rgba(45, 212, 191, 0.14);
+  --accent-soft-hover: rgba(45, 212, 191, 0.22);
+  --danger: #f87171;
+  --danger-soft: rgba(248, 113, 113, 0.14);
+  --danger-border: rgba(248, 113, 113, 0.35);
+  --mine-border: rgba(45, 212, 191, 0.32);
+  --direct-bg: rgba(139, 92, 246, 0.16);
+  --direct-border: rgba(167, 139, 250, 0.35);
+  --led-idle: #5b7075;
+  --led-speaking: #22c55e;
+  --shadow: 0 8px 24px rgba(0, 0, 0, 0.32);
 }
 
 * {
@@ -59,8 +93,15 @@ main {
   min-width: 0;
 }
 
-.github-link {
+.header-actions {
   margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  flex: none;
+}
+
+.github-link {
   flex: none;
   display: inline-flex;
   align-items: center;
@@ -241,7 +282,7 @@ textarea:focus {
   outline: 2px solid transparent;
   border-color: var(--accent);
   box-shadow: 0 0 0 3px rgba(15, 107, 100, 0.14);
-  background: white;
+  background: var(--input-focus-bg);
 }
 
 button:focus-visible,
@@ -293,7 +334,7 @@ button:active,
 
 button.primary {
   background: var(--accent);
-  color: white;
+  color: var(--on-accent);
 }
 
 button.primary:hover {
@@ -314,7 +355,7 @@ button.secondary,
 
 button.secondary:hover,
 .button-link:hover {
-  background: #d2eae5;
+  background: var(--accent-soft-hover);
 }
 
 button.ghost {
@@ -329,11 +370,22 @@ button.ghost:hover:not(:disabled) {
 
 button.danger {
   color: var(--danger);
-  border-color: #f3d0ce;
+  border-color: var(--danger-border);
 }
 
 button.danger:hover:not(:disabled) {
   background: var(--danger-soft);
+}
+
+button.small-btn {
+  padding: 0.35rem 0.65rem;
+  font-size: 0.8rem;
+}
+
+button.confirming {
+  background: var(--danger) !important;
+  color: #fff !important;
+  border-color: var(--danger) !important;
 }
 
 .input-row,
@@ -381,14 +433,14 @@ button.danger:hover:not(:disabled) {
 
 .voice-active {
   background: var(--accent) !important;
-  color: #fff !important;
+  color: var(--on-accent) !important;
   border-color: var(--accent) !important;
 }
 
 .voice-muted {
   background: var(--danger-soft) !important;
   color: var(--danger) !important;
-  border-color: rgba(185, 28, 28, 0.35) !important;
+  border-color: var(--danger-border) !important;
 }
 
 .audio-unlock-banner {
@@ -396,7 +448,7 @@ button.danger:hover:not(:disabled) {
   margin-bottom: 1rem;
   padding: 0.65rem 1rem;
   border-radius: 1rem;
-  border: 1px solid rgba(15, 118, 110, 0.35);
+  border: 1px solid var(--mine-border);
   background: var(--accent-soft);
   color: var(--accent);
   font-weight: 600;
@@ -404,7 +456,7 @@ button.danger:hover:not(:disabled) {
 }
 
 .audio-unlock-banner:hover {
-  background: #d2eae5;
+  background: var(--accent-soft-hover);
 }
 
 .peer-pill.speaking {
@@ -579,12 +631,30 @@ button.danger:hover:not(:disabled) {
   color: var(--text);
 }
 
-.peer-pill .swatch {
+.peer-pill .voice-led {
   flex: none;
-  width: 0.55rem;
-  height: 0.55rem;
+  width: 0.52rem;
+  height: 0.52rem;
   border-radius: 50%;
   display: inline-block;
+  background: var(--led-idle);
+  transition:
+    background 0.15s ease,
+    box-shadow 0.15s ease;
+}
+
+.peer-pill.speaking .voice-led {
+  background: var(--led-speaking);
+  box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.28);
+}
+
+.peer-pill .edit-hint {
+  opacity: 0.55;
+  font-size: 0.78rem;
+}
+
+.peer-pill:hover .edit-hint {
+  opacity: 1;
 }
 
 .peer-meta {
@@ -600,15 +670,43 @@ button.danger:hover:not(:disabled) {
 }
 
 .peer-pill.self {
-  cursor: default;
-  opacity: 0.85;
+  border-color: var(--border);
+}
+
+.rename-row {
+  flex-basis: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+  margin-top: 0.25rem;
+}
+
+.rename-row input {
+  width: auto;
+  flex: 1 1 10rem;
+  max-width: 16rem;
+  padding: 0.35rem 0.65rem;
+  font-size: 0.85rem;
 }
 
 .peer-details {
   flex-basis: 100%;
-  margin: 0.15rem 0 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin: 0.2rem 0 0;
+  padding-top: 0.45rem;
+  border-top: 1px solid var(--border);
   overflow-wrap: anywhere;
   font-variant-numeric: tabular-nums;
+}
+
+.peer-details[hidden],
+.rename-row[hidden] {
+  display: none;
 }
 
 .workspace {
@@ -616,6 +714,14 @@ button.danger:hover:not(:disabled) {
   grid-template-columns: 1.1fr 0.9fr;
   gap: 1rem;
   align-items: stretch;
+}
+
+.workspace.canvas-expanded {
+  grid-template-columns: 1fr;
+}
+
+.workspace.canvas-expanded #field {
+  min-height: 60vh;
 }
 
 @media (max-width: 780px) {
@@ -648,16 +754,62 @@ button.danger:hover:not(:disabled) {
   border-radius: 999px;
 }
 
-.canvas-actions {
+.canvas-toolbar {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
   gap: 0.5rem;
   margin-top: 0.65rem;
 }
 
-.canvas-actions button {
-  padding: 0.35rem 0.75rem;
-  font-size: 0.82rem;
+.brush-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.color-picker,
+.width-picker {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+}
+
+.color-swatch {
+  width: 1.45rem;
+  height: 1.45rem;
+  padding: 0;
+  border-radius: 50%;
+  border: 2px solid transparent;
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.15);
+}
+
+.color-swatch.active {
+  border-color: var(--surface);
+  box-shadow: 0 0 0 2px var(--text);
+}
+
+.width-btn {
+  min-width: 1.75rem;
+  padding: 0.25rem 0.45rem;
+  font-size: 0.75rem;
+  background: var(--surface-soft);
+  color: var(--text);
+  border-color: var(--border);
+}
+
+.width-btn.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: var(--accent);
+}
+
+.canvas-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
 }
 
 #field {
@@ -668,8 +820,8 @@ button.danger:hover:not(:disabled) {
   margin-top: 0.65rem;
   border: 1px solid var(--border);
   border-radius: 0.75rem;
-  background-color: #f8fbfa;
-  background-image: radial-gradient(#cfdcd7 1px, transparent 1px);
+  background-color: #ffffff;
+  background-image: radial-gradient(#d3deda 1px, transparent 1px);
   background-size: 20px 20px;
   touch-action: none;
   user-select: none;
@@ -704,6 +856,7 @@ button.danger:hover:not(:disabled) {
 
 .pointer.local {
   background: var(--accent);
+  color: var(--on-accent);
 }
 
 .ripple {
@@ -727,6 +880,46 @@ button.danger:hover:not(:disabled) {
 
 .chat-panel {
   min-height: 24rem;
+}
+
+.chat-target-bar {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin-top: 0.5rem;
+  padding: 0.35rem 0.6rem;
+  border-radius: 0.6rem;
+  background: var(--surface-soft);
+  border: 1px solid var(--border);
+}
+
+.chat-target-bar.private-mode {
+  background: var(--direct-bg);
+  border-color: var(--direct-border);
+}
+
+.chat-target-label {
+  display: inline;
+  margin: 0;
+  font-size: 0.82rem;
+  font-weight: 600;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.chat-target-select {
+  width: auto;
+  flex: 1;
+  min-width: 0;
+  padding: 0.3rem 0.5rem;
+  font-size: 0.85rem;
+  border: none;
+  background: transparent;
+}
+
+.chat-target-select:focus {
+  box-shadow: none;
+  background: transparent;
 }
 
 #messages {
@@ -754,12 +947,12 @@ button.danger:hover:not(:disabled) {
 .msg.mine {
   align-self: flex-end;
   background: var(--accent-soft);
-  border-color: #c5e3dc;
+  border-color: var(--mine-border);
 }
 
 .msg.direct {
-  background: #f5f3ff;
-  border-color: #ddd6fe;
+  background: var(--direct-bg);
+  border-color: var(--direct-border);
 }
 
 .msg-head {
@@ -828,6 +1021,17 @@ button.danger:hover:not(:disabled) {
   .peer-pill {
     min-height: 2.5rem;
     padding: 0.45rem 0.8rem;
+  }
+
+  .color-swatch {
+    width: 2rem;
+    height: 2rem;
+    min-height: 2rem;
+  }
+
+  .width-btn {
+    min-width: 2.25rem;
+    min-height: 2.25rem;
   }
 }
 

@@ -41,6 +41,8 @@ let mesh = null
 let myName = ''
 let inviteUrl = ''
 let directTarget = null
+let inspectedPeer = null
+let unreadCount = 0
 let activeMode = false
 let activeRelay = null
 let joining = false
@@ -51,6 +53,7 @@ let statsInitialTimer
 let statsPolling = false
 let incomingTransferPeer = null
 let incomingTransferTimer
+const baseTitle = document.title || 'Meshpost playground'
 
 const peerNames = new Map()
 const peerStats = new Map()
@@ -77,9 +80,17 @@ function peerLabel(peerId) {
 const canvas = createPlaygroundCanvas({
   fieldEl: el('field'),
   canvasEl: el('canvas'),
+  workspaceEl: el('workspace'),
+  colorPickerEl: el('colorPicker'),
+  widthPickerEl: el('widthPicker'),
+  undoBtn: el('undoStroke'),
+  redoBtn: el('redoStroke'),
+  savePngBtn: el('savePng'),
+  expandBtn: el('expandCanvas'),
   clearMineBtn: el('clearMine'),
   clearAllBtn: el('clearAll'),
   getSelfId: () => mesh?.id ?? null,
+  getRoomName: () => el('roomTitle').textContent || 'meshpost',
   peerLabel,
   peerColor,
   onSendPointer: (bytes) => mesh?.sendPointer(bytes),
@@ -93,9 +104,42 @@ const voice = createVoiceController({
   getMesh: () => mesh,
   onStatusMessage: (text, isError = false) => appendSystemMessage(text, isError),
   onChange: () => {
-    if (mesh) renderPeers()
+    if (mesh) updateSpeakingIndicators()
   }
 })
+
+function markUnread() {
+  if (document.visibilityState === 'visible') return
+  unreadCount++
+  document.title = `(${unreadCount}) ${baseTitle}`
+}
+
+function clearUnread() {
+  if (unreadCount === 0) return
+  unreadCount = 0
+  document.title = baseTitle
+}
+
+function applyTheme(dark) {
+  document.documentElement.dataset.theme = dark ? 'dark' : 'light'
+  const btn = el('themeToggle')
+  btn.textContent = dark ? '☀' : '☾'
+  btn.setAttribute('aria-label', dark ? 'Switch to light mode' : 'Switch to dark mode')
+  btn.title = dark ? 'Switch to light theme' : 'Switch to dark theme'
+}
+
+function initTheme() {
+  let saved = null
+  try {
+    saved = localStorage.getItem('meshpost-theme')
+  } catch {
+    // Ignore storage restrictions on opaque origins.
+  }
+  const prefersDark =
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-color-scheme: dark)').matches
+  applyTheme(saved ? saved === 'dark' : prefersDark)
+}
 
 // ---------------------------------------------------------------------------
 // 1. Setup form & session lifecycle
@@ -346,6 +390,7 @@ async function connectRoom(name) {
           peerStats.delete(peerId)
           peerConnectMs.delete(peerId)
           if (directTarget === peerId) directTarget = null
+          if (inspectedPeer === peerId) inspectedPeer = null
           if (incomingTransferPeer === peerId) hideTransferProgress()
           appendSystemMessage(label + ' left')
           renderStatus()
@@ -407,6 +452,7 @@ async function connectRoom(name) {
             mine: false,
             direct: decoded.direct
           })
+          markUnread()
         },
         onChat(peerId, bytes) {
           appendMessage({
@@ -415,6 +461,7 @@ async function connectRoom(name) {
             text: decoder.decode(bytes),
             mine: false
           })
+          markUnread()
         },
         onDirect(peerId, bytes) {
           appendMessage({
@@ -425,6 +472,7 @@ async function connectRoom(name) {
             mine: false,
             direct: true
           })
+          markUnread()
         }
       }
     )
@@ -501,6 +549,9 @@ function leaveRoom() {
   mesh.leave()
   mesh = null
   directTarget = null
+  inspectedPeer = null
+  clearUnread()
+  el('renameForm').hidden = true
   peerNames.clear()
   peerStats.clear()
   peerConnectMs.clear()
@@ -686,15 +737,40 @@ function applyPeerStats(pill, stats, peerId) {
 
 function renderPeerDetails() {
   const details = el('peerDetails')
-  if (!mesh || !directTarget || !mesh.peers.includes(directTarget)) {
+  const textEl = el('peerDetailsText')
+  if (!mesh || !inspectedPeer || !mesh.peers.includes(inspectedPeer)) {
     details.hidden = true
-    if (details.textContent) details.textContent = ''
+    if (textEl.textContent) textEl.textContent = ''
     return
   }
   const next =
-    peerLabel(directTarget) + ' · ' + formatPeerTitle(peerStats.get(directTarget), directTarget)
-  if (details.textContent !== next) details.textContent = next
+    peerLabel(inspectedPeer) + ' · ' + formatPeerTitle(peerStats.get(inspectedPeer), inspectedPeer)
+  if (textEl.textContent !== next) textEl.textContent = next
   details.hidden = false
+}
+
+function updateSpeakingIndicators() {
+  if (!mesh) return
+  const selfPill = el('peerList').querySelector('.peer-pill.self')
+  if (selfPill) selfPill.classList.toggle('speaking', voice.isSelfSpeaking())
+  for (const pill of el('peerList').querySelectorAll('button[data-peer-id]')) {
+    const id = pill.dataset.peerId
+    if (id) applyPeerStats(pill, peerStats.get(id), id)
+  }
+}
+
+function renderChatTargetSelect() {
+  const select = el('chatTargetSelect')
+  const bar = el('chatTargetBar')
+  const peers = mesh ? mesh.peers : []
+  if (directTarget && !peers.includes(directTarget)) directTarget = null
+  const current = directTarget ?? ''
+  select.replaceChildren(new Option('Everyone', ''))
+  for (const peerId of peers) {
+    select.add(new Option(peerLabel(peerId), peerId))
+  }
+  select.value = current
+  bar.classList.toggle('private-mode', Boolean(directTarget))
 }
 
 async function refreshPeerStats() {
@@ -724,47 +800,61 @@ async function refreshPeerStats() {
 
 function renderPeers() {
   const container = el('peerList')
-  const focusedPeerId =
-    document.activeElement instanceof HTMLElement ? document.activeElement.dataset.peerId : null
+  const active = document.activeElement
+  const focusedPeerId = active instanceof HTMLElement ? active.dataset.peerId : null
+  const focusedSelf = active instanceof HTMLElement && active.classList.contains('self')
   container.replaceChildren()
 
-  const selfPill = document.createElement('span')
-  selfPill.className = 'peer-pill self'
-  const selfSwatch = document.createElement('span')
-  selfSwatch.className = 'swatch'
-  selfSwatch.style.background = 'var(--accent)'
-  selfPill.append(selfSwatch, ' ', peerLabel(mesh.id))
+  const selfPill = document.createElement('button')
+  selfPill.type = 'button'
+  selfPill.className = 'peer-pill self' + (voice.isSelfSpeaking() ? ' speaking' : '')
+  selfPill.title = 'Click to change your display name'
+  const selfLed = document.createElement('span')
+  selfLed.className = 'voice-led'
+  selfLed.setAttribute('aria-hidden', 'true')
+  const editHint = document.createElement('span')
+  editHint.className = 'edit-hint'
+  editHint.setAttribute('aria-hidden', 'true')
+  editHint.textContent = '✎'
+  selfPill.append(selfLed, ' ', peerLabel(mesh.id), ' ', editHint)
+  selfPill.onclick = () => {
+    const form = el('renameForm')
+    const opening = form.hidden
+    form.hidden = !opening
+    if (opening) {
+      el('renameInput').value = myName
+      el('renameInput').focus()
+      el('renameInput').select()
+    }
+  }
   container.append(selfPill)
 
-  let restoreFocus = null
+  let restoreFocus = focusedSelf ? selfPill : null
   for (const peerId of mesh.peers) {
     const pill = document.createElement('button')
     pill.type = 'button'
     pill.dataset.peerId = peerId
-    const selected = directTarget === peerId
-    pill.className = 'peer-pill' + (selected ? ' selected' : '')
-    pill.setAttribute('aria-pressed', String(selected))
-    const swatch = document.createElement('span')
-    swatch.className = 'swatch'
-    swatch.style.background = peerColor(peerId)
+    const inspected = inspectedPeer === peerId
+    pill.className = 'peer-pill' + (inspected ? ' selected' : '')
+    pill.setAttribute('aria-pressed', String(inspected))
+    const led = document.createElement('span')
+    led.className = 'voice-led'
+    led.setAttribute('aria-hidden', 'true')
     const meta = document.createElement('span')
     meta.className = 'peer-meta'
-    pill.append(swatch, ' ', peerLabel(peerId), meta)
+    pill.append(led, ' ', peerLabel(peerId), meta)
     applyPeerStats(pill, peerStats.get(peerId), peerId)
     pill.onclick = () => {
-      directTarget = directTarget === peerId ? null : peerId
+      inspectedPeer = inspectedPeer === peerId ? null : peerId
       renderPeers()
-      if (directTarget && !peerStats.has(directTarget)) void refreshPeerStats()
+      if (inspectedPeer && !peerStats.has(inspectedPeer)) void refreshPeerStats()
     }
     container.append(pill)
     if (peerId === focusedPeerId) restoreFocus = pill
   }
   restoreFocus?.focus()
   renderPeerDetails()
-
-  el('chatTarget').textContent = directTarget
-    ? 'Sending directly to ' + peerLabel(directTarget) + ' (select again for everyone)'
-    : 'Sending to everyone (select a peer above to send directly)'
+  renderChatTargetSelect()
 }
 
 // ---------------------------------------------------------------------------
@@ -1007,6 +1097,66 @@ chatPanel.addEventListener('drop', (event) => {
   if (file && mesh) void sendSharedFile(file)
 })
 
+el('themeToggle').onclick = () => {
+  const nextDark = document.documentElement.dataset.theme !== 'dark'
+  applyTheme(nextDark)
+  try {
+    localStorage.setItem('meshpost-theme', nextDark ? 'dark' : 'light')
+  } catch {
+    // Ignore storage restrictions on opaque origins.
+  }
+}
+
+el('chatTargetSelect').onchange = () => {
+  directTarget = el('chatTargetSelect').value || null
+  el('chatTargetBar').classList.toggle('private-mode', Boolean(directTarget))
+  el('message').focus()
+}
+
+el('messagePeerBtn').onclick = () => {
+  if (!mesh || !inspectedPeer || !mesh.peers.includes(inspectedPeer)) return
+  directTarget = inspectedPeer
+  renderChatTargetSelect()
+  el('message').focus()
+}
+
+el('renameForm').onsubmit = (event) => {
+  event.preventDefault()
+  if (!mesh) return
+  myName = sanitizeName(el('renameInput').value)
+  el('displayName').value = myName
+  saveName(myName)
+  mesh.sendProfile(encoder.encode(myName))
+  canvas.updatePeerLabel(mesh.id)
+  el('renameForm').hidden = true
+  renderPeers()
+}
+
+el('renameCancel').onclick = () => {
+  el('renameForm').hidden = true
+}
+
+el('renameInput').addEventListener('keydown', (event) => {
+  if (event.key === 'Escape') el('renameForm').hidden = true
+})
+
+chatPanel.addEventListener('paste', (event) => {
+  if (!mesh) return
+  const items = event.clipboardData?.items
+  if (!items) return
+  for (const item of items) {
+    if (item.kind === 'file' && item.type.startsWith('image/')) {
+      const raw = item.getAsFile()
+      if (!raw) continue
+      event.preventDefault()
+      const ext = (item.type.split('/')[1] || 'png').replace(/[^a-z0-9]/gi, '') || 'png'
+      const file = raw.name ? raw : new File([raw], `pasted-image.${ext}`, { type: raw.type })
+      void sendSharedFile(file)
+      return
+    }
+  }
+})
+
 el('leave').onclick = () => {
   clearSession()
   leaveRoom()
@@ -1020,7 +1170,11 @@ addEventListener('pageshow', (event) => {
   }
 })
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible' && mesh) void refreshPeerStats()
+  if (document.visibilityState === 'visible') {
+    clearUnread()
+    if (mesh) void refreshPeerStats()
+  }
 })
 
+initTheme()
 initSetupForm()
