@@ -254,6 +254,7 @@ server.on('upgrade', (req, socket, head) => {
 
   let joinedRoom = null
   let joinedId = null
+  let closing = false
   let buf = Buffer.alloc(0)
   const sendJson = (msg) => {
     if (!socket.destroyed) socket.write(wsFrame(0x1, Buffer.from(JSON.stringify(msg), 'utf8')))
@@ -270,6 +271,8 @@ server.on('upgrade', (req, socket, head) => {
     joinedId = null
   }
   const closeWs = (code = 1000) => {
+    if (closing) return
+    closing = true
     cleanup()
     if (!socket.destroyed) {
       const payload = Buffer.alloc(2)
@@ -279,6 +282,7 @@ server.on('upgrade', (req, socket, head) => {
   }
 
   socket.on('data', (chunk) => {
+    if (closing) return
     if (buf.length + chunk.length > maxBodyBytes + 14) {
       closeWs(1009)
       return
@@ -318,13 +322,18 @@ server.on('upgrade', (req, socket, head) => {
       const mask = buf.subarray(offset, offset + 4)
       const payload = Buffer.allocUnsafe(len)
       for (let i = 0; i < len; i++) payload[i] = buf[offset + 4 + i] ^ mask[i & 3]
-      buf = buf.subarray(offset + 4 + len)
+      const nextStart = offset + 4 + len
+      buf = nextStart === buf.length ? Buffer.alloc(0) : buf.subarray(nextStart)
 
       if (opcode === 0x8) {
         closeWs(1000)
         return
       }
       if (opcode === 0x9) {
+        if (len > 125) {
+          closeWs(1002)
+          return
+        }
         if (!socket.destroyed) socket.write(wsFrame(0xa, payload))
         continue
       }

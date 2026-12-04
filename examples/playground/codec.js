@@ -20,7 +20,7 @@ export function sanitizeName(raw) {
 export function sanitizeFileName(raw) {
   if (typeof raw !== 'string') return 'file'
   const clean = raw
-    .replace(/[\x00-\x1f\x7f/\\]/g, '_')
+    .replace(/[\x00-\x1f\x7f/\\\u202a-\u202e\u2066-\u2069]/g, '_')
     .trim()
     .slice(0, 128)
   return clean || 'file'

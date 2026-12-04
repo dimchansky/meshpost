@@ -76,7 +76,7 @@ Meshpost connects browsers directly to send small binary packets (up to 16 KiB) 
 3. Use `createChannel` when your app has multiple message types (so modules do not collide):
 
    ```ts
-   import { createChannel } from './dist/index.js'
+   import { createChannel } from '@dimchansky/meshpost'
 
    const cursors = createChannel(room, 'cursor', { delivery: 'unreliable' })
    const chat = createChannel(room, 'chat', { delivery: 'reliable' })
@@ -107,7 +107,7 @@ Browsers need a signaling adapter only to find each other and start the connecti
 ### Local tabs (`tabSignaling`)
 
 ```ts
-import { joinRoom, tabSignaling } from './dist/index.js'
+import { joinRoom, tabSignaling } from '@dimchansky/meshpost'
 
 const room = joinRoom('arena', {
   appId: 'my-game',
@@ -118,7 +118,7 @@ const room = joinRoom('arena', {
 ### Offline copy-paste (`manualSignaling`)
 
 ```ts
-import { joinRoom, manualSignaling } from './dist/index.js'
+import { joinRoom, manualSignaling } from '@dimchansky/meshpost'
 
 const manual = manualSignaling((toPeerId, replyText) => {
   // Show replyText to the user to send to `toPeerId`.
@@ -135,7 +135,7 @@ manual.accept(pastedTextFromPeer) // Paste incoming contact cards and replies he
 manual.forget(oldPeerId) // Optional: stop retrying an old contact.
 ```
 
-> **Password note:** Pass `password: 'secret'` to `joinRoom()` so only peers with the same password can join the room. With `mqttSignaling()`, this also encrypts setup messages. Browsers allow encryption only on `https://` pages or `http://localhost` (`127.0.0.1`), so using `password` with `mqttSignaling()` on `file://` or plain `http://<lan-ip>` throws an error. (`tabSignaling()` and `manualSignaling()` support `password` everywhere.)
+> **Password note:** Pass `password: 'secret'` to `joinRoom()` so only peers with the same password can join the room. With `mqttSignaling()`, this also encrypts setup messages. Browsers allow encryption only on `https://` pages or `http://localhost` (`127.0.0.1`), so using `password` with `mqttSignaling()` on `file://` or plain `http://<lan-ip>` throws an error. (`tabSignaling()`, `wsSignaling()`, and `manualSignaling()` support `password` everywhere.)
 
 ## Public API reference
 
@@ -178,7 +178,29 @@ Creates a room, assigns a random peer ID (`room.id`), and immediately starts loo
 | `room.onPeerStreamEnd(fn, options?: ListenOptions)`   | Runs when a remote peer removes a `MediaStream` or disconnects (`(peerId, stream) => ...`). Returns unsubscribe.                                                                                |
 | `room.leave()`                                        | Leaves the room, tells peers you left, and closes all connections. Safe to call more than once.                                                                                                 |
 
-All `on*` methods (on both `Room` and `Channel`) optionally accept `ListenOptions` (`{ once?: boolean, signal?: AbortSignal }`) to auto-unsubscribe after the first invocation or when an `AbortSignal` aborts.
+All `on*` methods (on `Room`, `Channel`, and `BlobChannel`) optionally accept `ListenOptions` (`{ once?: boolean, signal?: AbortSignal }`) to auto-unsubscribe after the first invocation or when an `AbortSignal` aborts.
+
+`room.onError` emits a `RoomError` object: `{ code: RoomErrorCode, message: string, peerId?: string }`.
+
+#### P2P Voice / MediaStreams
+
+```ts
+const mic = await navigator.mediaDevices.getUserMedia({ audio: true })
+room.addStream(mic) // Broadcast to all current & future peers (or pass peerId as 2nd arg)
+
+room.onPeerStream((peerId, stream) => {
+  const audio = new Audio()
+  audio.srcObject = stream
+  audio.play()
+})
+room.onPeerStreamEnd((peerId, stream) => console.log('Stream ended:', peerId, stream.id))
+
+// Later: detach from room and stop local microphone tracks yourself.
+room.removeStream(mic)
+for (const track of mic.getTracks()) track.stop()
+```
+
+> **Note:** `removeStream()` does not stop local `MediaStreamTrack`s (call `track.stop()` when done), and streams with 0 tracks or tracks added to a `MediaStream` _after_ `addStream()` are not renegotiated automatically.
 
 ### `SendResult`
 
@@ -216,15 +238,29 @@ Creates a named message stream (such as `'chat'` or `'cursor'`) on your existing
 
 Creates an opt-in chunked reliable transfer helper for payloads larger than Meshpost's `16,384`-byte packet limit (such as files, images, or large state snapshots). Built strictly on top of `createChannel(room, name, { delivery: 'reliable' })` and `room.onDrain`.
 
-- `options` (`BlobChannelOptions`): `{ maxReceiveBytes?, chunkSize?, receiveTimeoutMs?, maxConcurrentPerPeer? }`. Defaults: `4 MiB` max receive, `15 KiB` chunk size, `30 s` receive timeout, `4` concurrent incoming transfers per peer.
-- Returns a `BlobChannel` with `{ name, send(bytes, options?: BlobSendOptions), onBlob((from, bytes) => ..., options?: ListenOptions), onProgress((from, progress) => ..., options?: ListenOptions), close() }`.
-- `send(bytes, { to?, onProgress?, signal? })` paces each recipient independently using `room.onDrain` and resolves to `ReadonlyMap<string, BlobSendStatus>` (`'sent' | 'aborted' | 'unavailable' | 'too-large'`).
+- `options` (`BlobChannelOptions`): `{ maxReceiveBytes?, chunkSize?, receiveTimeoutMs?, maxConcurrentPerPeer? }`. Defaults: `4 MiB` max receive, `15 KiB` chunk size, `30 s` receive inactivity timeout, `4` concurrent incoming transfers per peer.
+- Returns a `BlobChannel` with `{ name, send(bytes, options?: BlobSendOptions), onBlob((from, bytes) => ..., options?: ListenOptions), onProgress((from, progress: BlobProgress) => ..., options?: ListenOptions), close() }` where `BlobProgress` is `{ transferId, receivedBytes, totalBytes }`.
+- `send(bytes, { to?, onProgress?: (peerId, sentBytes, totalBytes) => void, signal? })` paces each recipient independently using `room.onDrain` and resolves to `ReadonlyMap<string, BlobSendStatus>` (`'sent' | 'aborted' | 'unavailable' | 'too-large'`).
+
+```ts
+import { createBlobChannel } from '@dimchansky/meshpost'
+
+const files = createBlobChannel(room, 'file', { maxReceiveBytes: 8 * 1024 * 1024 })
+files.onProgress((from, { receivedBytes, totalBytes }) =>
+  console.log(from, receivedBytes, totalBytes)
+)
+files.onBlob((from, bytes) => console.log('Received', bytes.byteLength, 'bytes from', from))
+
+const results = await files.send(fileBytes, {
+  onProgress: (peerId, sent, total) => console.log(peerId, sent, total)
+})
+```
 
 ### Signaling exports
 
 - `mqttSignaling({ urls?, appId?, password?, handshakeTimeoutMs? })` — Connects browsers across different devices and networks using built-in public MQTT relay servers (`defaultMqttRelays`).
-- `wsSignaling(url, { reconnect?, handshakeTimeoutMs?, pingIntervalMs? })` — Connects browsers through your own WebSocket (`ws://` / `wss://`) signaling server with automatic reconnect and keepalive ping/pong dead-connection detection.
-- `combineSignaling(...adapters)` — Combines multiple `Signaling` adapters, merging peer rosters and keeping discovery online as long as any child adapter is online.
+- `wsSignaling(url, { reconnect?, handshakeTimeoutMs?, pingIntervalMs? })` — Connects browsers through your own WebSocket (`ws://` / `wss://`) signaling server (defaults: `reconnect: true`, `handshakeTimeoutMs: 10_000`, `pingIntervalMs: 25_000`). See [docs/behavior.md](docs/behavior.md) and [examples/serve.mjs](examples/serve.mjs) for the minimal JSON server protocol.
+- `combineSignaling(...adapters)` — Combines multiple `Signaling` adapters, merging peer rosters and keeping discovery online as long as any child adapter is online (e.g. `combineSignaling(tabSignaling(), wsSignaling('wss://relay.example/ws'))`).
 - `tabSignaling()` — Connects tabs open to the same site (same protocol, domain, and port) in the same browser. Works offline with no server.
 - `manualSignaling(outgoing)` — Connects completely offline browsers by copying and pasting text. Returns `{ signaling, contact(), accept(text), forget(peerId) }`.
 - `defaultIceServers` — Built-in Cloudflare and Google public servers (STUN) that help browsers find their public network address.

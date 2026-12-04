@@ -272,9 +272,19 @@
             <p id="chatTarget" class="muted small" aria-live="polite">
               Sending to everyone (select a peer above to send directly)
             </p>
-            <div id="transferStatus" class="transfer-status" aria-live="polite" hidden>
+            <div id="transferStatus" class="transfer-status" hidden>
               <span id="transferLabel" class="muted small"></span>
-              <div class="transfer-bar"><div id="transferFill" class="transfer-fill"></div></div>
+              <div
+                id="transferBar"
+                class="transfer-bar"
+                role="progressbar"
+                aria-valuemin="0"
+                aria-valuemax="100"
+                aria-valuenow="0"
+                aria-labelledby="transferLabel"
+              >
+                <div id="transferFill" class="transfer-fill"></div>
+              </div>
             </div>
             <ol id="messages" aria-live="polite"></ol>
             <form id="chat" class="chat-form">

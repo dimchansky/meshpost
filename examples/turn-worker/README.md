@@ -70,7 +70,7 @@ sequenceDiagram
     Worker-->>User: 200 { iceServers: [...] } (Cache-Control: no-store)
   end
 
-  User->>Peer: Exchange SDP via signaling (MQTT / SSE)
+  User->>Peer: Exchange SDP via signaling (MQTT / WS)
   alt Direct NAT traversal succeeds
     User<<->>Peer: Direct P2P WebRTC DataChannel (0 bytes via TURN)
   else Strict NAT / Firewall blocks direct path
@@ -161,17 +161,17 @@ Best if you run your own `coturn` server (on a VPS, Raspberry Pi, or a **Keeneti
 
 ## Configuration reference
 
-| Variable / Secret   | Where to set          | Required              | Description                                                                                      |
-| ------------------- | --------------------- | --------------------- | ------------------------------------------------------------------------------------------------ |
-| `ALLOWED_ORIGINS`   | `wrangler.jsonc`      | Yes                   | Comma-separated allowed browser origins (no trailing slash), e.g. `https://dimchansky.github.io` |
-| `TURN_TTL_SECONDS`  | `wrangler.jsonc`      | No (`3600` default)   | Credential lifetime in seconds for Cloudflare TURN and `coturn` (clamped to `60`–`86400`)        |
-| `ACCESS_KEY`        | `wrangler secret put` | Yes                   | Shared secret you choose (e.g. generate with `openssl rand -base64 24`)                          |
-| `METERED_APP`       | `wrangler secret put` | Option A (Metered)    | Metered app subdomain only (e.g. `my-app` from `my-app.metered.live`)                            |
-| `METERED_API_KEY`   | `wrangler secret put` | Option A (Metered)    | Metered API key from Dashboard → Developers → API Keys                                           |
-| `CF_TURN_KEY_ID`    | `wrangler secret put` | Option B (Cloudflare) | Cloudflare Realtime TURN Key ID                                                                  |
-| `CF_TURN_API_TOKEN` | `wrangler secret put` | Option B (Cloudflare) | Cloudflare Realtime TURN Key API Token                                                           |
-| `COTURN_URLS`       | `wrangler secret put` | Option C (`coturn`)   | Comma-separated `turn:`/`turns:` URLs (e.g. `turn:myhome.keenetic.link:3478?transport=udp`)      |
-| `COTURN_SECRET`     | `wrangler secret put` | Option C (`coturn`)   | Shared `static-auth-secret` from `turnserver.conf` for local HMAC-SHA1 signing                   |
+| Variable / Secret   | Where to set          | Required              | Description                                                                                          |
+| ------------------- | --------------------- | --------------------- | ---------------------------------------------------------------------------------------------------- |
+| `ALLOWED_ORIGINS`   | `wrangler.jsonc`      | Yes                   | Comma-separated allowed browser origins (no trailing slash), e.g. `https://dimchansky.github.io`     |
+| `TURN_TTL_SECONDS`  | `wrangler.jsonc`      | No (`3600` default)   | Credential lifetime in seconds for Cloudflare TURN and `coturn` (clamped to `60`–`86400`)            |
+| `ACCESS_KEY`        | `wrangler secret put` | Yes                   | Shared secret you choose (e.g. generate with `openssl rand -base64 24`)                              |
+| `METERED_APP`       | `wrangler secret put` | Option A (Metered)    | Metered app subdomain only (e.g. `my-app` from `my-app.metered.live`)                                |
+| `METERED_API_KEY`   | `wrangler secret put` | Option A (Metered)    | Metered API key from Dashboard → Developers → API Keys                                               |
+| `CF_TURN_KEY_ID`    | `wrangler secret put` | Option B (Cloudflare) | Cloudflare Realtime TURN Key ID                                                                      |
+| `CF_TURN_API_TOKEN` | `wrangler secret put` | Option B (Cloudflare) | Cloudflare Realtime TURN Key API Token                                                               |
+| `COTURN_URLS`       | `wrangler secret put` | Option C (`coturn`)   | Comma-separated `turn:`/`turns:` URLs (up to 8; e.g. `turn:myhome.keenetic.link:3478?transport=udp`) |
+| `COTURN_SECRET`     | `wrangler secret put` | Option C (`coturn`)   | Shared `static-auth-secret` from `turnserver.conf` for local HMAC-SHA1 signing                       |
 
 > **Provider priority:** Cloudflare Realtime TURN → Metered → Self-hosted `coturn`. You can switch providers later by updating secrets without changing your Worker URL or playground code.
 

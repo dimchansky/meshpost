@@ -510,7 +510,8 @@ button.danger:hover:not(:disabled) {
   flex: none;
 }
 
-.dot.online {
+.dot.online,
+.dot.connected {
   background: #16a34a;
   box-shadow: 0 0 0 3px rgba(22, 163, 74, 0.18);
 }
@@ -771,7 +772,7 @@ button.danger:hover:not(:disabled) {
 
 .chat-form {
   display: grid;
-  grid-template-columns: 1fr auto;
+  grid-template-columns: auto 1fr auto;
   gap: 0.5rem;
   margin-top: auto;
 }

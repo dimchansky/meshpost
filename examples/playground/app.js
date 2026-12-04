@@ -49,6 +49,8 @@ let roomJoinedAt = 0
 let statsTimer
 let statsInitialTimer
 let statsPolling = false
+let incomingTransferPeer = null
+let incomingTransferTimer
 
 const peerNames = new Map()
 const peerStats = new Map()
@@ -343,6 +345,7 @@ async function connectRoom(name) {
           peerStats.delete(peerId)
           peerConnectMs.delete(peerId)
           if (directTarget === peerId) directTarget = null
+          if (incomingTransferPeer === peerId) hideTransferProgress()
           appendSystemMessage(label + ' left')
           renderStatus()
         },
@@ -367,10 +370,13 @@ async function connectRoom(name) {
         onDraw: (peerId, bytes) => canvas.handleRemoteDraw(peerId, bytes),
         onSnapshot: (peerId, bytes) => canvas.applyRemoteSnapshot(peerId, bytes),
         onFileProgress(peerId, progress) {
-          const pct = Math.min(
-            100,
-            Math.round((progress.receivedBytes / progress.totalBytes) * 100)
-          )
+          const pct =
+            progress.totalBytes > 0
+              ? Math.min(100, Math.round((progress.receivedBytes / progress.totalBytes) * 100))
+              : 100
+          incomingTransferPeer = peerId
+          clearTimeout(incomingTransferTimer)
+          incomingTransferTimer = setTimeout(hideTransferProgress, 10_000)
           showTransferProgress(
             'Receiving from ' +
               peerLabel(peerId) +
@@ -383,7 +389,9 @@ async function connectRoom(name) {
           )
         },
         onFile(peerId, bytes) {
-          hideTransferProgress()
+          if (incomingTransferPeer === peerId || incomingTransferPeer === null) {
+            hideTransferProgress()
+          }
           const decoded = decodeFileEnvelope(bytes)
           if (!decoded) return
           appendFileMessage({
@@ -462,6 +470,7 @@ async function connectRoom(name) {
     el('manual').hidden = !mesh.manual
     el('setupCard').hidden = true
     el('session').hidden = false
+    el('message').focus()
     canvas.resize()
     canvas.updateButtons()
     statsTimer = setInterval(() => void refreshPeerStats(), statsPollIntervalMs)
@@ -509,6 +518,7 @@ function leaveRoom() {
   el('error').textContent = ''
   el('setupCard').hidden = false
   el('session').hidden = true
+  el('joinBtn').focus()
 }
 
 // ---------------------------------------------------------------------------
@@ -516,15 +526,21 @@ function leaveRoom() {
 // ---------------------------------------------------------------------------
 
 function showTransferProgress(label, pct) {
+  const clamped = Math.max(0, Math.min(100, pct))
   el('transferLabel').textContent = label
-  el('transferFill').style.width = Math.max(0, Math.min(100, pct)) + '%'
+  el('transferFill').style.width = clamped + '%'
+  el('transferBar').setAttribute('aria-valuenow', String(clamped))
   el('transferStatus').hidden = false
 }
 
 function hideTransferProgress() {
+  clearTimeout(incomingTransferTimer)
+  incomingTransferTimer = undefined
+  incomingTransferPeer = null
   el('transferStatus').hidden = true
   el('transferLabel').textContent = ''
   el('transferFill').style.width = '0%'
+  el('transferBar').setAttribute('aria-valuenow', '0')
 }
 
 function pruneMessages() {
@@ -582,11 +598,12 @@ function appendFileMessage({ author, meta, color, name, type, data, mine, direct
   item.className = 'msg' + (mine ? ' mine' : '') + (direct ? ' direct' : '')
   const wrap = document.createElement('div')
   wrap.className = 'msg-file'
-  const blobUrl = URL.createObjectURL(new Blob([data], { type }))
+  const safeType = safePreviewTypes.has(type) ? type : 'application/octet-stream'
+  const blobUrl = URL.createObjectURL(new Blob([data], { type: safeType }))
   activeObjectUrls.add(blobUrl)
   messageObjectUrls.set(item, blobUrl)
 
-  if (safePreviewTypes.has(type)) {
+  if (safePreviewTypes.has(safeType)) {
     const img = document.createElement('img')
     img.className = 'msg-img'
     img.src = blobUrl
@@ -829,29 +846,36 @@ async function copyText(text, buttonId, fallbackFieldId) {
 // ---------------------------------------------------------------------------
 
 async function sendSharedFile(file) {
-  if (!file || !mesh) return
+  const activeMesh = mesh
+  if (!file || !activeMesh) return
   if (file.size > maxFileBytes) {
     appendSystemMessage('File is too large (max ' + formatBytes(maxFileBytes) + ')', true)
     return
   }
   const cleanName = sanitizeFileName(file.name)
   const mime = file.type || 'application/octet-stream'
-  const data = new Uint8Array(await file.arrayBuffer())
-  if (!mesh) return
+  let data
+  let envelope
   const target = directTarget
-  const envelope = encodeFileEnvelope(
-    { name: cleanName, type: mime, direct: Boolean(target) },
-    data
-  )
+  try {
+    data = new Uint8Array(await file.arrayBuffer())
+    envelope = encodeFileEnvelope({ name: cleanName, type: mime, direct: Boolean(target) }, data)
+  } catch {
+    appendSystemMessage('Could not read file "' + cleanName + '"', true)
+    return
+  }
+  if (mesh !== activeMesh) return
   showTransferProgress('Sending ' + cleanName + '… 0%', 0)
   try {
-    const results = await mesh.sendFile(envelope, {
+    const results = await activeMesh.sendFile(envelope, {
       ...(target ? { to: target } : {}),
       onProgress(_peerId, sentBytes, totalBytes) {
+        if (mesh !== activeMesh) return
         const pct = totalBytes > 0 ? Math.min(100, Math.round((sentBytes / totalBytes) * 100)) : 100
         showTransferProgress('Sending ' + cleanName + '… ' + pct + '%', pct)
       }
     })
+    if (mesh !== activeMesh) return
     const sent = [...results.values()].filter((s) => s === 'sent').length
     const meta = target
       ? 'private to ' +
@@ -861,7 +885,7 @@ async function sendSharedFile(file) {
         ? 'no peers yet · ' + formatBytes(data.byteLength)
         : sent + '/' + results.size + ' sent · ' + formatBytes(data.byteLength)
     appendFileMessage({
-      author: peerLabel(mesh.id),
+      author: peerLabel(activeMesh.id),
       meta,
       name: cleanName,
       type: mime,
@@ -870,7 +894,7 @@ async function sendSharedFile(file) {
       direct: Boolean(target)
     })
   } finally {
-    hideTransferProgress()
+    if (mesh === activeMesh) hideTransferProgress()
   }
 }
 
@@ -968,7 +992,7 @@ el('fileInput').onchange = () => {
 
 const chatPanel = el('chatPanel')
 chatPanel.addEventListener('dragover', (event) => {
-  if (!mesh) return
+  if (!mesh || !event.dataTransfer?.types?.includes('Files')) return
   event.preventDefault()
   chatPanel.classList.add('drag-over')
 })

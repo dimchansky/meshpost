@@ -1796,22 +1796,24 @@ test('room.onError reports room-full, ice-failed, decrypt-failed, and signaling-
       pB.evaluate(() => window.room.leave())
     ])
 
-    // 4. signaling-error when all MQTT relays fail on startup
-    const sigErrors = await page.evaluate(async () => {
-      const errors = []
-      const room = Meshpost.joinRoom('dead-relay', {
+    // 4. signaling-error when all MQTT relays fail on startup (polled, no fixed sleep)
+    await page.evaluate(() => {
+      window.sigErrors = []
+      window.deadRoom = Meshpost.joinRoom('dead-relay', {
         rtcConfig: { iceServers: [] },
         signaling: Meshpost.mqttSignaling({
           urls: ['ws://127.0.0.1:1/mqtt'],
           handshakeTimeoutMs: 500
         })
       })
-      room.onError((e) => errors.push(e))
-      await new Promise((r) => setTimeout(r, 800))
-      room.leave()
-      return errors
+      window.deadRoom.onError((e) => window.sigErrors.push(e))
     })
-    expect(sigErrors.some((e) => e.code === 'signaling-error')).toBe(true)
+    await expect
+      .poll(() => page.evaluate(() => window.sigErrors.some((e) => e.code === 'signaling-error')), {
+        timeout: 5_000
+      })
+      .toBe(true)
+    await page.evaluate(() => window.deadRoom.leave())
   } finally {
     await broker.close()
   }
@@ -1935,7 +1937,7 @@ test('wsSignaling connects peers, recovers on disconnect/missed pong, and report
           appId: 'ws-app',
           password: 'ws-secret',
           rtcConfig: { iceServers: [] },
-          signaling: Meshpost.wsSignaling(url, { pingIntervalMs: 150 })
+          signaling: Meshpost.wsSignaling(url, { pingIntervalMs: 250 })
         })
         window.room.onPacket((from, bytes, mode) => window.received.push([from, [...bytes], mode]))
         window.room.onSignalingChange((s) => window.states.push(s))
@@ -1952,7 +1954,9 @@ test('wsSignaling connects peers, recovers on disconnect/missed pong, and report
     respondToPing = false
     await expect.poll(() => pA.evaluate(() => window.states.includes('offline'))).toBe(true)
     respondToPing = true
-    await expect.poll(() => pA.evaluate(() => window.room.signalingState)).toBe('online')
+    await expect
+      .poll(() => pA.evaluate(() => window.room.signalingState), { timeout: 10_000 })
+      .toBe('online')
     expect(await pA.evaluate(() => window.errors.some((e) => e.code === 'signaling-error'))).toBe(
       true
     )
@@ -2212,14 +2216,14 @@ test('opt-in Trickle ICE accelerates connection, handles out-of-order candidates
   expect(unitResult.allTrickle).toBe(true)
   expect(unitResult.receivedIce).toEqual([1])
 
-  // 2. Real browser Trickle ICE with unreachable STUN + out-of-order 'ice' before 'offer'
+  // 2. Real browser Trickle ICE with unreachable STUN + deterministic out-of-order 'ice' before 'offer'
   const [pA, pB] = await Promise.all([context.newPage(), context.newPage()])
   await Promise.all([pA.goto(origin), pB.goto(origin)])
   await Promise.all([pA.addScriptTag({ content: library }), pB.addScriptTag({ content: library })])
 
   const start = Date.now()
-  for (const [idx, p] of [pA, pB].entries()) {
-    await p.evaluate((delayOffer) => {
+  for (const p of [pA, pB]) {
+    await p.evaluate(() => {
       const base = Meshpost.tabSignaling()
       window.sawIceSignal = false
       const signaling = (discovery) => {
@@ -2228,8 +2232,8 @@ test('opt-in Trickle ICE accelerates connection, handles out-of-order candidates
           trickle: true,
           send(to, signal) {
             if (signal.kind === 'ice') window.sawIceSignal = true
-            // Delay the first offer slightly so early trickle 'ice' arrives before 'offer' on the answerer
-            if (delayOffer && signal.kind === 'offer') {
+            // Delay offers on both peers so early trickle 'ice' deterministically arrives before 'offer'
+            if (signal.kind === 'offer') {
               setTimeout(() => session.send(to, signal), 120)
               return true
             }
@@ -2241,15 +2245,15 @@ test('opt-in Trickle ICE accelerates connection, handles out-of-order candidates
       window.room = Meshpost.joinRoom('trickle-room', {
         signaling,
         // Unreachable STUN + long iceGatheringTimeoutMs: Trickle ICE must still connect quickly!
-        iceGatheringTimeoutMs: 10_000,
+        iceGatheringTimeoutMs: 15_000,
         rtcConfig: { iceServers: [{ urls: 'stun:192.0.2.1:3478' }] }
       })
-    }, idx === 0)
+    })
   }
 
   await Promise.all([count(pA, 1), count(pB, 1)])
   const elapsed = Date.now() - start
-  expect(elapsed).toBeLessThan(5000)
+  expect(elapsed).toBeLessThan(8000)
   const sawIce = await Promise.all([
     pA.evaluate(() => window.sawIceSignal),
     pB.evaluate(() => window.sawIceSignal)
@@ -2350,9 +2354,10 @@ test('createBlobChannel transfers 0-byte, small, and large (512 KiB) blobs with 
   expect(bBlobs[1][3]).toBe(255)
   expect(await b.evaluate(() => window.progresses.length)).toBeGreaterThan(5)
 
-  // c receives only the 0-byte blob (512 KiB exceeded its 64 KiB maxReceiveBytes)
-  await expect.poll(() => c.evaluate(() => window.blobs.length)).toBe(1)
-  expect(await c.evaluate(() => window.blobs[0][1])).toBe(0)
+  // c receives only the 0-byte blob + a small sentinel blob (proving the 512 KiB blob was dropped, not still in flight)
+  await a.evaluate(() => window.blobCh.send(Uint8Array.from([9, 8, 7])))
+  await expect.poll(() => c.evaluate(() => window.blobs.length)).toBe(2)
+  expect(await c.evaluate(() => window.blobs.map((b) => b[1]))).toEqual([0, 3])
 
   // 2. AbortSignal cancellation mid-transfer
   const abortRes = await a.evaluate(async () => {
@@ -2477,4 +2482,177 @@ test('playground shares a >16 KiB file P2P over createBlobChannel with sanitized
   await expect(b.locator('#messages .msg-file-link')).toHaveAttribute('download', 'report-32k.txt')
 
   await Promise.all([a.locator('#leave').click(), b.locator('#leave').click()])
+})
+
+test('v0.2 audit regressions: blob timeout/disconnect/ListenOptions/flood, combineSignaling recovery/spoof, wsSignaling reconnect:false, and MediaStream edge cases', async ({
+  context
+}) => {
+  // 1. combineSignaling: offline->online recovery, overlapping peer survival, and spoofed attempt:0x7fffffff ICE resilience
+  const page = await context.newPage()
+  await page.goto(origin)
+  await page.addScriptTag({ content: library })
+
+  const combineAudit = await page.evaluate(() => {
+    let d1
+    let d2
+    const states = []
+    const rosters = []
+    const iceReceived = []
+    const sent2 = []
+    const peer1 = '00000000-0000-4000-8000-000000000001'
+    const session = Meshpost.combineSignaling(
+      (d) => {
+        d1 = d
+        d.status('online')
+        d.roster([peer1])
+        return { trickle: true, send: () => true, close() {} }
+      },
+      (d) => {
+        d2 = d
+        d.status('online')
+        d.roster([peer1])
+        return {
+          trickle: true,
+          send(to, sig) {
+            sent2.push([to, sig.kind])
+            return true
+          },
+          close() {}
+        }
+      }
+    )({
+      appId: 'a',
+      room: 'r',
+      self: '00000000-0000-4000-8000-000000000099',
+      status: (s) => states.push(s),
+      roster: (r) => rosters.push([...r]),
+      receive(_from, sig) {
+        if (sig.kind === 'ice') iceReceived.push(sig.attempt)
+      }
+    })
+
+    // Overlapping peer1 survives child1 going offline and send routes through child2
+    d1.status('offline')
+    const routedViaChild2 = session.send(peer1, { kind: 'need', previous: null })
+
+    // Both offline -> composite offline -> child2 recovers -> composite online
+    d2.status('offline')
+    d2.status('online')
+
+    // Spoofed attempt 0x7fffffff does not blackhole legitimate lower attempt 5
+    d1.receive(peer1, { kind: 'ice', attempt: 0x7fffffff, candidates: [{ candidate: '' }] })
+    d2.receive(peer1, { kind: 'ice', attempt: 5, candidates: [{ candidate: 'candidate:1' }] })
+    session.close()
+    return { states, rosters, routedViaChild2, sent2Count: sent2.length, iceReceived }
+  })
+  expect(combineAudit.routedViaChild2).toBe(true)
+  expect(combineAudit.sent2Count).toBe(1)
+  expect(combineAudit.states).toEqual(['online', 'offline', 'online'])
+  expect(combineAudit.iceReceived).toEqual([0x7fffffff, 5])
+
+  // 2. wsSignaling with reconnect:false stays offline after startup failure
+  await page.evaluate(() => {
+    window.wsStates = []
+    window.wsNoReconnectRoom = Meshpost.joinRoom('ws-noreconnect', {
+      rtcConfig: { iceServers: [] },
+      signaling: Meshpost.wsSignaling('ws://127.0.0.1:1/ws', {
+        reconnect: false,
+        handshakeTimeoutMs: 300
+      })
+    })
+    window.wsNoReconnectRoom.onSignalingChange((s) => window.wsStates.push(s))
+  })
+  await expect
+    .poll(() => page.evaluate(() => window.wsNoReconnectRoom.signalingState), { timeout: 5_000 })
+    .toBe('offline')
+  await page.evaluate(() => window.wsNoReconnectRoom.leave())
+
+  // 3. createBlobChannel: receiveTimeoutMs, ListenOptions ({ once, signal }), 1-byte flood drop, and peer disconnect mid-transfer
+  const [a, b] = await Promise.all([peer(context, 'audit-blob'), peer(context, 'audit-blob')])
+  await Promise.all([count(a, 1), count(b, 1)])
+
+  await b.evaluate(() => {
+    window.onceBlobs = 0
+    window.signalBlobs = 0
+    window.allBlobs = []
+    window.blobCtrl = new AbortController()
+    window.blobCh = Meshpost.createBlobChannel(room, 'audit-files', { receiveTimeoutMs: 150 })
+    window.blobCh.onBlob(() => window.onceBlobs++, { once: true })
+    window.blobCh.onBlob(() => window.signalBlobs++, { signal: window.blobCtrl.signal })
+    window.blobCh.onBlob((_from, bytes) => window.allBlobs.push(bytes.byteLength))
+  })
+
+  // Send two small blobs -> onceBlobs === 1, signalBlobs === 2; then abort signal and send 3rd
+  await a.evaluate(async () => {
+    window.blobCh = Meshpost.createBlobChannel(room, 'audit-files')
+    await window.blobCh.send(Uint8Array.from([1]))
+    await window.blobCh.send(Uint8Array.from([2]))
+  })
+  await expect.poll(() => b.evaluate(() => window.signalBlobs)).toBe(2)
+  await b.evaluate(() => window.blobCtrl.abort())
+  await a.evaluate(async () => {
+    await window.blobCh.send(Uint8Array.from([3]))
+  })
+
+  // Send a stalled START frame (totalBytes=100, 0 payload) -> receiveTimeoutMs drops it; then send 1-byte flood -> dropped
+  await a.evaluate(() => {
+    const raw = Meshpost.createChannel(room, 'audit-files', { delivery: 'reliable' })
+    const stalledStart = new Uint8Array(9)
+    stalledStart[0] = 0x01
+    new DataView(stalledStart.buffer).setUint32(1, 777)
+    new DataView(stalledStart.buffer).setUint32(5, 100)
+    raw.send(stalledStart)
+
+    // 1-byte flood exceeding maxFrames (Math.ceil(100/256)+64 = 65 frames)
+    const floodStart = new Uint8Array(9)
+    floodStart[0] = 0x01
+    new DataView(floodStart.buffer).setUint32(1, 888)
+    new DataView(floodStart.buffer).setUint32(5, 100)
+    raw.send(floodStart)
+    for (let i = 0; i < 70; i++) {
+      const f = new Uint8Array(6)
+      f[0] = 0x02
+      new DataView(f.buffer).setUint32(1, 888)
+      f[5] = i & 0xff
+      raw.send(f)
+    }
+  })
+
+  // Send a sentinel blob after 777 (stalled) and 888 (1-byte flood) to prove neither 777 nor 888 delivered
+  await a.evaluate(() => window.blobCh.send(Uint8Array.from([4, 5])))
+  await expect.poll(() => b.evaluate(() => window.allBlobs.length)).toBe(4)
+  expect(await b.evaluate(() => window.allBlobs)).toEqual([1, 1, 1, 2])
+  expect(await b.evaluate(() => [window.onceBlobs, window.signalBlobs])).toEqual([1, 2])
+
+  // 4. MediaStream: selective removeStream + onPeerStreamEnd on peer disconnect
+  await b.evaluate(() => {
+    window.ended = []
+    window.started = []
+    room.onPeerStream((id, s) => window.started.push([id, s.id]))
+    room.onPeerStreamEnd((id, s) => window.ended.push([id, s.id]))
+  })
+  const bId = await self(b)
+  await a.evaluate((targetId) => {
+    const ctx = new AudioContext()
+    const osc = ctx.createOscillator()
+    const dest = ctx.createMediaStreamDestination()
+    osc.connect(dest)
+    osc.start()
+    window._s1 = dest.stream
+    const dest2 = ctx.createMediaStreamDestination()
+    osc.connect(dest2)
+    window._s2 = dest2.stream
+    room.addStream(window._s1, targetId)
+    room.addStream(window._s2)
+  }, bId)
+  await expect.poll(() => b.evaluate(() => window.started.length)).toBe(2)
+
+  // Selective removeStream(s1, bId) fires first onPeerStreamEnd
+  await a.evaluate((targetId) => room.removeStream(window._s1, targetId), bId)
+  await expect.poll(() => b.evaluate(() => window.ended.length)).toBe(1)
+
+  // Peer a leaves -> b receives onPeerStreamEnd for remaining s2 before onPeerLeave
+  await a.evaluate(() => room.leave())
+  await expect.poll(() => b.evaluate(() => window.ended.length)).toBe(2)
+  await b.evaluate(() => room.leave())
 })

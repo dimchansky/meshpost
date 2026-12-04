@@ -102,8 +102,10 @@ function listeners<T extends unknown[]>() {
 
 interface IncomingTransfer {
   readonly totalBytes: number
+  readonly maxFrames: number
   receivedBytes: number
-  readonly chunks: Uint8Array[]
+  frames: number
+  buffer: Uint8Array
   timer: ReturnType<typeof setTimeout>
 }
 
@@ -235,12 +237,6 @@ export function createBlobChannel(
         },
         { signal: ctrl.signal }
       )
-      room.onSignalingChange(
-        (state) => {
-          if (state === 'closed') done('unavailable')
-        },
-        { signal: ctrl.signal }
-      )
     })
 
   const sendToPeer = async (
@@ -341,12 +337,16 @@ export function createBlobChannel(
           return
         }
         if (existingByPeer && existingByPeer.size >= maxConcurrentPerPeer) return
-        const chunks: Uint8Array[] = payload.byteLength > 0 ? [payload.slice()] : []
+        const initialCap = Math.min(totalBytes, Math.max(payload.byteLength, 16 * 1024))
+        const buffer = new Uint8Array(initialCap)
+        if (payload.byteLength > 0) buffer.set(payload, 0)
         const timer = setTimeout(() => dropTransfer(from, transferId), receiveTimeoutMs)
         const entry: IncomingTransfer = {
           totalBytes,
+          maxFrames: Math.ceil(totalBytes / 256) + 64,
           receivedBytes: payload.byteLength,
-          chunks,
+          frames: 1,
+          buffer,
           timer
         }
         let byPeer = existingByPeer
@@ -367,12 +367,24 @@ export function createBlobChannel(
         const entry = byPeer?.get(transferId)
         if (!entry) return
         const payload = bytes.subarray(dataHeaderBytes)
-        if (entry.receivedBytes + payload.byteLength > entry.totalBytes) {
+        entry.frames++
+        if (
+          entry.frames > entry.maxFrames ||
+          entry.receivedBytes + payload.byteLength > entry.totalBytes
+        ) {
           dropTransfer(from, transferId)
           return
         }
-        entry.chunks.push(payload.slice())
-        entry.receivedBytes += payload.byteLength
+        const needed = entry.receivedBytes + payload.byteLength
+        if (needed > entry.buffer.byteLength) {
+          let nextCap = entry.buffer.byteLength
+          while (nextCap < needed) nextCap = Math.min(entry.totalBytes, nextCap * 2)
+          const grown = new Uint8Array(nextCap)
+          grown.set(entry.buffer.subarray(0, entry.receivedBytes), 0)
+          entry.buffer = grown
+        }
+        entry.buffer.set(payload, entry.receivedBytes)
+        entry.receivedBytes = needed
         clearTimeout(entry.timer)
         progresses.fire(from, {
           transferId,
@@ -382,13 +394,7 @@ export function createBlobChannel(
         if (closed || byPeer?.get(transferId) !== entry) return
         if (entry.receivedBytes === entry.totalBytes) {
           dropTransfer(from, transferId)
-          const assembled = new Uint8Array(entry.totalBytes)
-          let pos = 0
-          for (const chunk of entry.chunks) {
-            assembled.set(chunk, pos)
-            pos += chunk.byteLength
-          }
-          blobs.fire(from, assembled)
+          blobs.fire(from, entry.buffer)
         } else {
           entry.timer = setTimeout(() => dropTransfer(from, transferId), receiveTimeoutMs)
         }

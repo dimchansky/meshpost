@@ -4,6 +4,7 @@
 export function createVoiceController({ voiceBtn, muteBtn, getMesh, onStatusMessage, onChange }) {
   let localStream = null
   let muted = false
+  let requesting = false
   let audioCtx = null
   let meterTimer
   const remotePeers = new Map() // peerId -> Map<streamId, { audio, analyser, source, data }>
@@ -94,7 +95,7 @@ export function createVoiceController({ voiceBtn, muteBtn, getMesh, onStatusMess
 
   voiceBtn.onclick = async () => {
     const activeMesh = getMesh()
-    if (!activeMesh) return
+    if (!activeMesh || requesting) return
     if (localStream) {
       stopLocal(true)
       onStatusMessage('Left voice chat')
@@ -104,6 +105,8 @@ export function createVoiceController({ voiceBtn, muteBtn, getMesh, onStatusMess
       onStatusMessage('Microphone access requires HTTPS or localhost', true)
       return
     }
+    requesting = true
+    voiceBtn.disabled = true
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
       if (getMesh() !== activeMesh) {
@@ -117,6 +120,9 @@ export function createVoiceController({ voiceBtn, muteBtn, getMesh, onStatusMess
       onStatusMessage('Joined voice chat')
     } catch {
       onStatusMessage('Could not access microphone (check browser permissions)', true)
+    } finally {
+      requesting = false
+      voiceBtn.disabled = false
     }
   }
 

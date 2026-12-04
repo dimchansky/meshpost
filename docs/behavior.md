@@ -18,7 +18,9 @@ This document specifies limits, lifecycle rules, wire formats, and security boun
 | Early-packet buffer          | `64` packets or `256 KiB` per peer       | Holds packets arriving before both data channels open.                                          |
 | Discovery lease              | `30,000` ms (`5,000` ms heartbeat)       | Peers send a heartbeat every 5,000 ms and expire from the roster after 30,000 ms of silence.    |
 | MQTT handshake timeout       | `10,000` ms                              | Deadline for `CONNECT -> CONNACK -> SUBACK` per broker.                                         |
-| MQTT replay window / MID TTL | `±60,000` ms / `120,000` ms              | Anti-replay window for password-encrypted MQTT signaling.                                       |
+| MQTT replay window / MID TTL | `±60,000` ms / `120,000` ms              | Anti-replay window for password-encrypted MQTT signaling (`mid` required, max `64` chars).      |
+| WS handshake / ping timeout  | `10,000` ms / `25,000` ms                | `wsSignaling()` open deadline and keepalive ping interval (`awaitingPong` dead-socket check).   |
+| In-band `rtc:` queue / cap   | `16` pending / `32` remote streams       | Max queued incoming `'meshpost/1/rtc:'` frames and max tracked remote `MediaStream`s per peer.  |
 
 ## Room lifecycle
 
@@ -27,7 +29,7 @@ This document specifies limits, lifecycle rules, wire formats, and security boun
 - `joinRoom(name, options)` generates a fresh random peer ID (UUID v4, exposed as `room.id`). A page reload creates a new peer ID.
 - `joinRoom()` returns synchronously and starts discovery immediately.
 - `room.peers` returns a snapshot array of remote peer IDs whose unreliable and reliable channels are both open.
-- Subscribe to `onPeerJoin` and `onPeerLeave` for future changes. Each subscription (`onPacket`, `onDrain`, `onPeerJoin`, `onPeerLeave`, `onSignalingChange`, `onError`, and `channel.onPacket`) returns an idempotent unsubscribe function and optionally accepts `ListenOptions` (`{ once?: boolean, signal?: AbortSignal }`).
+- Subscribe to `onPeerJoin` and `onPeerLeave` for future changes. Each subscription (`onPacket`, `onDrain`, `onPeerJoin`, `onPeerLeave`, `onSignalingChange`, `onError`, `onPeerStream`, `onPeerStreamEnd`, `channel.onPacket`, `blobChannel.onBlob`, and `blobChannel.onProgress`) returns an idempotent unsubscribe function and optionally accepts `ListenOptions` (`{ once?: boolean, signal?: AbortSignal }`).
 - Subscribing with an already-aborted `signal` (or after `room.leave()`) is a no-op. Unsubscribing, firing a `once` listener, or calling `room.leave()` detaches any registered `'abort'` listener from `signal`. On `channel.onPacket`, `once` unsubscribes only after a packet matches both delivery mode and channel name.
 - A room of `N` peers forms up to `N(N - 1) / 2` direct connections (bounded per peer by `maxPeers`).
 - There is no host election, packet forwarding, or history replay. Any peer can join first.
@@ -53,13 +55,13 @@ This document specifies limits, lifecycle rules, wire formats, and security boun
 
 `room.onError((error) => ...)` emits `RoomError` objects (`{ code, message, peerId? }`) with built-in anti-spam guarantees:
 
-| Code                | When emitted                                                                                                    | Anti-spam rule                                                                  |
-| ------------------- | --------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
-| `'room-full'`       | An advertised remote peer cannot be tracked because `peers.size >= maxPeers`. Includes `peerId`.                | Emitted at most once per peer ID while that peer stays in the roster.           |
-| `'ice-failed'`      | A non-ready link fails (`connectionState === 'failed'`) or hits `handshakeTimeoutMs`. Includes `peerId`.        | Emitted at most once per peer until it connects (`ready`) or leaves the roster. |
-| `'media-error'`     | In-band WebRTC media renegotiation fails on a live link. Includes `peerId`. Healthy data channels stay open.    | Emitted per failed renegotiation operation.                                     |
-| `'decrypt-failed'`  | A password-protected signaling adapter fails to decrypt an incoming frame (e.g. wrong password on MQTT).        | Rate-limited to at most once every `15,000` ms per MQTT session.                |
-| `'signaling-error'` | A signaling adapter reports a transport-level failure (e.g. all MQTT relays disconnected or failed on startup). | Emitted once per offline transition in `mqttSignaling()`.                       |
+| Code                | When emitted                                                                                                 | Anti-spam rule                                                                  |
+| ------------------- | ------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------- |
+| `'room-full'`       | An advertised remote peer cannot be tracked because `peers.size >= maxPeers`. Includes `peerId`.             | Emitted at most once per peer ID while that peer stays in the roster.           |
+| `'ice-failed'`      | A non-ready link fails (`connectionState === 'failed'`) or hits `handshakeTimeoutMs`. Includes `peerId`.     | Emitted at most once per peer until it connects (`ready`) or leaves the roster. |
+| `'media-error'`     | In-band WebRTC media renegotiation fails on a live link. Includes `peerId`. Healthy data channels stay open. | Emitted per failed renegotiation operation.                                     |
+| `'decrypt-failed'`  | A password-protected signaling adapter fails to decrypt an incoming frame (e.g. wrong password on MQTT).     | Rate-limited to at most once every `15,000` ms per MQTT session.                |
+| `'signaling-error'` | A signaling adapter reports a transport-level failure (e.g. all MQTT relays or WS disconnected/failed).      | Emitted once per offline transition in `mqttSignaling()` and `wsSignaling()`.   |
 
 Note: on public MQTT topics, `roomTopic` hashes `(appId, room)` without `password`, so a password-enabled peer detects wrong-password traffic as `'decrypt-failed'`, whereas a passwordless peer silently ignores non-JSON encrypted frames.
 
@@ -68,7 +70,12 @@ Note: on public MQTT topics, `roomTopic` hashes `(appId, room)` without `passwor
 - `joinRoom()` throws `TypeError` for invalid `name` (`^[a-zA-Z0-9_-]{1,64}$`), invalid `appId` (`^[a-zA-Z0-9._-]{1,64}$`), or empty `password`.
 - `joinRoom()` throws `RangeError` for invalid timeouts or `maxPeers`, throws browser errors immediately if `rtcConfig` is malformed, and throws `Error` if `mqttSignaling()` is used with `password` without `crypto.subtle`.
 - `room.send()` throws `Error` after `leave()`, and `TypeError` for non-`Uint8Array` payloads or invalid `delivery`.
+- `room.addStream()` throws `Error` after `leave()`, and `TypeError` for non-`MediaStream` arguments.
 - `createChannel()` throws `TypeError` for an empty name or invalid `delivery`, and `RangeError` if the UTF-8 name exceeds 64 bytes.
+- `createBlobChannel()` throws `RangeError` for invalid `maxReceiveBytes`, `chunkSize`, `receiveTimeoutMs`, or `maxConcurrentPerPeer`. `blobChannel.send()` rejects with `Error` when closed and `TypeError` for non-`Uint8Array` payloads.
+- `wsSignaling()` throws `TypeError` for non-`ws:`/`wss:` URLs and `RangeError` for invalid `handshakeTimeoutMs` or `pingIntervalMs`.
+- `combineSignaling()` throws `RangeError` when given 0 adapters and `TypeError` if any argument is not a function.
+- `mqttSignaling()` throws `RangeError` for empty `urls` or invalid `handshakeTimeoutMs`, and `TypeError` for an empty `password`.
 
 ## Sending and receiving
 
@@ -139,9 +146,10 @@ Each `RTCPeerConnection` creates two pre-negotiated channels with `protocol` set
 
 - Application messages on both channels are raw binary `ArrayBuffer` frames. `room.send()` adds no library header.
 - A text message `'meshpost/1/leave'` on stream `1` signals graceful departure.
-- Text messages prefixed with `'meshpost/1/rtc:'` (max `64 KiB`) on stream `1` carry in-band JSON control frames for media renegotiation (`{ kind: 'offer' | 'answer', sdp }` and `{ kind: 'stream-end', id }`). Other text messages are ignored.
-- Mid-session `addStream()` / `removeStream()` renegotiation runs entirely in-band over stream `1` using Perfect Negotiation (deterministic polite role `self > peerId`, serialized per link), so voice/media works even when the signaling server is offline or with `manualSignaling()`.
-- Active local streams on the initial offerer (`self < peerId`) are attached before initial `createOffer()` for 0-RTT media setup; remote streams received before `link.ready` are buffered and fire via `onPeerStream` strictly after `onPeerJoin`. On disconnect, `onPeerStreamEnd` fires for active remote streams before `onPeerLeave`.
+- Text messages prefixed with `'meshpost/1/rtc:'` (max `64 KiB`, max `16` pending incoming frames per link) on stream `1` carry in-band JSON control frames for media renegotiation (`{ kind: 'offer' | 'answer', sdp }` and `{ kind: 'stream-end', id }`). Other text messages are ignored.
+- Mid-session `addStream()` / `removeStream()` renegotiation runs entirely in-band over stream `1` using Perfect Negotiation (deterministic polite role `self > peerId`, serialized per link alongside `stream-end`), reusing the existing BUNDLE ICE/DTLS transport without exchanging new Trickle ICE candidates. Voice/media works even when the signaling server is offline or with `manualSignaling()`.
+- Active local streams on the initial offerer (`self < peerId`) are attached before initial `createOffer()` for 0-RTT media setup; remote streams received before `link.ready` are buffered and fire via `onPeerStream` strictly after `onPeerJoin` (once per `stream.id`, capped at `32` remote streams per peer). On disconnect, `onPeerStreamEnd` fires for active remote streams before `onPeerLeave`.
+- `addStream()` ignores streams with 0 tracks and does not observe tracks added to a `MediaStream` after `addStream()`; `removeStream()` detaches senders from peer connections without calling `track.stop()`.
 - Incoming binary packets larger than `16,384` bytes are ignored on stream `0` and close the link on stream `1`.
 - Packets arriving before both channels open are buffered up to `64` packets and `256 KiB` per peer.
 - Exceeding the early buffer drops excess unreliable packets or closes the incomplete link on a reliable packet.
@@ -158,9 +166,9 @@ Each `RTCPeerConnection` creates two pre-negotiated channels with `protocol` set
 - Wire opcodes inside the logical channel:
   - `0x01` `START`: `[0x01, transferId (u32 BE), totalBytes (u32 BE), ...chunk0]` (blobs `<= chunkSize`, including `0`-byte blobs, complete in one packet).
   - `0x02` `DATA`: `[0x02, transferId (u32 BE), ...chunkN]` (non-empty ordered payload chunks).
-  - `0x03` `ABORT`: `[0x03, transferId (u32 BE)]` (sent best-effort on sender `AbortSignal` cancellation).
+  - `0x03` `ABORT`: `[0x03, transferId (u32 BE)]` (sent best-effort on sender `AbortSignal` cancellation, `blobChannel.close()`, or mid-transfer `'too-large'`).
 - Senders pace every recipient independently (`channel.send(frame, { to: peerId })`) using `room.onDrain` so one slow peer never stalls another during broadcast.
-- Receivers reject `START` frames exceeding `maxReceiveBytes` (`4 MiB` default) or `maxConcurrentPerPeer` (`4` default) without allocating, accumulate incoming chunks incrementally in `Uint8Array[]`, and allocate the final `Uint8Array(totalBytes)` only when `receivedBytes === totalBytes` (preventing upfront memory-amplification DoS). Incomplete transfers are discarded after `receiveTimeoutMs` (`30 s` default), on `ABORT`, on `onPeerLeave`, or on `close()`.
+- Receivers reject `START` frames exceeding `maxReceiveBytes` (`4 MiB` default) or `maxConcurrentPerPeer` (`4` default) without allocating, accumulate incoming bytes into a growable `Uint8Array` clamped to `totalBytes` (preventing upfront memory-amplification DoS while avoiding per-chunk object overhead), and enforce a per-transfer frame cap (`Math.ceil(totalBytes / 256) + 64`) against 1-byte chunk floods. `receiveTimeoutMs` (`30 s` default) is an inactivity timeout reset on each `DATA` chunk; incomplete transfers are also discarded on `ABORT`, `onPeerLeave`, or `close()`.
 
 ## Signaling adapters
 
@@ -197,7 +205,7 @@ Each `RTCPeerConnection` creates two pre-negotiated channels with `protocol` set
 
 - Zero-dependency JSON-over-WebSocket signaling adapter (`ws://` or `wss://`).
 - Isolates rooms using `roomKey = namespaceHash(appId:room[:password])`; raw passwords are never sent to the server.
-- Client sends `{ type: 'join', room, id }` on open, `{ type: 'signal', to, signal }` for peer signaling, `{ type: 'ping' }` every `pingIntervalMs` (`25,000` ms default), and `{ type: 'leave' }` on close.
+- Client sends `{ type: 'join', room, id }` on open (within `handshakeTimeoutMs`, `10,000` ms default), `{ type: 'signal', to, signal }` for peer signaling, `{ type: 'ping' }` every `pingIntervalMs` (`25,000` ms default), and `{ type: 'leave' }` on close.
 - Server sends `{ type: 'roster', peers: string[] }` (validated UUIDs, capped at `256`), `{ type: 'signal', from, signal }`, and `{ type: 'pong' }`. Incoming frames larger than `128 KiB` are ignored.
 - Tracks `awaitingPong`: if no `{ type: 'pong' }` (or other valid server message) arrives before the next ping interval, the socket is closed to trigger reconnect.
 - Reconnects with jittered exponential backoff (`500 ms` to `10 s`, `±25%` jitter) when `reconnect` is `true` (default), emitting `'offline'` and `'signaling-error'` once per offline transition.
@@ -223,6 +231,7 @@ Each `RTCPeerConnection` creates two pre-negotiated channels with `protocol` set
 - **Signaling integrity:** SDP contains the DTLS certificate fingerprint. An attacker who can modify signaling messages can intercept and alter the handshake (MitM).
 - **Public MQTT without `password`:** Anyone on a public broker can observe room topics or tamper with unencrypted SDP. Use `password` or a trusted signaling server whenever confidentiality or authenticity matters.
 - **Public MQTT with `password`:** Meshpost encrypts and authenticates MQTT signaling payloads with AES-256-GCM (key derived via PBKDF2-SHA256, 100,000 iterations) and binds each message to its MQTT topic as additional authenticated data (AAD). To block replays, it rejects timestamps outside `±60 s` and tracks seen message IDs (`mid`) for `120 s`. Browser encryption (`crypto.subtle`) requires HTTPS or `localhost`.
-- **WebSocket signaling (`wsSignaling`):** Relies on `wss://` TLS transport and a trusted signaling server. Because rooms are isolated by `namespaceHash(appId:room[:password])` without requiring `crypto.subtle`, `wsSignaling` supports `password` even on non-secure origins (e.g. `http://<lan-ip>`).
+- **WebSocket signaling (`wsSignaling`):** Relies on `wss://` TLS transport and a trusted signaling server—unlike password-protected `mqttSignaling()`, `wsSignaling()` does **not** end-to-end encrypt SDP/ICE payloads, so the WS server observes signaling in plaintext (and plain `ws://` provides neither TLS nor E2E). `namespaceHash` is a non-cryptographic 64-bit hash for room isolation, not password protection against offline brute-force. Because it does not require `crypto.subtle`, `wsSignaling()` supports `password` even on non-secure origins (e.g. `http://<lan-ip>`).
+- **Chunked transfers (`createBlobChannel`):** Default worst-case receive memory is `maxConcurrentPerPeer × maxReceiveBytes` (`16 MiB/peer`, up to `512 MiB` across `32` peers), and `receiveTimeoutMs` resets on each `DATA` chunk. Apps facing untrusted peers should tune these bounds accordingly.
 - **Manual signaling:** Exchange connection text only over a trusted channel with the intended peer.
 - **Application concerns:** Durable user identity, authorization, shared state, and game rules belong in the application layer.

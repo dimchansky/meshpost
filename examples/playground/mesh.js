@@ -12,6 +12,7 @@
 //   - room.addStream() / removeStream() / onPeerStream() for in-band P2P voice
 // =============================================================================
 
+// In your app: import { ... } from '@dimchansky/meshpost'
 import {
   combineSignaling,
   createBlobChannel,

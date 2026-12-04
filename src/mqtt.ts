@@ -30,6 +30,7 @@ const decoder = new TextDecoder()
 const maxMqttBuffer = 128 * 1024
 const maxSeenPeers = 256
 const maxSeenMids = 2048
+const maxMidLength = 64
 const replayWindowMs = 60_000
 const midTtlMs = replayWindowMs * 2
 const defaultMqttHandshakeTimeoutMs = 10_000
@@ -205,7 +206,7 @@ async function openPayload(
   boxed: Uint8Array,
   aad: string
 ): Promise<Uint8Array | null> {
-  if (boxed.length <= 12) return null
+  if (boxed.length < 28) return null
   try {
     const iv = Uint8Array.from(boxed.subarray(0, 12))
     const cipher = Uint8Array.from(boxed.subarray(12))
@@ -397,7 +398,13 @@ export function mqttSignaling(options: MqttSignalingOptions = {}): Signaling {
       }
       if (!data || !isUuid(data.from) || data.from === discovery.self) return
       if (data.to !== undefined && data.to !== discovery.self) return
+      if (
+        data.mid !== undefined &&
+        (typeof data.mid !== 'string' || data.mid.length === 0 || data.mid.length > maxMidLength)
+      )
+        return
       if (key) {
+        if (typeof data.mid !== 'string') return
         if (typeof data.ts !== 'number' || Math.abs(Date.now() - data.ts) > replayWindowMs) return
       }
       if (typeof data.mid === 'string' && !recordMid(data.from + ':' + data.mid)) return

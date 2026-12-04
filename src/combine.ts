@@ -9,7 +9,8 @@ import type {
 } from './signaling.js'
 
 const maxSeenIcePeers = 256
-const maxSeenIceKeysPerPeer = 128
+const maxSeenIceAttemptsPerPeer = 4
+const maxSeenIceKeysPerAttempt = 64
 
 function iceCandidateKey(item: IceCandidatePayload): string {
   return item.candidate + '\0' + (item.sdpMid ?? '') + '\0' + (item.sdpMLineIndex ?? '')
@@ -55,7 +56,7 @@ export function combineSignaling(...adapters: readonly Signaling[]): Signaling {
       peers: new Set<string>()
     }))
     const buffered: BufferedEvent[] = []
-    const seenIce = new Map<string, { attempt: number; keys: Set<string> }>()
+    const seenIce = new Map<string, Map<number, Set<string>>>()
     let initializing = true
     let closed = false
     let aggState: SignalingState = 'connecting'
@@ -107,23 +108,35 @@ export function combineSignaling(...adapters: readonly Signaling[]): Signaling {
 
     const dedupeIceSignal = (from: string, signal: Signal): Signal | null => {
       if (signal.kind !== 'ice') return signal
-      let entry = seenIce.get(from)
-      if (!entry || signal.attempt > entry.attempt) {
-        if (!entry && seenIce.size >= maxSeenIcePeers) {
-          const oldest = seenIce.keys().next().value
-          if (oldest !== undefined) seenIce.delete(oldest)
+      let byAttempt = seenIce.get(from)
+      if (!byAttempt) {
+        if (seenIce.size >= maxSeenIcePeers) {
+          const oldestPeer = seenIce.keys().next().value
+          if (oldestPeer !== undefined) seenIce.delete(oldestPeer)
         }
-        entry = { attempt: signal.attempt, keys: new Set<string>() }
-        seenIce.delete(from)
-        seenIce.set(from, entry)
-      } else if (signal.attempt < entry.attempt) {
-        return null
+        byAttempt = new Map()
       }
+      // Refresh peer LRU order on hit/insert.
+      seenIce.delete(from)
+      seenIce.set(from, byAttempt)
+
+      let keys = byAttempt.get(signal.attempt)
+      if (!keys) {
+        if (byAttempt.size >= maxSeenIceAttemptsPerPeer) {
+          const oldestAttempt = byAttempt.keys().next().value
+          if (oldestAttempt !== undefined) byAttempt.delete(oldestAttempt)
+        }
+        keys = new Set<string>()
+      }
+      // Refresh attempt LRU order so active legitimate attempts stay hot.
+      byAttempt.delete(signal.attempt)
+      byAttempt.set(signal.attempt, keys)
+
       const fresh: IceCandidatePayload[] = []
       for (const item of signal.candidates) {
         const key = iceCandidateKey(item)
-        if (entry.keys.has(key)) continue
-        if (entry.keys.size < maxSeenIceKeysPerPeer) entry.keys.add(key)
+        if (keys.has(key)) continue
+        if (keys.size < maxSeenIceKeysPerAttempt) keys.add(key)
         fresh.push(item)
       }
       return fresh.length > 0 ? { ...signal, candidates: fresh } : null
