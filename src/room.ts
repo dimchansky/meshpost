@@ -4,6 +4,7 @@ import {
   withLoopbackFallback,
   type Signal,
   type Signaling,
+  type SignalingErrorCode,
   type SignalingSession,
   type SignalingState
 } from './signaling.js'
@@ -66,6 +67,16 @@ export interface PeerStats {
   readonly bufferedReliable: number
 }
 
+/** Structured error codes emitted via `room.onError()`. */
+export type RoomErrorCode = 'room-full' | 'ice-failed' | SignalingErrorCode
+
+/** Structured diagnostic error emitted via `room.onError()`. */
+export interface RoomError {
+  readonly code: RoomErrorCode
+  readonly message: string
+  readonly peerId?: string
+}
+
 /** Options for subscribing to room or channel events. */
 export interface ListenOptions {
   /** Automatically unsubscribe after the listener is invoked once. */
@@ -101,6 +112,8 @@ export interface Room {
     fn: (state: SignalingState, reason?: string) => void,
     options?: ListenOptions
   ): () => void
+  /** Subscribe to structured room and signaling errors. Returns an unsubscribe function. */
+  onError(fn: (error: RoomError) => void, options?: ListenOptions): () => void
   /** Leave the room, notify peers, and close all connections. Safe to call more than once. */
   leave(): void
 }
@@ -267,6 +280,7 @@ type Peer = {
   advertised: boolean
   previous: number | null
   failures: number
+  iceFailedReported?: boolean
   retry?: Timer
   link?: Link
 }
@@ -309,11 +323,13 @@ export function joinRoom(name: string, options: RoomOptions): Room {
 
   const self = randomUuid()
   const peers = new Map<string, Peer>()
+  const rejectedFull = new Set<string>()
   const joins = listeners<[string]>()
   const leaves = listeners<[string]>()
   const packets = listeners<[string, Uint8Array, Delivery]>()
   const drains = listeners<[string, Delivery]>()
   const status = listeners<[SignalingState, string?]>()
+  const errors = listeners<[RoomError]>()
   let state: SignalingState = 'connecting'
   // Start attempt numbers from an unpredictable positive offset so observers cannot guess them.
   let nextAttempt = (crypto.getRandomValues(new Uint32Array(1))[0]! & 0x0fffffff) + 1
@@ -400,11 +416,20 @@ export function joinRoom(name: string, options: RoomOptions): Room {
       published: false,
       answerApplied: false
     }
+    const reportIceFailed = (message: string) => {
+      const wasReady = link.ready
+      drop(peer, link)
+      if (!stopped && !wasReady && !peer.iceFailedReported) {
+        peer.iceFailedReported = true
+        errors.fire({ code: 'ice-failed', peerId: peer.id, message })
+      }
+    }
     peer.link = link
-    link.deadline = setTimeout(() => drop(peer, link), timeout)
+    link.deadline = setTimeout(() => reportIceFailed('Connection handshake timed out'), timeout)
     pc.onconnectionstatechange = () => {
       if (peer.link !== link) return
-      if (pc.connectionState === 'failed' || pc.connectionState === 'closed') drop(peer, link)
+      if (pc.connectionState === 'failed') reportIceFailed('Peer connection failed')
+      else if (pc.connectionState === 'closed') drop(peer, link)
       else if (pc.connectionState === 'disconnected') {
         link.grace ??= setTimeout(() => drop(peer, link), disconnectGrace)
       } else {
@@ -429,6 +454,7 @@ export function joinRoom(name: string, options: RoomOptions): Room {
           clearTimeout(link.deadline)
           link.ready = true
           peer.failures = 0
+          peer.iceFailedReported = false
           joins.fire(peer.id)
           for (const [bytes, mode] of early) {
             if (peer.link !== link || stopped) break
@@ -619,9 +645,23 @@ export function joinRoom(name: string, options: RoomOptions): Room {
         }
       }
     },
+    error(code, message) {
+      if (stopped || (code !== 'decrypt-failed' && code !== 'signaling-error')) return
+      errors.fire({
+        code,
+        message:
+          message ??
+          (code === 'decrypt-failed'
+            ? 'Failed to decrypt signaling message'
+            : 'Signaling adapter error')
+      })
+    },
     roster(ids) {
       if (stopped) return
       const present = new Set(ids)
+      for (const id of [...rejectedFull]) {
+        if (!present.has(id) || peers.has(id)) rejectedFull.delete(id)
+      }
       for (const peer of peers.values()) {
         peer.advertised = present.has(peer.id)
         if (!peer.advertised) {
@@ -630,15 +670,26 @@ export function joinRoom(name: string, options: RoomOptions): Room {
           if (!peer.link) peers.delete(peer.id)
         }
       }
+      const newlyRejected: string[] = []
       for (const id of present) {
         if (id === self) continue
         let peer = peers.get(id)
         if (!peer) {
-          if (peers.size >= maxPeers) continue
+          if (peers.size >= maxPeers) {
+            if (!rejectedFull.has(id)) {
+              rejectedFull.add(id)
+              newlyRejected.push(id)
+            }
+            continue
+          }
           peer = { id, advertised: true, previous: null, failures: 0 }
           peers.set(id, peer)
         }
         discover(peer)
+      }
+      for (const id of newlyRejected) {
+        if (stopped) return
+        errors.fire({ code: 'room-full', peerId: id, message: 'Room reached maxPeers limit' })
       }
     }
   })
@@ -660,6 +711,7 @@ export function joinRoom(name: string, options: RoomOptions): Room {
     onPeerJoin: joins.add,
     onPeerLeave: leaves.add,
     onSignalingChange: status.add,
+    onError: errors.add,
     async getStats(peerId) {
       if (stopped || peerId === self) return null
       const peer = peers.get(peerId)
@@ -726,8 +778,9 @@ export function joinRoom(name: string, options: RoomOptions): Room {
         if (peer.link) drop(peer, peer.link, true, false)
       }
       peers.clear()
+      rejectedFull.clear()
       if (!wasClosed) status.fire('closed')
-      for (const group of [joins, leaves, packets, drains, status]) group.clear()
+      for (const group of [joins, leaves, packets, drains, status, errors]) group.clear()
     }
   }
 }

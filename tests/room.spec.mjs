@@ -1693,3 +1693,126 @@ test('ListenOptions ({ once, signal }) on Room and Channel subscriptions', async
 
   await a.evaluate(() => room.leave())
 })
+
+test('room.onError reports room-full, ice-failed, decrypt-failed, and signaling-error with deduplication', async ({
+  context
+}) => {
+  // 1. room-full deduplication & re-emission after peer leaves and re-enters roster
+  const page = await context.newPage()
+  await page.goto(origin)
+  await page.addScriptTag({ content: library })
+  const roomFullResult = await page.evaluate(() => {
+    const errors = []
+    let rosterFn
+    const room = Meshpost.joinRoom('full-err', {
+      maxPeers: 1,
+      rtcConfig: { iceServers: [] },
+      signaling(discovery) {
+        rosterFn = discovery.roster
+        discovery.status('online')
+        return { send: () => true, close() {} }
+      }
+    })
+    room.onError((e) => errors.push(e))
+    const p1 = '00000000-0000-4000-8000-000000000001'
+    const p2 = '00000000-0000-4000-8000-000000000002'
+    rosterFn([p1, p2])
+    rosterFn([p1, p2]) // duplicate roster should not spam room-full
+    rosterFn([p1]) // p2 leaves roster
+    rosterFn([p1, p2]) // p2 re-enters -> emits once more
+    room.leave()
+    return errors
+  })
+  expect(roomFullResult.map((e) => [e.code, e.peerId])).toEqual([
+    ['room-full', '00000000-0000-4000-8000-000000000002'],
+    ['room-full', '00000000-0000-4000-8000-000000000002']
+  ])
+
+  // 2. ice-failed emitted once on handshakeTimeoutMs expiry (not spammed across retries)
+  const iceFailedResult = await page.evaluate(async () => {
+    const errors = []
+    let rosterFn
+    const room = Meshpost.joinRoom('ice-err', {
+      handshakeTimeoutMs: 150,
+      iceGatheringTimeoutMs: 50,
+      rtcConfig: { iceServers: [] },
+      signaling(discovery) {
+        rosterFn = discovery.roster
+        discovery.status('online')
+        // Drop all outgoing offers so handshake times out repeatedly
+        return { send: () => true, close() {} }
+      }
+    })
+    room.onError((e) => errors.push(e))
+    // Use a peer ID strictly greater than room.id so local peer is the offerer
+    const remote = 'ffffffff-ffff-4fff-bfff-ffffffffffff'
+    rosterFn([remote])
+    await new Promise((r) => setTimeout(r, 900))
+    room.leave()
+    return errors
+  })
+  expect(iceFailedResult).toHaveLength(1)
+  expect(iceFailedResult[0].code).toBe('ice-failed')
+  expect(iceFailedResult[0].peerId).toBe('ffffffff-ffff-4fff-bfff-ffffffffffff')
+
+  // 3. decrypt-failed on mismatched MQTT passwords (rate-limited) + signaling-error on unreachable relay
+  const broker = await startMqttBroker()
+  try {
+    const [pA, pB] = await Promise.all([context.newPage(), context.newPage()])
+    await Promise.all([pA.goto(origin), pB.goto(origin)])
+    await Promise.all([
+      pA.addScriptTag({ content: library }),
+      pB.addScriptTag({ content: library })
+    ])
+
+    await pA.evaluate((url) => {
+      window.errors = []
+      window.room = Meshpost.joinRoom('mqtt-err-room', {
+        appId: 'err-app',
+        password: 'correct-password',
+        rtcConfig: { iceServers: [] },
+        signaling: Meshpost.mqttSignaling({ urls: [url] })
+      })
+      window.room.onError((e) => window.errors.push(e))
+    }, broker.url)
+
+    await expect.poll(() => pA.evaluate(() => window.room.signalingState)).toBe('online')
+
+    await pB.evaluate((url) => {
+      window.room = Meshpost.joinRoom('mqtt-err-room', {
+        appId: 'err-app',
+        password: 'wrong-password',
+        rtcConfig: { iceServers: [] },
+        signaling: Meshpost.mqttSignaling({ urls: [url] })
+      })
+    }, broker.url)
+
+    await expect.poll(() => pA.evaluate(() => window.errors.length)).toBe(1)
+    const decryptErrors = await pA.evaluate(() => window.errors)
+    expect(decryptErrors[0].code).toBe('decrypt-failed')
+
+    await Promise.all([
+      pA.evaluate(() => window.room.leave()),
+      pB.evaluate(() => window.room.leave())
+    ])
+
+    // 4. signaling-error when all MQTT relays fail on startup
+    const sigErrors = await page.evaluate(async () => {
+      const errors = []
+      const room = Meshpost.joinRoom('dead-relay', {
+        rtcConfig: { iceServers: [] },
+        signaling: Meshpost.mqttSignaling({
+          urls: ['ws://127.0.0.1:1/mqtt'],
+          handshakeTimeoutMs: 500
+        })
+      })
+      room.onError((e) => errors.push(e))
+      await new Promise((r) => setTimeout(r, 800))
+      room.leave()
+      return errors
+    })
+    expect(sigErrors.some((e) => e.code === 'signaling-error')).toBe(true)
+  } finally {
+    await broker.close()
+  }
+})

@@ -27,7 +27,7 @@ This document specifies limits, lifecycle rules, wire formats, and security boun
 - `joinRoom(name, options)` generates a fresh random peer ID (UUID v4, exposed as `room.id`). A page reload creates a new peer ID.
 - `joinRoom()` returns synchronously and starts discovery immediately.
 - `room.peers` returns a snapshot array of remote peer IDs whose unreliable and reliable channels are both open.
-- Subscribe to `onPeerJoin` and `onPeerLeave` for future changes. Each subscription (`onPacket`, `onDrain`, `onPeerJoin`, `onPeerLeave`, `onSignalingChange`, and `channel.onPacket`) returns an idempotent unsubscribe function and optionally accepts `ListenOptions` (`{ once?: boolean, signal?: AbortSignal }`).
+- Subscribe to `onPeerJoin` and `onPeerLeave` for future changes. Each subscription (`onPacket`, `onDrain`, `onPeerJoin`, `onPeerLeave`, `onSignalingChange`, `onError`, and `channel.onPacket`) returns an idempotent unsubscribe function and optionally accepts `ListenOptions` (`{ once?: boolean, signal?: AbortSignal }`).
 - Subscribing with an already-aborted `signal` (or after `room.leave()`) is a no-op. Unsubscribing, firing a `once` listener, or calling `room.leave()` detaches any registered `'abort'` listener from `signal`. On `channel.onPacket`, `once` unsubscribes only after a packet matches both delivery mode and channel name.
 - A room of `N` peers forms up to `N(N - 1) / 2` direct connections (bounded per peer by `maxPeers`).
 - There is no host election, packet forwarding, or history replay. Any peer can join first.
@@ -48,6 +48,19 @@ This document specifies limits, lifecycle rules, wire formats, and security boun
 - `onSignalingChange` emits `'closed'` at most once.
 - Meshpost attempts to send `meshpost/1/leave` over the reliable channel and waits up to `750` ms before closing the `RTCPeerConnection`.
 - Abruptly closing a tab can skip the departure notice. Other peer pairs keep working normally.
+
+### Structured errors (`room.onError`)
+
+`room.onError((error) => ...)` emits `RoomError` objects (`{ code, message, peerId? }`) with built-in anti-spam guarantees:
+
+| Code                | When emitted                                                                                                    | Anti-spam rule                                                                  |
+| ------------------- | --------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
+| `'room-full'`       | An advertised remote peer cannot be tracked because `peers.size >= maxPeers`. Includes `peerId`.                | Emitted at most once per peer ID while that peer stays in the roster.           |
+| `'ice-failed'`      | A non-ready link fails (`connectionState === 'failed'`) or hits `handshakeTimeoutMs`. Includes `peerId`.        | Emitted at most once per peer until it connects (`ready`) or leaves the roster. |
+| `'decrypt-failed'`  | A password-protected signaling adapter fails to decrypt an incoming frame (e.g. wrong password on MQTT).        | Rate-limited to at most once every `15,000` ms per MQTT session.                |
+| `'signaling-error'` | A signaling adapter reports a transport-level failure (e.g. all MQTT relays disconnected or failed on startup). | Emitted once per offline transition in `mqttSignaling()`.                       |
+
+Note: on public MQTT topics, `roomTopic` hashes `(appId, room)` without `password`, so a password-enabled peer detects wrong-password traffic as `'decrypt-failed'`, whereas a passwordless peer silently ignores non-JSON encrypted frames.
 
 ### Synchronous errors
 
@@ -138,7 +151,7 @@ Each `RTCPeerConnection` creates two pre-negotiated channels with `protocol` set
 
 ### Custom `Signaling` contract
 
-- A `Signaling` factory receives `Discovery` (`appId`, `room`, `self`, optional `password`, `roster`, `receive`, `status`) and returns `{ send(to, signal), close() }`.
+- A `Signaling` factory receives `Discovery` (`appId`, `room`, `self`, optional `password`, `roster`, `receive`, `status`, optional `error`) and returns `{ send(to, signal), close() }`.
 - `send(to, signal)` must return `boolean` (`true` when accepted for delivery; returning `false` drops the pending link).
 - Report `status('online')` before publishing a roster.
 - Deliver a roster containing a sender before calling `receive(from, signal)`.

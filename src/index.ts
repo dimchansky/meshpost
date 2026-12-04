@@ -5,6 +5,8 @@ export type {
   PeerRoute,
   PeerStats,
   Room,
+  RoomError,
+  RoomErrorCode,
   RoomOptions,
   SendOptions,
   SendResult
@@ -17,4 +19,11 @@ export type { ManualSignaling } from './manual.js'
 export { defaultMqttRelays, mqttSignaling } from './mqtt.js'
 export type { MqttSignalingOptions } from './mqtt.js'
 export { isSignal, isUuid, withLoopbackFallback } from './signaling.js'
-export type { Discovery, Signal, Signaling, SignalingSession, SignalingState } from './signaling.js'
+export type {
+  Discovery,
+  Signal,
+  Signaling,
+  SignalingErrorCode,
+  SignalingSession,
+  SignalingState
+} from './signaling.js'

@@ -33,6 +33,7 @@ const maxSeenMids = 2048
 const replayWindowMs = 60_000
 const midTtlMs = replayWindowMs * 2
 const defaultMqttHandshakeTimeoutMs = 10_000
+const decryptErrorCooldownMs = 15_000
 
 function encodeRemainingLength(length: number): number[] {
   const bytes: number[] = []
@@ -275,6 +276,7 @@ export function mqttSignaling(options: MqttSignalingOptions = {}): Signaling {
     let initialPending = urls.length
     let nextPacketId = 1
     let msgSeq = 0
+    let lastDecryptErrorAt = -Infinity
     let resolvedKey: CryptoKey | undefined
     const keyPromise: Promise<CryptoKey> | undefined =
       password !== undefined
@@ -324,7 +326,9 @@ export function mqttSignaling(options: MqttSignalingOptions = {}): Signaling {
       } else if (!online && (reportedOnline || (initialPending === 0 && !reportedOffline))) {
         reportedOnline = false
         reportedOffline = true
-        discovery.status('offline', 'All MQTT relays disconnected')
+        const reason = 'All MQTT relays disconnected'
+        discovery.status('offline', reason)
+        discovery.error?.('signaling-error', reason)
       }
     }
 
@@ -362,14 +366,29 @@ export function mqttSignaling(options: MqttSignalingOptions = {}): Signaling {
     const handlePayload = async (msgTopic: string, raw: Uint8Array) => {
       if (closed) return
       let key: CryptoKey | undefined
-      let plain: Uint8Array | null
       try {
         key = resolvedKey ?? (keyPromise ? await keyPromise : undefined)
-        plain = key ? await openPayload(key, raw, msgTopic) : raw
       } catch {
         return
       }
-      if (!plain || closed) return
+      if (closed) return
+      let plain: Uint8Array | null
+      try {
+        plain = key ? await openPayload(key, raw, msgTopic) : raw
+      } catch {
+        plain = null
+      }
+      if (closed) return
+      if (!plain) {
+        if (key) {
+          const now = Date.now()
+          if (now - lastDecryptErrorAt >= decryptErrorCooldownMs) {
+            lastDecryptErrorAt = now
+            discovery.error?.('decrypt-failed', 'Failed to decrypt MQTT signaling message')
+          }
+        }
+        return
+      }
       let data: Partial<MqttMessage> | null = null
       try {
         data = JSON.parse(decoder.decode(plain)) as Partial<MqttMessage> | null

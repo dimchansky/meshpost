@@ -169,6 +169,7 @@ Creates a room, assigns a random peer ID (`room.id`), and immediately starts loo
 | `room.onPeerJoin(fn, options?: ListenOptions)`        | Runs when a peer finishes connecting and is ready to exchange packets (`(peerId) => ...`). Returns unsubscribe.                                                                                 |
 | `room.onPeerLeave(fn, options?: ListenOptions)`       | Runs when a connected peer disconnects (`(peerId) => ...`). Returns unsubscribe.                                                                                                                |
 | `room.onSignalingChange(fn, options?: ListenOptions)` | Runs on future `signalingState` changes (`(state, reason?) => ...`). Returns unsubscribe.                                                                                                       |
+| `room.onError(fn, options?: ListenOptions)`           | Runs on structured room or signaling errors (`(error: RoomError) => ...`, codes `'room-full' \| 'ice-failed' \| 'decrypt-failed' \| 'signaling-error'`). Returns unsubscribe.                   |
 | `room.leave()`                                        | Leaves the room, tells peers you left, and closes all connections. Safe to call more than once.                                                                                                 |
 
 All `on*` methods (on both `Room` and `Channel`) optionally accept `ListenOptions` (`{ once?: boolean, signal?: AbortSignal }`) to auto-unsubscribe after the first invocation or when an `AbortSignal` aborts.
@@ -211,7 +212,7 @@ Creates a named message stream (such as `'chat'` or `'cursor'`) on your existing
 - `tabSignaling()` — Connects tabs open to the same site (same protocol, domain, and port) in the same browser. Works offline with no server.
 - `manualSignaling(outgoing)` — Connects completely offline browsers by copying and pasting text. Returns `{ signaling, contact(), accept(text), forget(peerId) }`.
 - `defaultIceServers` — Built-in Cloudflare and Google public servers (STUN) that help browsers find their public network address.
-- Custom adapter types and helpers: `Signaling`, `Discovery`, `SignalingSession`, `SignalingState`, `Signal`, `ManualSignaling`, `MqttSignalingOptions`, `isSignal`, `isUuid`, and `withLoopbackFallback` (adds a local `127.0.0.1` fallback for same-machine connections).
+- Custom adapter types and helpers: `Signaling`, `Discovery`, `SignalingSession`, `SignalingState`, `SignalingErrorCode`, `Signal`, `RoomError`, `RoomErrorCode`, `ListenOptions`, `ManualSignaling`, `MqttSignalingOptions`, `isSignal`, `isUuid`, and `withLoopbackFallback` (adds a local `127.0.0.1` fallback for same-machine connections).
 
 ## Connecting through strict firewalls (TURN)
 

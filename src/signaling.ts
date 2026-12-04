@@ -6,6 +6,9 @@ export type Signal =
 /** Connection state reported by a signaling adapter. */
 export type SignalingState = 'connecting' | 'online' | 'offline' | 'closed'
 
+/** Structured error codes that a signaling adapter may report via `Discovery.error`. */
+export type SignalingErrorCode = 'decrypt-failed' | 'signaling-error'
+
 /** Callbacks and room metadata passed by `joinRoom()` into a `Signaling` adapter factory. */
 export interface Discovery {
   /** Application namespace isolating rooms across apps. */
@@ -22,6 +25,8 @@ export interface Discovery {
   receive(from: string, signal: Signal): void
   /** Report a signaling state transition (with an optional human-readable reason). */
   status(state: SignalingState, reason?: string): void
+  /** Optional: report a structured signaling error (e.g. `'decrypt-failed'` or `'signaling-error'`). */
+  error?(code: SignalingErrorCode, message?: string): void
 }
 
 /** Active signaling handle returned by a `Signaling` adapter factory. */

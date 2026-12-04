@@ -658,6 +658,22 @@ async function connectRoom(name) {
     sessionAbort = new AbortController()
     const listen = { signal: sessionAbort.signal }
     room.onSignalingChange(renderStatus, listen)
+    room.onError((err) => {
+      if (err.code === 'room-full') {
+        appendSystemMessage('Room is full (max peers reached)')
+      } else if (err.code === 'decrypt-failed') {
+        appendSystemMessage('Could not decrypt signaling messages — check the room password')
+      } else if (err.code === 'ice-failed') {
+        const who = err.peerId ? peerLabel(err.peerId) : 'a peer'
+        appendSystemMessage(
+          turnConfig
+            ? 'Connection to ' + who + ' failed'
+            : 'Direct connection to ' + who + ' failed — try configuring TURN in Advanced settings'
+        )
+      } else if (err.code === 'signaling-error') {
+        appendSystemMessage(err.message)
+      }
+    }, listen)
     room.onPeerJoin((peerId) => {
       if (manual) el('manualHint').textContent = ''
       if (myName) profileChannel.send(encoder.encode(myName), { to: peerId })
