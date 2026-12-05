@@ -24,7 +24,7 @@ import {
 interface RoomInternals {
   isClosed(): boolean
   onClose(fn: () => void): () => void
-  getRemoteStreams(): Array<[string, MediaStream]>
+  getRemoteStreams(): Array<[string, MediaStream, PeerStreamMeta]>
 }
 
 const roomInternals = new WeakMap<Room, RoomInternals>()
@@ -46,7 +46,7 @@ export function onRoomClose(room: Room, fn: () => void): () => void {
 }
 
 /** @internal */
-export function getRoomRemoteStreams(room: Room): Array<[string, MediaStream]> {
+export function getRoomRemoteStreams(room: Room): Array<[string, MediaStream, PeerStreamMeta]> {
   return roomInternals.get(room)?.getRemoteStreams() ?? []
 }
 
@@ -133,6 +133,26 @@ export interface ListenOptions {
   signal?: AbortSignal
 }
 
+/** Options passed to `room.addStream(stream, options)`. */
+export interface AddStreamOptions {
+  /** Optional target peer ID. Omit to broadcast to all connected and future peers. */
+  to?: string
+  /** Optional semantic stream tag (`1..32` ASCII characters `[a-zA-Z0-9._-]`, e.g. `'voice'`, `'screen'`). */
+  tag?: string
+}
+
+/** Options passed to `room.removeStream(stream, options)`. */
+export interface RemoveStreamOptions {
+  /** Optional target peer ID. Omit to detach from broadcast. */
+  to?: string
+}
+
+/** Metadata describing an incoming remote `MediaStream` in `onPeerStream` and `onPeerStreamEnd`. */
+export interface PeerStreamMeta {
+  /** Semantic tag passed to `addStream(stream, { tag })` by the sender, if any. */
+  readonly tag?: string
+}
+
 export interface Room {
   /** Local peer ID (random UUID v4). A page reload creates a new peer ID. */
   readonly id: string
@@ -166,18 +186,24 @@ export interface Room {
   ): () => void
   /** Subscribe to structured room and signaling errors. Returns an unsubscribe function. */
   onError(fn: (error: RoomError) => void, options?: ListenOptions): () => void
-  /** Attach a local MediaStream to all connected/future peers (broadcast), or selectively to one peer (`to`). Broadcast and per-peer registrations are tracked independently. */
-  addStream(stream: MediaStream, to?: string): void
+  /** Attach a local MediaStream to all connected/future peers (broadcast), or selectively to one peer (`to`), optionally carrying a semantic `tag`. */
+  addStream(stream: MediaStream, toOrOptions?: string | AddStreamOptions): void
   /** Detach a previously added local MediaStream from broadcast (`to` omitted) or from one peer (`to`). Does not stop local tracks. */
-  removeStream(stream: MediaStream, to?: string): void
+  removeStream(stream: MediaStream, toOrOptions?: string | RemoveStreamOptions): void
+  /** Hot-swap a track inside an already-added local MediaStream via `RTCRtpSender.replaceTrack()` without SDP renegotiation. Does not stop `oldTrack`. */
+  replaceStreamTrack(
+    stream: MediaStream,
+    oldTrack: MediaStreamTrack,
+    newTrack: MediaStreamTrack
+  ): Promise<void>
   /** Subscribe to incoming remote MediaStreams. Fires strictly after `onPeerJoin`. */
   onPeerStream(
-    fn: (peerId: string, stream: MediaStream) => void,
+    fn: (peerId: string, stream: MediaStream, meta: PeerStreamMeta) => void,
     options?: ListenOptions
   ): () => void
   /** Subscribe to remote MediaStream removals (explicit removal or peer disconnect). */
   onPeerStreamEnd(
-    fn: (peerId: string, stream: MediaStream) => void,
+    fn: (peerId: string, stream: MediaStream, meta: PeerStreamMeta) => void,
     options?: ListenOptions
   ): () => void
   /** Leave the room, notify peers, and close all connections. Safe to call more than once. */
@@ -336,6 +362,35 @@ const rtcControlPrefix = 'meshpost/1/rtc:'
 const maxRtcControlBytes = 64 * 1024
 const maxRtcQueueDepth = 16
 const maxRemoteStreamsPerPeer = 32
+const maxRemoteStreamTags = 64
+const streamTagPattern = /^[a-zA-Z0-9._-]{1,32}$/
+const emptyStreamMeta: PeerStreamMeta = Object.freeze({})
+
+function buildStreamMeta(tag: string | undefined): PeerStreamMeta {
+  return tag !== undefined ? Object.freeze({ tag }) : emptyStreamMeta
+}
+
+function parseIncomingStreamTags(raw: unknown): Array<[string, string]> | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const entries = Object.entries(raw as Record<string, unknown>)
+  if (entries.length > maxRemoteStreamsPerPeer) return null
+  const out: Array<[string, string]> = []
+  for (const [id, tag] of entries) {
+    if (
+      id.length === 0 ||
+      id.length > 128 ||
+      id === '__proto__' ||
+      id === 'constructor' ||
+      id === 'prototype' ||
+      typeof tag !== 'string' ||
+      !streamTagPattern.test(tag)
+    ) {
+      return null
+    }
+    out.push([id, tag])
+  }
+  return out
+}
 const trickleBatchMs = 50
 const trickleBatchSize = 16
 const maxTrickleCandidates = 64
@@ -365,6 +420,7 @@ type Link = {
   pendingStreamEnds: Set<string>
   senders: Map<MediaStream, RTCRtpSender[]>
   remoteStreams: Map<string, MediaStream>
+  remoteStreamTags: Map<string, string>
   deadline?: Timer
   gather?: Timer
   iceFlush?: Timer
@@ -503,14 +559,15 @@ export function joinRoom(name: string, options: RoomOptions): Room {
   }
   const broadcastStreams = new Set<MediaStream>()
   const peerStreams = new Map<string, Set<MediaStream>>()
+  const localStreamTags = new Map<MediaStream, string>()
   const joins = listeners<[string]>()
   const leaves = listeners<[string]>()
   const packets = listeners<[string, Uint8Array, Delivery]>()
   const drains = listeners<[string, Delivery]>()
   const status = listeners<[SignalingState, string?]>()
   const errors = listeners<[RoomError]>()
-  const peerStreamListeners = listeners<[string, MediaStream]>()
-  const peerStreamEndListeners = listeners<[string, MediaStream]>()
+  const peerStreamListeners = listeners<[string, MediaStream, PeerStreamMeta]>()
+  const peerStreamEndListeners = listeners<[string, MediaStream, PeerStreamMeta]>()
   let state: SignalingState = 'connecting'
   // Start attempt numbers from an unpredictable positive offset so observers cannot guess them.
   let nextAttempt = (crypto.getRandomValues(new Uint32Array(1))[0]! & 0x0fffffff) + 1
@@ -545,6 +602,51 @@ export function joinRoom(name: string, options: RoomOptions): Room {
     }
     return set
   }
+
+  const isStreamRegistered = (stream: MediaStream): boolean => {
+    if (broadcastStreams.has(stream)) return true
+    for (const set of peerStreams.values()) {
+      if (set.has(stream)) return true
+    }
+    return false
+  }
+
+  const collectLinkStreamTags = (link: Link): Record<string, string> | undefined => {
+    let out: Record<string, string> | undefined
+    for (const stream of link.senders.keys()) {
+      const tag = localStreamTags.get(stream)
+      if (tag !== undefined) {
+        out ??= {}
+        out[stream.id] = tag
+      }
+    }
+    return out
+  }
+
+  const mergeRemoteStreamTags = (link: Link, entries: readonly [string, string][]) => {
+    for (const [id, tag] of entries) {
+      if (link.remoteStreamTags.has(id)) {
+        link.remoteStreamTags.delete(id)
+        link.remoteStreamTags.set(id, tag)
+        continue
+      }
+      if (link.remoteStreamTags.size >= maxRemoteStreamTags) {
+        let evicted = false
+        for (const existingId of link.remoteStreamTags.keys()) {
+          if (!link.remoteStreams.has(existingId)) {
+            link.remoteStreamTags.delete(existingId)
+            evicted = true
+            break
+          }
+        }
+        if (!evicted) continue
+      }
+      link.remoteStreamTags.set(id, tag)
+    }
+  }
+
+  const remoteMetaFor = (link: Link, streamId: string): PeerStreamMeta =>
+    buildStreamMeta(link.remoteStreamTags.get(streamId))
 
   const sendRtcControl = (link: Link, payload: object): boolean => {
     const reliable = link.channels.reliable
@@ -603,7 +705,14 @@ export function joinRoom(name: string, options: RoomOptions): Room {
         if (stopped || peer.link !== link) return
         await link.pc.setLocalDescription(offer)
         if (stopped || peer.link !== link || !link.pc.localDescription) return
-        if (sendRtcControl(link, { kind: 'offer', sdp: link.pc.localDescription.sdp })) {
+        const tags = collectLinkStreamTags(link)
+        if (
+          sendRtcControl(link, {
+            kind: 'offer',
+            sdp: link.pc.localDescription.sdp,
+            ...(tags ? { tags } : {})
+          })
+        ) {
           for (const id of link.pendingStreamEnds) {
             sendRtcControl(link, { kind: 'stream-end', id })
           }
@@ -639,15 +748,22 @@ export function joinRoom(name: string, options: RoomOptions): Room {
         link.rtcPending--
         if (stopped || peer.link !== link || !link.ready) return
         const stream = link.remoteStreams.get(streamId)
+        const meta = remoteMetaFor(link, streamId)
+        link.remoteStreamTags.delete(streamId)
         if (stream) {
           link.remoteStreams.delete(streamId)
-          peerStreamEndListeners.fire(peer.id, stream)
+          peerStreamEndListeners.fire(peer.id, stream, meta)
         }
       })
       return
     }
 
     if ((msg.kind !== 'offer' && msg.kind !== 'answer') || typeof msg.sdp !== 'string') return
+    let incomingTags: Array<[string, string]> | null = null
+    if (msg.tags !== undefined) {
+      incomingTags = parseIncomingStreamTags(msg.tags)
+      if (!incomingTags) return
+    }
     const kind = msg.kind
     const sdp = msg.sdp
     const polite = self > peer.id
@@ -664,13 +780,19 @@ export function joinRoom(name: string, options: RoomOptions): Room {
               await link.pc.setLocalDescription({ type: 'rollback' })
               link.renegotiateQueued = true
             }
+            if (incomingTags) mergeRemoteStreamTags(link, incomingTags)
             await link.pc.setRemoteDescription({ type: 'offer', sdp })
             if (stopped || peer.link !== link) return
             const answer = await link.pc.createAnswer()
             if (stopped || peer.link !== link) return
             await link.pc.setLocalDescription(answer)
             if (stopped || peer.link !== link || !link.pc.localDescription) return
-            sendRtcControl(link, { kind: 'answer', sdp: link.pc.localDescription.sdp })
+            const answerTags = collectLinkStreamTags(link)
+            sendRtcControl(link, {
+              kind: 'answer',
+              sdp: link.pc.localDescription.sdp,
+              ...(answerTags ? { tags: answerTags } : {})
+            })
           } catch {
             if (!stopped && peer.link === link) {
               errors.fire({
@@ -686,6 +808,7 @@ export function joinRoom(name: string, options: RoomOptions): Room {
         } else {
           if (link.pc.signalingState !== 'have-local-offer') return
           try {
+            if (incomingTags) mergeRemoteStreamTags(link, incomingTags)
             await link.pc.setRemoteDescription({ type: 'answer', sdp })
           } catch {
             if (!stopped && peer.link === link) {
@@ -753,14 +876,16 @@ export function joinRoom(name: string, options: RoomOptions): Room {
     if (!peer.advertised) peers.delete(peer.id)
     if (link.ready) {
       for (const stream of [...link.remoteStreams.values()]) {
-        peerStreamEndListeners.fire(peer.id, stream)
+        peerStreamEndListeners.fire(peer.id, stream, remoteMetaFor(link, stream.id))
       }
       link.remoteStreams.clear()
+      link.remoteStreamTags.clear()
       link.senders.clear()
       link.pendingStreamEnds.clear()
       leaves.fire(peer.id)
     } else {
       link.remoteStreams.clear()
+      link.remoteStreamTags.clear()
       link.senders.clear()
       link.pendingStreamEnds.clear()
     }
@@ -817,7 +942,8 @@ export function joinRoom(name: string, options: RoomOptions): Room {
       renegotiateQueued: false,
       pendingStreamEnds: new Set(),
       senders: new Map(),
-      remoteStreams: new Map()
+      remoteStreams: new Map(),
+      remoteStreamTags: new Map()
     }
     // Attach active local streams before initial createOffer() on the offerer for 0-RTT media setup.
     if (self < peer.id) {
@@ -832,7 +958,7 @@ export function joinRoom(name: string, options: RoomOptions): Room {
       if (link.remoteStreams.has(stream.id) || link.remoteStreams.size >= maxRemoteStreamsPerPeer)
         return
       link.remoteStreams.set(stream.id, stream)
-      if (link.ready) peerStreamListeners.fire(peer.id, stream)
+      if (link.ready) peerStreamListeners.fire(peer.id, stream, remoteMetaFor(link, stream.id))
       else earlyStreams.push(stream)
     }
     const reportIceFailed = (message: string) => {
@@ -904,7 +1030,7 @@ export function joinRoom(name: string, options: RoomOptions): Room {
       joins.fire(peer.id)
       for (const stream of earlyStreams) {
         if (peer.link !== link || stopped) break
-        peerStreamListeners.fire(peer.id, stream)
+        peerStreamListeners.fire(peer.id, stream, remoteMetaFor(link, stream.id))
       }
       earlyStreams.length = 0
       for (const raw of earlyRtc) {
@@ -951,6 +1077,8 @@ export function joinRoom(name: string, options: RoomOptions): Room {
             if (stopped || peer.link !== link) return
             const payload: Record<string, unknown> = { v: 1 }
             if (rc) payload.rc = rc
+            const initialTags = collectLinkStreamTags(link)
+            if (initialTags) payload.st = initialTags
             if (pendingReclaim) {
               if (Math.abs(Date.now() - pendingReclaim.ts) <= reclaimTtlMs) {
                 payload.reclaim = { id: pendingReclaim.id, secret: pendingReclaim.secret }
@@ -1046,6 +1174,14 @@ export function joinRoom(name: string, options: RoomOptions): Room {
             }
             reclaimCandidate = { id: rec.id, secret: rec.secret as string }
           }
+          let initialStreamTags: Array<[string, string]> | null = null
+          if (parsed.st !== undefined) {
+            initialStreamTags = parseIncomingStreamTags(parsed.st)
+            if (!initialStreamTags) {
+              reportAuthFailed('Invalid peer stream metadata')
+              return
+            }
+          }
           let idProof: { pub: unknown; sig: unknown } | null = null
           if (parsed.id !== undefined) {
             if (!parsed.id || typeof parsed.id !== 'object' || Array.isArray(parsed.id)) {
@@ -1089,6 +1225,7 @@ export function joinRoom(name: string, options: RoomOptions): Room {
               if (stopped || peer.link !== link) return
               if (commit) reclaimMatch = { id: reclaimCandidate.id, commit }
             }
+            if (initialStreamTags) mergeRemoteStreamTags(link, initialStreamTags)
             link.verifiedUserId = verifiedUserId
             link.remoteReclaimCommit = rc
             link.pendingReclaimMatch = reclaimMatch
@@ -1479,10 +1616,33 @@ export function joinRoom(name: string, options: RoomOptions): Room {
     onError: errors.add,
     onPeerStream: peerStreamListeners.add,
     onPeerStreamEnd: peerStreamEndListeners.add,
-    addStream(stream, to) {
+    addStream(stream, toOrOptions) {
       if (stopped) throw new Error('Room is closed')
       if (!stream || typeof stream.getTracks !== 'function')
         throw new TypeError('Expected a MediaStream')
+      let to: string | undefined
+      let tag: string | undefined
+      if (typeof toOrOptions === 'string') {
+        to = toOrOptions
+      } else if (toOrOptions !== undefined) {
+        if (!toOrOptions || typeof toOrOptions !== 'object' || Array.isArray(toOrOptions)) {
+          throw new TypeError('Invalid addStream options')
+        }
+        if (toOrOptions.to !== undefined && typeof toOrOptions.to !== 'string') {
+          throw new TypeError('Invalid target peer ID')
+        }
+        if (
+          toOrOptions.tag !== undefined &&
+          (typeof toOrOptions.tag !== 'string' || !streamTagPattern.test(toOrOptions.tag))
+        ) {
+          throw new TypeError('Invalid stream tag')
+        }
+        to = toOrOptions.to
+        tag = toOrOptions.tag
+      }
+      if (tag !== undefined) {
+        localStreamTags.set(stream, tag)
+      }
       if (to === undefined) {
         broadcastStreams.add(stream)
         for (const peer of peers.values()) {
@@ -1492,7 +1652,10 @@ export function joinRoom(name: string, options: RoomOptions): Room {
           }
         }
       } else {
-        if (to === self) return
+        if (to === self) {
+          if (!isStreamRegistered(stream)) localStreamTags.delete(stream)
+          return
+        }
         let set = peerStreams.get(to)
         if (!set) {
           set = new Set()
@@ -1506,10 +1669,23 @@ export function joinRoom(name: string, options: RoomOptions): Room {
         }
       }
     },
-    removeStream(stream, to) {
+    removeStream(stream, toOrOptions) {
+      let to: string | undefined
+      if (typeof toOrOptions === 'string') {
+        to = toOrOptions
+      } else if (toOrOptions !== undefined) {
+        if (!toOrOptions || typeof toOrOptions !== 'object' || Array.isArray(toOrOptions)) {
+          throw new TypeError('Invalid removeStream options')
+        }
+        if (toOrOptions.to !== undefined && typeof toOrOptions.to !== 'string') {
+          throw new TypeError('Invalid target peer ID')
+        }
+        to = toOrOptions.to
+      }
       if (stopped || !stream) return
       if (to === undefined) {
         if (!broadcastStreams.delete(stream)) return
+        if (!isStreamRegistered(stream)) localStreamTags.delete(stream)
         for (const peer of peers.values()) {
           if (peerStreams.get(peer.id)?.has(stream)) continue
           const link = peer.link
@@ -1521,6 +1697,7 @@ export function joinRoom(name: string, options: RoomOptions): Room {
         const set = peerStreams.get(to)
         if (!set?.delete(stream)) return
         if (set.size === 0) peerStreams.delete(to)
+        if (!isStreamRegistered(stream)) localStreamTags.delete(stream)
         if (broadcastStreams.has(stream)) return
         const peer = peers.get(to)
         const link = peer?.link
@@ -1528,6 +1705,50 @@ export function joinRoom(name: string, options: RoomOptions): Room {
           enqueueRenegotiate(peer, link)
         }
       }
+    },
+    async replaceStreamTrack(stream, oldTrack, newTrack) {
+      if (stopped) throw new Error('Room is closed')
+      if (!stream || typeof stream.getTracks !== 'function')
+        throw new TypeError('Expected a MediaStream')
+      if (
+        !oldTrack ||
+        typeof oldTrack.kind !== 'string' ||
+        !newTrack ||
+        typeof newTrack.kind !== 'string' ||
+        oldTrack.kind !== newTrack.kind
+      ) {
+        throw new TypeError('Expected matching-kind MediaStreamTrack instances')
+      }
+      if (!isStreamRegistered(stream)) {
+        throw new Error('Stream is not attached to this room')
+      }
+      if (oldTrack === newTrack) return
+      if (stream.getTracks().includes(oldTrack)) stream.removeTrack(oldTrack)
+      if (!stream.getTracks().includes(newTrack)) stream.addTrack(newTrack)
+      const ops: Promise<void>[] = []
+      for (const peer of peers.values()) {
+        const link = peer.link
+        const senderList = link?.senders.get(stream)
+        if (!peer || !link || !senderList) continue
+        let targetSender = senderList.find((s) => s.track === oldTrack)
+        if (!targetSender) {
+          const sameKind = senderList.filter((s) => s.track?.kind === newTrack.kind)
+          if (sameKind.length === 1) targetSender = sameKind[0]
+        }
+        if (!targetSender) continue
+        ops.push(
+          targetSender.replaceTrack(newTrack).catch(() => {
+            if (!stopped && peer.link === link && link.ready) {
+              errors.fire({
+                code: 'media-error',
+                peerId: peer.id,
+                message: 'Failed to replace media track'
+              })
+            }
+          })
+        )
+      }
+      if (ops.length > 0) await Promise.all(ops)
     },
     async getStats(peerId) {
       if (stopped || peerId === self) return null
@@ -1616,6 +1837,7 @@ export function joinRoom(name: string, options: RoomOptions): Room {
       supersededPeers.clear()
       broadcastStreams.clear()
       peerStreams.clear()
+      localStreamTags.clear()
       if (!wasClosed) status.fire('closed')
       for (const group of [
         joins,
@@ -1644,12 +1866,13 @@ export function joinRoom(name: string, options: RoomOptions): Room {
       }
     },
     getRemoteStreams() {
-      const out: Array<[string, MediaStream]> = []
+      const out: Array<[string, MediaStream, PeerStreamMeta]> = []
       if (stopped) return out
       for (const peer of peers.values()) {
-        if (!peer.link?.ready) continue
-        for (const stream of peer.link.remoteStreams.values()) {
-          out.push([peer.id, stream])
+        const link = peer.link
+        if (!link?.ready) continue
+        for (const stream of link.remoteStreams.values()) {
+          out.push([peer.id, stream, remoteMetaFor(link, stream.id)])
         }
       }
       return out

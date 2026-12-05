@@ -177,10 +177,11 @@ Creates a room, assigns a random peer ID (`room.id`), and immediately starts loo
 | `room.onPeerLeave(fn, options?: ListenOptions)`       | Runs when a connected peer disconnects (`(peerId) => ...`). Returns unsubscribe.                                                                                                                                                |
 | `room.onSignalingChange(fn, options?: ListenOptions)` | Runs on future `signalingState` changes (`(state, reason?) => ...`). Returns unsubscribe.                                                                                                                                       |
 | `room.onError(fn, options?: ListenOptions)`           | Runs on structured room or signaling errors (`(error: RoomError) => ...`, codes `'room-full' \| 'ice-failed' \| 'media-error' \| 'auth-failed' \| 'decrypt-failed' \| 'clock-skew' \| 'signaling-error'`). Returns unsubscribe. |
-| `room.addStream(stream, to?)`                         | Attaches a local `MediaStream` (audio/video) to all connected and future peers, or selectively to one peer (`to`).                                                                                                              |
-| `room.removeStream(stream, to?)`                      | Detaches a previously added local `MediaStream` from all peers, or from one peer (`to`).                                                                                                                                        |
-| `room.onPeerStream(fn, options?: ListenOptions)`      | Runs when a remote peer adds a `MediaStream` (`(peerId, stream) => ...`). Fires strictly after `onPeerJoin`. Returns unsubscribe.                                                                                               |
-| `room.onPeerStreamEnd(fn, options?: ListenOptions)`   | Runs when a remote peer removes a `MediaStream` or disconnects (`(peerId, stream) => ...`). Returns unsubscribe.                                                                                                                |
+| `room.addStream(stream, toOrOptions?)`                | Attaches a local `MediaStream` to all connected/future peers, or selectively via `peerId` or `{ to?: string, tag?: string }`.                                                                                                   |
+| `room.removeStream(stream, toOrOptions?)`             | Detaches a previously added local `MediaStream` from all peers, or from one peer (`peerId` or `{ to?: string }`).                                                                                                               |
+| `room.replaceStreamTrack(stream, oldTrack, newTrack)` | Hot-swaps a track inside an attached `MediaStream` via `RTCRtpSender.replaceTrack()` with zero WebRTC SDP renegotiation (`Promise<void>`).                                                                                      |
+| `room.onPeerStream(fn, options?: ListenOptions)`      | Runs when a remote peer adds a `MediaStream` (`(peerId, stream, meta: PeerStreamMeta) => ...`, where `meta` has `{ tag?: string }`). Fires strictly after `onPeerJoin`. Returns unsubscribe.                                    |
+| `room.onPeerStreamEnd(fn, options?: ListenOptions)`   | Runs when a remote peer removes a `MediaStream` or disconnects (`(peerId, stream, meta: PeerStreamMeta) => ...`). Returns unsubscribe.                                                                                          |
 | `room.leave()`                                        | Leaves the room, tells peers you left, and closes all connections. Safe to call more than once.                                                                                                                                 |
 
 All `on*` methods (on `Room`, `Channel`, `CodecChannel`, `PeerState`, `BlobChannel`, `Voice`, plus `rpc.handle()`) optionally accept `ListenOptions` (`{ once?: boolean, signal?: AbortSignal }`) to auto-unsubscribe after the first invocation or when an `AbortSignal` aborts.
@@ -227,34 +228,43 @@ Headless P2P voice chat controller built on top of `room.addStream()` / `room.on
 - Tracks speaking peers (`speakingPeers`) and local mic activity (`selfSpeaking`) via a shared lazy `AudioContext` + `AnalyserNode` (routed through a `GainNode(0)` sink for WebKit/iOS Safari compatibility).
 - Handles browser Autoplay Policy & iOS Safari quirks out of the box (lock-free `{ capture: true }` gesture unlocking on `pointerdown`/`pointerup`/`touchend`/`click`/`keydown`, iOS `'interrupted'` `AudioContext` recovery, `visibilitychange` foreground resume, and 6-path `navigator.audioSession` `'play-and-record'` save/restore).
 
-| `VoiceOptions` field | Type                            | Default                                                                     | Purpose                                                                                              |
-| -------------------- | ------------------------------- | --------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
-| `volume`             | `number`                        | `1`                                                                         | Initial playback volume (`0` to `1`) for incoming peer audio.                                        |
-| `deafened`           | `boolean`                       | `false`                                                                     | Start with incoming peer audio muted locally (`audio.muted = true`).                                 |
-| `audioConstraints`   | `MediaTrackConstraints \| true` | `{ echoCancellation: true, noiseSuppression: true, autoGainControl: true }` | Audio track constraints passed to `getUserMedia`.                                                    |
-| `autoUnlock`         | `boolean`                       | `true`                                                                      | Attach global `{ capture: true }` gesture & `visibilitychange` listeners to unlock blocked playback. |
-| `speakingDetection`  | `boolean`                       | `true`                                                                      | Enable shared lazy `AudioContext` + `AnalyserNode` speaking detection.                               |
-| `speakingThreshold`  | `number`                        | `0.03`                                                                      | RMS amplitude threshold (`0` to `1`) for `selfSpeaking` and `speakingPeers`.                         |
-| `speakingIntervalMs` | `number`                        | `180`                                                                       | Polling interval in milliseconds (`50` to `60_000`) for speaking detection.                          |
-| `to`                 | `string`                        | `undefined`                                                                 | Scope outgoing microphone audio to a single target peer ID (incoming audio from all peers plays).    |
+| `VoiceOptions` field | Type                            | Default                                                                     | Purpose                                                                                               |
+| -------------------- | ------------------------------- | --------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| `volume`             | `number`                        | `1`                                                                         | Initial playback volume (`0` to `1`) for incoming peer audio.                                         |
+| `deafened`           | `boolean`                       | `false`                                                                     | Start with incoming peer audio muted locally (`audio.muted = true`).                                  |
+| `audioConstraints`   | `MediaTrackConstraints \| true` | `{ echoCancellation: true, noiseSuppression: true, autoGainControl: true }` | Audio track constraints passed to `getUserMedia`.                                                     |
+| `autoUnlock`         | `boolean`                       | `true`                                                                      | Attach global `{ capture: true }` gesture & `visibilitychange` listeners to unlock blocked playback.  |
+| `speakingDetection`  | `boolean`                       | `true`                                                                      | Enable shared lazy `AudioContext` + `AnalyserNode` speaking detection.                                |
+| `speakingThreshold`  | `number`                        | `0.03`                                                                      | RMS amplitude threshold (`0` to `1`) for `selfSpeaking` and `speakingPeers`.                          |
+| `speakingIntervalMs` | `number`                        | `180`                                                                       | Polling interval in milliseconds (`50` to `60_000`) for speaking detection.                           |
+| `to`                 | `string`                        | `undefined`                                                                 | Scope outgoing microphone audio to a single target peer ID (incoming audio from all peers plays).     |
+| `streamTag`          | `string`                        | `'voice'`                                                                   | Stream tag attached to outgoing mic streams and matched on incoming streams (`[a-zA-Z0-9._-]{1,32}`). |
+| `strictStreamTag`    | `boolean`                       | `false`                                                                     | When `true`, also ignore untagged (`meta.tag === undefined`) incoming audio streams.                  |
 
 | `Voice` member                                | Description                                                                                                                                                                  |
 | --------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `voice.micStatus`                             | Current `MicStatus`: `'off' \| 'requesting' \| 'live' \| 'muted' \| 'error'`.                                                                                                |
 | `voice.micError`                              | `MicError \| null` (`{ code: MicErrorCode, message: string }`; codes: `'permission-denied' \| 'not-found' \| 'in-use' \| 'insecure-context' \| 'room-closed' \| 'unknown'`). |
+| `voice.deviceId`                              | Active or selected microphone `deviceId` (`string`), or `null` for system default.                                                                                           |
 | `voice.autoplayBlocked`                       | `true` while any incoming `<audio>` element was blocked by browser Autoplay Policy and awaits a user gesture.                                                                |
 | `voice.deafened`                              | Whether incoming peer audio is muted locally.                                                                                                                                |
-| `voice.volume`                                | Current incoming playback volume (`0` to `1`).                                                                                                                               |
+| `voice.volume`                                | Current master incoming playback volume (`0` to `1`).                                                                                                                        |
 | `voice.selfSpeaking`                          | `true` when local microphone is `'live'` and exceeds `speakingThreshold`.                                                                                                    |
-| `voice.remotePeers`                           | Snapshot array of peer IDs currently sending audio.                                                                                                                          |
+| `voice.remotePeers`                           | Snapshot array of peer IDs currently sending voice audio.                                                                                                                    |
 | `voice.speakingPeers`                         | Snapshot array of remote peer IDs currently exceeding `speakingThreshold`.                                                                                                   |
-| `voice.getSnapshot()`                         | Returns an immutable `VoiceSnapshot` object with all 8 state fields above (`Voice extends VoiceSnapshot`).                                                                   |
+| `voice.mutedPeers`                            | Snapshot array of remote peer IDs locally muted via `voice.setPeerMuted(peerId, true)`.                                                                                      |
+| `voice.getSnapshot()`                         | Returns an immutable `VoiceSnapshot` object with all 10 state fields above (`Voice extends VoiceSnapshot`).                                                                  |
 | `voice.toggleMic()`                           | Acquires mic on first call (`'off' \| 'error'` → `'requesting'` → `'live'`), or toggles soft-mute (`'live'` ↔ `'muted'`). Coalesces concurrent `'requesting'` calls.        |
 | `voice.startMic()`                            | Acquires mic if inactive, or unmutes if `'muted'`. Coalesces concurrent `'requesting'` calls; resolves to `'off'` if closed.                                                 |
 | `voice.setMuted(muted)`                       | Soft-mutes (`true`) or unmutes (`false`) an already-acquired mic (`'live' \| 'muted'`). No-op otherwise.                                                                     |
 | `voice.stopMic()`                             | Detaches stream from room (`removeStream`), cancels any pending `getUserMedia`, and stops hardware tracks (`track.stop()`).                                                  |
-| `voice.setVolume(volume)`                     | Sets incoming playback volume (`0` to `1`, clamped; throws `RangeError` if non-finite).                                                                                      |
+| `voice.switchDevice(deviceId?)`               | Selects or hot-swaps microphone device (`string \| null \| undefined`) via `room.replaceStreamTrack()` with zero WebRTC SDP renegotiation (`Promise<MicStatus>`).            |
+| `voice.setVolume(volume)`                     | Sets master incoming playback volume (`0` to `1`, clamped; throws `RangeError` if non-finite).                                                                               |
+| `voice.setPeerVolume(peerId, volume)`         | Sets local playback volume (`0` to `1`, clamped, scaled by master `voice.volume`) for one peer.                                                                              |
+| `voice.getPeerVolume(peerId)`                 | Returns configured local playback volume (`0` to `1`, default `1`) for `peerId`.                                                                                             |
 | `voice.setDeafened(deafened)`                 | Mutes (`true`) or unmutes (`false`) incoming remote `<audio>` elements locally (unmuting also calls `unlockAudio()`).                                                        |
+| `voice.setPeerMuted(peerId, muted)`           | Locally mutes (`true`) or unmutes (`false`) incoming audio from one peer (independent of `deafened`).                                                                        |
+| `voice.isPeerMuted(peerId)`                   | Returns whether `peerId` is locally muted via `setPeerMuted()`.                                                                                                              |
 | `voice.unlockAudio()`                         | Synchronously retries `AudioContext.resume()` and `audio.play()` on paused remote streams (e.g. from a custom unlock banner click).                                          |
 | `voice.onChange(fn, options?: ListenOptions)` | Subscribes to `VoiceSnapshot` changes (`(snapshot: VoiceSnapshot) => ...`). Returns unsubscribe.                                                                             |
 | `voice.close()`                               | Releases mic tracks, removes hidden `<audio>` elements, closes `AudioContext`, restores `audioSession`, and detaches all listeners (runs automatically on `room.leave()`).   |
@@ -273,7 +283,7 @@ if (voice.micStatus === 'off' || voice.micStatus === 'error') {
 await voice.toggleMic() // 1st call: getUserMedia + addStream ('live'); next calls: soft-mute ('muted' <-> 'live')
 
 voice.onChange((snap) => {
-  // snap: { micStatus, micError, autoplayBlocked, deafened, volume, selfSpeaking, remotePeers, speakingPeers }
+  // snap: { micStatus, micError, deviceId, autoplayBlocked, deafened, volume, selfSpeaking, remotePeers, speakingPeers, mutedPeers }
   if (snap.autoplayBlocked) showUnlockBanner()
 })
 
@@ -287,22 +297,28 @@ voice.stopMic() // Release microphone hardware while staying in the room (voice.
 For custom video, screen sharing, or bespoke audio pipelines, use the low-level `Room` methods directly:
 
 ```ts
-const mic = await navigator.mediaDevices.getUserMedia({ audio: true })
-room.addStream(mic) // Broadcast to all current & future peers (or pass peerId as 2nd arg)
+const screen = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true })
+room.addStream(screen, { tag: 'screen' }) // Tagged so createVoice() will not hijack screen audio!
 
-room.onPeerStream((peerId, stream) => {
-  const audio = new Audio()
-  audio.srcObject = stream
-  audio.play()
+room.onPeerStream((peerId, stream, meta) => {
+  if (meta.tag === 'screen') {
+    videoEl.srcObject = stream
+  }
 })
-room.onPeerStreamEnd((peerId, stream) => console.log('Stream ended:', peerId, stream.id))
+room.onPeerStreamEnd((peerId, stream, meta) =>
+  console.log('Stream ended:', peerId, stream.id, meta.tag)
+)
 
-// Later: detach from room and stop local microphone tracks yourself.
-room.removeStream(mic)
-for (const track of mic.getTracks()) track.stop()
+// Hot-swap a track (e.g. camera/mic switch) with zero WebRTC SDP renegotiation:
+await room.replaceStreamTrack(screen, oldVideoTrack, newVideoTrack)
+oldVideoTrack.stop()
+
+// Later: detach from room and stop local tracks yourself.
+room.removeStream(screen)
+for (const track of screen.getTracks()) track.stop()
 ```
 
-> **Note:** `removeStream()` does not stop local `MediaStreamTrack`s (call `track.stop()` when done, or use `createVoice()`), and streams with 0 tracks or tracks added to a `MediaStream` _after_ `addStream()` are not renegotiated automatically.
+> **Note:** `removeStream()` and `replaceStreamTrack()` do not stop local `MediaStreamTrack`s (call `track.stop()` when done, or use `createVoice()`), and streams with 0 tracks or tracks added manually to a `MediaStream` _without_ `replaceStreamTrack()` are not renegotiated automatically.
 
 ### `SendResult`
 

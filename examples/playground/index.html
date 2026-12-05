@@ -242,6 +242,13 @@
             <button type="button" id="stopMic" class="ghost" hidden title="Release microphone">
               Stop mic
             </button>
+            <select
+              id="micSelect"
+              class="mic-select"
+              aria-label="Microphone device"
+              title="Switch microphone device without WebRTC renegotiation"
+              hidden
+            ></select>
             <button type="button" id="shareInvite" class="secondary" hidden>Share</button>
             <button type="button" id="copyInvite" class="secondary">Copy invite link</button>
             <a id="invite" class="button-link">Open another participant</a>
@@ -301,6 +308,29 @@
           <div id="peerDetails" class="peer-details" hidden>
             <span id="peerDetailsText" class="muted small"></span>
             <div class="peer-details-actions">
+              <label class="peer-volume-control" title="Local playback volume for this peer">
+                <span class="peer-volume-icon" aria-hidden="true">🔊</span>
+                <input
+                  id="peerVolume"
+                  class="peer-volume-slider"
+                  type="range"
+                  min="0"
+                  max="100"
+                  step="1"
+                  value="100"
+                  aria-label="Peer audio volume"
+                />
+                <span id="peerVolumeValue" class="peer-volume-value">100%</span>
+              </label>
+              <button
+                type="button"
+                id="mutePeerBtn"
+                class="ghost small-btn"
+                aria-label="Mute peer"
+                aria-pressed="false"
+              >
+                Mute
+              </button>
               <button
                 type="button"
                 id="pingPeerBtn"

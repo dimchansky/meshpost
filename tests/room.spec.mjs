@@ -4616,7 +4616,6 @@ test('Step 4: BIP-340 Schnorr vectors, nostrSignaling (E2E crypto, clock-skew, p
     await relay.close()
   }
 })
-
 test('Step 5: WebCrypto ECDSA P-256 identity, DTLS single-fingerprint MitM defense, F5 ghost-session reclaim, and playground Verified ID', async ({
   context
 }) => {
@@ -4943,4 +4942,267 @@ test('Step 5: WebCrypto ECDSA P-256 identity, DTLS single-fingerprint MitM defen
   } finally {
     await relay.close()
   }
+})
+
+test('Step 6: stream tags (0-RTT, mid-session, glare), createVoice tag isolation, zero-renegotiation switchDevice, per-peer audio, and playground voice v2', async ({
+  context
+}) => {
+  // 1. 0-RTT initial offer tags, simultaneous glare tags, createVoice('voice') ignoring 'screen',
+  //    zero-renegotiation switchDevice (including rapid concurrent switch), and per-peer volume/mute!
+  const [pA, pB] = await Promise.all([context.newPage(), context.newPage()])
+  await Promise.all([pA.goto(origin), pB.goto(origin)])
+  await Promise.all([pA.addScriptTag({ content: library }), pB.addScriptTag({ content: library })])
+
+  const installAudioMocks = (page) =>
+    page.evaluate(() => {
+      window.__createdTracks = []
+      window.__rtcControlSent = 0
+      const origSend = RTCDataChannel.prototype.send
+      RTCDataChannel.prototype.send = function (data) {
+        if (typeof data === 'string' && data.startsWith('meshpost/1/rtc:')) {
+          window.__rtcControlSent++
+        }
+        return origSend.call(this, data)
+      }
+      window.makeOscStream = (freq = 440) => {
+        const ctx = new AudioContext()
+        const osc = ctx.createOscillator()
+        osc.frequency.value = freq
+        const dest = ctx.createMediaStreamDestination()
+        osc.connect(dest)
+        osc.start()
+        return dest.stream
+      }
+      Object.defineProperty(navigator, 'mediaDevices', {
+        configurable: true,
+        value: {
+          enumerateDevices: async () => [
+            { kind: 'audioinput', deviceId: 'mic-1', label: 'Built-in Mic' },
+            { kind: 'audioinput', deviceId: 'mic-2', label: 'USB Mic' },
+            { kind: 'audioinput', deviceId: 'mic-3', label: 'Boom Mic' }
+          ],
+          getUserMedia: async (constraints) => {
+            const devObj =
+              typeof constraints?.audio === 'object' ? constraints.audio.deviceId : undefined
+            const devId =
+              typeof devObj === 'string'
+                ? devObj
+                : devObj && typeof devObj === 'object'
+                  ? (devObj.exact ?? devObj.ideal ?? 'mic-1')
+                  : 'mic-1'
+            if (devId === 'missing-mic') {
+              throw new DOMException('Device missing', 'OverconstrainedError')
+            }
+            const s = window.makeOscStream(devId === 'mic-3' ? 880 : devId === 'mic-2' ? 660 : 440)
+            const t = s.getAudioTracks()[0]
+            t.getSettings = () => ({ deviceId: devId })
+            window.__createdTracks.push({ devId, track: t })
+            return s
+          }
+        }
+      })
+    })
+  await Promise.all([installAudioMocks(pA), installAudioMocks(pB)])
+
+  // Start pA first with an attached 'screen' audio stream BEFORE pB joins (tests 0-RTT / initial tag delivery + createVoice ignoring 'screen'!)
+  await pA.evaluate(() => {
+    window.receivedStreams = []
+    window.endedStreams = []
+    window.room = Meshpost.joinRoom('step6-media', {
+      rtcConfig: { iceServers: [] },
+      signaling: Meshpost.tabSignaling()
+    })
+    window.room.onPeerStream((pid, s, meta) => window.receivedStreams.push([pid, s.id, meta.tag]))
+    window.room.onPeerStreamEnd((pid, s, meta) => window.endedStreams.push([pid, s.id, meta.tag]))
+    window.screenStream = window.makeOscStream(220)
+    window.room.addStream(window.screenStream, { tag: 'screen' })
+    window.voice = Meshpost.createVoice(window.room)
+  })
+
+  await pB.evaluate(() => {
+    window.receivedStreams = []
+    window.endedStreams = []
+    window.room = Meshpost.joinRoom('step6-media', {
+      rtcConfig: { iceServers: [] },
+      signaling: Meshpost.tabSignaling()
+    })
+    window.room.onPeerStream((pid, s, meta) => window.receivedStreams.push([pid, s.id, meta.tag]))
+    window.room.onPeerStreamEnd((pid, s, meta) => window.endedStreams.push([pid, s.id, meta.tag]))
+    window.voice = Meshpost.createVoice(window.room)
+  })
+
+  await expect.poll(() => pB.evaluate(() => window.receivedStreams.length)).toBe(1)
+  expect(await pB.evaluate(() => window.receivedStreams[0][2])).toBe('screen')
+  // createVoice on pB MUST NOT hijack the 'screen' audio stream!
+  expect(await pB.evaluate(() => window.voice.remotePeers)).toEqual([])
+  expect(await pB.evaluate(() => document.querySelectorAll('audio').length)).toBe(0)
+
+  // Simultaneous glare: pA starts voice ('voice') AND pB adds a 'camera' stream at the exact same instant!
+  await Promise.all([
+    pA.evaluate(() => window.voice.startMic()),
+    pB.evaluate(() => {
+      window.camStream = window.makeOscStream(330)
+      window.room.addStream(window.camStream, { tag: 'camera' })
+    })
+  ])
+
+  const aId = await pA.evaluate(() => window.room.id)
+  await Promise.all([
+    expect.poll(() => pB.evaluate(() => window.voice.remotePeers)).toEqual([aId]),
+    expect.poll(() => pA.evaluate(() => window.receivedStreams.length)).toBe(1)
+  ])
+  expect(await pB.evaluate(() => window.receivedStreams[1][2])).toBe('voice')
+  expect(await pA.evaluate(() => window.receivedStreams[0][2])).toBe('camera')
+  expect(await pA.evaluate(() => window.voice.remotePeers)).toEqual([])
+
+  // Detach 'screen' stream on pA -> onPeerStreamEnd on pB receives meta.tag === 'screen'!
+  await pA.evaluate(() => window.room.removeStream(window.screenStream))
+  await expect.poll(() => pB.evaluate(() => window.endedStreams.length)).toBe(1)
+  expect(await pB.evaluate(() => window.endedStreams[0][2])).toBe('screen')
+
+  // Zero-renegotiation rapid switchDevice('mic-2') -> switchDevice('mic-3') while soft-muted!
+  const switchAudit = await pA.evaluate(async () => {
+    window.voice.setMuted(true)
+    const rtcBefore = window.__rtcControlSent
+    const [s2, s3] = await Promise.all([
+      window.voice.switchDevice('mic-2'),
+      window.voice.switchDevice('mic-3')
+    ])
+    const rtcAfterValid = window.__rtcControlSent
+    // Failed switch to non-existent device keeps 'mic-3' live/muted and sets 'not-found' error!
+    const sMissing = await window.voice.switchDevice('missing-mic')
+    const errCode = window.voice.micError?.code
+    return {
+      s2,
+      s3,
+      sMissing,
+      errCode,
+      rtcDelta: rtcAfterValid - rtcBefore,
+      deviceId: window.voice.deviceId,
+      micStatus: window.voice.micStatus,
+      trackStates: window.__createdTracks.map((x) => [x.devId, x.track.readyState, x.track.enabled])
+    }
+  })
+  expect(switchAudit).toEqual({
+    s2: 'muted',
+    s3: 'muted',
+    sMissing: 'muted',
+    errCode: 'not-found',
+    rtcDelta: 0,
+    deviceId: 'mic-3',
+    micStatus: 'muted',
+    trackStates: [
+      ['mic-1', 'ended', false],
+      ['mic-2', 'ended', true],
+      ['mic-3', 'live', false]
+    ]
+  })
+
+  // Per-peer volume & mute multiplicative composition on pB
+  const peerAudioAudit = await pB.evaluate((targetId) => {
+    window.voice.setVolume(0.5)
+    window.voice.setPeerVolume(targetId, 0.4)
+    const audioEl = document.querySelector('audio')
+    const scaledVol = Math.round(audioEl.volume * 100) / 100
+    window.voice.setPeerMuted(targetId, true)
+    const mutedAfterPeer = audioEl.muted
+    window.voice.setDeafened(true)
+    window.voice.setDeafened(false)
+    // Stays muted after undeafen because peer is individually muted!
+    const stillMutedAfterUndeafen = audioEl.muted && window.voice.isPeerMuted(targetId)
+    return {
+      scaledVol,
+      peerVol: window.voice.getPeerVolume(targetId),
+      mutedAfterPeer,
+      stillMutedAfterUndeafen,
+      mutedPeers: window.voice.mutedPeers
+    }
+  }, aId)
+  expect(peerAudioAudit).toEqual({
+    scaledVol: 0.2,
+    peerVol: 0.4,
+    mutedAfterPeer: true,
+    stillMutedAfterUndeafen: true,
+    mutedPeers: [aId]
+  })
+
+  await Promise.all([
+    pA.evaluate(() => window.room.leave()),
+    pB.evaluate(() => window.room.leave())
+  ])
+  await Promise.all([pA.close(), pB.close()])
+
+  // 2. Playground E2E: #micSelect hot device switching + #peerDetails #mutePeerBtn (🔇) & #peerVolume slider!
+  const [u1, u2] = await Promise.all([context.newPage(), context.newPage()])
+  const installPlaygroundMicMock = (page) =>
+    page.addInitScript(() => {
+      window.__switchedDevices = []
+      const makeStream = (devId) => {
+        const ctx = new AudioContext()
+        const osc = ctx.createOscillator()
+        const dest = ctx.createMediaStreamDestination()
+        osc.connect(dest)
+        osc.start()
+        const t = dest.stream.getAudioTracks()[0]
+        t.getSettings = () => ({ deviceId: devId })
+        return dest.stream
+      }
+      Object.defineProperty(navigator, 'mediaDevices', {
+        configurable: true,
+        value: {
+          addEventListener() {},
+          removeEventListener() {},
+          enumerateDevices: async () => [
+            { kind: 'audioinput', deviceId: 'studio-mic', label: 'Studio Mic' },
+            { kind: 'audioinput', deviceId: 'headset-mic', label: 'Headset Mic' }
+          ],
+          getUserMedia: async (c) => {
+            const devObj = typeof c?.audio === 'object' ? c.audio.deviceId : undefined
+            const devId =
+              devObj && typeof devObj === 'object' ? devObj.exact || 'studio-mic' : 'studio-mic'
+            window.__switchedDevices.push(devId)
+            return makeStream(devId)
+          }
+        }
+      })
+    })
+  await Promise.all([installPlaygroundMicMock(u1), installPlaygroundMicMock(u2)])
+  const roomUrl = `${origin}/#room=voice-v2-demo&pass=voice-secret`
+  await Promise.all([u1.goto(roomUrl), u2.goto(roomUrl)])
+  await Promise.all([u1.locator('#joinBtn').click(), u2.locator('#joinBtn').click()])
+  await Promise.all([
+    expect(u1.locator('#status')).toContainText('Connected peers: 1'),
+    expect(u2.locator('#status')).toContainText('Connected peers: 1')
+  ])
+
+  // u1 turns mic ON -> #micSelect appears with 2 mics -> switches to 'headset-mic'!
+  await u1.locator('#voiceToggle').click()
+  await expect(u1.locator('#micSelect')).toBeVisible()
+  await expect(u1.locator('#micSelect option')).toHaveCount(2)
+  await u1.locator('#micSelect').selectOption('headset-mic')
+  await expect
+    .poll(() => u1.evaluate(() => window.__switchedDevices))
+    .toEqual(['studio-mic', 'headset-mic'])
+
+  // u2 sees 🔊 on u1's pill, inspects u1 -> sets volume to 35% and clicks Mute -> pill shows 🔇!
+  await expect(u2.locator('#peerList button[data-peer-id]')).toContainText('🔊')
+  await u2.locator('#peerList button[data-peer-id]').click()
+  await expect(u2.locator('#peerDetails')).toBeVisible()
+  await u2.locator('#peerVolume').evaluate((el) => {
+    el.value = '35'
+    el.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  await expect(u2.locator('#peerVolumeValue')).toHaveText('35%')
+  await expect
+    .poll(() => u2.evaluate(() => Math.round(document.querySelector('audio').volume * 100)))
+    .toBe(35)
+
+  await u2.locator('#mutePeerBtn').click()
+  await expect(u2.locator('#mutePeerBtn')).toHaveText('Unmute')
+  await expect(u2.locator('#mutePeerBtn')).toHaveAttribute('aria-pressed', 'true')
+  await expect(u2.locator('#peerList button[data-peer-id]')).toContainText('🔇')
+  expect(await u2.evaluate(() => document.querySelector('audio').muted)).toBe(true)
+
+  await Promise.all([u1.locator('#leave').click(), u2.locator('#leave').click()])
+  await Promise.all([u1.close(), u2.close()])
 })

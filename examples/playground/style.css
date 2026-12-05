@@ -472,6 +472,15 @@ button.confirming {
   border-color: var(--danger-border) !important;
 }
 
+.mic-select {
+  width: auto;
+  max-width: 13rem;
+  min-width: 0;
+  padding: 0.45rem 0.65rem;
+  font-size: 0.82rem;
+  text-overflow: ellipsis;
+}
+
 .audio-unlock-banner {
   width: 100%;
   margin-bottom: 1rem;
@@ -846,6 +855,36 @@ button.confirming {
   flex-wrap: wrap;
   align-items: center;
   gap: 0.4rem;
+}
+
+.peer-volume-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  margin: 0;
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+input.peer-volume-slider {
+  width: 5.25rem;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+input.peer-volume-slider:focus {
+  box-shadow: none;
+  background: transparent;
+}
+
+.peer-volume-value {
+  min-width: 2.4rem;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
 }
 
 .peer-details[hidden],
@@ -1302,6 +1341,10 @@ button.confirming {
 
   .session-actions > * {
     flex: 1 1 auto;
+  }
+
+  .mic-select {
+    max-width: 100%;
   }
 
   .peers-bar {

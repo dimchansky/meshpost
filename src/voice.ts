@@ -3,6 +3,7 @@ import {
   isRoomClosed,
   onRoomClose,
   type ListenOptions,
+  type PeerStreamMeta,
   type Room
 } from './room.js'
 
@@ -28,12 +29,14 @@ export interface MicError {
 export interface VoiceSnapshot {
   readonly micStatus: MicStatus
   readonly micError: MicError | null
+  readonly deviceId: string | null
   readonly autoplayBlocked: boolean
   readonly deafened: boolean
   readonly volume: number
   readonly selfSpeaking: boolean
   readonly remotePeers: readonly string[]
   readonly speakingPeers: readonly string[]
+  readonly mutedPeers: readonly string[]
 }
 
 /** Configuration options for `createVoice()`. */
@@ -55,8 +58,20 @@ export interface VoiceOptions {
   speakingThreshold?: number
   /** Polling interval in milliseconds (`50` to `60000`) for speaking detection. @default 180 */
   speakingIntervalMs?: number
-  /** Optional target peer ID scoping outgoing microphone audio only (`room.addStream(stream, to)`). Incoming audio from all peers still plays. */
+  /** Optional target peer ID scoping outgoing microphone audio only (`room.addStream(stream, { to })`). Incoming audio from all peers still plays. */
   to?: string
+  /**
+   * Stream tag attached to outgoing microphone streams and matched on incoming streams.
+   * Incoming audio streams whose `meta.tag` equals `streamTag` (or is `undefined` when
+   * `strictStreamTag` is `false`) are played; streams tagged with another value (e.g. `'screen'`) are ignored.
+   * @default 'voice'
+   */
+  streamTag?: string
+  /**
+   * When `true`, ignore untagged (`meta.tag === undefined`) incoming audio streams as well.
+   * @default false
+   */
+  strictStreamTag?: boolean
 }
 
 /** Headless P2P voice chat controller built on top of a `Room`. */
@@ -78,10 +93,23 @@ export interface Voice extends VoiceSnapshot {
   setMuted(muted: boolean): void
   /** Detach local stream from the room (`room.removeStream`), cancel any in-flight `getUserMedia`, and stop hardware microphone tracks (`track.stop()`). */
   stopMic(): void
+  /**
+   * Select or hot-swap the local microphone input device (`deviceId`, or `null`/`undefined`/`''` for system default).
+   * When `'live'` or `'muted'`, swaps the active track via `room.replaceStreamTrack()` without SDP renegotiation.
+   */
+  switchDevice(deviceId?: string | null): Promise<MicStatus>
   /** Set playback volume (`0` to `1`, clamped) on all current and future remote `<audio>` elements. */
   setVolume(volume: number): void
+  /** Set local playback volume (`0` to `1`, clamped, scaled by master `voice.volume`) for a specific peer. */
+  setPeerVolume(peerId: string, volume: number): void
+  /** Read local playback volume (`0` to `1`, default `1`) configured for a specific peer. */
+  getPeerVolume(peerId: string): number
   /** Mute (`true`) or unmute (`false`) all incoming remote `<audio>` elements locally. Unmuting also triggers `unlockAudio()`. */
   setDeafened(deafened: boolean): void
+  /** Locally mute (`true`) or unmute (`false`) incoming audio from a specific peer (independent of `deafened`). */
+  setPeerMuted(peerId: string, muted: boolean): void
+  /** Check whether a specific peer is locally muted via `setPeerMuted()`. */
+  isPeerMuted(peerId: string): boolean
   /** Manually trigger synchronous `AudioContext.resume()` + `audio.play()` retry. */
   unlockAudio(): void
   /** Subscribe to any state change in `VoiceSnapshot`. Supports `ListenOptions` (`{ once, signal }`). */
@@ -122,10 +150,13 @@ const defaultAudioConstraints: MediaTrackConstraints = Object.freeze({
 const gestureEvents = ['pointerdown', 'pointerup', 'touchend', 'click', 'keydown'] as const
 const captureOpts: AddEventListenerOptions = { capture: true }
 const maxRemoteStreamsPerPeer = 4
+const maxPeerAudioPrefs = 128
 const minSpeakingIntervalMs = 50
 const maxSpeakingIntervalMs = 60_000
 const defaultSpeakingThreshold = 0.03
 const defaultSpeakingIntervalMs = 180
+const defaultStreamTag = 'voice'
+const streamTagPattern = /^[a-zA-Z0-9._-]{1,32}$/
 
 function isAudioCtxPaused(ctx: AudioContextWithInterrupted | null): boolean {
   return ctx !== null && ctx.state !== 'running' && ctx.state !== 'closed'
@@ -146,10 +177,15 @@ function classifyMicError(err: unknown): MicError {
       message: 'Microphone permission denied'
     })
   }
-  if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+  if (
+    name === 'NotFoundError' ||
+    name === 'DevicesNotFoundError' ||
+    name === 'OverconstrainedError' ||
+    name === 'ConstraintNotSatisfiedError'
+  ) {
     return Object.freeze({
       code: 'not-found',
-      message: 'No microphone device found'
+      message: 'No matching microphone device found'
     })
   }
   if (name === 'NotReadableError' || name === 'TrackStartError') {
@@ -272,7 +308,7 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
   ) {
     throw new TypeError('Expected audioConstraints to be true or a MediaTrackConstraints object')
   }
-  const resolvedConstraints: MediaTrackConstraints | boolean =
+  const baseConstraints: MediaTrackConstraints | true =
     rawConstraints === undefined
       ? { ...defaultAudioConstraints }
       : rawConstraints === true
@@ -284,8 +320,49 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
     throw new TypeError('Expected target peer ID to be a string')
   }
 
+  const streamTag = options?.streamTag ?? defaultStreamTag
+  if (typeof streamTag !== 'string' || !streamTagPattern.test(streamTag)) {
+    throw new TypeError('Invalid streamTag')
+  }
+
+  if (options?.strictStreamTag !== undefined && typeof options.strictStreamTag !== 'boolean') {
+    throw new TypeError('Expected strictStreamTag to be a boolean')
+  }
+  const strictStreamTag = options?.strictStreamTag ?? false
+
   const autoUnlock = options?.autoUnlock !== false
   const speakingDetection = options?.speakingDetection !== false
+
+  let selectedDeviceId: string | null = null
+  if (typeof baseConstraints === 'object' && baseConstraints.deviceId !== undefined) {
+    const rawDev = baseConstraints.deviceId
+    if (typeof rawDev === 'string' && rawDev.trim().length > 0) {
+      selectedDeviceId = rawDev
+    } else if (rawDev && typeof rawDev === 'object' && !Array.isArray(rawDev)) {
+      const candidate =
+        typeof rawDev.exact === 'string'
+          ? rawDev.exact
+          : typeof rawDev.ideal === 'string'
+            ? rawDev.ideal
+            : null
+      if (candidate && candidate.trim().length > 0) selectedDeviceId = candidate
+    }
+  }
+
+  function buildAudioConstraints(deviceOverride: string | null): MediaTrackConstraints | boolean {
+    if (deviceOverride !== null) {
+      const base =
+        typeof baseConstraints === 'object'
+          ? { ...baseConstraints }
+          : { ...defaultAudioConstraints }
+      base.deviceId = { exact: deviceOverride }
+      return base
+    }
+    if (baseConstraints === true) return true
+    const copy = { ...baseConstraints }
+    delete copy.deviceId
+    return copy
+  }
 
   let volume = initialVolume
   let deafened = Boolean(options?.deafened)
@@ -299,7 +376,9 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
   let localMeter: MeterEntry | null = null
   let localTrackCleanups: Array<() => void> = []
   let micEpoch = 0
+  let switchEpoch = 0
   let inFlightMic: Promise<MicStatus> | null = null
+  let swapQueue: Promise<void> = Promise.resolve()
 
   let audioSessionSwitched = false
   let prevAudioSessionType: string | null = null
@@ -312,18 +391,36 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
 
   const remotePeers = new Map<string, Map<string, RemoteStreamEntry>>()
   const speakingPeers = new Set<string>()
+  const peerVolumes = new Map<string, number>()
+  const mutedPeers = new Set<string>()
   const changes = listeners<[VoiceSnapshot]>()
+
+  function effectiveVolumeFor(peerId: string): number {
+    return Math.max(0, Math.min(1, volume * (peerVolumes.get(peerId) ?? 1)))
+  }
+
+  function effectiveMutedFor(peerId: string): boolean {
+    return deafened || mutedPeers.has(peerId)
+  }
+
+  function validatePeerIdArg(peerId: unknown): asserts peerId is string {
+    if (typeof peerId !== 'string' || peerId.length === 0 || peerId.length > 128) {
+      throw new TypeError('Expected a non-empty peerId string')
+    }
+  }
 
   function buildSnapshot(): VoiceSnapshot {
     return Object.freeze({
       micStatus,
       micError,
+      deviceId: selectedDeviceId,
       autoplayBlocked,
       deafened,
       volume,
       selfSpeaking,
       remotePeers: Object.freeze([...remotePeers.keys()]),
-      speakingPeers: Object.freeze([...speakingPeers])
+      speakingPeers: Object.freeze([...speakingPeers]),
+      mutedPeers: Object.freeze([...mutedPeers])
     })
   }
 
@@ -602,6 +699,20 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
     return changed
   }
 
+  function bindLocalTrackEnded(stream: MediaStream): void {
+    for (const cleanup of localTrackCleanups) cleanup()
+    localTrackCleanups = []
+    const onTrackEnded = () => {
+      if (closed || localStream !== stream) return
+      const changed = teardownLocalStream(true)
+      if (changed) emitChange()
+    }
+    for (const track of stream.getAudioTracks()) {
+      track.addEventListener('ended', onTrackEnded, { once: true })
+      localTrackCleanups.push(() => track.removeEventListener('ended', onTrackEnded))
+    }
+  }
+
   function acquireMic(): Promise<MicStatus> {
     if (closed) return Promise.resolve('off')
     if (inFlightMic) return inFlightMic
@@ -617,6 +728,7 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
     }
 
     const epoch = ++micEpoch
+    const requestedDeviceId = selectedDeviceId
     micStatus = 'requesting'
     micError = null
     emitChange()
@@ -627,7 +739,9 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
     const promise = (async (): Promise<MicStatus> => {
       let stream: MediaStream
       try {
-        stream = await navigator.mediaDevices.getUserMedia({ audio: resolvedConstraints })
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: buildAudioConstraints(requestedDeviceId)
+        })
       } catch (err) {
         if (closed || epoch !== micEpoch) return 'off'
         restoreAudioSession()
@@ -653,7 +767,10 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
       }
 
       try {
-        room.addStream(stream, targetPeer)
+        room.addStream(stream, {
+          ...(targetPeer !== undefined ? { to: targetPeer } : {}),
+          tag: streamTag
+        })
       } catch {
         restoreAudioSession()
         for (const track of stream.getTracks()) track.stop()
@@ -667,19 +784,14 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
       }
 
       localStream = stream
+      const actualDeviceId = stream.getAudioTracks()[0]?.getSettings?.().deviceId
+      selectedDeviceId =
+        requestedDeviceId ??
+        (typeof actualDeviceId === 'string' && actualDeviceId.length > 0 ? actualDeviceId : null)
       micStatus = 'live'
       micError = null
 
-      const onTrackEnded = () => {
-        if (closed || localStream !== stream) return
-        const changed = teardownLocalStream(true)
-        if (changed) emitChange()
-      }
-      localTrackCleanups = []
-      for (const track of stream.getAudioTracks()) {
-        track.addEventListener('ended', onTrackEnded, { once: true })
-        localTrackCleanups.push(() => track.removeEventListener('ended', onTrackEnded))
-      }
+      bindLocalTrackEnded(stream)
 
       const meter = createAnalyser(stream)
       localMeter = meter.analyser ? meter : null
@@ -710,10 +822,12 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
     entry.audio.remove()
   }
 
-  function addRemoteStream(peerId: string, stream: MediaStream): void {
+  function addRemoteStream(peerId: string, stream: MediaStream, meta?: PeerStreamMeta): void {
     if (closed || typeof document === 'undefined' || !document.body) return
     if (!stream || typeof stream.getAudioTracks !== 'function') return
     if (stream.getAudioTracks().length === 0) return
+    const incomingTag = meta?.tag
+    if (incomingTag === undefined ? strictStreamTag : incomingTag !== streamTag) return
 
     let byPeer = remotePeers.get(peerId)
     if (!byPeer) {
@@ -727,8 +841,8 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
     audio.autoplay = true
     audio.setAttribute('playsinline', '')
     audio.hidden = true
-    audio.muted = deafened
-    applyAudioVolume(audio, volume)
+    audio.muted = effectiveMutedFor(peerId)
+    applyAudioVolume(audio, effectiveVolumeFor(peerId))
     audio.srcObject = stream
     document.body.append(audio)
 
@@ -788,6 +902,7 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
     if (closed) return
     closed = true
     micEpoch++
+    switchEpoch++
     inFlightMic = null
 
     offStream()
@@ -808,6 +923,8 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
     }
     remotePeers.clear()
     speakingPeers.clear()
+    peerVolumes.clear()
+    mutedPeers.clear()
     autoplayBlocked = false
     stopMeterIfEmpty()
     changes.clear()
@@ -830,8 +947,8 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
       document.addEventListener('visibilitychange', onVisibilityChange)
     }
 
-    for (const [peerId, stream] of getRoomRemoteStreams(room)) {
-      addRemoteStream(peerId, stream)
+    for (const [peerId, stream, meta] of getRoomRemoteStreams(room)) {
+      addRemoteStream(peerId, stream, meta)
     }
   }
 
@@ -841,6 +958,9 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
     },
     get micError() {
       return micError
+    },
+    get deviceId() {
+      return selectedDeviceId
     },
     get autoplayBlocked() {
       return autoplayBlocked
@@ -859,6 +979,9 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
     },
     get speakingPeers() {
       return Object.freeze([...speakingPeers])
+    },
+    get mutedPeers() {
+      return Object.freeze([...mutedPeers])
     },
     getSnapshot: buildSnapshot,
     toggleMic(): Promise<MicStatus> {
@@ -910,9 +1033,159 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
       if (closed) return
       const wasRequesting = inFlightMic !== null
       micEpoch++
+      switchEpoch++
       inFlightMic = null
       const changed = teardownLocalStream(true)
       if (changed || wasRequesting) emitChange()
+    },
+    async switchDevice(deviceId?: string | null): Promise<MicStatus> {
+      let nextDeviceId: string | null = null
+      if (deviceId !== undefined && deviceId !== null && deviceId !== '') {
+        if (typeof deviceId !== 'string' || deviceId.trim().length === 0) {
+          throw new TypeError('Expected deviceId to be a non-empty string, null, or undefined')
+        }
+        nextDeviceId = deviceId
+      }
+      if (closed) return 'off'
+      if (inFlightMic !== null) {
+        micEpoch++
+        switchEpoch++
+        inFlightMic = null
+        selectedDeviceId = nextDeviceId
+        return acquireMic()
+      }
+      if (!localStream || (micStatus !== 'live' && micStatus !== 'muted')) {
+        if (selectedDeviceId !== nextDeviceId) {
+          selectedDeviceId = nextDeviceId
+          emitChange()
+        }
+        return micStatus
+      }
+      if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+        micError = Object.freeze({
+          code: 'insecure-context',
+          message: 'Microphone access requires HTTPS or localhost'
+        })
+        emitChange()
+        return micStatus
+      }
+      if (typeof room.replaceStreamTrack !== 'function') {
+        throw new TypeError('Room instance does not support replaceStreamTrack')
+      }
+
+      const epoch = micEpoch
+      const sEpoch = ++switchEpoch
+      let newStream: MediaStream
+      try {
+        newStream = await navigator.mediaDevices.getUserMedia({
+          audio: buildAudioConstraints(nextDeviceId)
+        })
+      } catch (err) {
+        if (closed) return 'off'
+        if (epoch !== micEpoch || sEpoch !== switchEpoch) return micStatus
+        micError = classifyMicError(err)
+        emitChange()
+        return micStatus
+      }
+
+      if (
+        closed ||
+        epoch !== micEpoch ||
+        sEpoch !== switchEpoch ||
+        !localStream ||
+        isRoomClosed(room)
+      ) {
+        for (const t of newStream.getTracks()) t.stop()
+        return closed ? 'off' : micStatus
+      }
+
+      let resultStatus: MicStatus = micStatus
+      const runSwap = swapQueue.then(async () => {
+        if (
+          closed ||
+          epoch !== micEpoch ||
+          sEpoch !== switchEpoch ||
+          !localStream ||
+          isRoomClosed(room)
+        ) {
+          for (const t of newStream.getTracks()) t.stop()
+          resultStatus = closed ? 'off' : micStatus
+          return
+        }
+        const audioTracks = newStream.getAudioTracks()
+        const newTrack = audioTracks[0]
+        for (const extra of newStream.getTracks()) {
+          if (extra !== newTrack) extra.stop()
+        }
+        const targetStream = localStream
+        const oldTrack = targetStream.getAudioTracks()[0]
+        if (!newTrack || !oldTrack) {
+          newTrack?.stop()
+          resultStatus = micStatus
+          return
+        }
+        newTrack.enabled = micStatus === 'live'
+        for (const cleanup of localTrackCleanups) cleanup()
+        localTrackCleanups = []
+
+        let replaceInvoked = false
+        try {
+          replaceInvoked = true
+          await room.replaceStreamTrack(targetStream, oldTrack, newTrack)
+        } catch (err) {
+          if (replaceInvoked && !targetStream.getTracks().includes(oldTrack)) {
+            oldTrack.stop()
+          }
+          newTrack.stop()
+          if (!closed && epoch === micEpoch && localStream === targetStream) {
+            if (!targetStream.getAudioTracks().length) {
+              teardownLocalStream(true)
+            } else {
+              bindLocalTrackEnded(targetStream)
+            }
+            micError = classifyMicError(err)
+            emitChange()
+          }
+          resultStatus = closed ? 'off' : micStatus
+          return
+        }
+
+        // oldTrack has been removed from targetStream; always release hardware even if cancelled mid-await.
+        oldTrack.stop()
+
+        if (closed || epoch !== micEpoch || localStream !== targetStream) {
+          newTrack.stop()
+          resultStatus = closed ? 'off' : micStatus
+          return
+        }
+        if (sEpoch !== switchEpoch) {
+          // A newer switchDevice() is queued next in swapQueue and will replace newTrack!
+          bindLocalTrackEnded(targetStream)
+          resultStatus = micStatus
+          return
+        }
+
+        bindLocalTrackEnded(targetStream)
+        if (localMeter) {
+          localMeter.source?.disconnect()
+          localMeter.analyser?.disconnect()
+          localMeter = null
+        }
+        const meter = createAnalyser(targetStream)
+        localMeter = meter.analyser ? meter : null
+        ensureMeter()
+
+        const actualDeviceId = newTrack.getSettings?.().deviceId
+        selectedDeviceId =
+          nextDeviceId ??
+          (typeof actualDeviceId === 'string' && actualDeviceId.length > 0 ? actualDeviceId : null)
+        micError = null
+        emitChange()
+        resultStatus = micStatus
+      })
+      swapQueue = runSwap.catch(() => {})
+      await runSwap
+      return resultStatus
     },
     setVolume(nextVolume: number): void {
       if (typeof nextVolume !== 'number' || !Number.isFinite(nextVolume)) {
@@ -922,25 +1195,101 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
       const clamped = Math.max(0, Math.min(1, nextVolume))
       if (clamped === volume) return
       volume = clamped
-      for (const byPeer of remotePeers.values()) {
+      for (const [peerId, byPeer] of remotePeers) {
+        const eff = effectiveVolumeFor(peerId)
         for (const entry of byPeer.values()) {
-          applyAudioVolume(entry.audio, clamped)
+          applyAudioVolume(entry.audio, eff)
         }
       }
       emitChange()
+    },
+    setPeerVolume(peerId: string, nextPeerVolume: number): void {
+      validatePeerIdArg(peerId)
+      if (typeof nextPeerVolume !== 'number' || !Number.isFinite(nextPeerVolume)) {
+        throw new RangeError('Expected a finite volume')
+      }
+      if (closed) return
+      const clamped = Math.max(0, Math.min(1, nextPeerVolume))
+      const prev = peerVolumes.get(peerId) ?? 1
+      if (clamped === prev) return
+      if (clamped === 1) {
+        peerVolumes.delete(peerId)
+      } else {
+        if (!peerVolumes.has(peerId) && peerVolumes.size >= maxPeerAudioPrefs) {
+          let victim: string | undefined
+          for (const k of peerVolumes.keys()) {
+            if (!remotePeers.has(k)) {
+              victim = k
+              break
+            }
+          }
+          victim ??= peerVolumes.keys().next().value
+          if (victim !== undefined) peerVolumes.delete(victim)
+        }
+        peerVolumes.delete(peerId)
+        peerVolumes.set(peerId, clamped)
+      }
+      const byPeer = remotePeers.get(peerId)
+      if (byPeer) {
+        const eff = effectiveVolumeFor(peerId)
+        for (const entry of byPeer.values()) {
+          applyAudioVolume(entry.audio, eff)
+        }
+      }
+      emitChange()
+    },
+    getPeerVolume(peerId: string): number {
+      if (typeof peerId !== 'string' || peerId.length === 0) return 1
+      return peerVolumes.get(peerId) ?? 1
     },
     setDeafened(nextDeafened: boolean): void {
       if (closed) return
       const next = Boolean(nextDeafened)
       if (next === deafened) return
       deafened = next
-      for (const byPeer of remotePeers.values()) {
+      for (const [peerId, byPeer] of remotePeers) {
+        const effMuted = effectiveMutedFor(peerId)
         for (const entry of byPeer.values()) {
-          entry.audio.muted = next
+          entry.audio.muted = effMuted
         }
       }
       if (!next) unlockAudio()
       emitChange()
+    },
+    setPeerMuted(peerId: string, muted: boolean): void {
+      validatePeerIdArg(peerId)
+      if (closed) return
+      const next = Boolean(muted)
+      const was = mutedPeers.has(peerId)
+      if (next === was) return
+      if (next) {
+        if (mutedPeers.size >= maxPeerAudioPrefs) {
+          let victim: string | undefined
+          for (const k of mutedPeers) {
+            if (!remotePeers.has(k)) {
+              victim = k
+              break
+            }
+          }
+          victim ??= mutedPeers.values().next().value
+          if (victim !== undefined) mutedPeers.delete(victim)
+        }
+        mutedPeers.add(peerId)
+      } else {
+        mutedPeers.delete(peerId)
+      }
+      const byPeer = remotePeers.get(peerId)
+      if (byPeer) {
+        const effMuted = effectiveMutedFor(peerId)
+        for (const entry of byPeer.values()) {
+          entry.audio.muted = effMuted
+        }
+      }
+      if (!next && !deafened) unlockAudio()
+      emitChange()
+    },
+    isPeerMuted(peerId: string): boolean {
+      return typeof peerId === 'string' && mutedPeers.has(peerId)
     },
     unlockAudio,
     onChange(fn, listenOpts) {

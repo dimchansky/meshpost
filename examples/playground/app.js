@@ -129,11 +129,15 @@ const canvas = createPlaygroundCanvas({
 const voice = createVoiceController({
   voiceBtn: el('voiceToggle'),
   stopMicBtn: el('stopMic'),
+  micSelect: el('micSelect'),
   audioUnlockBtn: el('audioUnlock'),
   getMesh: () => mesh,
   onStatusMessage: (text, isError = false) => appendSystemMessage(text, isError),
   onChange: () => {
-    if (mesh) updateSpeakingIndicators()
+    if (mesh) {
+      updateSpeakingIndicators()
+      renderPeerDetails()
+    }
   }
 })
 
@@ -875,7 +879,8 @@ function renderStatus() {
 
 function formatPeerMeta(stats, peerId) {
   const parts = []
-  if (peerId && voice.hasRemoteAudio(peerId)) parts.push('🔊')
+  if (peerId && voice.isPeerMuted(peerId)) parts.push('🔇')
+  else if (peerId && voice.hasRemoteAudio(peerId)) parts.push('🔊')
   if (stats) {
     if (stats.rttMs !== null) parts.push(stats.rttMs + ' ms')
     if (stats.route === 'relay') parts.push('relay')
@@ -953,6 +958,16 @@ function renderPeerDetails() {
   const busy = pingingPeers.has(inspectedPeer)
   pingBtn.disabled = busy
   pingBtn.textContent = busy ? 'Pinging…' : 'Ping (RPC)'
+  const muted = voice.isPeerMuted(inspectedPeer)
+  const muteBtn = el('mutePeerBtn')
+  muteBtn.setAttribute('aria-pressed', String(muted))
+  muteBtn.textContent = muted ? 'Unmute' : 'Mute'
+  const pct = Math.round(voice.getPeerVolume(inspectedPeer) * 100)
+  const volInput = el('peerVolume')
+  if (document.activeElement !== volInput) {
+    volInput.value = String(pct)
+  }
+  el('peerVolumeValue').textContent = pct + '%'
   details.hidden = false
 }
 
@@ -1386,6 +1401,21 @@ el('pingPeerBtn').onclick = async () => {
     pingingPeers.delete(target)
     if (mesh === activeMesh) renderPeerDetails()
   }
+}
+
+el('mutePeerBtn').onclick = () => {
+  if (!mesh || !inspectedPeer || !mesh.peers.includes(inspectedPeer)) return
+  const nextMuted = !voice.isPeerMuted(inspectedPeer)
+  voice.setPeerMuted(inspectedPeer, nextMuted)
+  renderPeerDetails()
+  updateSpeakingIndicators()
+}
+
+el('peerVolume').oninput = () => {
+  if (!mesh || !inspectedPeer || !mesh.peers.includes(inspectedPeer)) return
+  const pct = Math.max(0, Math.min(100, Number(el('peerVolume').value) || 0))
+  el('peerVolumeValue').textContent = Math.round(pct) + '%'
+  voice.setPeerVolume(inspectedPeer, pct / 100)
 }
 
 el('messagePeerBtn').onclick = () => {

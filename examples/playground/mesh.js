@@ -12,7 +12,7 @@
 //   - createCodecChannel() + jsonCodec() for typed chat & direct messages
 //   - createRpc() for reliable request-response P2P ping & clock-offset diagnostics
 //   - createBlobChannel() for >16 KiB canvas snapshots & P2P file/image transfers
-//   - createVoice() for headless P2P voice chat, soft-mute, & iOS autoplay unlock
+//   - createVoice() for tagged P2P voice, zero-renegotiation mic switch, & per-peer volume/mute
 //   - ListenOptions ({ signal }) for one-line teardown of all subscriptions
 //   - room.onError() structured diagnostics & room.getStats() link metrics
 // =============================================================================
