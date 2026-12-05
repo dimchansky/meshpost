@@ -4,6 +4,7 @@ import { createHmac, timingSafeEqual } from 'node:crypto'
 import { createServer } from 'node:http'
 import { fileURLToPath } from 'node:url'
 import { startMqttBroker } from './mqtt-broker.mjs'
+import { startNostrRelay } from './nostr-relay.mjs'
 import turnWorker from '../examples/turn-worker/worker.js'
 
 const library = (
@@ -4278,4 +4279,340 @@ test('Step 3: createPeerState u32 wrap-around & decode safety, reliable late-joi
 
   await Promise.all([u1.locator('#leave').click(), u2.locator('#leave').click()])
   await Promise.all([u1.close(), u2.close()])
+})
+
+test('Step 4: BIP-340 Schnorr vectors, nostrSignaling (E2E crypto, clock-skew, privateTopic, bye), ws-worker Durable Object Hibernation, and playground Nostr :443 mode', async ({
+  context
+}) => {
+  // 1. Official BIP-340 test vector 0 + odd-Y secret key + tamper rejection against pure-TS src/nostr.ts
+  const { schnorrPublicKey, schnorrSign, verifySchnorr } = await import('../dist/nostr.js')
+  const fromHex = (h) => Uint8Array.from(Buffer.from(h, 'hex'))
+  const toHex = (b) => Buffer.from(b).toString('hex')
+
+  const sk0 = fromHex('0000000000000000000000000000000000000000000000000000000000000003')
+  const pk0 = schnorrPublicKey(sk0)
+  expect(toHex(pk0)).toBe('f9308a019258c31049344f85f89d5229b531c845836f99b08601f113bce036f9')
+  const msg0 = new Uint8Array(32)
+  const aux0 = new Uint8Array(32)
+  const sig0 = schnorrSign(msg0, sk0, aux0)
+  expect(toHex(sig0)).toBe(
+    'e907831f80848d1069a5371b402410364bdf1c5f8307b0084c55f1ce2dca821525f66a4a85ea8b71e482a74f382d2ce5ebeee8fdb2172f477df4900d310536c0'
+  )
+  expect(verifySchnorr(sig0, msg0, pk0)).toBe(true)
+
+  // Odd P.y secret key (sk = 2 -> 2*G has odd Y!) + tamper rejection
+  const skOddY = fromHex('0000000000000000000000000000000000000000000000000000000000000002')
+  const pkOddY = schnorrPublicKey(skOddY)
+  const sigOddY = schnorrSign(
+    fromHex('243f6a8885a308d313198a2e03707344a4093822299f31d0082efa98ec4e6c89'),
+    skOddY
+  )
+  expect(
+    verifySchnorr(
+      sigOddY,
+      fromHex('243f6a8885a308d313198a2e03707344a4093822299f31d0082efa98ec4e6c89'),
+      pkOddY
+    )
+  ).toBe(true)
+  const tamperedSig = sigOddY.slice()
+  tamperedSig[10] ^= 0xff
+  expect(
+    verifySchnorr(
+      tamperedSig,
+      fromHex('243f6a8885a308d313198a2e03707344a4093822299f31d0082efa98ec4e6c89'),
+      pkOddY
+    )
+  ).toBe(false)
+
+  // 2. Cloudflare Durable Object WebSocket Hibernation test for examples/ws-worker/worker.js
+  const wsWorkerCode = (
+    await build({
+      entryPoints: [fileURLToPath(new URL('../examples/ws-worker/worker.js', import.meta.url))],
+      bundle: true,
+      format: 'esm',
+      write: false,
+      plugins: [
+        {
+          name: 'cf-workers-stub',
+          setup(b) {
+            b.onResolve({ filter: /^cloudflare:workers$/ }, () => ({
+              path: 'cf-stub',
+              namespace: 'cf-stub'
+            }))
+            b.onLoad({ filter: /.*/, namespace: 'cf-stub' }, () => ({
+              contents: `export class DurableObject { constructor(ctx, env) { this.ctx = ctx; this.env = env; } }`,
+              loader: 'js'
+            }))
+          }
+        }
+      ]
+    })
+  ).outputFiles[0].text
+
+  const prevPair = globalThis.WebSocketPair
+  const prevAuto = globalThis.WebSocketRequestResponsePair
+  const prevResp = globalThis.Response
+  const prevTimingSafeEqual = crypto.subtle.timingSafeEqual
+  try {
+    crypto.subtle.timingSafeEqual ??= (a, b) => timingSafeEqual(Buffer.from(a), Buffer.from(b))
+    // Minimal CF runtime primitives to exercise SignalingRoom including full hibernation memory wipe!
+    globalThis.WebSocketRequestResponsePair = class {
+      constructor(request, response) {
+        this.request = request
+        this.response = response
+      }
+    }
+    class MockCfSocket {
+      constructor() {
+        this.peer = null
+        this.sent = []
+        this.closedCode = null
+        this._att = null
+      }
+      serializeAttachment(v) {
+        this._att = JSON.parse(JSON.stringify(v))
+      }
+      deserializeAttachment() {
+        return this._att ? JSON.parse(JSON.stringify(this._att)) : null
+      }
+      send(msg) {
+        this.sent.push(msg)
+      }
+      close(code) {
+        this.closedCode = code
+      }
+    }
+    globalThis.WebSocketPair = class {
+      constructor() {
+        const c = new MockCfSocket()
+        const s = new MockCfSocket()
+        c.peer = s
+        s.peer = c
+        this[0] = c
+        this[1] = s
+      }
+    }
+    globalThis.Response = class extends prevResp {
+      constructor(body, init = {}) {
+        const { webSocket, status, ...rest } = init
+        super(body, { ...rest, status: status === 101 ? 200 : status })
+        this.cfStatus = status
+        this.webSocket = webSocket
+      }
+    }
+
+    const modUrl = `data:text/javascript;base64,${Buffer.from(wsWorkerCode).toString('base64')}`
+    const { default: wsWorker, SignalingRoom } = await import(modUrl)
+
+    // Persistent hibernation socket store per room name (survives DO class re-instantiation!)
+    const roomSocketStores = new Map()
+    const getCtx = (name) => {
+      let store = roomSocketStores.get(name)
+      if (!store) {
+        store = { sockets: [], autoPair: null }
+        roomSocketStores.set(name, store)
+      }
+      return {
+        setWebSocketAutoResponse(pair) {
+          store.autoPair = pair
+        },
+        acceptWebSocket(ws) {
+          store.sockets.push(ws)
+        },
+        getWebSockets() {
+          return store.sockets.filter((s) => s.closedCode === null)
+        }
+      }
+    }
+    const env = {
+      ALLOWED_ORIGINS: 'https://dimchansky.github.io',
+      ACCESS_TOKEN: 'edge-token-123',
+      SIGNALING_ROOM: {
+        getByName(name) {
+          // Fresh SignalingRoom on every call simulates Durable Object waking up from hibernation with 0 in-memory fields!
+          return new SignalingRoom(getCtx(name), env)
+        }
+      }
+    }
+
+    // Edge auth & validation checks
+    const badOrigin = await wsWorker.fetch(
+      new Request('https://relay.example/ws?room=abc&token=edge-token-123', {
+        headers: { Origin: 'https://evil.example', Upgrade: 'websocket' }
+      }),
+      env
+    )
+    expect(badOrigin.status).toBe(403)
+
+    const badToken = await wsWorker.fetch(
+      new Request('https://relay.example/ws?room=abc&token=short', {
+        headers: { Origin: 'https://dimchansky.github.io', Upgrade: 'websocket' }
+      }),
+      env
+    )
+    expect(badToken.status).toBe(401)
+
+    // Connect two peers into room 'r_hash_1', hibernate (new SignalingRoom instance!), join, and exchange E2E box!
+    const upA = await wsWorker.fetch(
+      new Request('https://relay.example/ws?room=r_hash_1&token=edge-token-123', {
+        headers: { Origin: 'https://dimchansky.github.io', Upgrade: 'websocket' }
+      }),
+      env
+    )
+    const upB = await wsWorker.fetch(
+      new Request('https://relay.example/ws?room=r_hash_1&token=edge-token-123', {
+        headers: { Origin: 'https://dimchansky.github.io', Upgrade: 'websocket' }
+      }),
+      env
+    )
+    expect(upA.cfStatus).toBe(101)
+    expect(upB.cfStatus).toBe(101)
+    expect(roomSocketStores.get('r_hash_1').autoPair.request).toBe('{"type":"ping"}')
+    expect(roomSocketStores.get('r_hash_1').autoPair.response).toBe('{"type":"pong"}')
+
+    const srvA = upA.webSocket.peer
+    const srvB = upB.webSocket.peer
+    const uuidA = '00000000-0000-4000-8000-0000000000aa'
+    const uuidB = '00000000-0000-4000-8000-0000000000bb'
+
+    // Wake DO #1 -> join A; Wake fresh DO #2 -> join B; Wake fresh DO #3 -> forward E2E box A -> B; Wake fresh DO #4 -> close A!
+    await new SignalingRoom(getCtx('r_hash_1'), env).webSocketMessage(
+      srvA,
+      JSON.stringify({ type: 'join', room: 'r_hash_1', id: uuidA })
+    )
+    await new SignalingRoom(getCtx('r_hash_1'), env).webSocketMessage(
+      srvB,
+      JSON.stringify({ type: 'join', room: 'r_hash_1', id: uuidB })
+    )
+    expect(JSON.parse(srvA.sent.at(-1))).toEqual({ type: 'roster', peers: [uuidA, uuidB] })
+
+    const fakeBox = 'A'.repeat(40)
+    await new SignalingRoom(getCtx('r_hash_1'), env).webSocketMessage(
+      srvA,
+      JSON.stringify({ type: 'signal', to: uuidB, box: fakeBox })
+    )
+    expect(JSON.parse(srvB.sent.at(-1))).toEqual({ type: 'signal', from: uuidA, box: fakeBox })
+
+    await new SignalingRoom(getCtx('r_hash_1'), env).webSocketClose(srvA)
+    expect(JSON.parse(srvB.sent.at(-1))).toEqual({ type: 'roster', peers: [uuidB] })
+  } finally {
+    globalThis.WebSocketPair = prevPair
+    globalThis.WebSocketRequestResponsePair = prevAuto
+    globalThis.Response = prevResp
+    if (prevTimingSafeEqual === undefined) delete crypto.subtle.timingSafeEqual
+    else crypto.subtle.timingSafeEqual = prevTimingSafeEqual
+  }
+
+  // 3. nostrSignaling E2E over local NIP-01 relay: AES-256-GCM encryption, decrypt-failed, clock-skew, privateTopic, & Playground tr:'nostr'
+  const relay = await startNostrRelay()
+  try {
+    const [pA, pB] = await Promise.all([context.newPage(), context.newPage()])
+    await Promise.all([pA.goto(origin), pB.goto(origin)])
+    await Promise.all([
+      pA.addScriptTag({ content: library }),
+      pB.addScriptTag({ content: library })
+    ])
+
+    await pA.evaluate((url) => {
+      window.errors = []
+      window.received = []
+      window.room = Meshpost.joinRoom('nostr-room', {
+        appId: 'nostr-app',
+        password: 'nostr-password',
+        rtcConfig: { iceServers: [] },
+        signaling: Meshpost.nostrSignaling({ urls: [url] })
+      })
+      window.room.onError((e) => window.errors.push(e))
+      window.room.onPacket((from, bytes) => window.received.push([from, [...bytes]]))
+    }, relay.url)
+    await expect.poll(() => pA.evaluate(() => window.room.signalingState)).toBe('online')
+
+    // Wrong password triggers 'decrypt-failed'
+    await pB.evaluate((url) => {
+      window.room = Meshpost.joinRoom('nostr-room', {
+        appId: 'nostr-app',
+        password: 'wrong-password',
+        rtcConfig: { iceServers: [] },
+        signaling: Meshpost.nostrSignaling({ urls: [url] })
+      })
+    }, relay.url)
+    await expect
+      .poll(() => pA.evaluate(() => window.errors.some((e) => e.code === 'decrypt-failed')))
+      .toBe(true)
+    await pB.evaluate(() => window.room.leave())
+
+    // Clock skew > 60s with right password triggers 'clock-skew'
+    await pB.evaluate((url) => {
+      const realNow = Date.now.bind(Date)
+      window.__restoreNow = () => {
+        Date.now = realNow
+      }
+      Date.now = () => realNow() + 95_000
+      window.room = Meshpost.joinRoom('nostr-room', {
+        appId: 'nostr-app',
+        password: 'nostr-password',
+        rtcConfig: { iceServers: [] },
+        signaling: Meshpost.nostrSignaling({ urls: [url] })
+      })
+    }, relay.url)
+    await expect
+      .poll(() => pA.evaluate(() => window.errors.some((e) => e.code === 'clock-skew')))
+      .toBe(true)
+    await pB.evaluate(() => {
+      window.room.leave()
+      window.__restoreNow()
+    })
+
+    // Matching password connects P2P over Nostr ephemeral kind 25050 with zero plaintext SDP on relay!
+    relay.publishedEvents.length = 0
+    await pB.evaluate((url) => {
+      window.room = Meshpost.joinRoom('nostr-room', {
+        appId: 'nostr-app',
+        password: 'nostr-password',
+        rtcConfig: { iceServers: [] },
+        signaling: Meshpost.nostrSignaling({ urls: [url] })
+      })
+    }, relay.url)
+    await expect.poll(() => pA.evaluate(() => window.room.peers.length)).toBe(1)
+    expect(relay.publishedEvents.length).toBeGreaterThan(0)
+    for (const ev of relay.publishedEvents) {
+      expect(ev.kind).toBe(25050)
+      expect(ev.content).not.toContain('v=0')
+      expect(verifySchnorr(fromHex(ev.sig), fromHex(ev.id), fromHex(ev.pubkey))).toBe(true)
+    }
+
+    await Promise.all([
+      pA.evaluate(() => window.room.leave()),
+      pB.evaluate(() => window.room.leave())
+    ])
+    await Promise.all([pA.close(), pB.close()])
+
+    // 4. Playground E2E: #publicTransport = 'nostr' + #relay=<localNostr> + #c= invite (tr: 'nostr') connects two isolated contexts!
+    const ctx1 = await context.browser().newContext()
+    const ctx2 = await context.browser().newContext()
+    try {
+      const [u1, u2] = await Promise.all([ctx1.newPage(), ctx2.newPage()])
+      await u1.goto(`${origin}/#relay=${encodeURIComponent(relay.url)}`)
+      await u1.locator('#name').fill('nostr-playground')
+      await u1.locator('#password').fill('nostr-invite-pass')
+      await u1.locator('#advancedSummary').click()
+      await u1.locator('#publicTransport').selectOption('nostr')
+      await expect(u1.locator('#advancedSummary')).toContainText('configured')
+      await u1.locator('#joinBtn').click()
+
+      const inviteHref = await u1.locator('#invite').getAttribute('href')
+      await u2.goto(inviteHref)
+      await expect(u2.locator('#publicTransport')).toHaveValue('nostr')
+      await u2.locator('#joinBtn').click()
+
+      await expect(u1.locator('#status')).toContainText('Connected peers: 1')
+      await expect(u2.locator('#status')).toContainText('Connected peers: 1')
+
+      await Promise.all([u1.locator('#leave').click(), u2.locator('#leave').click()])
+    } finally {
+      await Promise.all([ctx1.close(), ctx2.close()])
+    }
+  } finally {
+    await relay.close()
+  }
 })

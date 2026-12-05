@@ -1,0 +1,85 @@
+# Meshpost WebSocket Signaling Relay (Cloudflare Worker + Durable Object)
+
+This zero-dependency Cloudflare Worker + **Durable Object (WebSocket Hibernation)** provides a production-ready, globally sharded signaling server (`wss://`) for `wsSignaling()`.
+
+It handles **only** initial room discovery and WebRTC SDP/ICE setup frames — **application data, files, and voice never pass through the Worker**, and when a room `password` is set, signaling payloads arrive as opaque `AES-256-GCM` ciphertexts (`box`).
+
+---
+
+## Architecture & Why WebSocket Hibernation Costs Near $0
+
+```mermaid
+flowchart LR
+  PeerA["Browser A<br/>wsSignaling(wss://.../ws)"]
+  PeerB["Browser B<br/>wsSignaling(wss://.../ws)"]
+
+  subgraph CF["Cloudflare Edge"]
+    Edge["Stateless Worker<br/>Checks ALLOWED_ORIGINS + ?room="]
+    DO["SignalingRoom Durable Object<br/>(1 instance per hashed roomKey)<br/>WebSocket Hibernation"]
+  end
+
+  PeerA -- "1. WSS Upgrade (?room=roomKey)" --> Edge
+  PeerB -- "1. WSS Upgrade (?room=roomKey)" --> Edge
+  Edge -- "getByName(roomKey)" --> DO
+  DO -- "2. Roster & E2E encrypted box" --> PeerA
+  DO -- "2. Roster & E2E encrypted box" --> PeerB
+  PeerA <-- "3. Direct WebRTC P2P DataChannel / Media" --> PeerB
+```
+
+- **Per-room horizontal sharding (`getByName(room)`):** `wsSignaling()` automatically appends `?room=<roomKey>` (`namespaceHash(appId:room)` or HKDF `'p_' + privateId` when `privateTopic: true`) to the WebSocket URL, so every room gets its own isolated `SignalingRoom` Durable Object with zero global bottleneck.
+- **WebSocket Hibernation (`acceptWebSocket` + `serializeAttachment`):** Once peers finish their ~200 ms WebRTC handshake, the Durable Object **hibernates out of memory** while keeping WebSocket connections open.
+- **Zero-wake keepalives (`setWebSocketAutoResponse`):** `wsSignaling()`'s 25-second `{"type":"ping"}` frames are answered with `{"type":"pong"}` directly by Cloudflare's edge runtime **without waking the Durable Object**.
+
+---
+
+## Configuration Reference
+
+| Variable / Secret | Where to set          | Required | Description                                                                                      |
+| ----------------- | --------------------- | -------- | ------------------------------------------------------------------------------------------------ |
+| `ALLOWED_ORIGINS` | `wrangler.jsonc`      | Yes      | Comma-separated allowed browser origins (no trailing slash), e.g. `https://dimchansky.github.io` |
+| `ACCESS_TOKEN`    | `wrangler secret put` | No       | Optional shared token checked in constant time against `?token=<ACCESS_TOKEN>` on the WS URL     |
+
+---
+
+## Deploy in 3 Commands
+
+1. Sign in to Cloudflare from `examples/ws-worker/`:
+
+   ```sh
+   cd examples/ws-worker
+   npx wrangler login
+   ```
+
+2. Edit `ALLOWED_ORIGINS` in [wrangler.jsonc](./wrangler.jsonc) to list your app origin(s) (for example `https://your-app.example,http://127.0.0.1:4173`).
+
+3. Deploy:
+
+   ```sh
+   npx wrangler deploy
+   ```
+
+   _(Optional)_ Require a shared token on WebSocket URLs (`wss://meshpost-ws-relay.<subdomain>.workers.dev/ws?token=...`):
+
+   ```sh
+   npx wrangler secret put ACCESS_TOKEN
+   ```
+
+---
+
+## Use with `@dimchansky/meshpost` or the Playground
+
+```ts
+import { joinRoom, withLocalTabs, wsSignaling } from '@dimchansky/meshpost'
+
+const room = joinRoom('lobby', {
+  appId: 'my-app',
+  password: 'shared-room-password', // E2E-encrypts SDP/ICE with AES-256-GCM (Worker sees opaque `box`)
+  signaling: withLocalTabs(
+    wsSignaling('wss://meshpost-ws-relay.<your-subdomain>.workers.dev/ws', {
+      privateTopic: true // Optional: hides room correlation on the Worker via HKDF privateId
+    })
+  )
+})
+```
+
+In the **Meshpost Playground**, expand **Advanced**, paste `wss://meshpost-ws-relay.<your-subdomain>.workers.dev/ws` into **Signaling WebSocket URL**, and click **Join room** — the compact `#c=...` invite URL automatically shares the `ws` URL with invited participants.

@@ -162,6 +162,7 @@ function initTheme() {
 function updateAdvancedSummary() {
   const configured =
     el('privateTopic').checked ||
+    el('publicTransport').value !== 'auto' ||
     el('turnUrl').value.trim().length > 0 ||
     el('wsUrl').value.trim().length > 0
   el('advancedSummary').textContent = configured
@@ -221,6 +222,10 @@ function applySavedSessionToForm(saved) {
   const passwordSupported = applyPasswordAvailability()
   el('password').value = passwordSupported ? saved.pass : ''
   el('privateTopic').checked = Boolean(saved.privateTopic && passwordSupported && saved.pass)
+  el('publicTransport').value =
+    saved.publicTransport === 'nostr' || saved.publicTransport === 'mqtt'
+      ? saved.publicTransport
+      : 'auto'
   syncPrivateTopicAvailability()
   el('wsUrl').value = saved.wsUrl || ''
   if (saved.turnUrl) {
@@ -254,6 +259,7 @@ function initSetupForm() {
   el('name').addEventListener('input', updateModeToggleHref)
   el('password').addEventListener('input', syncPrivateTopicAvailability)
   el('privateTopic').addEventListener('change', updateAdvancedSummary)
+  el('publicTransport').addEventListener('change', updateAdvancedSummary)
   el('turnUrl').addEventListener('input', updateAdvancedSummary)
   el('wsUrl').addEventListener('input', updateAdvancedSummary)
   el('rememberTurn').addEventListener('change', () => {
@@ -294,6 +300,10 @@ function initSetupForm() {
   el('privateTopic').checked = Boolean(
     invite?.privateTopic && !activeMode && el('password').value.trim().length > 0
   )
+  el('publicTransport').value =
+    !activeMode && (invite?.publicTransport === 'nostr' || invite?.publicTransport === 'mqtt')
+      ? invite.publicTransport
+      : 'auto'
   syncPrivateTopicAvailability()
 
   el('wsUrl').value = invite?.wsUrl || ''
@@ -342,6 +352,9 @@ async function connectRoom(name) {
     const privateTopic = Boolean(
       !useManual && pass && !el('privateTopic').disabled && el('privateTopic').checked
     )
+    const rawTransport = el('publicTransport').value
+    const publicTransport =
+      !useManual && (rawTransport === 'nostr' || rawTransport === 'mqtt') ? rawTransport : 'auto'
     const turnUrl = useManual ? '' : el('turnUrl').value.trim()
     const turnKey = useManual || !turnUrl ? '' : el('turnKey').value.trim()
     myName = sanitizeName(el('displayName').value)
@@ -371,6 +384,7 @@ async function connectRoom(name) {
         roomName: name,
         password: pass,
         privateTopic,
+        publicTransport,
         useManual,
         relayUrl,
         wsUrl,
@@ -539,6 +553,7 @@ async function connectRoom(name) {
       room: name,
       pass,
       ...(effectivePrivateTopic ? { privateTopic: true } : {}),
+      ...(publicTransport !== 'auto' ? { publicTransport } : {}),
       ...(useManual ? { mode: 'manual' } : {}),
       ...(relayUrl ? { relay: relayUrl } : {}),
       ...(wsUrl ? { wsUrl } : {}),
@@ -553,6 +568,7 @@ async function connectRoom(name) {
         room: name,
         pass,
         privateTopic: effectivePrivateTopic,
+        publicTransport,
         mode: useManual ? 'manual' : undefined,
         relay: relayUrl,
         wsUrl,

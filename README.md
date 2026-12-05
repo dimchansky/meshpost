@@ -95,15 +95,16 @@ Meshpost connects browsers directly to send small binary packets (up to 16 KiB) 
 
 Browsers need a signaling adapter only to find each other and start the connection. After that, data travels directly between browsers.
 
-| Adapter                      | Best for                                                                      | Server needed?     |
-| ---------------------------- | ----------------------------------------------------------------------------- | ------------------ |
-| `mqttSignaling(options?)`    | Different browsers, devices, and networks out of the box                      | No (public relays) |
-| `wsSignaling(url, options?)` | Production apps with your own WebSocket signaling server (`wss://`)           | Your WS server     |
-| `tabSignaling()`             | Multiple tabs in the same browser profile (works offline)                     | No                 |
-| `manualSignaling(outgoing)`  | Completely offline browsers (no network needed) by copying and pasting text   | No                 |
-| `withLocalTabs(primary)`     | Instant same-browser tabs + remote MQTT/WebSocket with accurate network state | Same as `primary`  |
-| `combineSignaling(...list)`  | Composing multiple network adapters (stays `'online'` if any child is online) | Depends on list    |
-| Custom `Signaling`           | Custom transports (such as Server-Sent Events or an existing backend channel) | Your server        |
+| Adapter                      | Best for                                                                      | Server needed?      |
+| ---------------------------- | ----------------------------------------------------------------------------- | ------------------- |
+| `mqttSignaling(options?)`    | Different browsers, devices, and networks out of the box                      | No (public relays)  |
+| `nostrSignaling(options?)`   | Corporate/school Wi-Fi blocking MQTT ports (runs over port-443 `wss://`)      | No (public relays)  |
+| `wsSignaling(url, options?)` | Production apps with your own WebSocket relay (see `examples/ws-worker/`)     | Your WS / CF Worker |
+| `tabSignaling()`             | Multiple tabs in the same browser profile (works offline)                     | No                  |
+| `manualSignaling(outgoing)`  | Completely offline browsers (no network needed) by copying and pasting text   | No                  |
+| `withLocalTabs(primary)`     | Instant same-browser tabs + remote MQTT/Nostr/WS with accurate network state  | Same as `primary`   |
+| `combineSignaling(...list)`  | Composing multiple network adapters (e.g. `mqttSignaling` + `nostrSignaling`) | Depends on list     |
+| Custom `Signaling`           | Custom transports (such as Server-Sent Events or an existing backend channel) | Your server         |
 
 ### Local tabs (`tabSignaling`)
 
@@ -136,7 +137,7 @@ manual.accept(pastedTextFromPeer) // Paste incoming contact cards and replies he
 manual.forget(oldPeerId) // Optional: stop retrying an old contact.
 ```
 
-> **Password note:** Pass `password: 'secret'` to `joinRoom()` so only peers with the same password can join the room. With `mqttSignaling()` and `wsSignaling()` (by default), this also end-to-end encrypts setup messages with `AES-256-GCM` so relays only see opaque ciphertexts. Browsers expose Web Crypto (`crypto.subtle`) only on `https://` pages or `http://localhost` (`127.0.0.1`), so using `password` with `mqttSignaling()` or default `wsSignaling()` on `file://` or plain `http://<lan-ip>` throws an error (pass `{ encrypt: false }` to `wsSignaling()` only for plaintext HTTP LAN testing; `tabSignaling()` and `manualSignaling()` work everywhere). Pass `{ privateTopic: true }` to `mqttSignaling()` or `wsSignaling()` when you also want to derive the relay topic/room key cryptographically from `password` (disabling `'decrypt-failed'` wrong-password hints).
+> **Password note:** Pass `password: 'secret'` to `joinRoom()` so only peers with the same password can join the room. With `mqttSignaling()`, `nostrSignaling()`, and `wsSignaling()` (by default), this also end-to-end encrypts setup messages with `AES-256-GCM` so relays only see opaque ciphertexts. Browsers expose Web Crypto (`crypto.subtle`) only on `https://` pages or `http://localhost` (`127.0.0.1`), so using `password` with `mqttSignaling()`, `nostrSignaling()`, or default `wsSignaling()` on `file://` or plain `http://<lan-ip>` throws an error (pass `{ encrypt: false }` to `wsSignaling()` only for plaintext HTTP LAN testing; `tabSignaling()` and `manualSignaling()` work everywhere). Pass `{ privateTopic: true }` to `mqttSignaling()`, `nostrSignaling()`, or `wsSignaling()` when you also want to derive the relay topic/tag/room key cryptographically from `password` (disabling `'decrypt-failed'` wrong-password hints).
 
 ## Public API reference
 
@@ -151,7 +152,7 @@ Creates a room, assigns a random peer ID (`room.id`), and immediately starts loo
 | ----------------------- | ------------------------- | ------------------- | ---------------------------------------------------------------------------------------------------------------- |
 | `signaling`             | `Signaling`               | _(required)_        | Adapter that helps browsers find each other and start direct connections.                                        |
 | `appId`                 | `string`                  | `'meshpost'`        | Keeps your app's rooms separate from other apps on the same relay (`[a-zA-Z0-9._-]{1,64}`).                      |
-| `password`              | `string`                  | `undefined`         | Optional shared password. Isolates rooms and end-to-end encrypts setup messages on MQTT & WebSocket.             |
+| `password`              | `string`                  | `undefined`         | Optional shared password. Isolates rooms and end-to-end encrypts setup messages on MQTT, Nostr, & WebSocket.     |
 | `turnConfig`            | `readonly RTCIceServer[]` | `[]`                | Extra TURN (or STUN) servers appended to `rtcConfig.iceServers` (or `defaultIceServers` when omitted).           |
 | `rtcConfig`             | `RTCConfiguration`        | `defaultIceServers` | Custom WebRTC config. Keeps `defaultIceServers` unless you set `iceServers` (pass `{ iceServers: [] }` offline). |
 | `handshakeTimeoutMs`    | `number`                  | `35_000`            | Max time to wait per connection attempt before retrying.                                                         |
@@ -394,13 +395,14 @@ const results = await files.send(fileBytes, {
 ### Signaling exports
 
 - `mqttSignaling({ urls?, appId?, password?, privateTopic?, handshakeTimeoutMs? })` — Connects browsers across different devices and networks using built-in public MQTT relay servers (`defaultMqttRelays`), with optional `AES-256-GCM` E2E encryption and `privateTopic` topic hiding.
-- `wsSignaling(url, { reconnect?, handshakeTimeoutMs?, pingIntervalMs?, encrypt?, privateTopic? })` — Connects browsers through your own WebSocket (`ws://` / `wss://`) signaling server (defaults: `reconnect: true`, `handshakeTimeoutMs: 10_000`, `pingIntervalMs: 25_000`, `encrypt: true`, `privateTopic: false`). When `password` is set, signaling is E2E-encrypted (`box` envelopes) by default. See [docs/behavior.md](docs/behavior.md) and [examples/serve.mjs](examples/serve.mjs) for the minimal JSON server protocol.
+- `nostrSignaling({ urls?, appId?, password?, privateTopic?, handshakeTimeoutMs? })` — Zero-server signaling over public **port-443** NIP-01 Nostr relays (`defaultNostrRelays`) using ephemeral `kind: 25050` events (never persisted by relays), pure-TS BIP-340 Schnorr signatures (0 dependencies, tree-shakeable), and optional `AES-256-GCM` E2E encryption + `privateTopic` tag hiding.
+- `wsSignaling(url, { reconnect?, handshakeTimeoutMs?, pingIntervalMs?, encrypt?, privateTopic? })` — Connects browsers through your own WebSocket (`ws://` / `wss://`) signaling server (defaults: `reconnect: true`, `handshakeTimeoutMs: 10_000`, `pingIntervalMs: 25_000`, `encrypt: true`, `privateTopic: false`). Automatically appends `?room=<roomKey>` for stateless per-room sharding and E2E-encrypts signaling (`box` envelopes) when `password` is set. See [examples/ws-worker/](examples/ws-worker/README.md) for a ready-to-deploy Cloudflare Worker + Durable Object (WebSocket Hibernation) relay, or [examples/serve.mjs](examples/serve.mjs) for Node.js.
 - `withLocalTabs(primary)` — Decorates a network signaling adapter (`mqttSignaling()`, `wsSignaling()`, etc.) with instant same-browser `BroadcastChannel` discovery (`tabSignaling()`) while **preserving `primary`'s `SignalingState`** for `room.signalingState` / `room.onSignalingChange` (avoiding a stuck `'online'` state when internet connectivity drops, while still connecting local tabs offline). Safely falls back to `primary` on `file:` / opaque origins or when `BroadcastChannel` is unavailable.
 - `combineSignaling(...adapters)` — Combines multiple `Signaling` adapters, merging peer rosters and keeping discovery online as long as any child adapter is online (e.g. `combineSignaling(wsSignaling('wss://primary.example/ws'), mqttSignaling())`).
 - `tabSignaling()` — Connects tabs open to the same site (same protocol, domain, and port) in the same browser. Works offline with no server.
 - `manualSignaling(outgoing)` — Connects completely offline browsers by copying and pasting text. Returns `{ signaling, contact(), accept(text), forget(peerId) }`.
 - `defaultIceServers` — Built-in Cloudflare and Google public servers (STUN) that help browsers find their public network address.
-- Custom adapter types and helpers: `Signaling`, `Discovery`, `SignalingSession`, `SignalingState`, `SignalingErrorCode`, `Signal`, `IceCandidatePayload`, `RoomError`, `RoomErrorCode`, `ListenOptions`, `ManualSignaling`, `MqttSignalingOptions`, `WsSignalingOptions`, `isSignal`, `isUuid`, and `withLoopbackFallback` (adds a local `127.0.0.1` fallback for same-machine connections).
+- Custom adapter types and helpers: `Signaling`, `Discovery`, `SignalingSession`, `SignalingState`, `SignalingErrorCode`, `Signal`, `IceCandidatePayload`, `RoomError`, `RoomErrorCode`, `ListenOptions`, `ManualSignaling`, `MqttSignalingOptions`, `NostrSignalingOptions`, `WsSignalingOptions`, `defaultMqttRelays`, `defaultNostrRelays`, `isSignal`, `isUuid`, and `withLoopbackFallback` (adds a local `127.0.0.1` fallback for same-machine connections).
 
 ## Connecting through strict firewalls (TURN)
 
@@ -446,7 +448,7 @@ npm run demo
 
 Open **dist/playground.html** directly in two browsers (`file://`). Enter the same room name and click **Join room**.
 
-- By default, `dist/playground.html` uses `mqttSignaling()` when opened via `file://` and `withLocalTabs(mqttSignaling())` when hosted on a public `https://` origin (such as GitHub Pages).
+- By default, `dist/playground.html` combines `mqttSignaling()` and port-443 `nostrSignaling()` when opened via `file://` or hosted on a public `https://` origin (wrapped in `withLocalTabs(...)` on HTTP/HTTPS).
 - For completely offline copy-paste exchange with zero network requests, open `dist/playground.html#mode=manual` (or click **Offline mode** on the join screen).
 - When hosted on `localhost` or a LAN host without the demo's local `/ws` relay server, it automatically falls back to `tabSignaling()` (same-browser tabs only).
 
@@ -454,7 +456,7 @@ Open **dist/playground.html** directly in two browsers (`file://`). Enter the sa
 
 All `@dimchansky/meshpost` usage in the playground is intentionally concentrated in **one file** so you can learn the full API in one place:
 
-- [examples/playground/mesh.js](examples/playground/mesh.js) — **Start here.** Single facade wiring `joinRoom()`, signaling adapters (`withLocalTabs`, `mqttSignaling`, `wsSignaling`, `manualSignaling`), `fetchTurnCredentials()`, `createPeerState()` (`presence`, `cursor`), `createChannel()` (`ripple`, `draw`), `createCodecChannel()` + `jsonCodec()` (`chat`, `direct`), `createRpc()` (`ping`), `createBlobChannel()` (`draw-snap`, `file`), `createVoice()`, `ListenOptions` (`{ signal }`), `room.onError()`, and `room.getStats()`.
+- [examples/playground/mesh.js](examples/playground/mesh.js) — **Start here.** Single facade wiring `joinRoom()`, signaling adapters (`withLocalTabs`, `combineSignaling`, `mqttSignaling`, `nostrSignaling`, `wsSignaling`, `manualSignaling`), `fetchTurnCredentials()`, `createPeerState()` (`presence`, `cursor`), `createChannel()` (`ripple`, `draw`), `createCodecChannel()` + `jsonCodec()` (`chat`, `direct`), `createRpc()` (`ping`), `createBlobChannel()` (`draw-snap`, `file`), `createVoice()`, `ListenOptions` (`{ signal }`), `room.onError()`, and `room.getStats()`.
 - [examples/playground/relay.js](examples/playground/relay.js) — `autoSignaling()` composing `tabSignaling()` and `wsSignaling()` with a silent fallback to `tabSignaling()` on plain static localhost servers.
 - [examples/playground/codec.js](examples/playground/codec.js) — Pure binary codecs for pointer updates, canvas strokes, and file metadata envelopes.
 - [examples/playground/canvas.js](examples/playground/canvas.js) — Collaborative 2D drawing canvas and remote cursor/ripple overlays.
@@ -462,19 +464,21 @@ All `@dimchansky/meshpost` usage in the playground is intentionally concentrated
 - [examples/playground/session.js](examples/playground/session.js) — Compact `#c=` invite URLs and `sessionStorage` auto-rejoin.
 - [examples/playground/app.js](examples/playground/app.js) — Thin UI controller connecting DOM controls to `mesh.js` and the helper modules.
 - [examples/playground/index.html](examples/playground/index.html) — Minimal HTML markup for the playground.
+- [examples/ws-worker/](examples/ws-worker/README.md) — Ready-to-deploy Cloudflare Worker + Durable Object (WebSocket Hibernation) signaling server for `wsSignaling()` with per-room sharding and zero-wake keepalives.
 - [examples/turn-worker/](examples/turn-worker/README.md) — Ready-to-deploy Cloudflare Worker template that issues short-lived TURN credentials (supporting Metered Open Relay, Cloudflare Realtime TURN, and self-hosted `coturn`) behind an `Origin` allowlist and shared access key.
 
 ## Project layout and tests
 
-| Path                    | Purpose                                                                        |
-| ----------------------- | ------------------------------------------------------------------------------ |
-| `src/`                  | Core room lifecycle, channels, and signaling adapters                          |
-| `examples/playground/`  | Interactive demo source                                                        |
-| `examples/turn-worker/` | Optional Cloudflare Worker credential broker for Metered, CF TURN, or `coturn` |
-| `examples/build.mjs`    | Bundles the playground into one portable HTML file                             |
-| `examples/serve.mjs`    | Local dev server with WebSocket (`/ws`) and SSE signaling relays               |
-| `tests/`                | Playwright E2E tests using real browser WebRTC data channels                   |
-| `dist/`                 | Built ES modules, `.d.ts` declarations, and `playground.html`                  |
+| Path                    | Purpose                                                                           |
+| ----------------------- | --------------------------------------------------------------------------------- |
+| `src/`                  | Core room lifecycle, channels, state, RPC, voice, and signaling adapters          |
+| `examples/playground/`  | Interactive demo source                                                           |
+| `examples/ws-worker/`   | Optional Cloudflare Worker + Durable Object (Hibernation) relay for `wsSignaling` |
+| `examples/turn-worker/` | Optional Cloudflare Worker credential broker for Metered, CF TURN, or `coturn`    |
+| `examples/build.mjs`    | Bundles the playground into one portable HTML file                                |
+| `examples/serve.mjs`    | Local dev server with WebSocket (`/ws`) and SSE signaling relays                  |
+| `tests/`                | Playwright E2E tests using real browser WebRTC data channels                      |
+| `dist/`                 | Built ES modules, `.d.ts` declarations, and `playground.html`                     |
 
 Run the test suite:
 
@@ -491,7 +495,7 @@ For full limits, wire protocol details, edge cases, and the security model, read
 ## Browser support
 
 - Runs in modern browsers (Chrome, Firefox, Safari) with WebRTC `RTCDataChannel`, `WebSocket`, and `BroadcastChannel`. Meshpost is a browser library (not for Node.js).
-- `mqttSignaling()` and `wsSignaling()` (unless `encrypt: false`) with `password` use browser Web Crypto (`crypto.subtle`), which requires `https://` or `http://localhost` (`127.0.0.1`).
+- `mqttSignaling()`, `nostrSignaling()`, and `wsSignaling()` (unless `encrypt: false`) with `password` use browser Web Crypto (`crypto.subtle`), which requires `https://` or `http://localhost` (`127.0.0.1`).
 
 ## License
 

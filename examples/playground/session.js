@@ -72,6 +72,7 @@ export function encodeInvite({
   room: roomName,
   pass,
   privateTopic,
+  publicTransport,
   mode,
   relay,
   wsUrl,
@@ -84,6 +85,7 @@ export function encodeInvite({
     if (privateTopic && mode !== 'manual') payload.pt = 1
   }
   if (mode === 'manual') payload.m = 'manual'
+  else if (publicTransport === 'nostr' || publicTransport === 'mqtt') payload.tr = publicTransport
   if (relay) payload.rl = relay
   if (wsUrl && mode !== 'manual') payload.ws = wsUrl
   if (turnUrl && mode !== 'manual') {
@@ -105,6 +107,7 @@ export function decodeInvite(params) {
         return null
       if (parsed.pt !== undefined && parsed.pt !== 1) return null
       if (parsed.m !== undefined && parsed.m !== 'manual') return null
+      if (parsed.tr !== undefined && parsed.tr !== 'nostr' && parsed.tr !== 'mqtt') return null
       if (parsed.rl !== undefined && (typeof parsed.rl !== 'string' || parsed.rl.length > 256))
         return null
       if (parsed.ws !== undefined && (typeof parsed.ws !== 'string' || parsed.ws.length > 256))
@@ -118,6 +121,10 @@ export function decodeInvite(params) {
         pass: parsed.p ?? '',
         hasPass: parsed.p !== undefined,
         privateTopic: Boolean(parsed.pt === 1 && parsed.p && parsed.m !== 'manual'),
+        publicTransport:
+          parsed.m !== 'manual' && (parsed.tr === 'nostr' || parsed.tr === 'mqtt')
+            ? parsed.tr
+            : 'auto',
         mode: parsed.m === 'manual' ? 'manual' : undefined,
         relay: parsed.rl || undefined,
         wsUrl: parsed.ws || '',
@@ -138,6 +145,7 @@ export function decodeInvite(params) {
     pass: params.get('pass') || '',
     hasPass: params.has('pass'),
     privateTopic: false,
+    publicTransport: 'auto',
     mode: params.get('mode') === 'manual' ? 'manual' : undefined,
     relay: params.get('relay') || undefined,
     wsUrl: '',
@@ -233,6 +241,10 @@ export function loadSession() {
       typeof parsed.pass !== 'string' ||
       parsed.pass.length > 64 ||
       (parsed.privateTopic !== undefined && typeof parsed.privateTopic !== 'boolean') ||
+      (parsed.publicTransport !== undefined &&
+        parsed.publicTransport !== 'auto' &&
+        parsed.publicTransport !== 'nostr' &&
+        parsed.publicTransport !== 'mqtt') ||
       (parsed.mode !== undefined && parsed.mode !== 'manual') ||
       (parsed.relay !== undefined && typeof parsed.relay !== 'string') ||
       (parsed.wsUrl !== undefined &&
@@ -250,6 +262,10 @@ export function loadSession() {
       pass: parsed.pass,
       ...(parsed.privateTopic && parsed.pass && parsed.mode !== 'manual'
         ? { privateTopic: true }
+        : {}),
+      ...(parsed.mode !== 'manual' &&
+      (parsed.publicTransport === 'nostr' || parsed.publicTransport === 'mqtt')
+        ? { publicTransport: parsed.publicTransport }
         : {}),
       ...(parsed.mode === 'manual' ? { mode: 'manual' } : {}),
       ...(parsed.relay ? { relay: parsed.relay } : {}),

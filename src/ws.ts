@@ -220,7 +220,11 @@ export function wsSignaling(url: string, options: WsSignalingOptions = {}): Sign
       clearTimers()
       let socket: WebSocket
       try {
-        socket = new WebSocket(normalizedUrl)
+        const targetUrl = new URL(normalizedUrl)
+        if (!targetUrl.searchParams.has('room')) {
+          targetUrl.searchParams.set('room', roomKey)
+        }
+        socket = new WebSocket(targetUrl.toString())
       } catch {
         reportOffline('WebSocket signaling connection failed')
         scheduleReconnect()

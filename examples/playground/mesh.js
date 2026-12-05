@@ -3,7 +3,7 @@
 //
 // This is the SINGLE file in the playground that uses @dimchansky/meshpost.
 // Read this file (plus ./relay.js) to see every library API in one place:
-//   - Signaling adapters & composition (withLocalTabs, MQTT, WebSocket, Manual)
+//   - Signaling adapters & composition (withLocalTabs, combineSignaling, MQTT, Nostr :443, WS, Manual)
 //   - fetchTurnCredentials() with built-in timeout & validation
 //   - joinRoom() with password encryption, TURN config, and Trickle ICE
 //   - createPeerState() for auto-hydrated peer presence & coalesced unreliable cursors
@@ -18,6 +18,7 @@
 
 // In your app: import { ... } from '@dimchansky/meshpost'
 import {
+  combineSignaling,
   createBlobChannel,
   createChannel,
   createCodecChannel,
@@ -29,6 +30,7 @@ import {
   jsonCodec,
   manualSignaling,
   mqttSignaling,
+  nostrSignaling,
   withLocalTabs,
   wsSignaling
 } from '../../dist/index.js'
@@ -45,7 +47,34 @@ import { canEncryptSignaling, isLocalHost, validateRelayUrl } from './session.js
 export { fetchTurnCredentials }
 export const maxFileBytes = 8 * 1024 * 1024
 
-function pickSignaling({ useManual, relayUrl, wsUrl, password, privateTopic, onManualOutgoing }) {
+function buildPublicSignaling(publicTransport, effectivePrivateTopic, customRelayUrl) {
+  if (customRelayUrl) {
+    const validated = validateRelayUrl(customRelayUrl)
+    return publicTransport === 'nostr'
+      ? nostrSignaling({ urls: [validated], privateTopic: effectivePrivateTopic })
+      : mqttSignaling({ urls: [validated], privateTopic: effectivePrivateTopic })
+  }
+  if (publicTransport === 'nostr') {
+    return nostrSignaling({ privateTopic: effectivePrivateTopic })
+  }
+  if (publicTransport === 'mqtt') {
+    return mqttSignaling({ privateTopic: effectivePrivateTopic })
+  }
+  return combineSignaling(
+    mqttSignaling({ privateTopic: effectivePrivateTopic }),
+    nostrSignaling({ privateTopic: effectivePrivateTopic })
+  )
+}
+
+function pickSignaling({
+  useManual,
+  relayUrl,
+  wsUrl,
+  password,
+  privateTopic,
+  publicTransport,
+  onManualOutgoing
+}) {
   if (useManual) {
     const manual = manualSignaling(onManualOutgoing)
     return { signaling: manual.signaling, manual, effectivePrivateTopic: false }
@@ -61,25 +90,29 @@ function pickSignaling({ useManual, relayUrl, wsUrl, password, privateTopic, onM
   }
   if (relayUrl) {
     return {
-      signaling: mqttSignaling({
-        urls: [validateRelayUrl(relayUrl)],
-        privateTopic: effectivePrivateTopic
-      }),
+      signaling: buildPublicSignaling(publicTransport, effectivePrivateTopic, relayUrl),
       manual: undefined,
       effectivePrivateTopic
     }
   }
   if (location.protocol === 'file:') {
     return {
-      signaling: mqttSignaling({ privateTopic: effectivePrivateTopic }),
+      signaling: buildPublicSignaling(publicTransport, effectivePrivateTopic),
       manual: undefined,
       effectivePrivateTopic
     }
   }
   if (!isLocalHost(location.hostname)) {
-    // Combine instant same-browser tabs with public MQTT relays while keeping network status accurate.
+    // Combine instant same-browser tabs with public MQTT + port-443 Nostr relays while keeping network status accurate.
     return {
-      signaling: withLocalTabs(mqttSignaling({ privateTopic: effectivePrivateTopic })),
+      signaling: withLocalTabs(buildPublicSignaling(publicTransport, effectivePrivateTopic)),
+      manual: undefined,
+      effectivePrivateTopic
+    }
+  }
+  if (publicTransport === 'nostr' || publicTransport === 'mqtt') {
+    return {
+      signaling: withLocalTabs(buildPublicSignaling(publicTransport, effectivePrivateTopic)),
       manual: undefined,
       effectivePrivateTopic
     }
@@ -100,6 +133,7 @@ export function connectMesh(config, handlers) {
     roomName,
     password,
     privateTopic,
+    publicTransport,
     useManual,
     relayUrl,
     wsUrl,
@@ -112,6 +146,7 @@ export function connectMesh(config, handlers) {
     wsUrl,
     password,
     privateTopic,
+    publicTransport,
     onManualOutgoing: handlers.onManualOutgoing
   })
 

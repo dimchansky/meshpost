@@ -146,6 +146,14 @@
                 <span>Hide room activity on relays (private topic)</span>
               </label>
               <label>
+                Public relays
+                <select id="publicTransport">
+                  <option value="auto">Auto (MQTT + Nostr port 443)</option>
+                  <option value="nostr">Nostr relays only (port 443)</option>
+                  <option value="mqtt">MQTT brokers only</option>
+                </select>
+              </label>
+              <label>
                 Signaling WebSocket URL <span class="muted">(optional)</span>
                 <input
                   id="wsUrl"
