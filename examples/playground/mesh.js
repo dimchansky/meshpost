@@ -43,7 +43,7 @@ import {
   isPingResponse,
   isPresencePayload
 } from './codec.js'
-import { autoSignaling } from './relay.js'
+import { autoSignaling, optionalWsSignaling } from './relay.js'
 import { canEncryptSignaling, isLocalHost, validateRelayUrl } from './session.js'
 
 export {
@@ -54,8 +54,15 @@ export {
   isSerializedIdentity
 }
 export const maxFileBytes = 8 * 1024 * 1024
+const hostedOrigin = 'https://dimchansky.github.io'
+const hostedWsRelayUrl = 'wss://meshpost-ws-relay.dimchansky.workers.dev/ws'
 
-function buildPublicSignaling(publicTransport, effectivePrivateTopic, customRelayUrl) {
+function buildPublicSignaling(
+  publicTransport,
+  effectivePrivateTopic,
+  customRelayUrl,
+  extraAdapters = []
+) {
   if (customRelayUrl) {
     const validated = validateRelayUrl(customRelayUrl)
     return publicTransport === 'nostr'
@@ -69,6 +76,7 @@ function buildPublicSignaling(publicTransport, effectivePrivateTopic, customRela
     return mqttSignaling({ privateTopic: effectivePrivateTopic })
   }
   return combineSignaling(
+    ...extraAdapters,
     mqttSignaling({ privateTopic: effectivePrivateTopic }),
     nostrSignaling({ privateTopic: effectivePrivateTopic })
   )
@@ -111,9 +119,20 @@ function pickSignaling({
     }
   }
   if (!isLocalHost(location.hostname)) {
-    // Combine instant same-browser tabs with public MQTT + port-443 Nostr relays while keeping network status accurate.
+    const hostedFastPath =
+      location.origin === hostedOrigin && publicTransport === 'auto'
+        ? [
+            optionalWsSignaling(hostedWsRelayUrl, {
+              encrypt: canEncrypt,
+              privateTopic: effectivePrivateTopic
+            })
+          ]
+        : []
+    // Combine instant same-browser tabs with hosted Cloudflare WS (on dimchansky.github.io) + MQTT + port-443 Nostr.
     return {
-      signaling: withLocalTabs(buildPublicSignaling(publicTransport, effectivePrivateTopic)),
+      signaling: withLocalTabs(
+        buildPublicSignaling(publicTransport, effectivePrivateTopic, undefined, hostedFastPath)
+      ),
       manual: undefined,
       effectivePrivateTopic
     }

@@ -9,6 +9,9 @@ const maxBoxChars = 96 * 1024
 const maxSdpChars = 64 * 1024
 const maxMembersPerRoom = 64
 const maxAttemptNumber = 0x7fffffff
+const rateLimitBurst = 400
+const rateLimitPerSec = 10
+const unjoinedGraceMs = 10_000
 
 function parseAllowedOrigins(raw) {
   if (typeof raw !== 'string') return []
@@ -98,11 +101,31 @@ function isValidSignal(signal) {
  * - Full hibernation recovery via `serializeAttachment` / `deserializeAttachment`.
  */
 export class SignalingRoom extends DurableObject {
+  #buckets = new WeakMap()
+
   constructor(ctx, env) {
     super(ctx, env)
     this.ctx.setWebSocketAutoResponse(
       new WebSocketRequestResponsePair('{"type":"ping"}', '{"type":"pong"}')
     )
+  }
+
+  #consumeToken(ws) {
+    const now = Date.now()
+    const bucket = this.#buckets.get(ws)
+    if (!bucket) {
+      this.#buckets.set(ws, { tokens: rateLimitBurst - 1, lastMs: now })
+      return true
+    }
+    const elapsedSec = Math.max(0, now - bucket.lastMs) / 1000
+    const refilled = Math.min(rateLimitBurst, bucket.tokens + elapsedSec * rateLimitPerSec)
+    bucket.lastMs = now
+    if (refilled < 1) {
+      bucket.tokens = refilled
+      return false
+    }
+    bucket.tokens = refilled - 1
+    return true
   }
 
   async fetch(request) {
@@ -114,13 +137,23 @@ export class SignalingRoom extends DurableObject {
     if (!roomNamePattern.test(room)) {
       return jsonResponse({ error: 'Invalid or missing room parameter' }, 400)
     }
+    const now = Date.now()
     if (this.ctx.getWebSockets().length >= maxMembersPerRoom) {
-      return jsonResponse({ error: 'Room full' }, 503)
+      for (const s of this.ctx.getWebSockets()) {
+        const att = s.deserializeAttachment()
+        const createdAt = typeof att?.at === 'number' ? att.at : 0
+        if ((!att || att.id === null) && now - createdAt > unjoinedGraceMs) {
+          this.#cleanupSocket(s, 1008, 'Join timeout')
+        }
+      }
+      if (this.ctx.getWebSockets().length >= maxMembersPerRoom) {
+        return jsonResponse({ error: 'Room full' }, 503)
+      }
     }
 
     const pair = new WebSocketPair()
     const [client, server] = Object.values(pair)
-    server.serializeAttachment({ room, id: null })
+    server.serializeAttachment({ room, id: null, at: now })
     this.ctx.acceptWebSocket(server)
     return new Response(null, { status: 101, webSocket: client })
   }
@@ -148,10 +181,11 @@ export class SignalingRoom extends DurableObject {
   }
 
   #cleanupSocket(ws, code = 1000, reason = 'closed') {
+    this.#buckets.delete(ws)
     const att = ws.deserializeAttachment()
     const hadId = Boolean(att && typeof att.id === 'string')
     try {
-      ws.serializeAttachment({ room: att?.room ?? '', id: null })
+      ws.serializeAttachment({ room: att?.room ?? '', id: null, at: 0 })
     } catch {
       // Ignore attachment errors on already-closed sockets.
     }
@@ -164,6 +198,10 @@ export class SignalingRoom extends DurableObject {
   }
 
   async webSocketMessage(ws, message) {
+    if (!this.#consumeToken(ws)) {
+      this.#cleanupSocket(ws, 1008, 'Rate limit exceeded')
+      return
+    }
     if (typeof message !== 'string' || message.length > maxFrameChars) {
       this.#cleanupSocket(ws, 1009, 'Message too large')
       return
@@ -178,9 +216,13 @@ export class SignalingRoom extends DurableObject {
     try {
       msg = JSON.parse(message)
     } catch {
+      this.#cleanupSocket(ws, 1008, 'Invalid JSON')
       return
     }
-    if (!msg || typeof msg !== 'object') return
+    if (!msg || typeof msg !== 'object') {
+      this.#cleanupSocket(ws, 1008, 'Invalid frame')
+      return
+    }
 
     if (msg.type === 'ping') {
       try {
@@ -193,6 +235,11 @@ export class SignalingRoom extends DurableObject {
 
     if (msg.type === 'leave') {
       this.#cleanupSocket(ws, 1000, 'leave')
+      return
+    }
+
+    if (att.id === null && msg.type !== 'join') {
+      this.#cleanupSocket(ws, 1008, 'Join required')
       return
     }
 
@@ -218,7 +265,7 @@ export class SignalingRoom extends DurableObject {
           }
         }
       }
-      ws.serializeAttachment({ room: att.room, id: msg.id })
+      ws.serializeAttachment({ room: att.room, id: msg.id, at: att.at ?? Date.now() })
       this.#broadcastRoster()
       return
     }

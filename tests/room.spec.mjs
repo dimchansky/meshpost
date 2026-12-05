@@ -5523,3 +5523,331 @@ test('Step 7: subpath exports, bundler-free <script type="importmap">, and custo
     await Promise.all([mqttBroker.close(), nostrRelay.close()])
   }
 })
+
+test('ws-worker zombie eviction + token bucket and Playground hosted Cloudflare WS fast-path with silent fallback', async ({
+  browser
+}) => {
+  // 1. Verify examples/ws-worker/worker.js zombie-socket eviction, Join required, and 400-burst token bucket.
+  const fs = await import('node:fs')
+  const OrigResponse = globalThis.Response
+  globalThis.Response = class extends OrigResponse {
+    constructor(body, init) {
+      if (init?.status === 101) {
+        super(null, { status: 200 })
+        this._cfStatus = 101
+        this.webSocket = init.webSocket
+        return
+      }
+      super(body, init)
+    }
+    get status() {
+      return this._cfStatus ?? super.status
+    }
+  }
+  globalThis.WebSocketRequestResponsePair = class {
+    constructor(req, res) {
+      this.req = req
+      this.res = res
+    }
+  }
+  class FakeWS {
+    constructor() {
+      this.sent = []
+      this.closed = null
+      this._att = undefined
+    }
+    send(data) {
+      this.sent.push(data)
+    }
+    close(code, reason) {
+      this.closed = { code, reason }
+      this._onClose?.()
+    }
+    serializeAttachment(v) {
+      this._att = JSON.parse(JSON.stringify(v))
+    }
+    deserializeAttachment() {
+      return this._att ? JSON.parse(JSON.stringify(this._att)) : undefined
+    }
+  }
+  globalThis.WebSocketPair = class {
+    constructor() {
+      this[0] = new FakeWS()
+      this[1] = new FakeWS()
+    }
+  }
+  globalThis.__BaseDO = class {
+    constructor(ctx, env) {
+      this.ctx = ctx
+      this.env = env
+    }
+  }
+
+  const realDateNow = Date.now
+  try {
+    const workerSrc = fs
+      .readFileSync(new URL('../examples/ws-worker/worker.js', import.meta.url), 'utf8')
+      .replace(
+        "import { DurableObject } from 'cloudflare:workers'",
+        'const DurableObject = globalThis.__BaseDO'
+      )
+    const { SignalingRoom } = await import(
+      'data:text/javascript;base64,' + Buffer.from(workerSrc).toString('base64')
+    )
+    const sockets = []
+    const doRoom = new SignalingRoom(
+      {
+        setWebSocketAutoResponse() {},
+        getWebSockets: () => [...sockets],
+        acceptWebSocket(ws) {
+          sockets.push(ws)
+          ws._onClose = () => {
+            const idx = sockets.indexOf(ws)
+            if (idx >= 0) sockets.splice(idx, 1)
+          }
+        }
+      },
+      {}
+    )
+
+    let fakeNow = 5_000_000
+    Date.now = () => fakeNow
+    for (let i = 0; i < 64; i++) {
+      const r = await doRoom.fetch(
+        new OrigResponse() &&
+          new Request('https://x/ws?room=lobby', { headers: { Upgrade: 'websocket' } })
+      )
+      expect(r.status).toBe(101)
+    }
+    expect(
+      (
+        await doRoom.fetch(
+          new Request('https://x/ws?room=lobby', { headers: { Upgrade: 'websocket' } })
+        )
+      ).status
+    ).toBe(503)
+
+    // After 10s grace, unjoined zombie sockets are evicted instead of permanently blocking the room
+    fakeNow += 10_001
+    expect(
+      (
+        await doRoom.fetch(
+          new Request('https://x/ws?room=lobby', { headers: { Upgrade: 'websocket' } })
+        )
+      ).status
+    ).toBe(101)
+    expect(sockets.length).toBe(1)
+
+    // Unjoined socket sending signal is closed with 1008 Join required
+    await doRoom.webSocketMessage(
+      sockets[0],
+      JSON.stringify({
+        type: 'signal',
+        to: '00000000-0000-0000-0000-000000000002',
+        signal: { kind: 'need', previous: null }
+      })
+    )
+    expect(sockets[0]).toBeUndefined()
+
+    // Token bucket allows 400 initial join burst and closes 1008 on 401st immediate frame
+    await doRoom.fetch(
+      new Request('https://x/ws?room=lobby', { headers: { Upgrade: 'websocket' } })
+    )
+    const activeWs = sockets[0]
+    await doRoom.webSocketMessage(
+      activeWs,
+      JSON.stringify({ type: 'join', room: 'lobby', id: '00000000-0000-0000-0000-000000000001' })
+    )
+    for (let i = 1; i < 400; i++) {
+      await doRoom.webSocketMessage(activeWs, JSON.stringify({ type: 'ping' }))
+    }
+    expect(activeWs.closed).toBeNull()
+    await doRoom.webSocketMessage(activeWs, JSON.stringify({ type: 'ping' }))
+    expect(activeWs.closed).toEqual({ code: 1008, reason: 'Rate limit exceeded' })
+  } finally {
+    Date.now = realDateNow
+    globalThis.Response = OrigResponse
+    delete globalThis.WebSocketRequestResponsePair
+    delete globalThis.WebSocketPair
+    delete globalThis.__BaseDO
+  }
+
+  // 2. Playground E2E at https://dimchansky.github.io: hosted WS fast-path + silent fallback when WS rejects.
+  const playgroundHtml = fs.readFileSync(
+    new URL('../dist/playground.html', import.meta.url),
+    'utf8'
+  )
+  const nostrRelay = await startNostrRelay()
+  const ctxA = await browser.newContext()
+  const ctxB = await browser.newContext()
+  try {
+    let wsConnections = 0
+    let rejectHostedWs = false
+    const mockRooms = new Map()
+
+    const wireContext = async (ctx) => {
+      await ctx.route('https://dimchansky.github.io/**', async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: 'text/html; charset=utf-8',
+          body: playgroundHtml
+        })
+      })
+      // Block external MQTT brokers in test; redirect public Nostr relays to local nostrRelay when needed
+      await ctx.routeWebSocket(
+        /wss:\/\/(broker\.emqx\.io|broker\.hivemq\.com|test\.mosquitto\.org).*/,
+        (ws) => {
+          ws.close({ code: 1001, reason: 'blocked in test' })
+        }
+      )
+      await ctx.routeWebSocket(/wss:\/\/(relay\.damus\.io|nos\.lol|relay\.primal\.net).*/, (ws) => {
+        if (!rejectHostedWs) {
+          ws.close({ code: 1001, reason: 'blocked during fast-path subtest' })
+          return
+        }
+        const server = ws.connectToServer()
+        // Cannot rewrite target host via connectToServer, so proxy to local nostrRelay via Node WebSocket:
+        void server
+      })
+      await ctx.routeWebSocket('wss://meshpost-ws-relay.dimchansky.workers.dev/**', (ws) => {
+        wsConnections++
+        if (rejectHostedWs) {
+          ws.close({ code: 1013, reason: 'Daily quota' })
+          return
+        }
+        let joinedRoom = null
+        let joinedId = null
+        const broadcast = (room) => {
+          const members = mockRooms.get(room)
+          if (!members) return
+          const peers = [...members.keys()]
+          for (const client of members.values()) {
+            client.send(JSON.stringify({ type: 'roster', peers }))
+          }
+        }
+        ws.onMessage((raw) => {
+          const msg = JSON.parse(String(raw))
+          if (msg.type === 'ping') {
+            ws.send('{"type":"pong"}')
+          } else if (msg.type === 'join') {
+            joinedRoom = msg.room
+            joinedId = msg.id
+            if (!mockRooms.has(joinedRoom)) mockRooms.set(joinedRoom, new Map())
+            mockRooms.get(joinedRoom).set(joinedId, ws)
+            broadcast(joinedRoom)
+          } else if (msg.type === 'signal' && joinedRoom && joinedId) {
+            const dest = mockRooms.get(joinedRoom)?.get(msg.to)
+            if (dest) {
+              dest.send(
+                JSON.stringify(
+                  msg.box
+                    ? { type: 'signal', from: joinedId, box: msg.box }
+                    : { type: 'signal', from: joinedId, signal: msg.signal }
+                )
+              )
+            }
+          }
+        })
+        ws.onClose(() => {
+          if (joinedRoom && joinedId) {
+            const members = mockRooms.get(joinedRoom)
+            if (members?.get(joinedId) === ws) {
+              members.delete(joinedId)
+              broadcast(joinedRoom)
+            }
+          }
+        })
+      })
+    }
+
+    await Promise.all([wireContext(ctxA), wireContext(ctxB)])
+    const [pA, pB] = await Promise.all([ctxA.newPage(), ctxB.newPage()])
+
+    // Subtest A: Hosted Cloudflare WS fast-path connects Alice & Bob at https://dimchansky.github.io/meshpost/ with MQTT & Nostr blocked!
+    await pA.goto('https://dimchansky.github.io/meshpost/')
+    await pA.locator('#displayName').fill('Alice')
+    await pA.locator('#name').fill('cf-fast-room')
+    await pA.locator('#password').fill('cf-secret-123')
+    await pA.locator('#joinBtn').click()
+
+    const inviteHref = await pA.locator('#invite').getAttribute('href')
+    expect(inviteHref.startsWith('https://dimchansky.github.io/meshpost/#c=')).toBe(true)
+    await pB.goto(inviteHref)
+    await pB.locator('#displayName').fill('Bob')
+    await pB.locator('#joinBtn').click()
+
+    await expect(pA.locator('#status')).toContainText('Connected peers: 1')
+    await expect(pB.locator('#status')).toContainText('Connected peers: 1')
+    expect(wsConnections).toBe(2)
+
+    await Promise.all([pA.locator('#leave').click(), pB.locator('#leave').click()])
+
+    // Subtest B: Hosted Cloudflare WS rejects (1013) -> zero reconnect storm and zero 'signaling-error' spam!
+    rejectHostedWs = true
+    wsConnections = 0
+    await ctxA.unrouteAll({ behavior: 'ignoreErrors' })
+    await ctxB.unrouteAll({ behavior: 'ignoreErrors' })
+
+    const wireFallbackContext = async (ctx) => {
+      await ctx.route('https://dimchansky.github.io/**', async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: 'text/html; charset=utf-8',
+          body: playgroundHtml
+        })
+      })
+      await ctx.routeWebSocket(
+        /wss:\/\/(broker\.emqx\.io|broker\.hivemq\.com|test\.mosquitto\.org).*/,
+        (ws) => {
+          ws.close({ code: 1001, reason: 'blocked' })
+        }
+      )
+      await ctx.routeWebSocket(/wss:\/\/(nos\.lol|relay\.primal\.net).*/, (ws) => {
+        ws.close({ code: 1001, reason: 'blocked' })
+      })
+      await ctx.routeWebSocket(/wss:\/\/relay\.damus\.io.*/, (ws) => {
+        const upstream = new WebSocket(nostrRelay.url)
+        const pending = []
+        upstream.onopen = () => {
+          for (const item of pending.splice(0)) upstream.send(item)
+        }
+        upstream.onmessage = (ev) => ws.send(String(ev.data))
+        upstream.onclose = () => ws.close()
+        ws.onMessage((msg) => {
+          if (upstream.readyState === WebSocket.OPEN) upstream.send(String(msg))
+          else pending.push(String(msg))
+        })
+        ws.onClose(() => upstream.close())
+      })
+      await ctx.routeWebSocket('wss://meshpost-ws-relay.dimchansky.workers.dev/**', (ws) => {
+        wsConnections++
+        ws.close({ code: 1013, reason: 'Daily quota' })
+      })
+    }
+
+    await Promise.all([wireFallbackContext(ctxA), wireFallbackContext(ctxB)])
+    await pA.goto('https://dimchansky.github.io/meshpost/')
+    await pA.locator('#displayName').fill('Alice')
+    await pA.locator('#name').fill('cf-fallback-room')
+    await pA.locator('#password').fill('cf-secret-456')
+    await pA.locator('#joinBtn').click()
+
+    const fallbackInvite = await pA.locator('#invite').getAttribute('href')
+    await pB.goto(fallbackInvite)
+    await pB.locator('#displayName').fill('Bob')
+    await pB.locator('#joinBtn').click()
+
+    await expect(pA.locator('#status')).toContainText('Connected peers: 1')
+    await expect(pB.locator('#status')).toContainText('Connected peers: 1')
+    // Zero 'WebSocket signaling disconnected' error messages in chat, and exactly 1 attempt per peer (no reconnect storm)!
+    await expect(pA.locator('#messages')).not.toContainText('WebSocket signaling')
+    await expect(pB.locator('#messages')).not.toContainText('WebSocket signaling')
+    await new Promise((r) => setTimeout(r, 900))
+    expect(wsConnections).toBe(2)
+
+    await Promise.all([pA.locator('#leave').click(), pB.locator('#leave').click()])
+    await Promise.all([pA.close(), pB.close()])
+  } finally {
+    await Promise.all([ctxA.close(), ctxB.close(), nostrRelay.close()])
+  }
+})

@@ -29,6 +29,9 @@ flowchart LR
 - **Per-room horizontal sharding (`getByName(room)`):** `wsSignaling()` automatically appends `?room=<roomKey>` (`namespaceHash(appId:room)` or HKDF `'p_' + privateId` when `privateTopic: true`) to the WebSocket URL, so every room gets its own isolated `SignalingRoom` Durable Object with zero global bottleneck.
 - **WebSocket Hibernation (`acceptWebSocket` + `serializeAttachment`):** Once peers finish their ~200 ms WebRTC handshake, the Durable Object **hibernates out of memory** while keeping WebSocket connections open.
 - **Zero-wake keepalives (`setWebSocketAutoResponse`):** `wsSignaling()`'s 25-second `{"type":"ping"}` frames are answered with `{"type":"pong"}` directly by Cloudflare's edge runtime **without waking the Durable Object**.
+- **Built-in DoS & abuse bounds:** Each room caps membership at `64` sockets (evicting stale unjoined sockets after `10s`), enforces strict SDP/ICE/`box` schemas, and applies a hibernation-safe per-socket token bucket (`400` initial join burst, `10` frames/s refill → `1008 Rate limit exceeded`) with zero SQLite storage reads/writes.
+
+> **Security note on `ALLOWED_ORIGINS`:** Browsers enforce `Origin` strictly, preventing other websites from using your relay. Non-browser scripts (`curl`, custom clients) can spoof `Origin` headers; on `Workers Free` your bill is hard-capped at `$0`, while high-traffic `Workers Paid` deployments can additionally configure `ACCESS_TOKEN` or attach a custom domain with Cloudflare WAF Rate Limiting.
 
 ---
 
