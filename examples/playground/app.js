@@ -82,6 +82,7 @@ const canvas = createPlaygroundCanvas({
   canvasEl: el('canvas'),
   workspaceEl: el('workspace'),
   colorPickerEl: el('colorPicker'),
+  eraserBtn: el('eraserToggle'),
   widthPickerEl: el('widthPicker'),
   undoBtn: el('undoStroke'),
   redoBtn: el('redoStroke'),

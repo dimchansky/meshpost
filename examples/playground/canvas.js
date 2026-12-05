@@ -1,8 +1,8 @@
-// Collaborative 2D drawing canvas with stroke-based Undo/Redo, brush colors &
-// widths, click-to-dot, HiDPI PNG export, expand toggle, and live remote cursors.
+// Collaborative 2D drawing canvas with stroke-based Undo/Redo, 12-color palette +
+// custom color picker, adaptive trajectory Eraser, Lamport z-ordering, non-blocking
+// brush size ring, offset remote cursors, click-to-dot, and HiDPI PNG export.
 
 import {
-  brushColors,
   brushWidths,
   decodePointer,
   decodeStrokeChunk,
@@ -13,8 +13,11 @@ import {
   encodeStrokeChunk,
   encodeStrokeSnapshot,
   encodeUndoStroke,
+  eraserWidths,
   isStaleSequence,
-  sanitizeFileName
+  presetColors,
+  sanitizeFileName,
+  strokeMode
 } from './codec.js'
 
 const minPointerSendIntervalMs = 20
@@ -22,6 +25,7 @@ const maxSegmentsPerPeer = 10_000
 const maxStrokesPerPeer = 500
 const maxRedoStrokes = 100
 const maxChunkSegments = 1500
+const maxLamportSafe = 0xffff_fffe
 const minDrawStepPx = 2.5
 
 function isEditableTarget(target) {
@@ -32,11 +36,18 @@ function isEditableTarget(target) {
   )
 }
 
+function compareStrokeOrder(a, b) {
+  if (a.order !== b.order) return a.order - b.order
+  if (a.peerId !== b.peerId) return a.peerId < b.peerId ? -1 : 1
+  return a.id - b.id
+}
+
 export function createPlaygroundCanvas({
   fieldEl,
   canvasEl,
   workspaceEl,
   colorPickerEl,
+  eraserBtn,
   widthPickerEl,
   undoBtn,
   redoBtn,
@@ -51,22 +62,41 @@ export function createPlaygroundCanvas({
   onSendPointer,
   onSendDraw
 }) {
-  const peerStrokes = new Map() // peerId -> Array<{ id, colorIdx, widthIdx, segments }>
+  const peerStrokes = new Map() // peerId -> Array<{ id, peerId, order, mode, widthIdx, hex, segments }>
   const localRedoStack = []
   const pointers = new Map()
   const pointerCoords = new Map()
   const lastSequence = new Map()
 
+  const brushRingEl = document.createElement('span')
+  brushRingEl.className = 'brush-ring'
+  brushRingEl.hidden = true
+  brushRingEl.setAttribute('aria-hidden', 'true')
+  fieldEl.append(brushRingEl)
+
   let frame
   let pendingPoint
+  let lastLocalHover = null
   let lastSentAt = 0
   let sequence = 0
   let nextStrokeId = 1
-  let selectedColorIdx = 0
+  let lamportOrder = 0
+  let lastRendered = null // { order, peerId, id } | null
+
+  let selectedPresetIdx = 0
+  let usingCustomColor = false
+  let customHex = '#ff4d8d'
+  let selectedHex = presetColors[0][1]
   let selectedWidthIdx = 1
+  let eraserMode = false
+
   let drawing = false
   let activePointerId = null
   let activeStrokeId = 0
+  let activeStrokeOrder = 0
+  let activeStrokeMode = strokeMode.brush
+  let activeStrokeWidthIdx = 1
+  let activeStrokeHex = selectedHex
   let strokeStartPoint = null
   let strokeHasSegments = false
   let lastDrawPoint = null
@@ -76,24 +106,60 @@ export function createPlaygroundCanvas({
   let clearAllArmed = false
   let expanded = false
 
-  function positionPointer(dot, x, y) {
-    const px = Math.round(x * fieldEl.clientWidth * 10) / 10
-    const py = Math.round(y * fieldEl.clientHeight * 10) / 10
-    dot.style.transform = `translate3d(${px}px, ${py}px, 0) translate(-50%, -50%)`
+  function advanceLamport(incomingOrder = 0) {
+    if (incomingOrder > lamportOrder) {
+      lamportOrder = Math.min(maxLamportSafe, incomingOrder)
+    }
   }
 
-  function drawPointer(id, x, y) {
+  function nextLocalOrder() {
+    if (lamportOrder < maxLamportSafe) {
+      lamportOrder += 1
+      return lamportOrder
+    }
+    return 0xffff_ffff
+  }
+
+  function currentToolWidthPx() {
+    const table = eraserMode ? eraserWidths : brushWidths
+    return table[selectedWidthIdx] ?? table[1]
+  }
+
+  function syncBrushRingStyle() {
+    const diameter = Math.max(6, currentToolWidthPx())
+    brushRingEl.style.width = diameter + 'px'
+    brushRingEl.style.height = diameter + 'px'
+    brushRingEl.classList.toggle('eraser', eraserMode)
+    brushRingEl.style.borderColor = eraserMode ? '#334155' : selectedHex
+  }
+
+  function positionBrushRing(x, y) {
+    const px = Math.round(x * fieldEl.clientWidth * 10) / 10
+    const py = Math.round(y * fieldEl.clientHeight * 10) / 10
+    brushRingEl.style.transform = `translate3d(${px}px, ${py}px, 0) translate(-50%, -50%)`
+  }
+
+  function positionRemotePointer(dot, x, y) {
+    const px = Math.round(x * fieldEl.clientWidth * 10) / 10
+    const py = Math.round(y * fieldEl.clientHeight * 10) / 10
+    dot.style.transform = `translate3d(${px}px, ${py}px, 0) translate(10px, 10px)`
+  }
+
+  function drawRemotePointer(id, x, y) {
+    if (id === getSelfId()) return
     let dot = pointers.get(id)
     if (!dot) {
+      const color = peerColor(id)
       dot = document.createElement('span')
-      dot.className = 'pointer' + (id === getSelfId() ? ' local' : '')
-      if (id !== getSelfId()) dot.style.background = peerColor(id)
+      dot.className = 'pointer'
+      dot.style.setProperty('--peer-color', color)
+      dot.style.background = color
       dot.textContent = peerLabel(id)
       pointers.set(id, dot)
       fieldEl.append(dot)
     }
     pointerCoords.set(id, [x, y])
-    positionPointer(dot, x, y)
+    positionRemotePointer(dot, x, y)
   }
 
   function drawRipple(x, y, color) {
@@ -106,26 +172,34 @@ export function createPlaygroundCanvas({
     setTimeout(() => ring.remove(), 600)
   }
 
-  function drawSegment(ctx, w, h, color, width, [x1, y1, x2, y2]) {
-    const px1 = x1 * w
-    const py1 = y1 * h
-    const px2 = x2 * w
-    const py2 = y2 * h
-    if (px1 === px2 && py1 === py2) {
-      ctx.fillStyle = color
-      ctx.beginPath()
-      ctx.arc(px1, py1, width / 2, 0, Math.PI * 2)
-      ctx.fill()
-      return
-    }
-    ctx.strokeStyle = color
+  function drawStrokeSegments(ctx, w, h, stroke, segments) {
+    const isEraser = stroke.mode === strokeMode.eraser
+    const widthTable = isEraser ? eraserWidths : brushWidths
+    const width = widthTable[stroke.widthIdx] ?? widthTable[1]
+    ctx.save()
+    ctx.globalCompositeOperation = isEraser ? 'destination-out' : 'source-over'
+    ctx.strokeStyle = isEraser ? '#000000' : stroke.hex
+    ctx.fillStyle = isEraser ? '#000000' : stroke.hex
     ctx.lineWidth = width
     ctx.lineCap = 'round'
     ctx.lineJoin = 'round'
-    ctx.beginPath()
-    ctx.moveTo(px1, py1)
-    ctx.lineTo(px2, py2)
-    ctx.stroke()
+    for (const [x1, y1, x2, y2] of segments) {
+      const px1 = x1 * w
+      const py1 = y1 * h
+      const px2 = x2 * w
+      const py2 = y2 * h
+      if (px1 === px2 && py1 === py2) {
+        ctx.beginPath()
+        ctx.arc(px1, py1, width / 2, 0, Math.PI * 2)
+        ctx.fill()
+      } else {
+        ctx.beginPath()
+        ctx.moveTo(px1, py1)
+        ctx.lineTo(px2, py2)
+        ctx.stroke()
+      }
+    }
+    ctx.restore()
   }
 
   function redraw() {
@@ -137,13 +211,17 @@ export function createPlaygroundCanvas({
     const dpr = Math.min(window.devicePixelRatio || 1, 2)
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
     ctx.clearRect(0, 0, w, h)
+
+    const all = []
     for (const strokes of peerStrokes.values()) {
-      for (const stroke of strokes) {
-        const color = brushColors[stroke.colorIdx] ?? brushColors[0]
-        const width = brushWidths[stroke.widthIdx] ?? brushWidths[1]
-        for (const seg of stroke.segments) drawSegment(ctx, w, h, color, width, seg)
-      }
+      for (const stroke of strokes) all.push(stroke)
     }
+    all.sort(compareStrokeOrder)
+    for (const stroke of all) {
+      drawStrokeSegments(ctx, w, h, stroke, stroke.segments)
+    }
+    const last = all[all.length - 1]
+    lastRendered = last ? { order: last.order, peerId: last.peerId, id: last.id } : null
   }
 
   function resize() {
@@ -214,8 +292,9 @@ export function createPlaygroundCanvas({
     return evicted
   }
 
-  function appendStrokeChunk(peerId, strokeId, colorIdx, widthIdx, segments) {
+  function appendStrokeChunk(peerId, strokeId, order, mode, widthIdx, hex, segments) {
     if (segments.length === 0) return
+    advanceLamport(order)
     let strokes = peerStrokes.get(peerId)
     if (!strokes) {
       strokes = []
@@ -229,31 +308,32 @@ export function createPlaygroundCanvas({
       }
     }
     if (!target) {
-      target = { id: strokeId, colorIdx, widthIdx, segments: [] }
+      target = { id: strokeId, peerId, order, mode, widthIdx, hex, segments: [] }
       strokes.push(target)
     }
     target.segments.push(...segments)
     const evicted = enforcePeerCaps(strokes)
     const resized = resize()
-    if (evicted) {
-      if (!resized) redraw()
-    } else if (!resized) {
-      const w = canvasEl.clientWidth
-      const h = canvasEl.clientHeight
-      const ctx = canvasEl.getContext('2d')
-      if (w && h && ctx) {
-        const color = brushColors[target.colorIdx] ?? brushColors[0]
-        const width = brushWidths[target.widthIdx] ?? brushWidths[1]
-        for (const seg of segments) drawSegment(ctx, w, h, color, width, seg)
+    if (!resized) {
+      if (!evicted && (!lastRendered || compareStrokeOrder(target, lastRendered) >= 0)) {
+        const w = canvasEl.clientWidth
+        const h = canvasEl.clientHeight
+        const ctx = canvasEl.getContext('2d')
+        if (w && h && ctx) {
+          drawStrokeSegments(ctx, w, h, target, segments)
+          lastRendered = { order: target.order, peerId: target.peerId, id: target.id }
+        }
+      } else {
+        redraw()
       }
     }
     updateButtons()
   }
 
-  function sendStrokeChunks(strokeId, colorIdx, widthIdx, segments) {
+  function sendStrokeChunks(strokeId, order, mode, widthIdx, hex, segments) {
     for (let i = 0; i < segments.length; i += maxChunkSegments) {
       const slice = segments.slice(i, i + maxChunkSegments)
-      onSendDraw(encodeStrokeChunk(strokeId, colorIdx, widthIdx, slice))
+      onSendDraw(encodeStrokeChunk(strokeId, order, mode, widthIdx, hex, slice))
     }
   }
 
@@ -271,7 +351,14 @@ export function createPlaygroundCanvas({
         ? pendingSegments.slice(-maxSegmentsPerPeer)
         : pendingSegments
     pendingSegments = []
-    sendStrokeChunks(activeStrokeId, selectedColorIdx, selectedWidthIdx, batch)
+    sendStrokeChunks(
+      activeStrokeId,
+      activeStrokeOrder,
+      activeStrokeMode,
+      activeStrokeWidthIdx,
+      activeStrokeHex,
+      batch
+    )
   }
 
   function discardPendingSegments() {
@@ -282,7 +369,11 @@ export function createPlaygroundCanvas({
     pendingSegments = []
   }
 
-  function stopDrawing() {
+  function stopDrawing(pointerType) {
+    fieldEl.classList.remove('is-drawing')
+    if (pointerType === 'touch') {
+      brushRingEl.hidden = true
+    }
     if (!drawing) return
     const selfId = getSelfId()
     if (selfId && !strokeHasSegments && strokeStartPoint) {
@@ -290,7 +381,15 @@ export function createPlaygroundCanvas({
       const dotSeg = [x, y, x, y]
       strokeHasSegments = true
       localRedoStack.length = 0
-      appendStrokeChunk(selfId, activeStrokeId, selectedColorIdx, selectedWidthIdx, [dotSeg])
+      appendStrokeChunk(
+        selfId,
+        activeStrokeId,
+        activeStrokeOrder,
+        activeStrokeMode,
+        activeStrokeWidthIdx,
+        activeStrokeHex,
+        [dotSeg]
+      )
       pendingSegments.push(dotSeg)
     }
     drawing = false
@@ -320,8 +419,23 @@ export function createPlaygroundCanvas({
     if (!selfId || localRedoStack.length === 0) return
     stopDrawing()
     const restored = localRedoStack.pop()
-    appendStrokeChunk(selfId, restored.id, restored.colorIdx, restored.widthIdx, restored.segments)
-    sendStrokeChunks(restored.id, restored.colorIdx, restored.widthIdx, restored.segments)
+    appendStrokeChunk(
+      selfId,
+      restored.id,
+      restored.order,
+      restored.mode,
+      restored.widthIdx,
+      restored.hex,
+      restored.segments
+    )
+    sendStrokeChunks(
+      restored.id,
+      restored.order,
+      restored.mode,
+      restored.widthIdx,
+      restored.hex,
+      restored.segments
+    )
   }
 
   function savePng() {
@@ -343,48 +457,96 @@ export function createPlaygroundCanvas({
 
   const colorButtons = []
   const widthButtons = []
+  let customSwatchLabel = null
+  let customSwatchDot = null
 
   function syncBrushControls() {
     colorButtons.forEach((btn, idx) => {
-      const active = idx === selectedColorIdx
+      const active = !eraserMode && !usingCustomColor && idx === selectedPresetIdx
       btn.classList.toggle('active', active)
       btn.setAttribute('aria-pressed', String(active))
     })
+
+    if (customSwatchLabel && customSwatchDot) {
+      const customActive = !eraserMode && usingCustomColor
+      customSwatchLabel.classList.toggle('active', customActive)
+      customSwatchDot.style.background = customHex
+    }
+
+    eraserBtn.classList.toggle('active', eraserMode)
+    eraserBtn.setAttribute('aria-pressed', String(eraserMode))
+
+    const widthNames = eraserMode
+      ? ['Small eraser', 'Medium eraser', 'Large eraser']
+      : ['Small brush', 'Medium brush', 'Large brush']
+    const widthTable = eraserMode ? eraserWidths : brushWidths
     widthButtons.forEach((btn, idx) => {
       const active = idx === selectedWidthIdx
+      const px = widthTable[idx] ?? widthTable[1]
+      const label = widthNames[idx] ?? 'Stroke'
       btn.classList.toggle('active', active)
       btn.setAttribute('aria-pressed', String(active))
+      btn.setAttribute('aria-label', label)
+      btn.title = `${label} (${px}px)`
     })
+
+    syncBrushRingStyle()
   }
 
   function initBrushControls() {
-    const colorNames = ['Teal', 'Blue', 'Red', 'Amber', 'Violet', 'Charcoal']
     colorPickerEl.replaceChildren()
-    brushColors.forEach((hex, idx) => {
+    presetColors.forEach(([name, hex], idx) => {
       const btn = document.createElement('button')
       btn.type = 'button'
-      btn.className = 'color-swatch'
+      btn.className = 'color-swatch' + (hex.toLowerCase() === '#ffffff' ? ' white-swatch' : '')
       btn.style.background = hex
-      btn.setAttribute('aria-label', 'Brush color ' + (colorNames[idx] ?? idx + 1))
-      btn.title = colorNames[idx] ?? hex
+      btn.setAttribute('aria-label', 'Brush color ' + name)
+      btn.title = name
       btn.onclick = () => {
-        selectedColorIdx = idx
+        usingCustomColor = false
+        selectedPresetIdx = idx
+        selectedHex = hex
+        eraserMode = false
         syncBrushControls()
       }
       colorButtons.push(btn)
       colorPickerEl.append(btn)
     })
 
+    const label = document.createElement('label')
+    label.className = 'color-swatch custom-swatch'
+    label.title = 'Custom color palette'
+    const dot = document.createElement('span')
+    dot.className = 'custom-swatch-dot'
+    dot.setAttribute('aria-hidden', 'true')
+    dot.style.background = customHex
+    const input = document.createElement('input')
+    input.type = 'color'
+    input.className = 'custom-color-input'
+    input.value = customHex
+    input.setAttribute('aria-label', 'Custom brush color')
+    const applyCustom = () => {
+      customHex = input.value || customHex
+      usingCustomColor = true
+      selectedHex = customHex
+      eraserMode = false
+      syncBrushControls()
+    }
+    input.onclick = applyCustom
+    input.oninput = applyCustom
+    input.onchange = applyCustom
+    label.append(dot, input)
+    customSwatchLabel = label
+    customSwatchDot = dot
+    colorPickerEl.append(label)
+
     const widthLabels = ['S', 'M', 'L']
-    const widthNames = ['Small brush', 'Medium brush', 'Large brush']
     widthPickerEl.replaceChildren()
-    brushWidths.forEach((px, idx) => {
+    brushWidths.forEach((_, idx) => {
       const btn = document.createElement('button')
       btn.type = 'button'
       btn.className = 'width-btn'
-      btn.textContent = widthLabels[idx] ?? String(px)
-      btn.setAttribute('aria-label', widthNames[idx] ?? px + 'px brush')
-      btn.title = (widthNames[idx] ?? 'Brush') + ' (' + px + 'px)'
+      btn.textContent = widthLabels[idx] ?? String(idx + 1)
       btn.onclick = () => {
         selectedWidthIdx = idx
         syncBrushControls()
@@ -392,6 +554,7 @@ export function createPlaygroundCanvas({
       widthButtons.push(btn)
       widthPickerEl.append(btn)
     })
+
     syncBrushControls()
   }
 
@@ -407,7 +570,11 @@ export function createPlaygroundCanvas({
 
   initBrushControls()
 
-  // Wire DOM interactions once.
+  eraserBtn.onclick = () => {
+    eraserMode = !eraserMode
+    syncBrushControls()
+  }
+
   undoBtn.onclick = undo
   redoBtn.onclick = redo
   savePngBtn.onclick = savePng
@@ -418,15 +585,19 @@ export function createPlaygroundCanvas({
     expandBtn.textContent = expanded ? 'Collapse' : 'Expand'
     expandBtn.setAttribute('aria-pressed', String(expanded))
     resize()
+    if (lastLocalHover && !brushRingEl.hidden) {
+      positionBrushRing(lastLocalHover[0], lastLocalHover[1])
+    }
     for (const [id, [x, y]] of pointerCoords) {
       const dot = pointers.get(id)
-      if (dot) positionPointer(dot, x, y)
+      if (dot) positionRemotePointer(dot, x, y)
     }
   }
 
   clearMineBtn.onclick = () => {
     const selfId = getSelfId()
     if (!selfId) return
+    fieldEl.classList.remove('is-drawing')
     discardPendingSegments()
     drawing = false
     activePointerId = null
@@ -450,6 +621,7 @@ export function createPlaygroundCanvas({
       return
     }
     disarmClearAll()
+    fieldEl.classList.remove('is-drawing')
     discardPendingSegments()
     drawing = false
     activePointerId = null
@@ -457,6 +629,7 @@ export function createPlaygroundCanvas({
     strokeStartPoint = null
     localRedoStack.length = 0
     peerStrokes.clear()
+    lastRendered = null
     redraw()
     updateButtons()
     onSendDraw(new Uint8Array([drawOp.clearAll]))
@@ -466,26 +639,49 @@ export function createPlaygroundCanvas({
     if (!getSelfId()) return
     if (e.isComposing || e.altKey) return
     if (isEditableTarget(e.target)) return
+    if (document.getElementById('lightbox')?.open) return
+
     const mod = e.ctrlKey || e.metaKey
-    if (!mod) return
-    if (e.code === 'KeyZ' && !e.shiftKey) {
-      e.preventDefault()
-      undo()
-    } else if (
-      (e.code === 'KeyZ' && e.shiftKey) ||
-      (e.code === 'KeyY' && e.ctrlKey && !e.metaKey)
-    ) {
-      e.preventDefault()
-      redo()
+    if (mod) {
+      if (e.code === 'KeyZ' && !e.shiftKey) {
+        e.preventDefault()
+        undo()
+      } else if (
+        (e.code === 'KeyZ' && e.shiftKey) ||
+        (e.code === 'KeyY' && e.ctrlKey && !e.metaKey)
+      ) {
+        e.preventDefault()
+        redo()
+      }
+      return
+    }
+
+    if (e.repeat || e.shiftKey) return
+    if (e.code === 'KeyE') {
+      eraserMode = true
+      syncBrushControls()
+    } else if (e.code === 'KeyB') {
+      eraserMode = false
+      syncBrushControls()
     }
   })
 
   fieldEl.onpointermove = (event) => {
     const selfId = getSelfId()
     if (!selfId || !event.isPrimary) return
-    if (drawing && event.pointerType === 'mouse' && (event.buttons & 1) === 0) stopDrawing()
+    if (drawing && event.pointerType === 'mouse' && (event.buttons & 1) === 0) {
+      stopDrawing(event.pointerType)
+    }
     const point = getFieldPoint(event)
     if (!point) return
+
+    if (event.pointerType !== 'touch') {
+      lastLocalHover = point
+      syncBrushRingStyle()
+      positionBrushRing(point[0], point[1])
+      brushRingEl.hidden = false
+    }
+
     if (drawing && event.pointerId === activePointerId && lastDrawPoint) {
       const dx = (point[0] - lastDrawPoint[0]) * fieldEl.clientWidth
       const dy = (point[1] - lastDrawPoint[1]) * fieldEl.clientHeight
@@ -494,7 +690,15 @@ export function createPlaygroundCanvas({
         lastDrawPoint = point
         strokeHasSegments = true
         localRedoStack.length = 0
-        appendStrokeChunk(selfId, activeStrokeId, selectedColorIdx, selectedWidthIdx, [seg])
+        appendStrokeChunk(
+          selfId,
+          activeStrokeId,
+          activeStrokeOrder,
+          activeStrokeMode,
+          activeStrokeWidthIdx,
+          activeStrokeHex,
+          [seg]
+        )
         pendingSegments.push(seg)
         drawFrame ??= requestAnimationFrame(flushPendingSegments)
       }
@@ -502,16 +706,18 @@ export function createPlaygroundCanvas({
     pendingPoint = point
     frame ??= requestAnimationFrame(() => {
       frame = undefined
-      const currentSelf = getSelfId()
-      if (!currentSelf) return
+      if (!getSelfId()) return
       const [x, y] = pendingPoint
-      drawPointer(currentSelf, x, y)
       const now = performance.now()
       if (now - lastSentAt >= minPointerSendIntervalMs) {
         lastSentAt = now
         onSendPointer(encodePointer(++sequence, x, y, false))
       }
     })
+  }
+
+  fieldEl.onpointerleave = () => {
+    if (!drawing) brushRingEl.hidden = true
   }
 
   fieldEl.onpointerdown = (event) => {
@@ -527,32 +733,49 @@ export function createPlaygroundCanvas({
     if (!point) return
     const [x, y] = point
     drawing = true
+    fieldEl.classList.add('is-drawing')
     activePointerId = event.pointerId
     activeStrokeId = nextStrokeId++ >>> 0
+    activeStrokeOrder = nextLocalOrder()
+    activeStrokeMode = eraserMode ? strokeMode.eraser : strokeMode.brush
+    activeStrokeWidthIdx = selectedWidthIdx
+    activeStrokeHex = selectedHex
     strokeStartPoint = point
     strokeHasSegments = false
     lastDrawPoint = point
-    drawPointer(selfId, x, y)
-    drawRipple(x, y, brushColors[selectedColorIdx] ?? 'var(--accent)')
+
+    if (event.pointerType !== 'touch') {
+      lastLocalHover = point
+      syncBrushRingStyle()
+      positionBrushRing(x, y)
+      brushRingEl.hidden = false
+    } else {
+      brushRingEl.hidden = true
+    }
+
+    drawRipple(x, y, eraserMode ? 'var(--muted)' : selectedHex)
     onSendPointer(encodePointer(++sequence, x, y, true))
   }
 
   const endFieldPointer = (event) => {
-    if (event.pointerId === activePointerId) stopDrawing()
+    if (event.pointerId === activePointerId) stopDrawing(event.pointerType)
   }
   fieldEl.onpointerup = endFieldPointer
   fieldEl.onpointercancel = endFieldPointer
   fieldEl.onlostpointercapture = endFieldPointer
   addEventListener('pointerup', endFieldPointer)
   addEventListener('pointercancel', endFieldPointer)
-  addEventListener('blur', stopDrawing)
+  addEventListener('blur', () => stopDrawing())
 
   if (typeof ResizeObserver === 'function') {
     new ResizeObserver(() => {
       resize()
+      if (lastLocalHover && !brushRingEl.hidden) {
+        positionBrushRing(lastLocalHover[0], lastLocalHover[1])
+      }
       for (const [id, [x, y]] of pointerCoords) {
         const dot = pointers.get(id)
-        if (dot) positionPointer(dot, x, y)
+        if (dot) positionRemotePointer(dot, x, y)
       }
     }).observe(fieldEl)
   }
@@ -573,7 +796,7 @@ export function createPlaygroundCanvas({
       const point = decodePointer(bytes)
       if (!point || isStaleSequence(point.seq, lastSequence.get(peerId))) return
       lastSequence.set(peerId, point.seq)
-      drawPointer(peerId, point.x, point.y)
+      drawRemotePointer(peerId, point.x, point.y)
       if (point.click) drawRipple(point.x, point.y, peerColor(peerId))
     },
     handleRemoteDraw(peerId, bytes) {
@@ -582,7 +805,15 @@ export function createPlaygroundCanvas({
       if (op === drawOp.strokeChunk) {
         const chunk = decodeStrokeChunk(bytes)
         if (chunk) {
-          appendStrokeChunk(peerId, chunk.id, chunk.colorIdx, chunk.widthIdx, chunk.segments)
+          appendStrokeChunk(
+            peerId,
+            chunk.id,
+            chunk.order,
+            chunk.mode,
+            chunk.widthIdx,
+            chunk.hex,
+            chunk.segments
+          )
         }
       } else if (op === drawOp.undoStroke) {
         const strokeId = decodeUndoStroke(bytes)
@@ -604,6 +835,7 @@ export function createPlaygroundCanvas({
       } else if (op === drawOp.clearAll && bytes.length === 1) {
         peerStrokes.clear()
         localRedoStack.length = 0
+        lastRendered = null
         redraw()
         updateButtons()
       }
@@ -614,6 +846,10 @@ export function createPlaygroundCanvas({
       if (incoming.length === 0) {
         peerStrokes.delete(peerId)
       } else {
+        for (const s of incoming) {
+          s.peerId = peerId
+          advanceLamport(s.order)
+        }
         enforcePeerCaps(incoming)
         peerStrokes.set(peerId, incoming)
       }
@@ -628,6 +864,7 @@ export function createPlaygroundCanvas({
     },
     reset() {
       disarmClearAll()
+      fieldEl.classList.remove('is-drawing')
       cancelAnimationFrame(frame)
       frame = undefined
       discardPendingSegments()
@@ -636,6 +873,10 @@ export function createPlaygroundCanvas({
       lastDrawPoint = null
       strokeStartPoint = null
       strokeHasSegments = false
+      lastLocalHover = null
+      nextStrokeId = 1
+      lamportOrder = 0
+      lastRendered = null
       localRedoStack.length = 0
       peerStrokes.clear()
       pointers.clear()
@@ -647,7 +888,8 @@ export function createPlaygroundCanvas({
         expandBtn.textContent = 'Expand'
         expandBtn.setAttribute('aria-pressed', 'false')
       }
-      fieldEl.replaceChildren(canvasEl)
+      brushRingEl.hidden = true
+      fieldEl.replaceChildren(canvasEl, brushRingEl)
       redraw()
       updateButtons()
     }

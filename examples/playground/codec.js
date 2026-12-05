@@ -4,16 +4,28 @@
 export const encoder = new TextEncoder()
 export const decoder = new TextDecoder()
 
-export const brushColors = Object.freeze([
-  '#0f6b64',
-  '#1d4ed8',
-  '#b91c1c',
-  '#d97706',
-  '#7c3aed',
-  '#1f2937'
+export const presetColors = Object.freeze([
+  Object.freeze(['Teal', '#0f6b64']),
+  Object.freeze(['Charcoal', '#1f2937']),
+  Object.freeze(['Red', '#dc2626']),
+  Object.freeze(['Orange', '#ea580c']),
+  Object.freeze(['Yellow', '#eab308']),
+  Object.freeze(['Green', '#16a34a']),
+  Object.freeze(['Sky', '#0284c7']),
+  Object.freeze(['Blue', '#2563eb']),
+  Object.freeze(['Violet', '#7c3aed']),
+  Object.freeze(['Pink', '#db2777']),
+  Object.freeze(['Brown', '#854d0e']),
+  Object.freeze(['White', '#ffffff'])
 ])
 
-export const brushWidths = Object.freeze([2, 4, 8])
+export const brushWidths = Object.freeze([2, 5, 10])
+export const eraserWidths = Object.freeze([8, 20, 42])
+
+export const strokeMode = Object.freeze({
+  brush: 0,
+  eraser: 1
+})
 
 export const drawOp = Object.freeze({
   strokeChunk: 1,
@@ -24,6 +36,25 @@ export const drawOp = Object.freeze({
 })
 
 export const safePreviewTypes = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
+
+export function hexToRgb(hex) {
+  if (typeof hex !== 'string') return [15, 107, 100]
+  const clean = hex.startsWith('#') ? hex.slice(1) : hex
+  if (!/^[0-9a-fA-F]{6}$/.test(clean)) return [15, 107, 100]
+  return [
+    parseInt(clean.slice(0, 2), 16),
+    parseInt(clean.slice(2, 4), 16),
+    parseInt(clean.slice(4, 6), 16)
+  ]
+}
+
+export function rgbToHex(r, g, b) {
+  const byte = (n) =>
+    Math.max(0, Math.min(255, n | 0))
+      .toString(16)
+      .padStart(2, '0')
+  return '#' + byte(r) + byte(g) + byte(b)
+}
 
 export function sanitizeName(raw) {
   return typeof raw === 'string' ? raw.replace(/\s+/g, ' ').trim().slice(0, 24) : ''
@@ -97,29 +128,37 @@ function readSegments(view, offset, count) {
   return out
 }
 
-// Stroke chunk: [op(1), strokeId(u32), colorIdx(u8), widthIdx(u8), ...N * 8-byte u16 segments].
-export function encodeStrokeChunk(strokeId, colorIdx, widthIdx, segments) {
-  const packet = new Uint8Array(7 + segments.length * 8)
+// Stroke chunk (14-byte header):
+// [op(1), strokeId(u32), order(u32), mode(u8), widthIdx(u8), r(u8), g(u8), b(u8), ...N * 8-byte u16 segments].
+export function encodeStrokeChunk(strokeId, order, mode, widthIdx, hex, segments) {
+  const packet = new Uint8Array(14 + segments.length * 8)
   const view = new DataView(packet.buffer)
+  const [r, g, b] = hexToRgb(hex)
   packet[0] = drawOp.strokeChunk
   view.setUint32(1, strokeId >>> 0)
-  packet[5] = Math.min(brushColors.length - 1, Math.max(0, colorIdx | 0))
-  packet[6] = Math.min(brushWidths.length - 1, Math.max(0, widthIdx | 0))
-  writeSegments(view, 7, segments)
+  view.setUint32(5, order >>> 0)
+  packet[9] = mode === strokeMode.eraser ? strokeMode.eraser : strokeMode.brush
+  packet[10] = Math.min(brushWidths.length - 1, Math.max(0, widthIdx | 0))
+  packet[11] = r
+  packet[12] = g
+  packet[13] = b
+  writeSegments(view, 14, segments)
   return packet
 }
 
 export function decodeStrokeChunk(bytes) {
-  if (bytes.length < 15 || bytes[0] !== drawOp.strokeChunk || (bytes.length - 7) % 8 !== 0) {
+  if (bytes.length < 22 || bytes[0] !== drawOp.strokeChunk || (bytes.length - 14) % 8 !== 0) {
     return null
   }
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-  const count = (bytes.length - 7) / 8
+  const count = (bytes.length - 14) / 8
   return {
     id: view.getUint32(1),
-    colorIdx: Math.min(brushColors.length - 1, bytes[5]),
-    widthIdx: Math.min(brushWidths.length - 1, bytes[6]),
-    segments: readSegments(view, 7, count)
+    order: view.getUint32(5),
+    mode: bytes[9] === strokeMode.eraser ? strokeMode.eraser : strokeMode.brush,
+    widthIdx: Math.min(brushWidths.length - 1, bytes[10]),
+    hex: rgbToHex(bytes[11], bytes[12], bytes[13]),
+    segments: readSegments(view, 14, count)
   }
 }
 
@@ -138,12 +177,12 @@ export function decodeUndoStroke(bytes) {
   return view.getUint32(1)
 }
 
-// Snapshot: [op(1), strokeCount(u16), ...[strokeId(u32), colorIdx(u8), widthIdx(u8), segCount(u16), ...segments]].
+// Snapshot: [op(1), strokeCount(u16), ...[strokeId(u32), order(u32), mode(u8), widthIdx(u8), r(u8), g(u8), b(u8), segCount(u16), ...segments]].
 export function encodeStrokeSnapshot(strokes) {
   const nonEmpty = strokes.filter((s) => s.segments.length > 0).slice(0, 0xffff)
   let totalBytes = 3
   for (const s of nonEmpty) {
-    totalBytes += 8 + Math.min(s.segments.length, 0xffff) * 8
+    totalBytes += 15 + Math.min(s.segments.length, 0xffff) * 8
   }
   const packet = new Uint8Array(totalBytes)
   const view = new DataView(packet.buffer)
@@ -152,12 +191,17 @@ export function encodeStrokeSnapshot(strokes) {
   let off = 3
   for (const s of nonEmpty) {
     const segCount = Math.min(s.segments.length, 0xffff)
+    const [r, g, b] = hexToRgb(s.hex)
     view.setUint32(off, s.id >>> 0)
-    packet[off + 4] = Math.min(brushColors.length - 1, Math.max(0, s.colorIdx | 0))
-    packet[off + 5] = Math.min(brushWidths.length - 1, Math.max(0, s.widthIdx | 0))
-    view.setUint16(off + 6, segCount)
-    writeSegments(view, off + 8, s.segments, segCount)
-    off += 8 + segCount * 8
+    view.setUint32(off + 4, s.order >>> 0)
+    packet[off + 8] = s.mode === strokeMode.eraser ? strokeMode.eraser : strokeMode.brush
+    packet[off + 9] = Math.min(brushWidths.length - 1, Math.max(0, s.widthIdx | 0))
+    packet[off + 10] = r
+    packet[off + 11] = g
+    packet[off + 12] = b
+    view.setUint16(off + 13, segCount)
+    writeSegments(view, off + 15, s.segments, segCount)
+    off += 15 + segCount * 8
   }
   return packet
 }
@@ -169,17 +213,19 @@ export function decodeStrokeSnapshot(bytes) {
   const strokes = []
   let off = 3
   for (let i = 0; i < strokeCount; i++) {
-    if (off + 8 > bytes.length) return null
+    if (off + 15 > bytes.length) return null
     const id = view.getUint32(off)
-    const colorIdx = Math.min(brushColors.length - 1, bytes[off + 4])
-    const widthIdx = Math.min(brushWidths.length - 1, bytes[off + 5])
-    const segCount = view.getUint16(off + 6)
-    off += 8
+    const order = view.getUint32(off + 4)
+    const mode = bytes[off + 8] === strokeMode.eraser ? strokeMode.eraser : strokeMode.brush
+    const widthIdx = Math.min(brushWidths.length - 1, bytes[off + 9])
+    const hex = rgbToHex(bytes[off + 10], bytes[off + 11], bytes[off + 12])
+    const segCount = view.getUint16(off + 13)
+    off += 15
     const segBytes = segCount * 8
     if (off + segBytes > bytes.length) return null
     const segments = readSegments(view, off, segCount)
     off += segBytes
-    if (segments.length > 0) strokes.push({ id, colorIdx, widthIdx, segments })
+    if (segments.length > 0) strokes.push({ id, order, mode, widthIdx, hex, segments })
   }
   if (off !== bytes.length) return null
   return strokes

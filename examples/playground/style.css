@@ -847,22 +847,77 @@ button.confirming {
 .color-picker,
 .width-picker {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 0.3rem;
 }
 
 .color-swatch {
+  position: relative;
   width: 1.45rem;
   height: 1.45rem;
   padding: 0;
   border-radius: 50%;
   border: 2px solid transparent;
-  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.15);
+  box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.18);
+  cursor: pointer;
+}
+
+.color-swatch.white-swatch {
+  box-shadow: inset 0 0 0 1.5px #94a3b8;
 }
 
 .color-swatch.active {
   border-color: var(--surface);
   box-shadow: 0 0 0 2px var(--text);
+}
+
+.custom-swatch {
+  display: inline-grid;
+  place-items: center;
+  margin: 0;
+  background: conic-gradient(
+    #ef4444,
+    #f59e0b,
+    #eab308,
+    #22c55e,
+    #06b6d4,
+    #3b82f6,
+    #8b5cf6,
+    #ec4899,
+    #ef4444
+  );
+}
+
+.custom-swatch:focus-within {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.custom-swatch-dot {
+  width: 0.65rem;
+  height: 0.65rem;
+  border-radius: 50%;
+  border: 1.5px solid #ffffff;
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.25);
+  pointer-events: none;
+}
+
+.custom-color-input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  padding: 0;
+  border: 0;
+  cursor: pointer;
+}
+
+.eraser-btn.active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: var(--accent);
 }
 
 .width-btn {
@@ -912,6 +967,25 @@ button.confirming {
   pointer-events: none;
 }
 
+.brush-ring {
+  pointer-events: none;
+  position: absolute;
+  left: 0;
+  top: 0;
+  border-radius: 50%;
+  border: 1.5px solid var(--accent);
+  box-shadow:
+    0 0 0 1px rgba(255, 255, 255, 0.9),
+    inset 0 0 0 1px rgba(0, 0, 0, 0.2);
+  will-change: transform, width, height;
+}
+
+.brush-ring.eraser {
+  border: 1.5px dashed #334155;
+  background: rgba(255, 255, 255, 0.55);
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.92);
+}
+
 .pointer {
   pointer-events: none;
   position: absolute;
@@ -919,18 +993,32 @@ button.confirming {
   top: 0;
   will-change: transform;
   color: white;
-  background: #4f46e5;
-  padding: 0.2rem 0.5rem;
+  background: var(--peer-color, #4f46e5);
+  padding: 0.18rem 0.48rem;
   border-radius: 999px;
-  font-size: 0.75rem;
+  font-size: 0.74rem;
   font-weight: 600;
   white-space: nowrap;
   box-shadow: 0 3px 10px rgba(0, 0, 0, 0.18);
+  transition: opacity 0.15s ease;
 }
 
-.pointer.local {
-  background: var(--accent);
-  color: var(--on-accent);
+.pointer::before {
+  content: '';
+  position: absolute;
+  left: -10px;
+  top: -10px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--peer-color, #4f46e5);
+  border: 1.5px solid #ffffff;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.28);
+  transform: translate(-50%, -50%);
+}
+
+#field.is-drawing .pointer {
+  opacity: 0.35;
 }
 
 .ripple {

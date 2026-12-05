@@ -3314,3 +3314,88 @@ test('v0.3 createVoice: late-mount hydration, 4-stream cap, coalesced getUserMed
 
   await a.evaluate(() => room.leave())
 })
+
+test('playground drawing v2: non-blocking brush ring, custom RGB color picker, adaptive eraser, and eraser undo', async ({
+  context
+}) => {
+  const [a, b] = await Promise.all([context.newPage(), context.newPage()])
+  const url = `${origin}/#room=draw-v2-demo&pass=demo-secret`
+  await Promise.all([a.goto(url), b.goto(url)])
+  await Promise.all([a.locator('#joinBtn').click(), b.locator('#joinBtn').click()])
+  await Promise.all([
+    expect(a.locator('#status')).toContainText('Connected peers: 1', { timeout: 15_000 }),
+    expect(b.locator('#status')).toContainText('Connected peers: 1', { timeout: 15_000 })
+  ])
+
+  // 12 preset swatches + 1 custom color picker swatch exist
+  await expect(a.locator('#colorPicker .color-swatch')).toHaveCount(13)
+
+  // Moving mouse on A shows A's non-blocking brush ring (0 self .pointer text pills), while B shows A's remote .pointer pill
+  await a.locator('#field').hover({ position: { x: 80, y: 80 } })
+  await expect(a.locator('#field .brush-ring')).toBeVisible()
+  await expect(a.locator('#field .pointer')).toHaveCount(0)
+  await expect(b.locator('#field .pointer')).toHaveCount(1)
+
+  const stroke = async (page, x1, y1, x2, y2) => {
+    const box = await page.locator('#field').boundingBox()
+    await page.mouse.move(box.x + box.width * x1, box.y + box.height * y1)
+    await page.mouse.down()
+    await page.mouse.move(box.x + box.width * x2, box.y + box.height * y2, { steps: 8 })
+    await page.mouse.up()
+  }
+
+  const countMatchingPixels = (page, targetRgb = null) =>
+    page.evaluate((rgb) => {
+      const c = document.getElementById('canvas')
+      const { data } = c.getContext('2d').getImageData(0, 0, c.width, c.height)
+      let count = 0
+      for (let i = 0; i < data.length; i += 4) {
+        if (data[i + 3] < 200) continue
+        if (!rgb) {
+          count++
+        } else if (
+          Math.abs(data[i] - rgb[0]) <= 8 &&
+          Math.abs(data[i + 1] - rgb[1]) <= 8 &&
+          Math.abs(data[i + 2] - rgb[2]) <= 8
+        ) {
+          count++
+        }
+      }
+      return count
+    }, targetRgb)
+
+  // Pick custom color #00ff88 + Large brush and draw a horizontal line
+  await a.locator('.custom-color-input').evaluate((el) => {
+    el.value = '#00ff88'
+    el.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  await a.getByRole('button', { name: 'Large brush' }).click()
+  await stroke(a, 0.15, 0.5, 0.85, 0.5)
+
+  await expect.poll(() => countMatchingPixels(b, [0, 255, 136])).toBeGreaterThan(200)
+  const fullStrokePixels = await countMatchingPixels(b, [0, 255, 136])
+
+  // Press KeyE to switch to Eraser and rub vertically across the middle of the line
+  await a.keyboard.press('KeyE')
+  await expect(a.locator('#eraserToggle')).toHaveAttribute('aria-pressed', 'true')
+  await stroke(a, 0.5, 0.25, 0.5, 0.75)
+
+  // Middle gap is erased on both peers, while outer parts of the line remain!
+  await expect
+    .poll(() => countMatchingPixels(b, [0, 255, 136]))
+    .toBeLessThan(fullStrokePixels - 200)
+  expect(await countMatchingPixels(a, [0, 255, 136])).toBeGreaterThan(80)
+  expect(await countMatchingPixels(b, [0, 255, 136])).toBeGreaterThan(80)
+
+  // Undo (Ctrl+Z) undoes the eraser stroke and restores the full line on both peers!
+  await a.keyboard.press('Control+KeyZ')
+  await expect
+    .poll(() => countMatchingPixels(b, [0, 255, 136]))
+    .toBeGreaterThanOrEqual(fullStrokePixels - 10)
+
+  // KeyB switches back to Brush mode (or picking a color swatch also exits Eraser)
+  await a.keyboard.press('KeyB')
+  await expect(a.locator('#eraserToggle')).toHaveAttribute('aria-pressed', 'false')
+
+  await Promise.all([a.locator('#leave').click(), b.locator('#leave').click()])
+})
