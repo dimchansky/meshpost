@@ -10,18 +10,30 @@ import {
   sanitizeFileName,
   sanitizeName
 } from './codec.js'
-import { connectMesh, fetchTurnCredentials, maxFileBytes } from './mesh.js'
+import {
+  connectMesh,
+  createIdentity,
+  exportIdentity,
+  fetchTurnCredentials,
+  importIdentity,
+  isSerializedIdentity,
+  maxFileBytes
+} from './mesh.js'
 import {
   canEncryptSignaling,
+  canUseIdentity,
+  clearSavedIdentity,
   clearSavedTurn,
   clearSession,
   decodeInvite,
   encodeInvite,
   generatePassword,
+  loadSavedIdentity,
   loadSavedName,
   loadSavedTurn,
   loadSession,
   randomRoomSuffix,
+  saveIdentity,
   saveName,
   saveSession,
   saveTurnSettings
@@ -51,6 +63,8 @@ let statsPolling = false
 let incomingTransferPeer = null
 let incomingTransferTimer
 let lightboxUrl = null
+let activeIdentity = null
+let identityPromise = null
 const baseTitle = document.title || 'Meshpost playground'
 
 const peerStats = new Map()
@@ -66,8 +80,9 @@ const messageObjectUrls = new WeakMap()
 const activeObjectUrls = new Set()
 
 function peerColor(peerId) {
+  const key = (mesh && (peerId === mesh.id ? mesh.userId : mesh.peerUserId(peerId))) || peerId
   let hash = 0
-  for (let i = 0; i < peerId.length; i++) hash = (hash * 31 + peerId.charCodeAt(i)) >>> 0
+  for (let i = 0; i < key.length; i++) hash = (hash * 31 + key.charCodeAt(i)) >>> 0
   return peerPalette[hash % peerPalette.length]
 }
 
@@ -158,6 +173,51 @@ function initTheme() {
 // ---------------------------------------------------------------------------
 // 1. Setup form & session lifecycle
 // ---------------------------------------------------------------------------
+
+function renderIdentityPreview() {
+  const group = el('identityGroup')
+  if (!canUseIdentity()) {
+    group.hidden = true
+    return
+  }
+  group.hidden = false
+  const preview = el('identityPreview')
+  if (activeIdentity) {
+    preview.textContent = '✓ ID ' + activeIdentity.userId.slice(0, 8)
+    preview.title = 'Verified WebCrypto P-256 userId: ' + activeIdentity.userId
+  } else {
+    preview.textContent = '…'
+    preview.removeAttribute('title')
+  }
+}
+
+async function ensureIdentity(forceNew = false) {
+  if (!canUseIdentity()) {
+    activeIdentity = null
+    renderIdentityPreview()
+    return undefined
+  }
+  if (!forceNew) {
+    const saved = loadSavedIdentity()
+    if (saved && isSerializedIdentity(saved)) {
+      try {
+        const imported = await importIdentity(saved)
+        activeIdentity = imported
+        renderIdentityPreview()
+        return imported
+      } catch {
+        clearSavedIdentity()
+      }
+    } else if (saved) {
+      clearSavedIdentity()
+    }
+  }
+  const fresh = await createIdentity()
+  saveIdentity(await exportIdentity(fresh))
+  activeIdentity = fresh
+  renderIdentityPreview()
+  return fresh
+}
 
 function updateAdvancedSummary() {
   const configured =
@@ -378,6 +438,11 @@ async function connectRoom(name) {
       saveTurnSettings(turnUrl, turnKey)
     }
 
+    const identity = canUseIdentity()
+      ? await (identityPromise ?? (identityPromise = ensureIdentity())).catch(() => undefined)
+      : undefined
+    if (controller.signal.aborted) return
+
     roomJoinedAt = performance.now()
     mesh = connectMesh(
       {
@@ -389,6 +454,7 @@ async function connectRoom(name) {
         relayUrl,
         wsUrl,
         turnConfig,
+        identity,
         initialPresence: { name: myName, ...canvas.getToolState() }
       },
       {
@@ -417,7 +483,11 @@ async function connectRoom(name) {
                     ' failed — try configuring TURN in Advanced settings',
               true
             )
-          } else if (err.code === 'signaling-error' || err.code === 'media-error') {
+          } else if (
+            err.code === 'signaling-error' ||
+            err.code === 'media-error' ||
+            err.code === 'auth-failed'
+          ) {
             appendSystemMessage(err.message, true)
           }
         },
@@ -604,7 +674,14 @@ async function connectRoom(name) {
     el('turnBadge').hidden = !turnConfig
     el('contact').value = mesh.manual?.contact() ?? ''
     el('roomTitle').textContent = name
-    el('myId').textContent = 'Your peer ID: ' + mesh.id
+    const myIdEl = el('myId')
+    if (mesh.userId) {
+      myIdEl.textContent = 'Your peer ID: ' + mesh.id + ' · ✓ ID ' + mesh.userId.slice(0, 8)
+      myIdEl.title = 'Verified WebCrypto P-256 userId: ' + mesh.userId
+    } else {
+      myIdEl.textContent = 'Your peer ID: ' + mesh.id
+      myIdEl.removeAttribute('title')
+    }
     el('manual').hidden = !mesh.manual
     el('setupCard').hidden = true
     el('session').hidden = false
@@ -855,6 +932,8 @@ function renderPeerDetails() {
       rpcSuffix = ` · RPC ping ${rpc.rttMs} ms (clock Δ ${sign}${rpc.clockOffsetMs} ms)`
     }
   }
+  const uid = mesh.peerUserId(inspectedPeer)
+  const idSuffix = uid ? ' · Verified ID: ' + uid.slice(0, 8) : ''
   const presence = mesh.presence.get(inspectedPeer)
   const toolSuffix = presence
     ? presence.tool === 'eraser'
@@ -863,11 +942,14 @@ function renderPeerDetails() {
     : ''
   const next =
     peerLabel(inspectedPeer) +
+    idSuffix +
     ' · ' +
     formatPeerTitle(peerStats.get(inspectedPeer), inspectedPeer) +
     toolSuffix +
     rpcSuffix
   if (textEl.textContent !== next) textEl.textContent = next
+  if (uid) textEl.title = 'Verified WebCrypto P-256 userId: ' + uid
+  else textEl.removeAttribute('title')
   const busy = pingingPeers.has(inspectedPeer)
   pingBtn.disabled = busy
   pingBtn.textContent = busy ? 'Pinging…' : 'Ping (RPC)'
@@ -937,6 +1019,16 @@ function createToolSwatch(toolState) {
   return swatch
 }
 
+function createVerifiedBadge(userId) {
+  if (!userId) return null
+  const badge = document.createElement('span')
+  badge.className = 'verified-id-badge'
+  badge.textContent = '✓'
+  badge.title = 'Verified WebCrypto P-256 userId: ' + userId
+  badge.setAttribute('aria-label', 'Verified identity')
+  return badge
+}
+
 function renderPeers() {
   const container = el('peerList')
   const active = document.activeElement
@@ -951,12 +1043,14 @@ function renderPeers() {
   const selfLed = document.createElement('span')
   selfLed.className = 'voice-led'
   selfLed.setAttribute('aria-hidden', 'true')
+  const selfVerified = createVerifiedBadge(mesh.userId)
   const selfSwatch = createToolSwatch(canvas.getToolState())
   const editHint = document.createElement('span')
   editHint.className = 'edit-hint'
   editHint.setAttribute('aria-hidden', 'true')
   editHint.textContent = '✎'
   selfPill.append(selfLed, ' ', peerLabel(mesh.id))
+  if (selfVerified) selfPill.append(' ', selfVerified)
   if (selfSwatch) selfPill.append(selfSwatch)
   selfPill.append(' ', editHint)
   selfPill.onclick = () => {
@@ -982,10 +1076,12 @@ function renderPeers() {
     const led = document.createElement('span')
     led.className = 'voice-led'
     led.setAttribute('aria-hidden', 'true')
+    const verified = createVerifiedBadge(mesh.peerUserId(peerId))
     const swatch = createToolSwatch(mesh.presence.get(peerId))
     const meta = document.createElement('span')
     meta.className = 'peer-meta'
     pill.append(led, ' ', peerLabel(peerId))
+    if (verified) pill.append(' ', verified)
     if (swatch) pill.append(swatch)
     pill.append(meta)
     applyPeerStats(pill, peerStats.get(peerId), peerId)
@@ -1147,6 +1243,14 @@ el('togglePassword').onclick = () => {
 el('regenPassword').onclick = () => {
   el('password').value = generatePassword()
   syncPrivateTopicAvailability()
+}
+
+el('regenIdentity').onclick = () => {
+  const btn = el('regenIdentity')
+  btn.disabled = true
+  identityPromise = ensureIdentity(true).finally(() => {
+    btn.disabled = false
+  })
 }
 
 el('modeToggle').onclick = (event) => {
@@ -1374,7 +1478,9 @@ el('leave').onclick = () => {
   leaveRoom()
 }
 addEventListener('hashchange', () => location.reload())
-addEventListener('pagehide', leaveRoom)
+addEventListener('pagehide', (event) => {
+  if (event.persisted) leaveRoom()
+})
 addEventListener('pageshow', (event) => {
   if (event.persisted && !mesh && !joining) {
     const saved = loadSession()
@@ -1389,4 +1495,6 @@ document.addEventListener('visibilitychange', () => {
 })
 
 initTheme()
+renderIdentityPreview()
+identityPromise = ensureIdentity().catch(() => undefined)
 initSetupForm()

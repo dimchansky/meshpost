@@ -253,6 +253,31 @@ input[type='checkbox'] {
   padding: 0.25rem 0.75rem 0.75rem;
 }
 
+.identity-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin: 0 0 0.75rem;
+  padding: 0.45rem 0.6rem;
+  border-radius: 10px;
+  background: var(--surface-soft);
+  border: 1px solid var(--border);
+}
+
+.identity-label {
+  font-size: 0.82rem;
+  color: var(--muted);
+}
+
+.identity-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--accent);
+}
+
 .advanced-hint {
   margin: 0 0 0.75rem;
   overflow-wrap: anywhere;
@@ -756,6 +781,17 @@ button.confirming {
   font-size: 0.72rem;
   line-height: 1;
   opacity: 0.8;
+}
+
+.verified-id-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.7rem;
+  font-weight: 700;
+  line-height: 1;
+  color: var(--accent);
+  opacity: 0.9;
 }
 
 .peer-meta {

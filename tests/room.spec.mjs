@@ -4616,3 +4616,331 @@ test('Step 4: BIP-340 Schnorr vectors, nostrSignaling (E2E crypto, clock-skew, p
     await relay.close()
   }
 })
+
+test('Step 5: WebCrypto ECDSA P-256 identity, DTLS single-fingerprint MitM defense, F5 ghost-session reclaim, and playground Verified ID', async ({
+  context
+}) => {
+  // 1. Unit checks on extractUniqueDtlsFingerprint (RFC 8122 §5 multi-fingerprint MitM defense)
+  const { extractUniqueDtlsFingerprint } = await import('../dist/identity.js')
+  const fpA =
+    '00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff'
+  const fpB =
+    'ff:ee:dd:cc:bb:aa:99:88:77:66:55:44:33:22:11:00:ff:ee:dd:cc:bb:aa:99:88:77:66:55:44:33:22:11:00'
+  expect(
+    extractUniqueDtlsFingerprint(
+      `v=0\r\nm=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=fingerprint:SHA-256 ${fpA}\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=fingerprint:sha-256 ${fpA}\r\n`
+    )
+  ).toBe(`sha-256 ${fpA.toUpperCase()}`)
+  // Reject multi-fingerprint SDP injection (RFC 8122 §5 MitM)
+  expect(
+    extractUniqueDtlsFingerprint(
+      `v=0\r\na=fingerprint:sha-256 ${fpA}\r\na=fingerprint:sha-256 ${fpB}\r\n`
+    )
+  ).toBeNull()
+  // Reject weak sha-1 hash
+  expect(
+    extractUniqueDtlsFingerprint(
+      'v=0\r\na=fingerprint:sha-1 00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff:00:11:22:33\r\n'
+    )
+  ).toBeNull()
+
+  const relay = await startNostrRelay()
+  try {
+    const [pA, pB, pC] = await Promise.all([
+      context.newPage(),
+      context.newPage(),
+      context.newPage()
+    ])
+    await Promise.all([pA.goto(origin), pB.goto(origin), pC.goto(origin)])
+    await Promise.all([
+      pA.addScriptTag({ content: library }),
+      pB.addScriptTag({ content: library }),
+      pC.addScriptTag({ content: library })
+    ])
+
+    // 2. createIdentity / exportIdentity / importIdentity / non-extractable / tampered (x,y)<->d checks
+    const cryptoChecks = await pA.evaluate(async () => {
+      const id1 = await Meshpost.createIdentity()
+      const exported1 = await Meshpost.exportIdentity(id1)
+      const reimported1 = await Meshpost.importIdentity(exported1)
+
+      const nonExt = await Meshpost.createIdentity({ extractable: false })
+      let nonExtBlocked = false
+      try {
+        await Meshpost.exportIdentity(nonExt)
+      } catch (e) {
+        nonExtBlocked = e.message.includes('not extractable')
+      }
+
+      // Tamper: take (x, y) of id1 (victim) + d of attacker -> importIdentity MUST fail closed!
+      const attacker = await Meshpost.exportIdentity(await Meshpost.createIdentity())
+      let tamperedBlocked = false
+      try {
+        await Meshpost.importIdentity({ ...exported1, d: attacker.d })
+      } catch (e) {
+        tamperedBlocked = e.message.includes('Invalid identity keypair')
+      }
+
+      // Forged plain object passed to joinRoom MUST throw TypeError synchronously!
+      let forgedBlocked = false
+      try {
+        Meshpost.joinRoom('forged-room', {
+          identity: { userId: id1.userId, publicKey: id1.publicKey },
+          signaling: () => ({ send: () => false, close() {} })
+        })
+      } catch (e) {
+        forgedBlocked = e instanceof TypeError
+      }
+
+      window.__idA = id1
+      window.__exportedA = exported1
+      return {
+        userIdLen: id1.userId.length,
+        roundTripMatch:
+          reimported1.userId === id1.userId && reimported1.publicKey === id1.publicKey,
+        isValidGuard:
+          Meshpost.isSerializedIdentity(exported1) &&
+          !Meshpost.isSerializedIdentity({ ...exported1, v: 2 }),
+        nonExtBlocked,
+        tamperedBlocked,
+        forgedBlocked
+      }
+    })
+    expect(cryptoChecks).toEqual({
+      userIdLen: 22,
+      roundTripMatch: true,
+      isValidGuard: true,
+      nonExtBlocked: true,
+      tamperedBlocked: true,
+      forgedBlocked: true
+    })
+
+    // 3. Synchronous room.peerUserId(peerId) inside onPeerJoin across authenticated + anonymous peers,
+    //    AND tampered hello signature rejection ('auth-failed')!
+    await pA.evaluate((url) => {
+      window.joinSnapshot = {}
+      window.authErrors = []
+      window.room = Meshpost.joinRoom('id-room', {
+        rtcConfig: { iceServers: [] },
+        identity: window.__idA,
+        signaling: Meshpost.nostrSignaling({ urls: [url] })
+      })
+      window.room.onPeerJoin((pid) => {
+        window.joinSnapshot[pid] = window.room.peerUserId(pid)
+      })
+      window.room.onError((err) => {
+        if (err.code === 'auth-failed') window.authErrors.push(err.peerId)
+      })
+    }, relay.url)
+
+    const idB = await pB.evaluate(async (url) => {
+      window.__idB = await Meshpost.createIdentity()
+      window.joinSnapshot = {}
+      window.room = Meshpost.joinRoom('id-room', {
+        rtcConfig: { iceServers: [] },
+        identity: window.__idB,
+        signaling: Meshpost.nostrSignaling({ urls: [url] })
+      })
+      window.room.onPeerJoin((pid) => {
+        window.joinSnapshot[pid] = window.room.peerUserId(pid)
+      })
+      return window.__idB.userId
+    }, relay.url)
+
+    // Anonymous peer C joins the same room without identity
+    await pC.evaluate((url) => {
+      window.joinSnapshot = {}
+      window.room = Meshpost.joinRoom('id-room', {
+        rtcConfig: { iceServers: [] },
+        signaling: Meshpost.nostrSignaling({ urls: [url] })
+      })
+      window.room.onPeerJoin((pid) => {
+        window.joinSnapshot[pid] = window.room.peerUserId(pid)
+      })
+    }, relay.url)
+
+    await Promise.all([
+      expect.poll(() => pA.evaluate(() => window.room.peers.length)).toBe(2),
+      expect.poll(() => pB.evaluate(() => window.room.peers.length)).toBe(2),
+      expect.poll(() => pC.evaluate(() => window.room.peers.length)).toBe(2)
+    ])
+
+    const [peerAId, userAId, peerBId, peerCId] = await Promise.all([
+      pA.evaluate(() => window.room.id),
+      pA.evaluate(() => window.room.userId),
+      pB.evaluate(() => window.room.id),
+      pC.evaluate(() => window.room.id)
+    ])
+
+    expect(await pA.evaluate(() => window.joinSnapshot)).toEqual({
+      [peerBId]: idB,
+      [peerCId]: null
+    })
+    expect(await pC.evaluate(() => [window.room.userId, window.joinSnapshot])).toEqual([
+      null,
+      { [peerAId]: userAId, [peerBId]: idB }
+    ])
+
+    // Leave pC, then make pC intercept RTCDataChannel.prototype.send to corrupt hello.id.sig -> pA emits 'auth-failed'!
+    await pC.evaluate(() => window.room.leave())
+    await expect.poll(() => pA.evaluate(() => window.room.peers.length)).toBe(1)
+
+    const forgedPeerId = await pC.evaluate(async (url) => {
+      const origSend = RTCDataChannel.prototype.send
+      window.__restoreSend = () => {
+        RTCDataChannel.prototype.send = origSend
+      }
+      RTCDataChannel.prototype.send = function (data) {
+        if (typeof data === 'string' && data.startsWith('meshpost/1/hello:')) {
+          const obj = JSON.parse(data.slice('meshpost/1/hello:'.length))
+          if (obj.id) {
+            const badFirst = obj.id.sig[0] === 'A' ? 'B' : 'A'
+            obj.id.sig = badFirst + obj.id.sig.slice(1)
+            return origSend.call(this, 'meshpost/1/hello:' + JSON.stringify(obj))
+          }
+        }
+        return origSend.call(this, data)
+      }
+      const rogueId = await Meshpost.createIdentity()
+      window.rogueRoom = Meshpost.joinRoom('id-room', {
+        rtcConfig: { iceServers: [] },
+        identity: rogueId,
+        signaling: Meshpost.nostrSignaling({ urls: [url] })
+      })
+      return window.rogueRoom.id
+    }, relay.url)
+
+    await expect
+      .poll(() => pA.evaluate((id) => window.authErrors.includes(id), forgedPeerId))
+      .toBe(true)
+    expect(await pA.evaluate((id) => window.room.peers.includes(id), forgedPeerId)).toBe(false)
+    await pC.evaluate(() => {
+      window.rogueRoom.leave()
+      window.__restoreSend()
+    })
+
+    // 4. Fast F5 ghost-session reclaim (even when leaveNotice is dropped in network transit!) + anti-spoof!
+    // First verify spoofed reclaim from pC with wrong secret CANNOT kick live pA from pB!
+    await pC.evaluate(
+      ([url, victimId]) => {
+        const origSend = RTCDataChannel.prototype.send
+        window.__restoreSpoof = () => {
+          RTCDataChannel.prototype.send = origSend
+        }
+        RTCDataChannel.prototype.send = function (data) {
+          if (typeof data === 'string' && data.startsWith('meshpost/1/hello:')) {
+            const obj = JSON.parse(data.slice('meshpost/1/hello:'.length))
+            obj.reclaim = { id: victimId, secret: 'A'.repeat(22) }
+            return origSend.call(this, 'meshpost/1/hello:' + JSON.stringify(obj))
+          }
+          return origSend.call(this, data)
+        }
+        window.spoofRoom = Meshpost.joinRoom('id-room', {
+          rtcConfig: { iceServers: [] },
+          signaling: Meshpost.nostrSignaling({ urls: [url] })
+        })
+      },
+      [relay.url, peerAId]
+    )
+    await expect.poll(() => pB.evaluate(() => window.room.peers.length)).toBe(2)
+    // Live pA was NOT kicked by pC's spoofed reclaim!
+    expect(await pB.evaluate((id) => window.room.peers.includes(id), peerAId)).toBe(true)
+    await pC.evaluate(() => {
+      window.spoofRoom.leave()
+      window.__restoreSpoof()
+    })
+    await expect.poll(() => pB.evaluate(() => window.room.peers.length)).toBe(1)
+
+    // Record exact event sequence on pB, drop outgoing 'meshpost/1/leave' on pA so ONLY Lamport reclaim can evict ghost pA!
+    await pB.evaluate(() => {
+      window.events = []
+      window.room.onPeerLeave((id) => window.events.push('leave:' + id))
+      window.room.onPeerJoin((id) =>
+        window.events.push('join:' + id + ':' + window.room.peerUserId(id))
+      )
+    })
+    const exportedA = await pA.evaluate(() => {
+      const origSend = RTCDataChannel.prototype.send
+      RTCDataChannel.prototype.send = function (data) {
+        if (data === 'meshpost/1/leave') return // Simulate abrupt network drop on F5!
+        return origSend.call(this, data)
+      }
+      return window.__exportedA
+    })
+
+    const reloadStart = Date.now()
+    await pA.reload()
+    await pA.addScriptTag({ content: library })
+    const newPeerAId = await pA.evaluate(
+      async ([url, savedId]) => {
+        const id = await Meshpost.importIdentity(savedId)
+        window.room = Meshpost.joinRoom('id-room', {
+          rtcConfig: { iceServers: [] },
+          identity: id,
+          signaling: Meshpost.nostrSignaling({ urls: [url] })
+        })
+        return window.room.id
+      },
+      [relay.url, exportedA]
+    )
+
+    // pB evicts ghost peerAId strictly BEFORE firing join for newPeerAId, well under 8,000ms disconnectGrace!
+    await expect
+      .poll(() => pB.evaluate(() => window.events))
+      .toEqual([`leave:${peerAId}`, `join:${newPeerAId}:${userAId}`])
+    expect(Date.now() - reloadStart).toBeLessThan(4000)
+    expect(await pB.evaluate(() => window.room.peers)).toEqual([newPeerAId])
+
+    await Promise.all([
+      pA.evaluate(() => window.room.leave()),
+      pB.evaluate(() => window.room.leave())
+    ])
+    await Promise.all([pA.close(), pB.close(), pC.close()])
+
+    // 5. Playground E2E: Verified ID badges, #peerDetails Verified ID, and F5 reload keeping exact same Verified ID!
+    const ctx1 = await context.browser().newContext()
+    const ctx2 = await context.browser().newContext()
+    try {
+      const [u1, u2] = await Promise.all([ctx1.newPage(), ctx2.newPage()])
+      await u1.goto(origin)
+      await u1.locator('#displayName').fill('Alice')
+      await u1.locator('#name').fill('id-playground')
+      await u1.locator('#password').fill('id-pass-123')
+      await u1.locator('#advancedSummary').click()
+      await expect(u1.locator('#identityPreview')).toContainText('✓ ID ')
+      // Auto-generated identity must NOT mark Advanced summary as "configured"
+      await expect(u1.locator('#advancedSummary')).not.toContainText('configured')
+      await u1.locator('#joinBtn').click()
+
+      await expect(u1.locator('#myId')).toContainText('✓ ID ')
+      const aliceShortId = (await u1.locator('#myId').textContent()).split('✓ ID ')[1].trim()
+
+      const inviteHref = await u1.locator('#invite').getAttribute('href')
+      await u2.goto(inviteHref)
+      await u2.locator('#displayName').fill('Bob')
+      await u2.locator('#joinBtn').click()
+
+      await expect(u1.locator('#status')).toContainText('Connected peers: 1')
+      await expect(u2.locator('#status')).toContainText('Connected peers: 1')
+
+      // Inspect Alice's pill on Bob's screen -> shows Verified ID matching Alice's short userId!
+      await u2.locator('#peerList button[data-peer-id]').click()
+      await expect(u2.locator('#peerDetailsText')).toContainText(`Verified ID: ${aliceShortId}`)
+      await expect(u2.locator('#peerList .verified-id-badge')).toHaveCount(2)
+
+      // Reload Alice's tab (F5) -> auto-rejoins with the EXACT SAME Verified ID and 1 connected peer (no ghost)!
+      await u1.reload()
+      await expect(u1.locator('#status')).toContainText('Connected peers: 1')
+      await expect(u2.locator('#status')).toContainText('Connected peers: 1')
+      await expect(u1.locator('#myId')).toContainText(`✓ ID ${aliceShortId}`)
+      await u2.locator('#peerList button[data-peer-id]').click()
+      await expect(u2.locator('#peerDetailsText')).toContainText(`Verified ID: ${aliceShortId}`)
+
+      await Promise.all([u1.locator('#leave').click(), u2.locator('#leave').click()])
+    } finally {
+      await Promise.all([ctx1.close(), ctx2.close()])
+    }
+  } finally {
+    await relay.close()
+  }
+})

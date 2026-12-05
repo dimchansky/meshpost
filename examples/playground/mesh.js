@@ -4,8 +4,9 @@
 // This is the SINGLE file in the playground that uses @dimchansky/meshpost.
 // Read this file (plus ./relay.js) to see every library API in one place:
 //   - Signaling adapters & composition (withLocalTabs, combineSignaling, MQTT, Nostr :443, WS, Manual)
+//   - createIdentity() / exportIdentity() / importIdentity() for WebCrypto P-256 peer identity
 //   - fetchTurnCredentials() with built-in timeout & validation
-//   - joinRoom() with password encryption, TURN config, and Trickle ICE
+//   - joinRoom() with password encryption, verified peerUserId(), F5 session reclaim, & Trickle ICE
 //   - createPeerState() for auto-hydrated peer presence & coalesced unreliable cursors
 //   - createChannel() for compact binary reliable drawing & ephemeral click ripples
 //   - createCodecChannel() + jsonCodec() for typed chat & direct messages
@@ -22,10 +23,14 @@ import {
   createBlobChannel,
   createChannel,
   createCodecChannel,
+  createIdentity,
   createPeerState,
   createRpc,
   createVoice,
+  exportIdentity,
   fetchTurnCredentials,
+  importIdentity,
+  isSerializedIdentity,
   joinRoom,
   jsonCodec,
   manualSignaling,
@@ -44,7 +49,13 @@ import {
 import { autoSignaling } from './relay.js'
 import { canEncryptSignaling, isLocalHost, validateRelayUrl } from './session.js'
 
-export { fetchTurnCredentials }
+export {
+  createIdentity,
+  exportIdentity,
+  fetchTurnCredentials,
+  importIdentity,
+  isSerializedIdentity
+}
 export const maxFileBytes = 8 * 1024 * 1024
 
 function buildPublicSignaling(publicTransport, effectivePrivateTopic, customRelayUrl) {
@@ -138,6 +149,7 @@ export function connectMesh(config, handlers) {
     relayUrl,
     wsUrl,
     turnConfig,
+    identity,
     initialPresence
   } = config
   const { signaling, manual, effectivePrivateTopic } = pickSignaling({
@@ -155,6 +167,7 @@ export function connectMesh(config, handlers) {
     appId: 'meshpost-playground',
     ...(password ? { password } : {}),
     ...(turnConfig ? { turnConfig } : {}),
+    ...(identity ? { identity } : {}),
     signaling,
     handshakeTimeoutMs: useManual ? 180_000 : 35_000
   })
@@ -214,12 +227,16 @@ export function connectMesh(config, handlers) {
     get id() {
       return room.id
     },
+    get userId() {
+      return room.userId
+    },
     get peers() {
       return room.peers
     },
     get signalingState() {
       return room.signalingState
     },
+    peerUserId: (peerId) => room.peerUserId(peerId),
     manual,
     voice,
     presence: presenceState,

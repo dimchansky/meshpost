@@ -141,6 +141,20 @@
           <details id="advanced" class="advanced-box">
             <summary id="advancedSummary">Advanced (Privacy, TURN &amp; WebSocket)</summary>
             <div class="advanced-body">
+              <div id="identityGroup" class="identity-row">
+                <span class="identity-label">
+                  Device identity:
+                  <code id="identityPreview" class="identity-code">…</code>
+                </span>
+                <button
+                  type="button"
+                  id="regenIdentity"
+                  class="ghost small-btn"
+                  title="Generate a fresh WebCrypto ECDSA P-256 identity"
+                >
+                  New ID
+                </button>
+              </div>
               <label class="checkbox-label">
                 <input id="privateTopic" type="checkbox" />
                 <span>Hide room activity on relays (private topic)</span>

@@ -24,14 +24,17 @@ This document specifies limits, lifecycle rules, wire formats, and security boun
 | `createVoice` remote cap     | `4` audio streams per peer               | Max concurrent incoming audio streams played/metered per peer (`180` ms meter default).                     |
 | `createRpc` defaults / caps  | `10,000` ms / `256` / `16` / `256` B     | Default call timeout, max pending outgoing calls, max concurrent per peer, max error UTF-8 bytes.           |
 | `fetchTurnCredentials` caps  | `5,000` ms / `64 KiB` / `16` servers     | Default request timeout, max JSON response body, and max sanitized `RTCIceServer` entries.                  |
+| `hello` / `F5` reclaim caps  | `4,096` B / `60,000` ms / `128` peers    | Max `'meshpost/1/hello:'` frame size, same-tab reload preimage TTL, and superseded ghost-peer FIFO cap.     |
 
 ## Room lifecycle
 
 ### Identity and membership
 
 - `joinRoom(name, options)` generates a fresh random peer ID (UUID v4, exposed as `room.id`). A page reload creates a new peer ID.
+- When `options.identity` (`PeerIdentity` from `createIdentity()` / `importIdentity()`) is supplied, `room.userId` exposes the local 22-char base64url `userId` (`SHA-256("meshpost/1/userid:" || rawUncompressedP256PubKey)[0..16]`), and `room.peerUserId(peerId)` returns each connected remote peer's cryptographically verified `userId` (verified synchronously before `onPeerJoin` fires, or `null` if anonymous/disconnected).
+- In browser tabs with `crypto.subtle`, `joinRoom()` automatically commits a 128-bit one-time Lamport preimage (`SHA-256("meshpost/1/reclaim:" + self + ":" + secret)`) in its WebRTC `hello` frame and writes `{ id, secret, ts }` to `sessionStorage` **only on `pagehide`** (so duplicating a live tab never clones the secret), alongside a best-effort `meshpost/1/leave` notice when `!event.persisted`. When a reloaded tab (`F5`) reconnects within `60 s`, remote peers verify the preimage, drop the superseded ghost connection (`onPeerLeave(oldId)` fires strictly before `onPeerJoin(newId)`), and ignore `oldId` in future roster snapshots (`128`-entry FIFO cap) without waiting `8,000 ms` `disconnectGrace`.
 - `joinRoom()` returns synchronously and starts discovery immediately.
-- `room.peers` returns a snapshot array of remote peer IDs whose unreliable and reliable channels are both open.
+- `room.peers` returns a snapshot array of remote peer IDs whose unreliable and reliable channels have opened and completed the `'meshpost/1/hello:'` handshake.
 - Subscribe to `onPeerJoin` and `onPeerLeave` for future changes. Each subscription (`onPacket`, `onDrain`, `onPeerJoin`, `onPeerLeave`, `onSignalingChange`, `onError`, `onPeerStream`, `onPeerStreamEnd`, `channel.onPacket`, `codecChannel.onMessage`, `peerState.onChange`, `rpc.handle`, `blobChannel.onBlob`, `blobChannel.onProgress`, and `voice.onChange`) returns an idempotent unsubscribe function and optionally accepts `ListenOptions` (`{ once?: boolean, signal?: AbortSignal }`).
 - Subscribing with an already-aborted `signal` (or after `room.leave()`) is a no-op. Unsubscribing, firing a `once` listener, or calling `room.leave()` detaches any registered `'abort'` listener from `signal`. On `channel.onPacket`, `once` unsubscribes only after a packet matches both delivery mode and channel name; on `codecChannel.onMessage` and `rpc.handle`, `once` unsubscribes only after `codec.decode` succeeds.
 - A room of `N` peers forms up to `N(N - 1) / 2` direct connections (bounded per peer by `maxPeers`).
@@ -63,6 +66,7 @@ This document specifies limits, lifecycle rules, wire formats, and security boun
 | `'room-full'`       | An advertised remote peer cannot be tracked because `peers.size >= maxPeers`. Includes `peerId`.              | Emitted at most once per peer ID while that peer stays in the roster.                              |
 | `'ice-failed'`      | A non-ready link fails (`connectionState === 'failed'`) or hits `handshakeTimeoutMs`. Includes `peerId`.      | Emitted at most once per peer until it connects (`ready`) or leaves the roster.                    |
 | `'media-error'`     | In-band WebRTC media renegotiation fails on a live link. Includes `peerId`. Healthy data channels stay open.  | Emitted per failed renegotiation operation.                                                        |
+| `'auth-failed'`     | A remote peer sends a malformed `'meshpost/1/hello:'` frame or fails DTLS-bound `ECDSA P-256` verification.   | Emitted at most once per peer until it connects (`ready`) or leaves the roster; link is dropped.   |
 | `'decrypt-failed'`  | A password-protected signaling adapter fails to decrypt an incoming frame (or rejects plaintext downgrade).   | Rate-limited independently to once every `15,000` ms per signaling session.                        |
 | `'clock-skew'`      | A valid AEAD-authenticated signaling message falls outside the `±60,000` ms anti-replay clock window.         | Rate-limited independently to once every `15,000` ms per signaling session.                        |
 | `'signaling-error'` | A signaling adapter reports a transport-level failure (e.g. all MQTT/Nostr relays or WS disconnected/failed). | Emitted once per offline transition in `mqttSignaling()`, `nostrSignaling()`, and `wsSignaling()`. |
@@ -71,7 +75,8 @@ Note: when `privateTopic` is `false` (default), `mqttSignaling()`, `nostrSignali
 
 ### Synchronous errors
 
-- `joinRoom()` throws `TypeError` for invalid `name` (`^[a-zA-Z0-9_-]{1,64}$`), invalid `appId` (`^[a-zA-Z0-9._-]{1,64}$`), or empty `password`.
+- `joinRoom()` throws `TypeError` for invalid `name` (`^[a-zA-Z0-9_-]{1,64}$`), invalid `appId` (`^[a-zA-Z0-9._-]{1,64}$`), empty `password`, or an invalid/forged `identity` (`PeerIdentity`).
+- `createIdentity()`, `exportIdentity()`, and `importIdentity()` reject with `Error` when `crypto.subtle` is unavailable, `exportIdentity()` rejects with `Error` when `extractable: false`, `importIdentity()` rejects with `TypeError` on invalid shape (`!isSerializedIdentity`) or `Error` if `(x, y)` fails a challenge signature check against `d`.
 - `joinRoom()` throws `RangeError` for invalid timeouts or `maxPeers`, throws browser errors immediately if `rtcConfig` is malformed, and throws `Error` if `mqttSignaling()`, `nostrSignaling()`, or default `wsSignaling()` (`encrypt: true`) is used with `password` without `crypto.subtle`.
 - `room.send()` throws `Error` after `leave()`, and `TypeError` for non-`Uint8Array` payloads or invalid `delivery`.
 - `room.addStream()` throws `Error` after `leave()`, and `TypeError` for non-`MediaStream` arguments.
@@ -155,6 +160,7 @@ Each `RTCPeerConnection` creates two pre-negotiated channels with `protocol` set
 ### Framing and early packets
 
 - Application messages on both channels are raw binary `ArrayBuffer` frames. `room.send()` adds no library header.
+- Immediately once stream `0` and stream `1` both open (and before `onPeerJoin` fires), each endpoint sends exactly one `'meshpost/1/hello:'` JSON frame (`<= 4,096` bytes, `{ v: 1, rc?, reclaim?, id? }`) on stream `1`. _(Wire-protocol note: both endpoints must send `'meshpost/1/hello:'` before the link promotes to `ready`.)_ When `options.identity` is set, `id` carries `{ pub, sig }` where `sig` is an IEEE P1363 `ECDSA P-256` (`SHA-256`) signature over the length-prefixed transcript `"meshpost/1/id-sig\0" || appId || room || signerId || verifierId || signerDtlsFp || verifierDtlsFp`. Both SDP descriptions must contain exactly one unique `sha-256`/`sha-384`/`sha-512` `a=fingerprint:` value (blocking RFC 8122 §5 multi-fingerprint signaling MitM). A second `'meshpost/1/hello:'` frame on an open link immediately closes the link.
 - A text message `'meshpost/1/leave'` on stream `1` signals graceful departure.
 - Text messages prefixed with `'meshpost/1/rtc:'` (max `64 KiB`, max `16` pending incoming frames per link) on stream `1` carry in-band JSON control frames for media renegotiation (`{ kind: 'offer' | 'answer', sdp }` and `{ kind: 'stream-end', id }`). Other text messages are ignored.
 - Mid-session `addStream()` / `removeStream()` renegotiation runs entirely in-band over stream `1` using Perfect Negotiation (deterministic polite role `self > peerId`, serialized per link alongside `stream-end`), reusing the existing BUNDLE ICE/DTLS transport without exchanging new Trickle ICE candidates. Voice/media works even when the signaling server is offline or with `manualSignaling()`.

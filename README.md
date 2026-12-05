@@ -158,31 +158,65 @@ Creates a room, assigns a random peer ID (`room.id`), and immediately starts loo
 | `handshakeTimeoutMs`    | `number`                  | `35_000`            | Max time to wait per connection attempt before retrying.                                                         |
 | `iceGatheringTimeoutMs` | `number`                  | `2_500`             | Max time to wait for network addresses before starting a connection.                                             |
 | `maxPeers`              | `number`                  | `32`                | Maximum simultaneous peer connections.                                                                           |
+| `identity`              | `PeerIdentity`            | `undefined`         | Optional persistent WebCrypto `ECDSA P-256` identity proven to peers over each WebRTC link (`room.peerUserId`).  |
 
 ### `Room`
 
-| Member                                                | Description                                                                                                                                                                                                    |
-| ----------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `room.id`                                             | Your peer ID (`string`). A page reload creates a new peer ID.                                                                                                                                                  |
-| `room.peers`                                          | Current list of connected peer IDs (returns a fresh copy each time).                                                                                                                                           |
-| `room.signalingState`                                 | Current adapter state: `'connecting' \| 'online' \| 'offline' \| 'closed'`.                                                                                                                                    |
-| `room.send(bytes, options?: SendOptions)`             | Sends a `Uint8Array`. `options` accepts `{ to?: string, delivery?: Delivery }` (`Delivery` is `'unreliable' \| 'reliable'`, default `'unreliable'`). Returns `ReadonlyMap<string, SendResult>`.                |
-| `room.getStats(peerId)`                               | Returns `Promise<PeerStats \| null>` with ping, route, byte counts, and send buffer sizes (`null` if not connected).                                                                                           |
-| `room.onPacket(fn, options?: ListenOptions)`          | Runs when a packet arrives (`(from, bytes, delivery) => ...`). Returns an unsubscribe function.                                                                                                                |
-| `room.onDrain(fn, options?: ListenOptions)`           | Runs when a full send buffer has space again (`(peerId, delivery) => ...`, after `send()` returned `'busy'`). Returns unsubscribe.                                                                             |
-| `room.onPeerJoin(fn, options?: ListenOptions)`        | Runs when a peer finishes connecting and is ready to exchange packets (`(peerId) => ...`). Returns unsubscribe.                                                                                                |
-| `room.onPeerLeave(fn, options?: ListenOptions)`       | Runs when a connected peer disconnects (`(peerId) => ...`). Returns unsubscribe.                                                                                                                               |
-| `room.onSignalingChange(fn, options?: ListenOptions)` | Runs on future `signalingState` changes (`(state, reason?) => ...`). Returns unsubscribe.                                                                                                                      |
-| `room.onError(fn, options?: ListenOptions)`           | Runs on structured room or signaling errors (`(error: RoomError) => ...`, codes `'room-full' \| 'ice-failed' \| 'media-error' \| 'decrypt-failed' \| 'clock-skew' \| 'signaling-error'`). Returns unsubscribe. |
-| `room.addStream(stream, to?)`                         | Attaches a local `MediaStream` (audio/video) to all connected and future peers, or selectively to one peer (`to`).                                                                                             |
-| `room.removeStream(stream, to?)`                      | Detaches a previously added local `MediaStream` from all peers, or from one peer (`to`).                                                                                                                       |
-| `room.onPeerStream(fn, options?: ListenOptions)`      | Runs when a remote peer adds a `MediaStream` (`(peerId, stream) => ...`). Fires strictly after `onPeerJoin`. Returns unsubscribe.                                                                              |
-| `room.onPeerStreamEnd(fn, options?: ListenOptions)`   | Runs when a remote peer removes a `MediaStream` or disconnects (`(peerId, stream) => ...`). Returns unsubscribe.                                                                                               |
-| `room.leave()`                                        | Leaves the room, tells peers you left, and closes all connections. Safe to call more than once.                                                                                                                |
+| Member                                                | Description                                                                                                                                                                                                                     |
+| ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `room.id`                                             | Your peer ID (`string`). A page reload creates a new peer ID (and automatically reclaims any stale ghost session from the same tab).                                                                                            |
+| `room.userId`                                         | Your verified 22-char `userId` (`string`) when `options.identity` was passed, or `null` if anonymous.                                                                                                                           |
+| `room.peers`                                          | Current list of connected peer IDs (returns a fresh copy each time).                                                                                                                                                            |
+| `room.signalingState`                                 | Current adapter state: `'connecting' \| 'online' \| 'offline' \| 'closed'`.                                                                                                                                                     |
+| `room.peerUserId(peerId)`                             | Returns the cryptographically verified `userId` (`string`) of a connected peer (already verified before `onPeerJoin` fires), or `null` if anonymous or disconnected.                                                            |
+| `room.send(bytes, options?: SendOptions)`             | Sends a `Uint8Array`. `options` accepts `{ to?: string, delivery?: Delivery }` (`Delivery` is `'unreliable' \| 'reliable'`, default `'unreliable'`). Returns `ReadonlyMap<string, SendResult>`.                                 |
+| `room.getStats(peerId)`                               | Returns `Promise<PeerStats \| null>` with ping, route, byte counts, and send buffer sizes (`null` if not connected).                                                                                                            |
+| `room.onPacket(fn, options?: ListenOptions)`          | Runs when a packet arrives (`(from, bytes, delivery) => ...`). Returns an unsubscribe function.                                                                                                                                 |
+| `room.onDrain(fn, options?: ListenOptions)`           | Runs when a full send buffer has space again (`(peerId, delivery) => ...`, after `send()` returned `'busy'`). Returns unsubscribe.                                                                                              |
+| `room.onPeerJoin(fn, options?: ListenOptions)`        | Runs when a peer finishes connecting and verifying its handshake (`(peerId) => ...`). Returns unsubscribe.                                                                                                                      |
+| `room.onPeerLeave(fn, options?: ListenOptions)`       | Runs when a connected peer disconnects (`(peerId) => ...`). Returns unsubscribe.                                                                                                                                                |
+| `room.onSignalingChange(fn, options?: ListenOptions)` | Runs on future `signalingState` changes (`(state, reason?) => ...`). Returns unsubscribe.                                                                                                                                       |
+| `room.onError(fn, options?: ListenOptions)`           | Runs on structured room or signaling errors (`(error: RoomError) => ...`, codes `'room-full' \| 'ice-failed' \| 'media-error' \| 'auth-failed' \| 'decrypt-failed' \| 'clock-skew' \| 'signaling-error'`). Returns unsubscribe. |
+| `room.addStream(stream, to?)`                         | Attaches a local `MediaStream` (audio/video) to all connected and future peers, or selectively to one peer (`to`).                                                                                                              |
+| `room.removeStream(stream, to?)`                      | Detaches a previously added local `MediaStream` from all peers, or from one peer (`to`).                                                                                                                                        |
+| `room.onPeerStream(fn, options?: ListenOptions)`      | Runs when a remote peer adds a `MediaStream` (`(peerId, stream) => ...`). Fires strictly after `onPeerJoin`. Returns unsubscribe.                                                                                               |
+| `room.onPeerStreamEnd(fn, options?: ListenOptions)`   | Runs when a remote peer removes a `MediaStream` or disconnects (`(peerId, stream) => ...`). Returns unsubscribe.                                                                                                                |
+| `room.leave()`                                        | Leaves the room, tells peers you left, and closes all connections. Safe to call more than once.                                                                                                                                 |
 
 All `on*` methods (on `Room`, `Channel`, `CodecChannel`, `PeerState`, `BlobChannel`, `Voice`, plus `rpc.handle()`) optionally accept `ListenOptions` (`{ once?: boolean, signal?: AbortSignal }`) to auto-unsubscribe after the first invocation or when an `AbortSignal` aborts.
 
 `room.onError` emits a `RoomError` object: `{ code: RoomErrorCode, message: string, peerId?: string }`.
+
+### Verifiable peer identity (`createIdentity` / `exportIdentity` / `importIdentity`)
+
+Zero-dependency persistent peer identity powered by native WebCrypto `ECDSA P-256` (`SHA-256`), with **DTLS certificate fingerprint channel binding** so signatures cannot be MitM-relayed or replayed across rooms, apps, or connections (even on unencrypted signaling relays):
+
+- `createIdentity(options?: CreateIdentityOptions): Promise<PeerIdentity>` — generates a fresh `P-256` keypair (`{ extractable?: boolean }`, default `true`) and returns a frozen `{ userId, publicKey }` handle (`userId` is a deterministic 22-char base64url 128-bit fingerprint; private key material stays inside an internal `WeakMap`).
+- `exportIdentity(identity): Promise<SerializedIdentity>` — exports `{ v: 1, crv: 'P-256', x, y, d }` for JSON storage (e.g. `localStorage`).
+- `importIdentity(data, options?: CreateIdentityOptions): Promise<PeerIdentity>` — validates shape, verifies `(x, y)` cryptographically against `d` via a challenge signature, and restores `PeerIdentity`.
+- `isSerializedIdentity(value): value is SerializedIdentity` — runtime type guard for untrusted storage payloads.
+
+```ts
+import {
+  createIdentity,
+  exportIdentity,
+  importIdentity,
+  isSerializedIdentity,
+  joinRoom
+} from '@dimchansky/meshpost'
+
+const raw = JSON.parse(localStorage.getItem('my-id') ?? 'null')
+const identity = isSerializedIdentity(raw) ? await importIdentity(raw) : await createIdentity()
+localStorage.setItem('my-id', JSON.stringify(await exportIdentity(identity)))
+
+const room = joinRoom('lobby', { signaling, identity })
+console.log('My verified userId:', room.userId)
+
+room.onPeerJoin((peerId) => {
+  // Already verified over WebRTC with DTLS channel binding before onPeerJoin fires!
+  console.log('Peer joined:', peerId, 'verified userId:', room.peerUserId(peerId))
+})
+```
 
 ### `createVoice(room, options?: VoiceOptions)`
 

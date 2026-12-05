@@ -1,5 +1,16 @@
+import { toBase64Url } from './crypto.js'
+import {
+  decodeCanonicalBase64Url,
+  extractUniqueDtlsFingerprint,
+  isValidPeerIdentity,
+  sha256Base64Url,
+  signIdentityProof,
+  verifyIdentityProof,
+  type PeerIdentity
+} from './identity.js'
 import {
   isSignal,
+  isUuid,
   randomUuid,
   withLoopbackFallback,
   type IceCandidatePayload,
@@ -66,6 +77,8 @@ export interface RoomOptions {
   iceGatheringTimeoutMs?: number
   /** Maximum simultaneous peer connections in this room. @default 32 */
   maxPeers?: number
+  /** Optional persistent WebCrypto ECDSA P-256 identity proven to peers over each WebRTC link. */
+  identity?: PeerIdentity
 }
 
 export interface SendOptions {
@@ -98,7 +111,12 @@ export interface PeerStats {
 }
 
 /** Structured error codes emitted via `room.onError()`. */
-export type RoomErrorCode = 'room-full' | 'ice-failed' | 'media-error' | SignalingErrorCode
+export type RoomErrorCode =
+  | 'room-full'
+  | 'ice-failed'
+  | 'media-error'
+  | 'auth-failed'
+  | SignalingErrorCode
 
 /** Structured diagnostic error emitted via `room.onError()`. */
 export interface RoomError {
@@ -118,10 +136,14 @@ export interface ListenOptions {
 export interface Room {
   /** Local peer ID (random UUID v4). A page reload creates a new peer ID. */
   readonly id: string
+  /** Local verified `userId` when `options.identity` was provided, or `null` if anonymous. */
+  readonly userId: string | null
   /** Snapshot array of currently connected remote peer IDs. */
   readonly peers: readonly string[]
   /** Current state of the signaling adapter. */
   readonly signalingState: SignalingState
+  /** Return the cryptographically verified `userId` of a connected remote peer, or `null` if anonymous or disconnected. */
+  peerUserId(peerId: string): string | null
   /** Send a binary packet (max 16 KiB) synchronously. Returns a per-recipient result map. */
   send(bytes: Uint8Array, options?: SendOptions): ReadonlyMap<string, SendResult>
   /** Read current ping, route, byte counts, and buffer sizes for a connected peer, or `null` if unavailable. */
@@ -306,6 +328,10 @@ const gatherTimeoutDefault = 2_500
 const maxPeersDefault = 32
 const disconnectGrace = 8_000
 const leaveNotice = 'meshpost/1/leave'
+const helloPrefix = 'meshpost/1/hello:'
+const maxHelloBytes = 4096
+const reclaimTtlMs = 60_000
+const maxSupersededPeers = 128
 const rtcControlPrefix = 'meshpost/1/rtc:'
 const maxRtcControlBytes = 64 * 1024
 const maxRtcQueueDepth = 16
@@ -318,11 +344,20 @@ type Link = {
   attempt: number
   pc: RTCPeerConnection
   channels: Record<Delivery, RTCDataChannel>
+  channelsOpen: boolean
+  helloSent: boolean
+  helloReceived: boolean
+  helloVerified: boolean
   ready: boolean
   accepted: boolean
   published: boolean
   answerApplied: boolean
   remoteDescApplied: boolean
+  userId: string | null
+  verifiedUserId: string | null
+  reclaimCommit: string | null
+  remoteReclaimCommit: string | null
+  pendingReclaimMatch: { id: string; commit: string } | null
   pendingCandidates: IceCandidatePayload[]
   rtcQueue: Promise<void>
   rtcPending: number
@@ -341,6 +376,7 @@ type Peer = {
   previous: number | null
   failures: number
   iceFailedReported?: boolean
+  authFailedReported?: boolean
   earlyIce?: { attempt: number; candidates: IceCandidatePayload[] }
   retry?: Timer
   link?: Link
@@ -367,6 +403,9 @@ export function joinRoom(name: string, options: RoomOptions): Room {
   const maxPeers = options.maxPeers ?? maxPeersDefault
   if (!Number.isSafeInteger(maxPeers) || maxPeers <= 0)
     throw new RangeError('Invalid maxPeers limit')
+  const identity = options.identity
+  if (identity !== undefined && !isValidPeerIdentity(identity))
+    throw new TypeError('Expected a valid PeerIdentity')
   const baseIceServers = options.rtcConfig?.iceServers ?? defaultIceServers
   const rtcConfig: RTCConfiguration = {
     ...options.rtcConfig,
@@ -385,6 +424,83 @@ export function joinRoom(name: string, options: RoomOptions): Room {
   const self = randomUuid()
   const peers = new Map<string, Peer>()
   const rejectedFull = new Set<string>()
+  const supersededPeers = new Set<string>()
+  const markSuperseded = (id: string) => {
+    supersededPeers.delete(id)
+    supersededPeers.add(id)
+    if (supersededPeers.size > maxSupersededPeers) {
+      const oldest = supersededPeers.values().next().value
+      if (oldest !== undefined) supersededPeers.delete(oldest)
+    }
+  }
+  const reclaimStorageKey = `meshpost/1/reclaim:${appId}:${name}`
+  let pendingReclaim: { id: string; secret: string; ts: number } | null = null
+  try {
+    const raw = globalThis.sessionStorage?.getItem(reclaimStorageKey)
+    if (raw) {
+      globalThis.sessionStorage?.removeItem(reclaimStorageKey)
+      const parsed: unknown = JSON.parse(raw)
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const rec = parsed as Record<string, unknown>
+        if (
+          typeof rec.id === 'string' &&
+          isUuid(rec.id) &&
+          rec.id !== self &&
+          decodeCanonicalBase64Url(rec.secret, 22, 16) !== null &&
+          typeof rec.ts === 'number' &&
+          Number.isFinite(rec.ts) &&
+          Math.abs(Date.now() - rec.ts) <= reclaimTtlMs
+        ) {
+          pendingReclaim = { id: rec.id, secret: rec.secret as string, ts: rec.ts }
+        }
+      }
+    }
+  } catch {
+    // Ignore storage restrictions on opaque origins or non-browser runtimes.
+  }
+  const localReclaimSecret = globalThis.crypto?.subtle
+    ? toBase64Url(crypto.getRandomValues(new Uint8Array(16)))
+    : null
+  const localReclaimCommitPromise = localReclaimSecret
+    ? sha256Base64Url(`meshpost/1/reclaim:${self}:${localReclaimSecret}`)
+    : Promise.resolve(null)
+  const hasWindowEvents =
+    typeof window !== 'undefined' &&
+    typeof window.addEventListener === 'function' &&
+    typeof window.removeEventListener === 'function'
+  const onPageHide = (event: PageTransitionEvent) => {
+    if (stopped) return
+    if (!event.persisted) {
+      for (const peer of peers.values()) {
+        const reliable = peer.link?.channels.reliable
+        if (reliable?.readyState === 'open') {
+          try {
+            reliable.send(leaveNotice)
+          } catch {
+            // Best-effort unload departure hint.
+          }
+        }
+      }
+    }
+    if (localReclaimSecret) {
+      try {
+        globalThis.sessionStorage?.setItem(
+          reclaimStorageKey,
+          JSON.stringify({ id: self, secret: localReclaimSecret, ts: Date.now() })
+        )
+      } catch {
+        // Ignore storage quota or security errors.
+      }
+    }
+  }
+  const onPageShow = () => {
+    if (stopped) return
+    try {
+      globalThis.sessionStorage?.removeItem(reclaimStorageKey)
+    } catch {
+      // Ignore storage errors.
+    }
+  }
   const broadcastStreams = new Set<MediaStream>()
   const peerStreams = new Map<string, Set<MediaStream>>()
   const joins = listeners<[string]>()
@@ -681,11 +797,20 @@ export function joinRoom(name: string, options: RoomOptions): Room {
       pc,
       channels,
       attempt,
+      channelsOpen: false,
+      helloSent: false,
+      helloReceived: false,
+      helloVerified: false,
       ready: false,
       accepted: false,
       published: false,
       answerApplied: false,
       remoteDescApplied: false,
+      userId: null,
+      verifiedUserId: null,
+      reclaimCommit: null,
+      remoteReclaimCommit: null,
+      pendingReclaimMatch: null,
       pendingCandidates: [],
       rtcQueue: Promise.resolve(),
       rtcPending: 0,
@@ -718,6 +843,14 @@ export function joinRoom(name: string, options: RoomOptions): Room {
         errors.fire({ code: 'ice-failed', peerId: peer.id, message })
       }
     }
+    const reportAuthFailed = (message: string) => {
+      const wasReady = link.ready
+      drop(peer, link)
+      if (!stopped && !wasReady && !peer.authFailedReported) {
+        peer.authFailedReported = true
+        errors.fire({ code: 'auth-failed', peerId: peer.id, message })
+      }
+    }
     peer.link = link
     link.deadline = setTimeout(() => reportIceFailed('Connection handshake timed out'), timeout)
     pc.onconnectionstatechange = () => {
@@ -734,6 +867,71 @@ export function joinRoom(name: string, options: RoomOptions): Room {
     const early: [Uint8Array, Delivery][] = []
     const earlyRtc: string[] = []
     let earlyBytes = 0
+    const tryPromoteReady = () => {
+      if (
+        stopped ||
+        peer.link !== link ||
+        link.ready ||
+        !link.channelsOpen ||
+        !link.helloSent ||
+        !link.helloVerified
+      ) {
+        return
+      }
+      const reclaimMatch = link.pendingReclaimMatch
+      link.pendingReclaimMatch = null
+      if (reclaimMatch) {
+        const oldPeer = peers.get(reclaimMatch.id)
+        const oldLink = oldPeer?.link
+        if (oldPeer && oldLink?.reclaimCommit && oldLink.reclaimCommit === reclaimMatch.commit) {
+          markSuperseded(oldPeer.id)
+          oldPeer.advertised = false
+          clearTimeout(oldPeer.retry)
+          delete oldPeer.retry
+          drop(oldPeer, oldLink, false, false)
+          if (stopped || peer.link !== link) return
+        }
+      }
+      clearTimeout(link.deadline)
+      clearTimeout(link.iceFlush)
+      delete link.iceFlush
+      link.reclaimCommit = link.remoteReclaimCommit
+      link.userId = link.verifiedUserId
+      link.ready = true
+      peer.failures = 0
+      peer.iceFailedReported = false
+      peer.authFailedReported = false
+      joins.fire(peer.id)
+      for (const stream of earlyStreams) {
+        if (peer.link !== link || stopped) break
+        peerStreamListeners.fire(peer.id, stream)
+      }
+      earlyStreams.length = 0
+      for (const raw of earlyRtc) {
+        if (peer.link !== link || stopped) break
+        handleRtcControl(peer, link, raw)
+      }
+      earlyRtc.length = 0
+      for (const [bytes, mode] of early) {
+        if (peer.link !== link || stopped) break
+        packets.fire(peer.id, bytes, mode)
+      }
+      early.length = 0
+      // Reconcile local streams (attach newly desired ones, detach any removed mid-handshake).
+      if (!stopped && peer.link === link) {
+        const desired = desiredStreamsFor(peer.id)
+        let needsRenegotiate = false
+        for (const stream of desired) {
+          if (attachStreamToLink(link, stream)) needsRenegotiate = true
+        }
+        for (const stream of [...link.senders.keys()]) {
+          if (!desired.has(stream) && detachStreamFromLink(link, stream)) {
+            needsRenegotiate = true
+          }
+        }
+        if (needsRenegotiate) enqueueRenegotiate(peer, link)
+      }
+    }
     for (const delivery of ['unreliable', 'reliable'] as const) {
       const channel = channels[delivery]
       channel.binaryType = 'arraybuffer'
@@ -744,51 +942,159 @@ export function joinRoom(name: string, options: RoomOptions): Room {
       channel.onclose = () => drop(peer, link)
       channel.onerror = () => drop(peer, link)
       channel.onopen = () => {
-        if (stopped || peer.link !== link || link.ready) return
-        if (Object.values(channels).every((c) => c.readyState === 'open')) {
-          clearTimeout(link.deadline)
-          clearTimeout(link.iceFlush)
-          delete link.iceFlush
-          link.ready = true
-          peer.failures = 0
-          peer.iceFailedReported = false
-          joins.fire(peer.id)
-          for (const stream of earlyStreams) {
-            if (peer.link !== link || stopped) break
-            peerStreamListeners.fire(peer.id, stream)
-          }
-          earlyStreams.length = 0
-          for (const raw of earlyRtc) {
-            if (peer.link !== link || stopped) break
-            handleRtcControl(peer, link, raw)
-          }
-          earlyRtc.length = 0
-          for (const [bytes, mode] of early) {
-            if (peer.link !== link || stopped) break
-            packets.fire(peer.id, bytes, mode)
-          }
-          early.length = 0
-          // Reconcile local streams (attach newly desired ones, detach any removed mid-handshake).
-          if (!stopped && peer.link === link) {
-            const desired = desiredStreamsFor(peer.id)
-            let needsRenegotiate = false
-            for (const stream of desired) {
-              if (attachStreamToLink(link, stream)) needsRenegotiate = true
-            }
-            for (const stream of [...link.senders.keys()]) {
-              if (!desired.has(stream) && detachStreamFromLink(link, stream)) {
-                needsRenegotiate = true
+        if (stopped || peer.link !== link || link.channelsOpen) return
+        if (!Object.values(channels).every((c) => c.readyState === 'open')) return
+        link.channelsOpen = true
+        void (async () => {
+          try {
+            const rc = await localReclaimCommitPromise
+            if (stopped || peer.link !== link) return
+            const payload: Record<string, unknown> = { v: 1 }
+            if (rc) payload.rc = rc
+            if (pendingReclaim) {
+              if (Math.abs(Date.now() - pendingReclaim.ts) <= reclaimTtlMs) {
+                payload.reclaim = { id: pendingReclaim.id, secret: pendingReclaim.secret }
+              } else {
+                pendingReclaim = null
               }
             }
-            if (needsRenegotiate) enqueueRenegotiate(peer, link)
+            if (identity) {
+              const localSdp = pc.currentLocalDescription?.sdp ?? pc.localDescription?.sdp
+              const remoteSdp = pc.currentRemoteDescription?.sdp ?? pc.remoteDescription?.sdp
+              const localFp = extractUniqueDtlsFingerprint(localSdp)
+              const remoteFp = extractUniqueDtlsFingerprint(remoteSdp)
+              if (!localFp || !remoteFp) {
+                throw new Error('Missing unique DTLS fingerprint for identity binding')
+              }
+              payload.id = await signIdentityProof(identity, {
+                appId,
+                room: name,
+                signerId: self,
+                verifierId: peer.id,
+                signerFp: localFp,
+                verifierFp: remoteFp
+              })
+              if (stopped || peer.link !== link) return
+            }
+            if (channels.reliable.readyState !== 'open') {
+              drop(peer, link)
+              return
+            }
+            channels.reliable.send(helloPrefix + JSON.stringify(payload))
+            link.helloSent = true
+            tryPromoteReady()
+          } catch {
+            if (!stopped && peer.link === link) drop(peer, link)
           }
-        }
+        })()
       }
       channel.onmessage = ({ data }) => {
         if (stopped || peer.link !== link) return
         if (data === leaveNotice && delivery === 'reliable') {
           peer.advertised = false
           drop(peer, link)
+          return
+        }
+        if (typeof data === 'string' && delivery === 'reliable' && data.startsWith(helloPrefix)) {
+          if (link.helloReceived) {
+            drop(peer, link)
+            return
+          }
+          link.helloReceived = true
+          if (data.length > maxHelloBytes) {
+            reportAuthFailed('Peer handshake frame exceeded size limit')
+            return
+          }
+          let parsed: Record<string, unknown> | null = null
+          try {
+            const raw: unknown = JSON.parse(data.slice(helloPrefix.length))
+            parsed =
+              raw && typeof raw === 'object' && !Array.isArray(raw)
+                ? (raw as Record<string, unknown>)
+                : null
+          } catch {
+            parsed = null
+          }
+          if (!parsed || parsed.v !== 1) {
+            reportAuthFailed('Invalid peer handshake frame')
+            return
+          }
+          let rc: string | null = null
+          if (parsed.rc !== undefined) {
+            if (decodeCanonicalBase64Url(parsed.rc, 43, 32) === null) {
+              reportAuthFailed('Invalid peer handshake commitment')
+              return
+            }
+            rc = parsed.rc as string
+          }
+          let reclaimCandidate: { id: string; secret: string } | null = null
+          if (parsed.reclaim !== undefined) {
+            const rec =
+              parsed.reclaim && typeof parsed.reclaim === 'object' && !Array.isArray(parsed.reclaim)
+                ? (parsed.reclaim as Record<string, unknown>)
+                : null
+            if (
+              !rec ||
+              typeof rec.id !== 'string' ||
+              !isUuid(rec.id) ||
+              rec.id === self ||
+              rec.id === peer.id ||
+              decodeCanonicalBase64Url(rec.secret, 22, 16) === null
+            ) {
+              reportAuthFailed('Invalid peer session reclaim proof')
+              return
+            }
+            reclaimCandidate = { id: rec.id, secret: rec.secret as string }
+          }
+          let idProof: { pub: unknown; sig: unknown } | null = null
+          if (parsed.id !== undefined) {
+            if (!parsed.id || typeof parsed.id !== 'object' || Array.isArray(parsed.id)) {
+              reportAuthFailed('Invalid peer identity proof')
+              return
+            }
+            idProof = parsed.id as { pub: unknown; sig: unknown }
+          }
+          void (async () => {
+            let verifiedUserId: string | null = null
+            if (idProof) {
+              const localSdp = pc.currentLocalDescription?.sdp ?? pc.localDescription?.sdp
+              const remoteSdp = pc.currentRemoteDescription?.sdp ?? pc.remoteDescription?.sdp
+              const localFp = extractUniqueDtlsFingerprint(localSdp)
+              const remoteFp = extractUniqueDtlsFingerprint(remoteSdp)
+              if (!localFp || !remoteFp) {
+                if (!stopped && peer.link === link) {
+                  reportAuthFailed('Missing unique DTLS fingerprint for identity verification')
+                }
+                return
+              }
+              verifiedUserId = await verifyIdentityProof(idProof, {
+                appId,
+                room: name,
+                signerId: peer.id,
+                verifierId: self,
+                signerFp: remoteFp,
+                verifierFp: localFp
+              })
+              if (stopped || peer.link !== link) return
+              if (!verifiedUserId) {
+                reportAuthFailed('Peer identity verification failed')
+                return
+              }
+            }
+            let reclaimMatch: { id: string; commit: string } | null = null
+            if (reclaimCandidate) {
+              const commit = await sha256Base64Url(
+                `meshpost/1/reclaim:${reclaimCandidate.id}:${reclaimCandidate.secret}`
+              )
+              if (stopped || peer.link !== link) return
+              if (commit) reclaimMatch = { id: reclaimCandidate.id, commit }
+            }
+            link.verifiedUserId = verifiedUserId
+            link.remoteReclaimCommit = rc
+            link.pendingReclaimMatch = reclaimMatch
+            link.helloVerified = true
+            tryPromoteReady()
+          })()
           return
         }
         if (
@@ -1100,7 +1406,10 @@ export function joinRoom(name: string, options: RoomOptions): Room {
     },
     roster(ids) {
       if (stopped) return
-      const present = new Set(ids)
+      const present = new Set<string>()
+      for (const id of ids) {
+        if (!supersededPeers.has(id)) present.add(id)
+      }
       for (const id of [...rejectedFull]) {
         if (!present.has(id) || peers.has(id)) rejectedFull.delete(id)
       }
@@ -1136,6 +1445,11 @@ export function joinRoom(name: string, options: RoomOptions): Room {
     }
   })
 
+  if (hasWindowEvents) {
+    window.addEventListener('pagehide', onPageHide)
+    window.addEventListener('pageshow', onPageShow)
+  }
+
   useTrickle = signaling.trickle === true
 
   for (const peer of peers.values()) discover(peer)
@@ -1145,11 +1459,17 @@ export function joinRoom(name: string, options: RoomOptions): Room {
 
   const room: Room = {
     id: self,
+    userId: identity?.userId ?? null,
     get peers() {
       return connected()
     },
     get signalingState() {
       return state
+    },
+    peerUserId(peerId) {
+      if (stopped || peerId === self) return null
+      const link = peers.get(peerId)?.link
+      return link?.ready ? link.userId : null
     },
     onPacket: packets.add,
     onDrain: drains.add,
@@ -1275,6 +1595,15 @@ export function joinRoom(name: string, options: RoomOptions): Room {
           globalThis.reportError?.(error)
         }
       }
+      if (hasWindowEvents) {
+        window.removeEventListener('pagehide', onPageHide)
+        window.removeEventListener('pageshow', onPageShow)
+      }
+      try {
+        globalThis.sessionStorage?.removeItem(reclaimStorageKey)
+      } catch {
+        // Ignore storage errors.
+      }
       signaling?.close()
       for (const peer of peers.values()) {
         peer.advertised = false
@@ -1284,6 +1613,7 @@ export function joinRoom(name: string, options: RoomOptions): Room {
       }
       peers.clear()
       rejectedFull.clear()
+      supersededPeers.clear()
       broadcastStreams.clear()
       peerStreams.clear()
       if (!wasClosed) status.fire('closed')
