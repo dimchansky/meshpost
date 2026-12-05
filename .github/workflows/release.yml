@@ -112,14 +112,183 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+      # Tip: to publish curated Markdown notes from the tag itself, create it with:
+      #   git tag -a --cleanup=whitespace vX.Y.Z -F release-notes.md
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             echo "Release $GITHUB_REF_NAME already exists"
-          elif [[ "$GITHUB_REF_NAME" == *-* ]]; then
-            gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes --prerelease
+            exit 0
+          fi
+          NOTES_FILE="${RUNNER_TEMP:-/tmp}/release-notes.md"
+          NOTES_FILE="$NOTES_FILE" node <<'EOF'
+          const fs = require('node:fs');
+          const { execFileSync } = require('node:child_process');
+
+          const tag = process.env.GITHUB_REF_NAME;
+          const repo = process.env.GITHUB_REPOSITORY;
+          const notesFile = process.env.NOTES_FILE;
+          if (!tag || !repo || !notesFile) {
+            throw new Error('Missing GITHUB_REF_NAME, GITHUB_REPOSITORY, or NOTES_FILE');
+          }
+
+          const semverRe = /^v(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/;
+          function parseSemver(v) {
+            const m = semverRe.exec(v);
+            if (!m) return null;
+            return {
+              raw: v,
+              maj: Number(m[1]),
+              min: Number(m[2]),
+              pat: Number(m[3]),
+              pre: m[4] ? m[4].split('.') : null,
+            };
+          }
+          function comparePreId(a, b) {
+            const aNum = /^\d+$/.test(a);
+            const bNum = /^\d+$/.test(b);
+            if (aNum && bNum) {
+              const diff = BigInt(a) - BigInt(b);
+              return diff < 0n ? -1 : diff > 0n ? 1 : 0;
+            }
+            if (aNum !== bNum) return aNum ? -1 : 1;
+            return a < b ? -1 : a > b ? 1 : 0;
+          }
+          function compareSemver(a, b) {
+            if (a.maj !== b.maj) return a.maj - b.maj;
+            if (a.min !== b.min) return a.min - b.min;
+            if (a.pat !== b.pat) return a.pat - b.pat;
+            if (!a.pre && !b.pre) return 0;
+            if (!a.pre) return 1;
+            if (!b.pre) return -1;
+            const len = Math.max(a.pre.length, b.pre.length);
+            for (let i = 0; i < len; i++) {
+              if (i >= a.pre.length) return -1;
+              if (i >= b.pre.length) return 1;
+              const cmp = comparePreId(a.pre[i], b.pre[i]);
+              if (cmp !== 0) return cmp;
+            }
+            return 0;
+          }
+
+          const currentVer = parseSemver(tag);
+          let prevTag = null;
+          if (currentVer) {
+            const mergedRaw = execFileSync(
+              'git',
+              ['tag', '--merged', `${tag}^{commit}`, '--list', 'v*'],
+              { encoding: 'utf8' }
+            );
+            const candidates = mergedRaw
+              .split(/\r?\n/)
+              .map((s) => parseSemver(s.trim()))
+              .filter((v) => v && v.raw !== tag && compareSemver(v, currentVer) < 0)
+              .sort((a, b) => compareSemver(b, a));
+            const preferred = !currentVer.pre
+              ? candidates.find((v) => !v.pre) ?? candidates[0]
+              : candidates[0];
+            prevTag = preferred ? preferred.raw : null;
+          }
+
+          const changelogFooter = prevTag
+            ? `**Full Changelog:** https://github.com/${repo}/compare/${prevTag}...${tag}`
+            : `**Full Changelog:** https://github.com/${repo}/commits/${tag}`;
+
+          let notes = '';
+
+          // Priority 1: curated Markdown body inside an annotated git tag.
+          const objType = execFileSync(
+            'git',
+            ['for-each-ref', '--format=%(objecttype)', `refs/tags/${tag}`],
+            { encoding: 'utf8' }
+          ).trim();
+          if (objType === 'tag') {
+            const raw = execFileSync(
+              'git',
+              ['for-each-ref', '--format=%(contents)', `refs/tags/${tag}`],
+              { encoding: 'utf8' }
+            ).trimEnd();
+            const sig = execFileSync(
+              'git',
+              ['for-each-ref', '--format=%(contents:signature)', `refs/tags/${tag}`],
+              { encoding: 'utf8' }
+            ).trimEnd();
+            const body = (sig && raw.endsWith(sig) ? raw.slice(0, raw.length - sig.length) : raw).trim();
+            const lower = body.toLowerCase();
+            const tagLower = tag.toLowerCase();
+            const isBare =
+              body === '' || lower === tagLower || lower === `release ${tagLower}`;
+            if (!isBare) {
+              notes = /full changelog/i.test(body) ? body : `${body}\n\n${changelogFooter}`;
+            }
+          }
+
+          // Priority 2: GitHub Release Notes API (merged PRs).
+          if (!notes) {
+            try {
+              const apiArgs = ['api', `repos/${repo}/releases/generate-notes`, '-f', `tag_name=${tag}`];
+              if (prevTag) apiArgs.push('-f', `previous_tag_name=${prevTag}`);
+              const rawApi = execFileSync('gh', apiArgs, { encoding: 'utf8' });
+              const apiBody = String(JSON.parse(rawApi).body ?? '').trim();
+              if (/^[*-]\s+/m.test(apiBody)) {
+                notes = apiBody;
+              }
+            } catch (err) {
+              console.warn('gh api generate-notes failed, falling back to git log:', err.message);
+            }
+          }
+
+          // Priority 3: direct-to-main commit log fallback so a release is never empty.
+          function escapeSubject(subject) {
+            return subject
+              .split(/(`[^`]*`)/g)
+              .map((part, idx) =>
+                idx % 2 === 1
+                  ? part
+                  : part
+                      .replace(/&/g, '&amp;')
+                      .replace(/</g, '&lt;')
+                      .replace(/>/g, '&gt;')
+                      .replace(/@(?=[A-Za-z0-9])/g, '&#64;')
+              )
+              .join('');
+          }
+
+          if (!notes) {
+            const range = prevTag ? `${prevTag}..${tag}` : tag;
+            const logRaw = execFileSync(
+              'git',
+              ['log', '--no-merges', '--format=%h\t%s', range],
+              { encoding: 'utf8' }
+            ).trim();
+            const bullets = logRaw
+              ? logRaw
+                  .split(/\r?\n/)
+                  .map((line) => {
+                    const tabIdx = line.indexOf('\t');
+                    const hash = line.slice(0, tabIdx);
+                    const subj = line.slice(tabIdx + 1);
+                    return `- ${escapeSubject(subj)} (${hash})`;
+                  })
+                  .join('\n')
+              : '';
+            notes = bullets
+              ? `## Changes\n\n${bullets}\n\n${changelogFooter}`
+              : `Release ${tag}\n\n${changelogFooter}`;
+          }
+
+          fs.writeFileSync(notesFile, notes + '\n', 'utf8');
+          EOF
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --notes-file "$NOTES_FILE" --prerelease
           else
-            gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes
+            gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --notes-file "$NOTES_FILE"
           fi
