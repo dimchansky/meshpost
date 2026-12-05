@@ -2708,16 +2708,81 @@ test('playground voice UX: 3-state mic toggle, KeyM shortcut, Stop mic, and auto
     })
   })
 
-  // Simulate browser Autoplay Policy blocking the first audio.play() on page `b`.
+  // Simulate real iOS Safari Autoplay + Web Audio behavior on page `b`:
+  // - AudioContext starts in iOS `'interrupted'` state; resume() outside a valid
+  //   activation gesture (e.g. during initial load or `pointerdown`) NEVER rejects —
+  //   its Promise stays pending forever until `touchend`/`click` activates audio.
+  // - HTMLMediaElement.play() rejects with `NotAllowedError` both initially and on `pointerdown`,
+  //   succeeding only once `touchend`/`click` grants activation.
   await b.addInitScript(() => {
     const origPlay = HTMLMediaElement.prototype.play
+    const origResume = AudioContext.prototype.resume
+    const origStateDesc = Object.getOwnPropertyDescriptor(BaseAudioContext.prototype, 'state')
+
+    window.__iosArmGate = false
+    window.__inIosGesture = false
+    window.__ctxUnlocked = false
+    window.__mediaUnlocked = false
     window.__playAttempts = 0
+    window.__resumeCalls = 0
+    const pendingResumes = []
+    const trackedContexts = new Set()
+
+    const enterIosGesture = () => {
+      if (!window.__iosArmGate) return
+      window.__inIosGesture = true
+      queueMicrotask(() => {
+        window.__inIosGesture = false
+      })
+    }
+
+    // Register BEFORE app scripts so touchend/click open a synchronous gesture window,
+    // while pointerdown deliberately does NOT open a gesture window on iOS Safari.
+    window.addEventListener('touchend', enterIosGesture, { capture: true })
+    window.addEventListener('click', enterIosGesture, { capture: true })
+
+    Object.defineProperty(BaseAudioContext.prototype, 'state', {
+      configurable: true,
+      get() {
+        trackedContexts.add(this)
+        if (!window.__ctxUnlocked) return 'interrupted'
+        return origStateDesc ? origStateDesc.get.call(this) : 'running'
+      }
+    })
+
+    AudioContext.prototype.resume = function (...args) {
+      trackedContexts.add(this)
+      window.__resumeCalls++
+      if (!window.__ctxUnlocked && !window.__inIosGesture) {
+        return new Promise((resolve) => {
+          pendingResumes.push(() => {
+            void origResume.apply(this, args).then(resolve, resolve)
+          })
+        })
+      }
+      if (!window.__ctxUnlocked) {
+        window.__ctxUnlocked = true
+        queueMicrotask(() => {
+          for (const ctx of trackedContexts) {
+            try {
+              ctx.dispatchEvent(new Event('statechange'))
+            } catch {
+              // ignore
+            }
+          }
+          while (pendingResumes.length > 0) pendingResumes.shift()()
+        })
+      }
+      return origResume.apply(this, args)
+    }
+
     HTMLMediaElement.prototype.play = function (...args) {
       window.__playAttempts++
-      if (window.__playAttempts === 1) {
+      if (!window.__mediaUnlocked && !window.__inIosGesture) {
         this.pause()
         return Promise.reject(new DOMException('Autoplay blocked', 'NotAllowedError'))
       }
+      window.__mediaUnlocked = true
       return origPlay.apply(this, args)
     }
   })
@@ -2746,13 +2811,34 @@ test('playground voice UX: 3-state mic toggle, KeyM shortcut, Stop mic, and auto
     }
   })
 
-  // Page `b` receives the remote stream, hits NotAllowedError, and shows the unlock banner.
+  // Page `b` receives the remote stream, hits NotAllowedError + interrupted AudioContext,
+  // and shows the unlock banner.
   await expect(b.locator('#audioUnlock')).toBeVisible({ timeout: 15_000 })
 
-  // Clicking the unlock banner retries audio.play() and hides the banner once playback starts.
-  await b.locator('#audioUnlock').click()
+  // Arm the iOS gesture gate: fire `pointerdown` first (leaves AudioContext.resume() hanging
+  // in pending and rejects audio.play() with NotAllowedError), then fire `touchend` and verify
+  // there is NO deadlock — both <audio> and AudioContext unlock cleanly.
+  await b.evaluate(() => {
+    window.__iosArmGate = true
+    document
+      .getElementById('audioUnlock')
+      .dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }))
+  })
+  await expect(b.locator('#audioUnlock')).toBeVisible()
+  expect(await b.evaluate(() => window.__playAttempts)).toBe(2)
+
+  await b.evaluate(() => {
+    document.getElementById('audioUnlock').dispatchEvent(new Event('touchend', { bubbles: true }))
+  })
   await expect(b.locator('#audioUnlock')).toBeHidden({ timeout: 10_000 })
-  expect(await b.evaluate(() => window.__playAttempts)).toBeGreaterThanOrEqual(2)
+  const iosStats = await b.evaluate(() => ({
+    playAttempts: window.__playAttempts,
+    resumeCalls: window.__resumeCalls,
+    anyPaused: [...document.querySelectorAll('audio')].some((el) => el.paused)
+  }))
+  expect(iosStats.playAttempts).toBeGreaterThanOrEqual(3)
+  expect(iosStats.resumeCalls).toBeGreaterThanOrEqual(3)
+  expect(iosStats.anyPaused).toBe(false)
 
   // KeyM soft-mutes local mic without releasing hardware.
   await a.keyboard.press('KeyM')

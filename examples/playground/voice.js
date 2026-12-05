@@ -3,7 +3,7 @@
 // layout-independent `M` shortcut, and a shared lazy AudioContext speaking meter
 // for both remote peers and the local microphone.
 
-const GESTURE_EVENTS = ['pointerdown', 'touchend', 'click', 'keydown']
+const GESTURE_EVENTS = ['pointerdown', 'pointerup', 'touchend', 'click', 'keydown']
 const CAPTURE_OPTS = { capture: true }
 const SPEAKING_THRESHOLD = 0.03
 
@@ -47,8 +47,7 @@ export function createVoiceController({
   let meterTimer
   let autoplayBlocked = false
   let gestureListenersAttached = false
-  let unlocking = false
-  const remotePeers = new Map() // peerId -> Map<streamId, { audio, analyser, source, data }>
+  const remotePeers = new Map() // peerId -> Map<streamId, { audio, blocked, analyser, source, data }>
   const speakingPeers = new Set()
 
   function updateButtons() {
@@ -61,10 +60,10 @@ export function createVoiceController({
     stopMicBtn.hidden = !localStream
   }
 
-  function hasPausedRemoteAudio() {
+  function hasBlockedRemoteAudio() {
     for (const streams of remotePeers.values()) {
       for (const entry of streams.values()) {
-        if (entry.audio.paused) return true
+        if (entry.blocked || entry.audio.paused) return true
       }
     }
     return false
@@ -101,7 +100,7 @@ export function createVoiceController({
   }
 
   function reconcileAudioUnlockState() {
-    if (autoplayBlocked && !hasPausedRemoteAudio()) {
+    if (autoplayBlocked && !hasBlockedRemoteAudio()) {
       autoplayBlocked = false
       audioUnlockBtn.hidden = true
     }
@@ -110,28 +109,44 @@ export function createVoiceController({
     }
   }
 
+  function tryPlayEntry(peerId, streamId, entry) {
+    void entry.audio
+      .play()
+      .then(() => {
+        if (remotePeers.get(peerId)?.get(streamId) !== entry) return
+        entry.blocked = false
+        reconcileAudioUnlockState()
+      })
+      .catch((err) => {
+        if (err?.name !== 'NotAllowedError') return
+        if (remotePeers.get(peerId)?.get(streamId) !== entry) return
+        entry.blocked = true
+        markAutoplayBlocked()
+      })
+  }
+
+  // Never gate on an in-flight boolean or await audioCtx.resume(): on iOS Safari,
+  // pointerdown is not a media activation gesture and leaves audioCtx.resume()
+  // pending forever until a subsequent touchend/pointerup/click calls resume() again.
   function unlockAudio() {
-    if (unlocking) return
-    const tasks = []
     if (isAudioCtxPaused(audioCtx)) {
-      tasks.push(audioCtx.resume())
+      void audioCtx
+        .resume()
+        .then(() => reconcileAudioUnlockState())
+        .catch(() => {})
     }
-    for (const streams of remotePeers.values()) {
-      for (const entry of streams.values()) {
+    let attemptedPlay = false
+    for (const [peerId, streams] of remotePeers) {
+      for (const [streamId, entry] of streams) {
         if (entry.audio.paused) {
-          tasks.push(entry.audio.play())
+          attemptedPlay = true
+          tryPlayEntry(peerId, streamId, entry)
         }
       }
     }
-    if (tasks.length === 0) {
+    if (!attemptedPlay) {
       reconcileAudioUnlockState()
-      return
     }
-    unlocking = true
-    void Promise.allSettled(tasks).finally(() => {
-      unlocking = false
-      reconcileAudioUnlockState()
-    })
   }
 
   function ensureMeter() {
@@ -324,15 +339,9 @@ export function createVoiceController({
     }
     for (const [peerId, streams] of remotePeers) {
       for (const [streamId, entry] of streams) {
-        if (!entry.audio.paused) continue
-        void entry.audio
-          .play()
-          .then(() => reconcileAudioUnlockState())
-          .catch((err) => {
-            if (err?.name !== 'NotAllowedError') return
-            if (remotePeers.get(peerId)?.get(streamId) !== entry) return
-            markAutoplayBlocked()
-          })
+        if (entry.audio.paused) {
+          tryPlayEntry(peerId, streamId, entry)
+        }
       }
     }
   })
@@ -356,13 +365,14 @@ export function createVoiceController({
       audio.hidden = true
       document.body.append(audio)
       const meter = createAnalyser(stream)
-      const entry = { audio, ...meter }
+      const entry = { audio, blocked: false, ...meter }
       byPeer.set(stream.id, entry)
-      void audio.play().catch((err) => {
-        if (err?.name !== 'NotAllowedError') return
+      audio.addEventListener('playing', () => {
         if (remotePeers.get(peerId)?.get(stream.id) !== entry) return
-        markAutoplayBlocked()
+        entry.blocked = false
+        reconcileAudioUnlockState()
       })
+      tryPlayEntry(peerId, stream.id, entry)
       ensureMeter()
       onChange()
     },
