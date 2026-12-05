@@ -735,6 +735,29 @@ button.confirming {
   opacity: 1;
 }
 
+.peer-tool-swatch {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 0.55rem;
+  height: 0.55rem;
+  margin-left: 0.3rem;
+  border-radius: 50%;
+  border: 1px solid rgba(15, 23, 42, 0.25);
+  flex-shrink: 0;
+  vertical-align: middle;
+}
+
+.peer-tool-swatch.eraser {
+  width: auto;
+  height: auto;
+  border: none;
+  border-radius: 0;
+  font-size: 0.72rem;
+  line-height: 1;
+  opacity: 0.8;
+}
+
 .peer-meta {
   font-weight: 400;
   opacity: 0.75;

@@ -32,7 +32,7 @@ This document specifies limits, lifecycle rules, wire formats, and security boun
 - `joinRoom(name, options)` generates a fresh random peer ID (UUID v4, exposed as `room.id`). A page reload creates a new peer ID.
 - `joinRoom()` returns synchronously and starts discovery immediately.
 - `room.peers` returns a snapshot array of remote peer IDs whose unreliable and reliable channels are both open.
-- Subscribe to `onPeerJoin` and `onPeerLeave` for future changes. Each subscription (`onPacket`, `onDrain`, `onPeerJoin`, `onPeerLeave`, `onSignalingChange`, `onError`, `onPeerStream`, `onPeerStreamEnd`, `channel.onPacket`, `codecChannel.onMessage`, `rpc.handle`, `blobChannel.onBlob`, `blobChannel.onProgress`, and `voice.onChange`) returns an idempotent unsubscribe function and optionally accepts `ListenOptions` (`{ once?: boolean, signal?: AbortSignal }`).
+- Subscribe to `onPeerJoin` and `onPeerLeave` for future changes. Each subscription (`onPacket`, `onDrain`, `onPeerJoin`, `onPeerLeave`, `onSignalingChange`, `onError`, `onPeerStream`, `onPeerStreamEnd`, `channel.onPacket`, `codecChannel.onMessage`, `peerState.onChange`, `rpc.handle`, `blobChannel.onBlob`, `blobChannel.onProgress`, and `voice.onChange`) returns an idempotent unsubscribe function and optionally accepts `ListenOptions` (`{ once?: boolean, signal?: AbortSignal }`).
 - Subscribing with an already-aborted `signal` (or after `room.leave()`) is a no-op. Unsubscribing, firing a `once` listener, or calling `room.leave()` detaches any registered `'abort'` listener from `signal`. On `channel.onPacket`, `once` unsubscribes only after a packet matches both delivery mode and channel name; on `codecChannel.onMessage` and `rpc.handle`, `once` unsubscribes only after `codec.decode` succeeds.
 - A room of `N` peers forms up to `N(N - 1) / 2` direct connections (bounded per peer by `maxPeers`).
 - There is no host election, packet forwarding, or history replay. Any peer can join first.
@@ -78,6 +78,7 @@ Note: when `privateTopic` is `false` (default), `mqttSignaling()` and `wsSignali
 - `createChannel()` throws `TypeError` for an invalid `room`, empty `name`, invalid `delivery`, or non-function `onPacket` listener, and `RangeError` if the UTF-8 name exceeds 64 bytes.
 - `createCodecChannel()` throws `TypeError` for an invalid `codec`, non-`Uint8Array` `encode()` return, or non-function `onMessage` listener; `jsonCodec()` throws `TypeError` for a non-function `validate` or unserializable value (`undefined`).
 - `createRpc()` throws `TypeError` for an invalid `room`, `requestCodec`, `responseCodec`, or `handle` callback, `Error` if a second active `handle()` is registered on the same `RpcEndpoint`, and `RangeError` for out-of-range `timeoutMs`, `maxPendingCalls`, or `maxConcurrentPerPeer`. `rpc.call()` rejects with `TypeError`/`RangeError` for invalid `peerId`/`timeoutMs`, or with `RpcError`.
+- `createPeerState()` throws `TypeError` for an invalid `room`, `delivery`, `coalesce`, `codec`, `undefined` state value, or non-function `onChange` listener; `RangeError` if `initial` or `set(value)` encodes past the 16 KiB packet limit; and `Error` when calling `set()` or `clear()` after `close()` or `room.leave()`.
 - `createBlobChannel()` throws `RangeError` for invalid `maxReceiveBytes`, `chunkSize`, `receiveTimeoutMs`, or `maxConcurrentPerPeer`. `blobChannel.send()` rejects with `Error` when closed and `TypeError` for non-`Uint8Array` payloads.
 - `wsSignaling()` throws `TypeError` for non-`ws:`/`wss:` URLs, non-boolean `encrypt`/`privateTopic`, or `privateTopic: true` without `password`; `Error` if `privateTopic: true` is combined with `encrypt: false`; and `RangeError` for invalid `handshakeTimeoutMs` or `pingIntervalMs`.
 - `combineSignaling()` throws `RangeError` when given 0 adapters and `TypeError` if any argument is not a function; `withLocalTabs()` throws `TypeError` if `primary` is not a function.
@@ -177,6 +178,14 @@ Each `RTCPeerConnection` creates two pre-negotiated channels with `protocol` set
   - `0x03` `RES_ERR`: `[0x03, reqId, errKind (u8), ...utf8(message <= 256 B)]` (`1 = 'unhandled'`, `2 = 'remote-error'`, `3 = 'too-large'`, `4 = 'busy'`).
 - Pending calls bind `reqId` to the target `peerId` (ignoring spoofed responses from third peers) and reject immediately on `onPeerLeave` (`'disconnected'`), `AbortSignal` (`'aborted'`), `timeoutMs` (`'timeout'`), `close()` / `room.leave()` (`'closed'`), send failure (`'unavailable' | 'busy' | 'too-large'`), or invalid `RES_OK` decode (`'remote-error'`).
 - Incoming `REQ` enforces `!handler` (`'unhandled'`) and `maxConcurrentPerPeer` (`16` default, `'busy'`) before decoding, replies `'remote-error'` on malformed `REQ` without consuming `{ once: true }`, sanitizes/truncates error messages to `256` UTF-8 bytes without stack traces, and suppresses stale replies if the requester disconnected while an async handler was running.
+
+### Per-peer state sync (`createPeerState`)
+
+- `createPeerState(room, name, options?)` frames state updates with a 5-byte header `[opcode (u8), seq (u32 BE)]`:
+  - `0x01` `SET`: `[0x01, seq, ...codec.encode(value)]`
+  - `0x02` `CLEAR`: `[0x02, seq]` (exact 5 bytes).
+- Live `set(value)` uses `options.delivery` (`'reliable'` default or `'unreliable'`), while `options.initial`, `onPeerJoin` hydration, and `clear()` always transmit on the `'reliable'` channel for `name`. Both channels feed a single per-peer RFC 1982 `u32` sequence table (`lastSeqByPeer`), updated only after `codec.decode` succeeds (`!== undefined`), so out-of-order unreliable packets or racing hydration frames never regress state or resurrect cleared state.
+- When `coalesce` is `true` (default), `createPeerState` retains only the single latest encoded frame (`O(1)` memory) and flushes `'busy'` peers on `room.onDrain` (keeping `dirtyReliable` independent of unreliable `'accepted'` returns so UDP loss cannot drop pending reliable hydrations). Disconnecting peers (`onPeerLeave`) are automatically removed and emit `onChange(peerId, undefined, prev)`.
 
 ### Chunked transfers (`createBlobChannel`)
 

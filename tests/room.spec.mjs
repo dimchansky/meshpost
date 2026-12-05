@@ -4044,3 +4044,238 @@ test('Step 2: O(1) ChannelRouter isolation, createCodecChannel ({ once } safety 
   await Promise.all([u1.locator('#leave').click(), u2.locator('#leave').click()])
   await Promise.all([u1.close(), u2.close()])
 })
+
+test('Step 3: createPeerState u32 wrap-around & decode safety, reliable late-joiner hydration, O(1) onDrain coalescing, and playground presence/cursor sync', async ({
+  context
+}) => {
+  const [pA, pB, pC] = await Promise.all([context.newPage(), context.newPage(), context.newPage()])
+  await Promise.all([pA.goto(origin), pB.goto(origin), pC.goto(origin)])
+  await Promise.all([
+    pA.addScriptTag({ content: library }),
+    pB.addScriptTag({ content: library }),
+    pC.addScriptTag({ content: library })
+  ])
+
+  // 1. Deterministic O(1) onDrain coalescing + dirtyReliable independence on a controlled mock Room
+  const mockChecks = await pA.evaluate(() => {
+    const drainHandlers = []
+    const joinHandlers = []
+    const sentLog = []
+    let unreliableBusy = true
+    let reliableBusy = true
+
+    const mockRoom = {
+      id: '00000000-0000-4000-8000-000000000001',
+      peers: ['peer-b'],
+      signalingState: 'online',
+      send(bytes, opts = {}) {
+        const mode = opts.delivery ?? 'unreliable'
+        if (mode === 'reliable' && reliableBusy) return new Map([['peer-b', 'busy']])
+        if (mode === 'unreliable' && unreliableBusy) return new Map([['peer-b', 'busy']])
+        sentLog.push({ mode, to: opts.to ?? '*', bytes: [...bytes] })
+        return new Map([['peer-b', 'accepted']])
+      },
+      onPacket: () => () => {},
+      onPeerJoin: (fn) => {
+        joinHandlers.push(fn)
+        return () => {}
+      },
+      onPeerLeave: () => () => {},
+      onDrain: (fn) => {
+        drainHandlers.push(fn)
+        return () => {}
+      }
+    }
+
+    const ps = Meshpost.createPeerState(mockRoom, 'pos', {
+      delivery: 'unreliable',
+      coalesce: true
+    })
+
+    // Trigger v1..v4 while unreliable buffer is busy -> coalesces to ONLY v4!
+    ps.set({ x: 1 })
+    ps.set({ x: 2 })
+    ps.set({ x: 3 })
+    ps.set({ x: 4 })
+    if (sentLog.length !== 0) throw new Error('Expected 0 sends while busy')
+
+    // Simulate peer-b joining while reliable buffer is ALSO busy -> queues dirtyReliable
+    for (const fn of joinHandlers) fn('peer-b')
+
+    // Unreliable drains and sends v5 ('accepted'), which MUST NOT clear dirtyReliable!
+    unreliableBusy = false
+    ps.set({ x: 5 })
+    const afterUnreliableAccept = sentLog.length
+
+    // Now reliable drains -> MUST still flush latest frame (v5) reliably!
+    reliableBusy = false
+    for (const fn of drainHandlers) fn('peer-b', 'reliable')
+
+    // Validation checks: undefined value -> TypeError, >16 KiB -> RangeError without mutating getSelf()
+    let undefErr = ''
+    let rangeErr = ''
+    try {
+      ps.set(undefined)
+    } catch (e) {
+      undefErr = e.name
+    }
+    try {
+      ps.set({ big: 'a'.repeat(20_000) })
+    } catch (e) {
+      rangeErr = e.name
+    }
+    const finalSelf = ps.getSelf()
+    ps.close()
+    return {
+      afterUnreliableAccept,
+      totalSent: sentLog.length,
+      modes: sentLog.map((s) => s.mode),
+      undefErr,
+      rangeErr,
+      finalSelf
+    }
+  })
+  expect(mockChecks).toEqual({
+    afterUnreliableAccept: 1,
+    totalSent: 2,
+    modes: ['unreliable', 'reliable'],
+    undefErr: 'TypeError',
+    rangeErr: 'RangeError',
+    finalSelf: { x: 5 }
+  })
+
+  // 2. Real P2P: initial state, unreliable set(), reliable late-joiner hydration, u32 wrap-around & poison immunity, clear(), and onPeerLeave
+  await pA.evaluate(() => {
+    window.room = Meshpost.joinRoom('step3-room', {
+      appId: 'step3-app',
+      rtcConfig: { iceServers: [] },
+      signaling: Meshpost.tabSignaling()
+    })
+    window.stateA = Meshpost.createPeerState(window.room, 'cursor', {
+      delivery: 'unreliable',
+      initial: { step: 'init-from-A' }
+    })
+  })
+
+  await pB.evaluate(() => {
+    window.events = []
+    window.room = Meshpost.joinRoom('step3-room', {
+      appId: 'step3-app',
+      rtcConfig: { iceServers: [] },
+      signaling: Meshpost.tabSignaling()
+    })
+    window.stateB = Meshpost.createPeerState(window.room, 'cursor', {
+      delivery: 'unreliable',
+      codec: Meshpost.jsonCodec(
+        (v) => Boolean(v) && typeof v === 'object' && typeof v.step === 'string'
+      )
+    })
+    window.stateB.onChange((peerId, next, prev) => {
+      window.events.push([peerId, next ?? null, prev ?? null])
+    })
+  })
+
+  const idA = await pA.evaluate(() => window.room.id)
+  await expect
+    .poll(() => pB.evaluate((a) => window.stateB.get(a), idA))
+    .toEqual({
+      step: 'init-from-A'
+    })
+
+  // Inject u32 wrap-around frames (0xffff_fffe -> 0xffff_ffff -> 0 -> 1), stale frame, and malformed high-seq poison attempt!
+  await pA.evaluate(() => {
+    const raw = Meshpost.createChannel(window.room, 'cursor', { delivery: 'reliable' })
+    const makeSet = (seq, bodyBytes) => {
+      const f = new Uint8Array(5 + bodyBytes.length)
+      f[0] = 0x01
+      new DataView(f.buffer).setUint32(1, seq >>> 0)
+      f.set(bodyBytes, 5)
+      return f
+    }
+    const enc = (obj) => new TextEncoder().encode(JSON.stringify(obj))
+    // Advance legitimately from seq=1 in safe <2^31 steps up to 0xffff_ffff -> 0 -> 1!
+    raw.send(makeSet(0x7000_0000, enc({ step: 'mid-1' })))
+    raw.send(makeSet(0xe000_0000, enc({ step: 'mid-2' })))
+    raw.send(makeSet(0xffff_ffff, enc({ step: 'at-max-u32' })))
+    // Attempt to poison lastSeqByPeer with seq = 0x4000_0000 carrying INVALID payload — must NOT advance lastSeq!
+    raw.send(makeSet(0x4000_0000, enc({ step: 12345 })))
+    // Wrap around across 0 -> 1, and send stale 0xffff_fffe (must be ignored!)
+    raw.send(makeSet(0, enc({ step: 'wrapped-0' })))
+    raw.send(makeSet(0xffff_fffe, enc({ step: 'stale-ignored' })))
+    raw.send(makeSet(1, enc({ step: 'wrapped-1' })))
+  })
+
+  await expect
+    .poll(() => pB.evaluate((a) => window.stateB.get(a), idA))
+    .toEqual({
+      step: 'wrapped-1'
+    })
+
+  // Late joiner C joins AFTER A updated state and hydrates A's state automatically!
+  await pA.evaluate(() => {
+    window.stateA.set({ step: 'latest-for-late-joiner' })
+  })
+  await pC.evaluate(() => {
+    window.room = Meshpost.joinRoom('step3-room', {
+      appId: 'step3-app',
+      rtcConfig: { iceServers: [] },
+      signaling: Meshpost.tabSignaling()
+    })
+    window.stateC = Meshpost.createPeerState(window.room, 'cursor', { delivery: 'unreliable' })
+  })
+  await expect
+    .poll(() => pC.evaluate((a) => window.stateC.get(a), idA))
+    .toEqual({
+      step: 'latest-for-late-joiner'
+    })
+
+  // clear() removes state reliably, and onPeerLeave fires undefined removal on disconnect
+  await pA.evaluate(() => window.stateA.clear())
+  await expect.poll(() => pC.evaluate((a) => window.stateC.get(a) ?? null, idA)).toBeNull()
+
+  await pA.evaluate(() => window.stateA.set({ step: 'before-leave' }))
+  await expect
+    .poll(() => pC.evaluate((a) => window.stateC.get(a), idA))
+    .toEqual({
+      step: 'before-leave'
+    })
+  await pA.evaluate(() => window.room.leave())
+  await expect.poll(() => pC.evaluate((a) => window.stateC.get(a) ?? null, idA)).toBeNull()
+
+  await Promise.all([
+    pB.evaluate(() => window.room.leave()),
+    pC.evaluate(() => window.room.leave())
+  ])
+  await Promise.all([pA.close(), pB.close(), pC.close()])
+
+  // 3. Playground UI E2E: Alice sets name + custom color + Eraser BEFORE Bob joins -> Bob auto-hydrates presence & tool badge!
+  const [u1, u2] = await Promise.all([context.newPage(), context.newPage()])
+  await u1.goto(origin)
+  await u1.locator('#displayName').fill('Alice')
+  await u1.locator('#name').fill('state-demo-room')
+  await u1.locator('#joinBtn').click()
+
+  // Alice switches to Eraser before Bob joins (note: joinBtn focuses #message input, so click #eraserToggle)
+  await u1.locator('#eraserToggle').click()
+  await expect(u1.locator('#peerList .peer-pill.self .peer-tool-swatch.eraser')).toBeVisible()
+
+  const inviteHref = await u1.locator('#invite').getAttribute('href')
+  await u2.goto(inviteHref)
+  await u2.locator('#displayName').fill('Bob')
+  await u2.locator('#joinBtn').click()
+
+  await expect(u2.locator('#status')).toContainText('Connected peers: 1')
+  // Bob automatically hydrated Alice's name AND her active Eraser tool swatch via createPeerState!
+  const alicePillOnBob = u2.locator('#peerList button[data-peer-id]')
+  await expect(alicePillOnBob).toContainText('Alice')
+  await expect(alicePillOnBob.locator('.peer-tool-swatch.eraser')).toBeVisible()
+
+  // Inspecting Alice on Bob shows 'Tool: Eraser', and when Alice clicks a brush swatch it updates live to 'Tool: Brush'!
+  await alicePillOnBob.click()
+  await expect(u2.locator('#peerDetailsText')).toContainText('Tool: Eraser')
+  await u1.locator('#eraserToggle').click()
+  await expect(u2.locator('#peerDetailsText')).toContainText('Tool: Brush')
+
+  await Promise.all([u1.locator('#leave').click(), u2.locator('#leave').click()])
+  await Promise.all([u1.close(), u2.close()])
+})

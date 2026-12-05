@@ -4,17 +4,16 @@
 
 import {
   brushWidths,
-  decodePointer,
+  decodeRipple,
   decodeStrokeChunk,
   decodeStrokeSnapshot,
   decodeUndoStroke,
   drawOp,
-  encodePointer,
+  encodeRipple,
   encodeStrokeChunk,
   encodeStrokeSnapshot,
   encodeUndoStroke,
   eraserWidths,
-  isStaleSequence,
   presetColors,
   sanitizeFileName,
   strokeMode
@@ -59,14 +58,15 @@ export function createPlaygroundCanvas({
   getRoomName,
   peerLabel,
   peerColor,
-  onSendPointer,
+  onMoveCursor,
+  onSendRipple,
+  onToolChange,
   onSendDraw
 }) {
   const peerStrokes = new Map() // peerId -> Array<{ id, peerId, order, mode, widthIdx, hex, segments }>
   const localRedoStack = []
   const pointers = new Map()
   const pointerCoords = new Map()
-  const lastSequence = new Map()
 
   const brushRingEl = document.createElement('span')
   brushRingEl.className = 'brush-ring'
@@ -78,7 +78,6 @@ export function createPlaygroundCanvas({
   let pendingPoint
   let lastLocalHover = null
   let lastSentAt = 0
-  let sequence = 0
   let nextStrokeId = 1
   let lamportOrder = 0
   let lastRendered = null // { order, peerId, id } | null
@@ -89,6 +88,8 @@ export function createPlaygroundCanvas({
   let selectedHex = presetColors[0][1]
   let selectedWidthIdx = 1
   let eraserMode = false
+  let lastEmittedTool = ''
+  let lastEmittedColor = ''
 
   let drawing = false
   let activePointerId = null
@@ -491,6 +492,12 @@ export function createPlaygroundCanvas({
     })
 
     syncBrushRingStyle()
+    const currentTool = eraserMode ? 'eraser' : 'brush'
+    if (currentTool !== lastEmittedTool || selectedHex !== lastEmittedColor) {
+      lastEmittedTool = currentTool
+      lastEmittedColor = selectedHex
+      onToolChange?.({ tool: currentTool, color: selectedHex })
+    }
   }
 
   function initBrushControls() {
@@ -711,7 +718,7 @@ export function createPlaygroundCanvas({
       const now = performance.now()
       if (now - lastSentAt >= minPointerSendIntervalMs) {
         lastSentAt = now
-        onSendPointer(encodePointer(++sequence, x, y, false))
+        onMoveCursor({ x, y })
       }
     })
   }
@@ -754,7 +761,8 @@ export function createPlaygroundCanvas({
     }
 
     drawRipple(x, y, eraserMode ? 'var(--muted)' : selectedHex)
-    onSendPointer(encodePointer(++sequence, x, y, true))
+    onMoveCursor({ x, y })
+    onSendRipple(encodeRipple(x, y))
   }
 
   const endFieldPointer = (event) => {
@@ -783,6 +791,9 @@ export function createPlaygroundCanvas({
   return {
     resize,
     updateButtons,
+    getToolState() {
+      return { tool: eraserMode ? 'eraser' : 'brush', color: selectedHex }
+    },
     getMySnapshot() {
       const selfId = getSelfId()
       const mine = selfId ? peerStrokes.get(selfId) : undefined
@@ -792,12 +803,16 @@ export function createPlaygroundCanvas({
       const dot = pointers.get(peerId)
       if (dot) dot.textContent = peerLabel(peerId)
     },
-    handleRemotePointer(peerId, bytes) {
-      const point = decodePointer(bytes)
-      if (!point || isStaleSequence(point.seq, lastSequence.get(peerId))) return
-      lastSequence.set(peerId, point.seq)
-      drawRemotePointer(peerId, point.x, point.y)
-      if (point.click) drawRipple(point.x, point.y, peerColor(peerId))
+    handleRemoteCursor(peerId, cursor) {
+      if (!cursor) {
+        this.removePeer(peerId)
+        return
+      }
+      drawRemotePointer(peerId, cursor.x, cursor.y)
+    },
+    handleRemoteRipple(peerId, bytes) {
+      const point = decodeRipple(bytes)
+      if (point) drawRipple(point.x, point.y, peerColor(peerId))
     },
     handleRemoteDraw(peerId, bytes) {
       if (bytes.length === 0) return
@@ -860,7 +875,6 @@ export function createPlaygroundCanvas({
       pointers.get(peerId)?.remove()
       pointers.delete(peerId)
       pointerCoords.delete(peerId)
-      lastSequence.delete(peerId)
     },
     reset() {
       disarmClearAll()
@@ -881,7 +895,6 @@ export function createPlaygroundCanvas({
       peerStrokes.clear()
       pointers.clear()
       pointerCoords.clear()
-      lastSequence.clear()
       if (expanded) {
         expanded = false
         workspaceEl.classList.remove('canvas-expanded')

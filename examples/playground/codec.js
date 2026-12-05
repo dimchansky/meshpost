@@ -75,32 +75,47 @@ export function formatBytes(bytes) {
   return (bytes / (1024 * 1024)).toFixed(1) + ' MiB'
 }
 
-// Pointer packet: 9 bytes (uint32 seq, uint16 x, uint16 y, uint8 click).
-export function encodePointer(seq, x, y, click = false) {
-  const packet = new Uint8Array(9)
+function clampUnit(n) {
+  if (typeof n !== 'number' || !Number.isFinite(n)) return 0
+  return Math.max(0, Math.min(1, n))
+}
+
+// Compact 4-byte cursor state codec for createPeerState ({ x, y } in [0, 1] -> 2x uint16 BE).
+export const cursorCodec = Object.freeze({
+  encode(value) {
+    if (!value || typeof value !== 'object') throw new TypeError('Invalid cursor state')
+    const packet = new Uint8Array(4)
+    const view = new DataView(packet.buffer)
+    view.setUint16(0, Math.round(clampUnit(value.x) * 65535))
+    view.setUint16(2, Math.round(clampUnit(value.y) * 65535))
+    return packet
+  },
+  decode(bytes) {
+    if (bytes.length !== 4) throw new Error('Invalid cursor packet')
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+    return {
+      x: view.getUint16(0) / 65535,
+      y: view.getUint16(2) / 65535
+    }
+  }
+})
+
+// Ephemeral 4-byte click ripple packet: [uint16 x, uint16 y].
+export function encodeRipple(x, y) {
+  const packet = new Uint8Array(4)
   const view = new DataView(packet.buffer)
-  view.setUint32(0, seq)
-  view.setUint16(4, Math.round(x * 65535))
-  view.setUint16(6, Math.round(y * 65535))
-  packet[8] = click ? 1 : 0
+  view.setUint16(0, Math.round(clampUnit(x) * 65535))
+  view.setUint16(2, Math.round(clampUnit(y) * 65535))
   return packet
 }
 
-export function decodePointer(bytes) {
-  if (bytes.length !== 9) return null
+export function decodeRipple(bytes) {
+  if (bytes.length !== 4) return null
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
   return {
-    seq: view.getUint32(0),
-    x: view.getUint16(4) / 65535,
-    y: view.getUint16(6) / 65535,
-    click: bytes[8] === 1
+    x: view.getUint16(0) / 65535,
+    y: view.getUint16(2) / 65535
   }
-}
-
-// Unreliable packets can arrive out of order. Keep only newer uint32 sequence numbers.
-export function isStaleSequence(seq, last) {
-  if (last === undefined) return false
-  return seq === last || (seq - last) >>> 0 >= 0x80000000
 }
 
 function writeSegments(view, offset, segments, count = segments.length) {
@@ -241,12 +256,16 @@ export function isChatPayload(value) {
   )
 }
 
-export function isProfilePayload(value) {
+export function isPresencePayload(value) {
   return (
     Boolean(value) &&
     typeof value === 'object' &&
+    !Array.isArray(value) &&
     typeof value.name === 'string' &&
-    value.name.length <= 64
+    value.name.length <= 64 &&
+    (value.tool === 'brush' || value.tool === 'eraser') &&
+    typeof value.color === 'string' &&
+    /^#[0-9a-fA-F]{6}$/.test(value.color)
   )
 }
 

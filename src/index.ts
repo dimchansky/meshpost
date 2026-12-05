@@ -15,6 +15,8 @@ export { binaryCodec, createChannel, createCodecChannel, jsonCodec, textCodec } 
 export type { Channel, ChannelOptions, ChannelSendOptions, Codec, CodecChannel } from './channel.js'
 export { createRpc, RpcError } from './rpc.js'
 export type { RpcCallOptions, RpcEndpoint, RpcErrorCode, RpcOptions } from './rpc.js'
+export { createPeerState } from './state.js'
+export type { PeerState, PeerStateOptions } from './state.js'
 export { createBlobChannel } from './blob.js'
 export type {
   BlobChannel,

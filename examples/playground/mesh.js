@@ -6,8 +6,9 @@
 //   - Signaling adapters & composition (withLocalTabs, MQTT, WebSocket, Manual)
 //   - fetchTurnCredentials() with built-in timeout & validation
 //   - joinRoom() with password encryption, TURN config, and Trickle ICE
-//   - createChannel() for compact binary unreliable cursors & reliable drawing
-//   - createCodecChannel() + jsonCodec() for typed chat, direct messages, & profiles
+//   - createPeerState() for auto-hydrated peer presence & coalesced unreliable cursors
+//   - createChannel() for compact binary reliable drawing & ephemeral click ripples
+//   - createCodecChannel() + jsonCodec() for typed chat & direct messages
 //   - createRpc() for reliable request-response P2P ping & clock-offset diagnostics
 //   - createBlobChannel() for >16 KiB canvas snapshots & P2P file/image transfers
 //   - createVoice() for headless P2P voice chat, soft-mute, & iOS autoplay unlock
@@ -20,6 +21,7 @@ import {
   createBlobChannel,
   createChannel,
   createCodecChannel,
+  createPeerState,
   createRpc,
   createVoice,
   fetchTurnCredentials,
@@ -30,7 +32,13 @@ import {
   withLocalTabs,
   wsSignaling
 } from '../../dist/index.js'
-import { isChatPayload, isPingRequest, isPingResponse, isProfilePayload } from './codec.js'
+import {
+  cursorCodec,
+  isChatPayload,
+  isPingRequest,
+  isPingResponse,
+  isPresencePayload
+} from './codec.js'
 import { autoSignaling } from './relay.js'
 import { canEncryptSignaling, isLocalHost, validateRelayUrl } from './session.js'
 
@@ -88,7 +96,16 @@ function pickSignaling({ useManual, relayUrl, wsUrl, password, privateTopic, onM
  * event to a single AbortController, and return a clean handle for the UI layer.
  */
 export function connectMesh(config, handlers) {
-  const { roomName, password, privateTopic, useManual, relayUrl, wsUrl, turnConfig } = config
+  const {
+    roomName,
+    password,
+    privateTopic,
+    useManual,
+    relayUrl,
+    wsUrl,
+    turnConfig,
+    initialPresence
+  } = config
   const { signaling, manual, effectivePrivateTopic } = pickSignaling({
     useManual,
     relayUrl,
@@ -107,8 +124,17 @@ export function connectMesh(config, handlers) {
     handshakeTimeoutMs: useManual ? 180_000 : 35_000
   })
 
-  // 2. Open binary channels, typed codec channels, RPC endpoints, blob channels, & voice.
-  const pointerChannel = createChannel(room, 'pointer', { delivery: 'unreliable' })
+  // 2. Open replicated peer state stores, binary/typed channels, RPC, blob channels, & voice.
+  const presenceState = createPeerState(room, 'presence', {
+    codec: jsonCodec(isPresencePayload),
+    ...(initialPresence ? { initial: initialPresence } : {})
+  })
+  const cursorState = createPeerState(room, 'cursor', {
+    delivery: 'unreliable',
+    coalesce: true,
+    codec: cursorCodec
+  })
+  const rippleChannel = createChannel(room, 'ripple', { delivery: 'unreliable' })
   const drawChannel = createChannel(room, 'draw', { delivery: 'reliable' })
   const snapshotChannel = createBlobChannel(room, 'draw-snap', {
     maxReceiveBytes: 2 * 1024 * 1024
@@ -120,9 +146,6 @@ export function connectMesh(config, handlers) {
     delivery: 'reliable'
   })
   const directChannel = createCodecChannel(room, 'direct', jsonCodec(isChatPayload), {
-    delivery: 'reliable'
-  })
-  const profileChannel = createCodecChannel(room, 'profile', jsonCodec(isProfilePayload), {
     delivery: 'reliable'
   })
   const pingRpc = createRpc(room, 'ping', {
@@ -141,8 +164,9 @@ export function connectMesh(config, handlers) {
   room.onPeerJoin(handlers.onPeerJoin, listen)
   room.onPeerLeave(handlers.onPeerLeave, listen)
 
-  profileChannel.onMessage(handlers.onProfile, listen)
-  pointerChannel.onPacket(handlers.onPointer, listen)
+  presenceState.onChange(handlers.onPresenceChange, listen)
+  cursorState.onChange(handlers.onCursorChange, listen)
+  rippleChannel.onPacket(handlers.onRipple, listen)
   drawChannel.onPacket(handlers.onDraw, listen)
   snapshotChannel.onBlob(handlers.onSnapshot, listen)
   fileChannel.onProgress(handlers.onFileProgress, listen)
@@ -163,11 +187,12 @@ export function connectMesh(config, handlers) {
     },
     manual,
     voice,
+    presence: presenceState,
+    cursors: cursorState,
     privateTopic: effectivePrivateTopic,
     getStats: (peerId) => room.getStats(peerId),
     pingPeer: (peerId, options) => pingRpc.call(peerId, { sentAt: Date.now() }, options),
-    sendProfile: (name, to) => profileChannel.send({ name }, to ? { to } : undefined),
-    sendPointer: (bytes) => pointerChannel.send(bytes),
+    sendRipple: (bytes) => rippleChannel.send(bytes),
     sendDraw: (bytes) => drawChannel.send(bytes),
     sendSnapshot: (bytes, to) => snapshotChannel.send(bytes, { to, signal: abort.signal }),
     sendFile: (bytes, { to, onProgress } = {}) =>
@@ -180,6 +205,8 @@ export function connectMesh(config, handlers) {
     sendDirect: (text, to) => directChannel.send({ text }, { to }),
     leave() {
       abort.abort()
+      presenceState.close()
+      cursorState.close()
       pingRpc.close()
       voice.close()
       snapshotChannel.close()

@@ -53,10 +53,10 @@ let incomingTransferTimer
 let lightboxUrl = null
 const baseTitle = document.title || 'Meshpost playground'
 
-const peerNames = new Map()
 const peerStats = new Map()
 const peerRpcInfo = new Map()
 const pingingPeers = new Set()
+const lastKnownLeaveName = new Map()
 const peerConnectMs = new Map()
 const joinNotices = new Map()
 const joinNoticeTimers = new Map()
@@ -73,8 +73,16 @@ function peerColor(peerId) {
 
 function peerLabel(peerId) {
   if (mesh && peerId === mesh.id) return myName ? myName + ' (You)' : 'You'
-  const name = peerNames.get(peerId)
+  const name = sanitizeName(
+    mesh?.presence.get(peerId)?.name ?? lastKnownLeaveName.get(peerId) ?? ''
+  )
   return name ? name + ' (' + peerId.slice(0, 4) + ')' : peerId.slice(0, 8)
+}
+
+function syncMyPresence() {
+  if (!mesh) return
+  const { tool, color } = canvas.getToolState()
+  mesh.presence.set({ name: myName, tool, color })
 }
 
 const canvas = createPlaygroundCanvas({
@@ -94,7 +102,12 @@ const canvas = createPlaygroundCanvas({
   getRoomName: () => el('roomTitle').textContent || 'meshpost',
   peerLabel,
   peerColor,
-  onSendPointer: (bytes) => mesh?.sendPointer(bytes),
+  onMoveCursor: (pos) => mesh?.cursors.set(pos),
+  onSendRipple: (bytes) => mesh?.sendRipple(bytes),
+  onToolChange: () => {
+    syncMyPresence()
+    if (mesh) renderPeers()
+  },
   onSendDraw: (bytes) => mesh?.sendDraw(bytes)
 })
 
@@ -354,7 +367,16 @@ async function connectRoom(name) {
 
     roomJoinedAt = performance.now()
     mesh = connectMesh(
-      { roomName: name, password: pass, privateTopic, useManual, relayUrl, wsUrl, turnConfig },
+      {
+        roomName: name,
+        password: pass,
+        privateTopic,
+        useManual,
+        relayUrl,
+        wsUrl,
+        turnConfig,
+        initialPresence: { name: myName, ...canvas.getToolState() }
+      },
       {
         onManualOutgoing: handleManualOutgoing,
         onSignalingChange: renderStatus,
@@ -389,7 +411,6 @@ async function connectRoom(name) {
           if (mesh?.manual) el('manualHint').textContent = ''
           const elapsedMs = Math.max(0, Math.round(performance.now() - roomJoinedAt))
           if (!mesh?.manual && elapsedMs < 30_000) peerConnectMs.set(peerId, elapsedMs)
-          if (myName) mesh?.sendProfile(myName, peerId)
           const snapshot = canvas.getMySnapshot()
           if (snapshot) void mesh?.sendSnapshot(snapshot, peerId)
           clearTimeout(joinNoticeTimers.get(peerId))
@@ -411,12 +432,12 @@ async function connectRoom(name) {
           }
         },
         onPeerLeave(peerId) {
+          // Capture label before presenceState deletes peerId, or fall back cleanly
           const label = peerLabel(peerId)
           clearTimeout(joinNoticeTimers.get(peerId))
           joinNoticeTimers.delete(peerId)
           joinNotices.delete(peerId)
           canvas.removePeer(peerId)
-          peerNames.delete(peerId)
           peerStats.delete(peerId)
           peerRpcInfo.delete(peerId)
           pingingPeers.delete(peerId)
@@ -424,13 +445,17 @@ async function connectRoom(name) {
           if (directTarget === peerId) directTarget = null
           if (inspectedPeer === peerId) inspectedPeer = null
           if (incomingTransferPeer === peerId) hideTransferProgress()
+          lastKnownLeaveName.delete(peerId)
           appendSystemMessage(label + ' left')
           renderStatus()
         },
-        onProfile(peerId, payload) {
-          const clean = sanitizeName(payload.name)
-          if (clean) peerNames.set(peerId, clean)
-          else peerNames.delete(peerId)
+        onPresenceChange(peerId, next, prev) {
+          if (!next) {
+            // Peer left: preserve their last known display name on the upcoming departure notice if needed
+            if (prev?.name) lastKnownLeaveName.set(peerId, sanitizeName(prev.name))
+            return
+          }
+          lastKnownLeaveName.delete(peerId)
           canvas.updatePeerLabel(peerId)
           if (joinNoticeTimers.has(peerId)) {
             clearTimeout(joinNoticeTimers.get(peerId))
@@ -442,7 +467,8 @@ async function connectRoom(name) {
           }
           renderPeers()
         },
-        onPointer: (peerId, bytes) => canvas.handleRemotePointer(peerId, bytes),
+        onCursorChange: (peerId, next) => canvas.handleRemoteCursor(peerId, next),
+        onRipple: (peerId, bytes) => canvas.handleRemoteRipple(peerId, bytes),
         onDraw: (peerId, bytes) => canvas.handleRemoteDraw(peerId, bytes),
         onSnapshot: (peerId, bytes) => canvas.applyRemoteSnapshot(peerId, bytes),
         onFileProgress(peerId, progress) {
@@ -598,7 +624,7 @@ function leaveRoom() {
   inspectedPeer = null
   clearUnread()
   el('renameForm').hidden = true
-  peerNames.clear()
+  lastKnownLeaveName.clear()
   peerStats.clear()
   peerRpcInfo.clear()
   pingingPeers.clear()
@@ -813,10 +839,17 @@ function renderPeerDetails() {
       rpcSuffix = ` · RPC ping ${rpc.rttMs} ms (clock Δ ${sign}${rpc.clockOffsetMs} ms)`
     }
   }
+  const presence = mesh.presence.get(inspectedPeer)
+  const toolSuffix = presence
+    ? presence.tool === 'eraser'
+      ? ' · Tool: Eraser'
+      : ' · Tool: Brush ' + presence.color.toUpperCase()
+    : ''
   const next =
     peerLabel(inspectedPeer) +
     ' · ' +
     formatPeerTitle(peerStats.get(inspectedPeer), inspectedPeer) +
+    toolSuffix +
     rpcSuffix
   if (textEl.textContent !== next) textEl.textContent = next
   const busy = pingingPeers.has(inspectedPeer)
@@ -874,6 +907,20 @@ async function refreshPeerStats() {
   }
 }
 
+function createToolSwatch(toolState) {
+  if (!toolState) return null
+  const swatch = document.createElement('span')
+  swatch.setAttribute('aria-hidden', 'true')
+  if (toolState.tool === 'eraser') {
+    swatch.className = 'peer-tool-swatch eraser'
+    swatch.textContent = '⌫'
+  } else {
+    swatch.className = 'peer-tool-swatch'
+    swatch.style.background = toolState.color
+  }
+  return swatch
+}
+
 function renderPeers() {
   const container = el('peerList')
   const active = document.activeElement
@@ -888,11 +935,14 @@ function renderPeers() {
   const selfLed = document.createElement('span')
   selfLed.className = 'voice-led'
   selfLed.setAttribute('aria-hidden', 'true')
+  const selfSwatch = createToolSwatch(canvas.getToolState())
   const editHint = document.createElement('span')
   editHint.className = 'edit-hint'
   editHint.setAttribute('aria-hidden', 'true')
   editHint.textContent = '✎'
-  selfPill.append(selfLed, ' ', peerLabel(mesh.id), ' ', editHint)
+  selfPill.append(selfLed, ' ', peerLabel(mesh.id))
+  if (selfSwatch) selfPill.append(selfSwatch)
+  selfPill.append(' ', editHint)
   selfPill.onclick = () => {
     const form = el('renameForm')
     const opening = form.hidden
@@ -916,9 +966,12 @@ function renderPeers() {
     const led = document.createElement('span')
     led.className = 'voice-led'
     led.setAttribute('aria-hidden', 'true')
+    const swatch = createToolSwatch(mesh.presence.get(peerId))
     const meta = document.createElement('span')
     meta.className = 'peer-meta'
-    pill.append(led, ' ', peerLabel(peerId), meta)
+    pill.append(led, ' ', peerLabel(peerId))
+    if (swatch) pill.append(swatch)
+    pill.append(meta)
     applyPeerStats(pill, peerStats.get(peerId), peerId)
     pill.onclick = () => {
       inspectedPeer = inspectedPeer === peerId ? null : peerId
@@ -1228,7 +1281,7 @@ el('renameForm').onsubmit = (event) => {
   myName = sanitizeName(el('renameInput').value)
   el('displayName').value = myName
   saveName(myName)
-  mesh.sendProfile(myName)
+  syncMyPresence()
   canvas.updatePeerLabel(mesh.id)
   el('renameForm').hidden = true
   renderPeers()
