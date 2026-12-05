@@ -3771,3 +3771,276 @@ test('Step 1: wsSignaling E2E encryption, clock-skew diagnostics (MQTT & WS), pr
     await broker.close()
   }
 })
+
+test('Step 2: O(1) ChannelRouter isolation, createCodecChannel ({ once } safety & backpressure), createRpc error/anti-spoofing matrix, and playground Ping (RPC)', async ({
+  context
+}) => {
+  const [pA, pB, pC] = await Promise.all([context.newPage(), context.newPage(), context.newPage()])
+  await Promise.all([pA.goto(origin), pB.goto(origin), pC.goto(origin)])
+  await Promise.all([
+    pA.addScriptTag({ content: library }),
+    pB.addScriptTag({ content: library }),
+    pC.addScriptTag({ content: library })
+  ])
+
+  for (const [idx, p] of [pA, pB, pC].entries()) {
+    await p.evaluate((i) => {
+      window.room = Meshpost.joinRoom('step2-mesh', {
+        appId: 'step2-app',
+        rtcConfig: { iceServers: [] },
+        signaling: Meshpost.tabSignaling()
+      })
+      window.peerIdx = i
+    }, idx)
+  }
+  await expect.poll(() => pA.evaluate(() => window.room.peers.length)).toBe(2)
+  await expect.poll(() => pB.evaluate(() => window.room.peers.length)).toBe(2)
+  await expect.poll(() => pC.evaluate(() => window.room.peers.length)).toBe(2)
+
+  // 1. O(1) ChannelRouter: 30 channels, throwing sibling isolation, and invalid UTF-8 [1, 0xff] vs '\uFFFD'
+  await pB.evaluate(() => {
+    window.routerHits = []
+    for (let i = 0; i < 30; i++) {
+      const ch = Meshpost.createChannel(window.room, 'ch-' + i, { delivery: 'reliable' })
+      if (i === 17) {
+        ch.onPacket(() => {
+          throw new Error('boom inside first subscriber')
+        })
+      }
+      ch.onPacket((_from, bytes) => {
+        window.routerHits.push([i, bytes[0]])
+      })
+    }
+    const replacementCh = Meshpost.createChannel(window.room, '\uFFFD', { delivery: 'reliable' })
+    replacementCh.onPacket((_from, bytes) => {
+      window.routerHits.push(['fffd', bytes[0]])
+    })
+  })
+
+  await pA.evaluate(() => {
+    // Send invalid UTF-8 channel name [1, 0xff, 99] — must NOT trigger '\uFFFD' channel!
+    window.room.send(new Uint8Array([1, 0xff, 99]), { delivery: 'reliable' })
+    const ch17 = Meshpost.createChannel(window.room, 'ch-17', { delivery: 'reliable' })
+    ch17.send(new Uint8Array([42]))
+    const ch29 = Meshpost.createChannel(window.room, 'ch-29', { delivery: 'reliable' })
+    ch29.send(new Uint8Array([77]))
+  })
+
+  await expect
+    .poll(() => pB.evaluate(() => window.routerHits))
+    .toEqual([
+      [17, 42],
+      [29, 77]
+    ])
+
+  // 2. createCodecChannel + jsonCodec: malformed frame must NOT consume { once: true }, valid frame delivers & unsubscribes
+  await pB.evaluate(() => {
+    window.onceMessages = []
+    const isItem = (v) => Boolean(v) && typeof v === 'object' && typeof v.n === 'number'
+    const typed = Meshpost.createCodecChannel(window.room, 'items', Meshpost.jsonCodec(isItem), {
+      delivery: 'reliable'
+    })
+    typed.onMessage(
+      (_from, val) => {
+        window.onceMessages.push(val.n)
+      },
+      { once: true }
+    )
+  })
+
+  const codecSendChecks = await pA.evaluate(() => {
+    const raw = Meshpost.createChannel(window.room, 'items', { delivery: 'reliable' })
+    // Send garbage JSON and schema-failing JSON first
+    raw.send(new Uint8Array([0x7b, 0x7b]))
+    raw.send(new TextEncoder().encode(JSON.stringify({ n: 'wrong-type' })))
+
+    const typed = Meshpost.createCodecChannel(
+      window.room,
+      'items',
+      Meshpost.jsonCodec((v) => Boolean(v) && typeof v === 'object' && typeof v.n === 'number'),
+      { delivery: 'reliable' }
+    )
+    let undefErr = ''
+    try {
+      typed.send(undefined)
+    } catch (e) {
+      undefErr = e.name
+    }
+    const r1 = [...typed.send({ n: 101 }).values()]
+    const r2 = [...typed.send({ n: 202 }).values()]
+    return { undefErr, r1, r2 }
+  })
+  expect(codecSendChecks.undefErr).toBe('TypeError')
+  expect(codecSendChecks.r1).toEqual(['accepted', 'accepted'])
+  await expect.poll(() => pB.evaluate(() => window.onceMessages)).toEqual([101])
+
+  // 3. createRpc matrix: unhandled, typed call, remote-error truncation, too-large, busy, anti-spoofing, abort, timeout, & disconnect
+  const idB = await pB.evaluate(() => window.room.id)
+  const idC = await pC.evaluate(() => window.room.id)
+
+  // 3a. Calling peer B after createRpc() exists on B but before B registers .handle() -> immediate 'unhandled'
+  await pB.evaluate(() => {
+    window.rpcB = Meshpost.createRpc(window.room, 'calc', {
+      timeoutMs: 2000,
+      maxConcurrentPerPeer: 1
+    })
+  })
+
+  const unhandledCode = await pA.evaluate(async (target) => {
+    window.rpcA = Meshpost.createRpc(window.room, 'calc', { timeoutMs: 2000 })
+    try {
+      await window.rpcA.call(target, { op: 'add', a: 2, b: 3 })
+      return 'ok'
+    } catch (e) {
+      return `${e.name}:${e.code}`
+    }
+  }, idB)
+  expect(unhandledCode).toBe('RpcError:unhandled')
+
+  // 3b. Register handler on B supporting add, throw, huge (>16 KiB), and slow
+  await pB.evaluate(() => {
+    window.rpcB.handle(async (_from, req) => {
+      if (req.op === 'add') return { sum: req.a + req.b }
+      if (req.op === 'throw') throw new Error('bad\ninput_' + 'x'.repeat(400))
+      if (req.op === 'huge') return { blob: 'z'.repeat(20_000) }
+      if (req.op === 'slow') {
+        await new Promise((r) => setTimeout(r, req.ms))
+        return { done: true }
+      }
+      return { ok: true }
+    })
+  })
+
+  const rpcMatrix = await pA.evaluate(
+    async ({ targetB, peerCId }) => {
+      const sumRes = await window.rpcA.call(targetB, { op: 'add', a: 19, b: 23 })
+
+      let remoteErr = null
+      try {
+        await window.rpcA.call(targetB, { op: 'throw' })
+      } catch (e) {
+        remoteErr = {
+          code: e.code,
+          len: new TextEncoder().encode(e.message).byteLength,
+          hasNewline: e.message.includes('\n')
+        }
+      }
+
+      let hugeCode = ''
+      try {
+        await window.rpcA.call(targetB, { op: 'huge' })
+      } catch (e) {
+        hugeCode = e.code
+      }
+
+      // maxConcurrentPerPeer = 1 -> second concurrent slow call rejects immediately with 'busy'
+      const pSlow1 = window.rpcA.call(targetB, { op: 'slow', ms: 250 })
+      let busyCode = ''
+      try {
+        await window.rpcA.call(targetB, { op: 'slow', ms: 250 })
+      } catch (e) {
+        busyCode = e.code
+      }
+      await pSlow1
+
+      // AbortSignal cancellation
+      const ac = new AbortController()
+      const pAborted = window.rpcA.call(targetB, { op: 'slow', ms: 120 }, { signal: ac.signal })
+      setTimeout(() => ac.abort(), 25)
+      let abortCode = ''
+      try {
+        await pAborted
+      } catch (e) {
+        abortCode = e.code
+      }
+      // Wait for B's maxConcurrentPerPeer=1 slot from the 120ms call to clear
+      await new Promise((r) => setTimeout(r, 140))
+
+      // Per-call timeoutMs
+      let timeoutCode = ''
+      try {
+        await window.rpcA.call(targetB, { op: 'slow', ms: 200 }, { timeoutMs: 40 })
+      } catch (e) {
+        timeoutCode = e.code
+      }
+      await new Promise((r) => setTimeout(r, 200))
+
+      return { sumRes, remoteErr, hugeCode, busyCode, abortCode, timeoutCode, peerCId }
+    },
+    { targetB: idB, peerCId: idC }
+  )
+
+  expect(rpcMatrix.sumRes).toEqual({ sum: 42 })
+  expect(rpcMatrix.remoteErr).toEqual({ code: 'remote-error', len: 256, hasNewline: false })
+  expect(rpcMatrix.hugeCode).toBe('too-large')
+  expect(rpcMatrix.busyCode).toBe('busy')
+  expect(rpcMatrix.abortCode).toBe('aborted')
+  expect(rpcMatrix.timeoutCode).toBe('timeout')
+
+  // 3c. Cross-peer spoofing: Peer C floods RES_OK reqIds 1..64 pretending to answer A->B slow call, then B disconnects -> 'disconnected'
+  const disconnectResult = await (async () => {
+    const callPromise = pA.evaluate(async (targetB) => {
+      try {
+        const res = await window.rpcA.call(targetB, { op: 'slow', ms: 5000 })
+        return 'spoofed:' + JSON.stringify(res)
+      } catch (e) {
+        return e.code
+      }
+    }, idB)
+
+    const idA = await pA.evaluate(() => window.room.id)
+    await pC.evaluate((targetA) => {
+      const ch = Meshpost.createChannel(window.room, 'calc', { delivery: 'reliable' })
+      const body = new TextEncoder().encode(JSON.stringify({ spoofed: true }))
+      // Try brute-forcing reqId around current counter; also send reqId=1
+      for (const id of [1, 2, 3, 4, 5, 6, 7, 8]) {
+        const frame = new Uint8Array(5 + body.length)
+        frame[0] = 0x02
+        new DataView(frame.buffer).setUint32(1, id)
+        frame.set(body, 5)
+        ch.send(frame, { to: targetA })
+      }
+    }, idA)
+
+    await pB.waitForTimeout(80)
+    await pB.evaluate(() => window.room.leave())
+    return callPromise
+  })()
+  expect(disconnectResult).toBe('disconnected')
+
+  await Promise.all([
+    pA.evaluate(() => window.room.leave()),
+    pC.evaluate(() => window.room.leave())
+  ])
+  await Promise.all([pA.close(), pB.close(), pC.close()])
+
+  // 4. Playground UI E2E: typed chat/profile + #pingPeerBtn ('Ping (RPC)') in #peerDetails
+  const [u1, u2] = await Promise.all([context.newPage(), context.newPage()])
+  await u1.goto(origin)
+  await u1.locator('#displayName').fill('Alice')
+  await u1.locator('#name').fill('rpc-demo-room')
+  await u1.locator('#joinBtn').click()
+
+  const inviteHref = await u1.locator('#invite').getAttribute('href')
+  await u2.goto(inviteHref)
+  await u2.locator('#displayName').fill('Bob')
+  await u2.locator('#joinBtn').click()
+
+  await expect(u1.locator('#status')).toContainText('Connected peers: 1')
+  await expect(u1.locator('#peerList')).toContainText('Bob')
+
+  // Inspect Bob's peer pill and trigger live RPC Ping
+  await u1.locator('#peerList button[data-peer-id]').click()
+  await expect(u1.locator('#peerDetails')).toBeVisible()
+  await u1.locator('#pingPeerBtn').click()
+  await expect(u1.locator('#peerDetailsText')).toContainText('RPC ping')
+  await expect(u1.locator('#peerDetailsText')).toContainText('clock Δ')
+
+  // Verify typed chatChannel + directChannel work end-to-end
+  await u1.locator('#message').fill('Hello over CodecChannel!')
+  await u1.locator('#message').press('Enter')
+  await expect(u2.locator('#messages')).toContainText('Hello over CodecChannel!')
+
+  await Promise.all([u1.locator('#leave').click(), u2.locator('#leave').click()])
+  await Promise.all([u1.close(), u2.close()])
+})

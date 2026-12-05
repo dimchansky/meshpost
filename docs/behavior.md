@@ -22,6 +22,7 @@ This document specifies limits, lifecycle rules, wire formats, and security boun
 | WS handshake / ping / queues | `10,000` ms / `25,000` ms / `128` / `64` | `wsSignaling()` open deadline, keepalive ping interval, and max pending async encrypt/decrypt queue depths. |
 | In-band `rtc:` queue / cap   | `16` pending / `32` remote streams       | Max queued incoming `'meshpost/1/rtc:'` frames and max tracked remote `MediaStream`s per peer.              |
 | `createVoice` remote cap     | `4` audio streams per peer               | Max concurrent incoming audio streams played/metered per peer (`180` ms meter default).                     |
+| `createRpc` defaults / caps  | `10,000` ms / `256` / `16` / `256` B     | Default call timeout, max pending outgoing calls, max concurrent per peer, max error UTF-8 bytes.           |
 | `fetchTurnCredentials` caps  | `5,000` ms / `64 KiB` / `16` servers     | Default request timeout, max JSON response body, and max sanitized `RTCIceServer` entries.                  |
 
 ## Room lifecycle
@@ -31,8 +32,8 @@ This document specifies limits, lifecycle rules, wire formats, and security boun
 - `joinRoom(name, options)` generates a fresh random peer ID (UUID v4, exposed as `room.id`). A page reload creates a new peer ID.
 - `joinRoom()` returns synchronously and starts discovery immediately.
 - `room.peers` returns a snapshot array of remote peer IDs whose unreliable and reliable channels are both open.
-- Subscribe to `onPeerJoin` and `onPeerLeave` for future changes. Each subscription (`onPacket`, `onDrain`, `onPeerJoin`, `onPeerLeave`, `onSignalingChange`, `onError`, `onPeerStream`, `onPeerStreamEnd`, `channel.onPacket`, `blobChannel.onBlob`, `blobChannel.onProgress`, and `voice.onChange`) returns an idempotent unsubscribe function and optionally accepts `ListenOptions` (`{ once?: boolean, signal?: AbortSignal }`).
-- Subscribing with an already-aborted `signal` (or after `room.leave()`) is a no-op. Unsubscribing, firing a `once` listener, or calling `room.leave()` detaches any registered `'abort'` listener from `signal`. On `channel.onPacket`, `once` unsubscribes only after a packet matches both delivery mode and channel name.
+- Subscribe to `onPeerJoin` and `onPeerLeave` for future changes. Each subscription (`onPacket`, `onDrain`, `onPeerJoin`, `onPeerLeave`, `onSignalingChange`, `onError`, `onPeerStream`, `onPeerStreamEnd`, `channel.onPacket`, `codecChannel.onMessage`, `rpc.handle`, `blobChannel.onBlob`, `blobChannel.onProgress`, and `voice.onChange`) returns an idempotent unsubscribe function and optionally accepts `ListenOptions` (`{ once?: boolean, signal?: AbortSignal }`).
+- Subscribing with an already-aborted `signal` (or after `room.leave()`) is a no-op. Unsubscribing, firing a `once` listener, or calling `room.leave()` detaches any registered `'abort'` listener from `signal`. On `channel.onPacket`, `once` unsubscribes only after a packet matches both delivery mode and channel name; on `codecChannel.onMessage` and `rpc.handle`, `once` unsubscribes only after `codec.decode` succeeds.
 - A room of `N` peers forms up to `N(N - 1) / 2` direct connections (bounded per peer by `maxPeers`).
 - There is no host election, packet forwarding, or history replay. Any peer can join first.
 
@@ -74,7 +75,9 @@ Note: when `privateTopic` is `false` (default), `mqttSignaling()` and `wsSignali
 - `joinRoom()` throws `RangeError` for invalid timeouts or `maxPeers`, throws browser errors immediately if `rtcConfig` is malformed, and throws `Error` if `mqttSignaling()` or default `wsSignaling()` (`encrypt: true`) is used with `password` without `crypto.subtle`.
 - `room.send()` throws `Error` after `leave()`, and `TypeError` for non-`Uint8Array` payloads or invalid `delivery`.
 - `room.addStream()` throws `Error` after `leave()`, and `TypeError` for non-`MediaStream` arguments.
-- `createChannel()` throws `TypeError` for an empty name or invalid `delivery`, and `RangeError` if the UTF-8 name exceeds 64 bytes.
+- `createChannel()` throws `TypeError` for an invalid `room`, empty `name`, invalid `delivery`, or non-function `onPacket` listener, and `RangeError` if the UTF-8 name exceeds 64 bytes.
+- `createCodecChannel()` throws `TypeError` for an invalid `codec`, non-`Uint8Array` `encode()` return, or non-function `onMessage` listener; `jsonCodec()` throws `TypeError` for a non-function `validate` or unserializable value (`undefined`).
+- `createRpc()` throws `TypeError` for an invalid `room`, `requestCodec`, `responseCodec`, or `handle` callback, `Error` if a second active `handle()` is registered on the same `RpcEndpoint`, and `RangeError` for out-of-range `timeoutMs`, `maxPendingCalls`, or `maxConcurrentPerPeer`. `rpc.call()` rejects with `TypeError`/`RangeError` for invalid `peerId`/`timeoutMs`, or with `RpcError`.
 - `createBlobChannel()` throws `RangeError` for invalid `maxReceiveBytes`, `chunkSize`, `receiveTimeoutMs`, or `maxConcurrentPerPeer`. `blobChannel.send()` rejects with `Error` when closed and `TypeError` for non-`Uint8Array` payloads.
 - `wsSignaling()` throws `TypeError` for non-`ws:`/`wss:` URLs, non-boolean `encrypt`/`privateTopic`, or `privateTopic: true` without `password`; `Error` if `privateTopic: true` is combined with `encrypt: false`; and `RangeError` for invalid `handshakeTimeoutMs` or `pingIntervalMs`.
 - `combineSignaling()` throws `RangeError` when given 0 adapters and `TypeError` if any argument is not a function; `withLocalTabs()` throws `TypeError` if `primary` is not a function.
@@ -160,10 +163,20 @@ Each `RTCPeerConnection` creates two pre-negotiated channels with `protocol` set
 - Exceeding the early buffer drops excess unreliable packets or closes the incomplete link on a reliable packet.
 - Buffered packets fire strictly after `onPeerJoin`.
 
-### Logical channels (`createChannel`)
+### Logical channels (`createChannel` & `createCodecChannel`)
 
 - `createChannel(room, name, { delivery })` frames packets as `[nameLen (1 byte), ...utf8(name), ...payload]`.
-- `nameLen` is `1–64` bytes. Meshpost filters incoming frames by delivery mode and exact name prefix, then passes a `subarray` view of the original `Uint8Array` (no copy).
+- `nameLen` is `1–64` bytes. A lazy per-`Room` `WeakMap` router attaches a single shared `room.onPacket` listener while at least one channel subscriber is active, decodes `name` once with strict UTF-8 (`fatal: true`), dispatches in `O(1)` time to matching subscribers (isolating each callback with `try/catch` + `reportError`), and passes a zero-copy `subarray` view of the original `Uint8Array`.
+- `createCodecChannel(room, name, codec, options?)` wraps `createChannel` with synchronous `codec.encode(value)` on `send()` (preserving synchronous `ReadonlyMap<string, SendResult>`) and guarded `codec.decode(bytes)` on `onMessage` (dropping malformed frames without consuming `{ once: true }`).
+
+### Request-response RPC (`createRpc`)
+
+- `createRpc(room, name, options?)` layers reliable request-response over `createChannel(room, name, { delivery: 'reliable' })` with a 5-byte header `[opcode (u8), reqId (u32 BE)]`:
+  - `0x01` `REQ`: `[0x01, reqId, ...requestCodec.encode(req)]`
+  - `0x02` `RES_OK`: `[0x02, reqId, ...responseCodec.encode(res)]`
+  - `0x03` `RES_ERR`: `[0x03, reqId, errKind (u8), ...utf8(message <= 256 B)]` (`1 = 'unhandled'`, `2 = 'remote-error'`, `3 = 'too-large'`, `4 = 'busy'`).
+- Pending calls bind `reqId` to the target `peerId` (ignoring spoofed responses from third peers) and reject immediately on `onPeerLeave` (`'disconnected'`), `AbortSignal` (`'aborted'`), `timeoutMs` (`'timeout'`), `close()` / `room.leave()` (`'closed'`), send failure (`'unavailable' | 'busy' | 'too-large'`), or invalid `RES_OK` decode (`'remote-error'`).
+- Incoming `REQ` enforces `!handler` (`'unhandled'`) and `maxConcurrentPerPeer` (`16` default, `'busy'`) before decoding, replies `'remote-error'` on malformed `REQ` without consuming `{ once: true }`, sanitizes/truncates error messages to `256` UTF-8 bytes without stack traces, and suppresses stale replies if the requester disconnected while an async handler was running.
 
 ### Chunked transfers (`createBlobChannel`)
 

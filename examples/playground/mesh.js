@@ -6,7 +6,9 @@
 //   - Signaling adapters & composition (withLocalTabs, MQTT, WebSocket, Manual)
 //   - fetchTurnCredentials() with built-in timeout & validation
 //   - joinRoom() with password encryption, TURN config, and Trickle ICE
-//   - createChannel() for unreliable cursors & reliable drawing/chat/direct/profile
+//   - createChannel() for compact binary unreliable cursors & reliable drawing
+//   - createCodecChannel() + jsonCodec() for typed chat, direct messages, & profiles
+//   - createRpc() for reliable request-response P2P ping & clock-offset diagnostics
 //   - createBlobChannel() for >16 KiB canvas snapshots & P2P file/image transfers
 //   - createVoice() for headless P2P voice chat, soft-mute, & iOS autoplay unlock
 //   - ListenOptions ({ signal }) for one-line teardown of all subscriptions
@@ -17,14 +19,18 @@
 import {
   createBlobChannel,
   createChannel,
+  createCodecChannel,
+  createRpc,
   createVoice,
   fetchTurnCredentials,
   joinRoom,
+  jsonCodec,
   manualSignaling,
   mqttSignaling,
   withLocalTabs,
   wsSignaling
 } from '../../dist/index.js'
+import { isChatPayload, isPingRequest, isPingResponse, isProfilePayload } from './codec.js'
 import { autoSignaling } from './relay.js'
 import { canEncryptSignaling, isLocalHost, validateRelayUrl } from './session.js'
 
@@ -101,7 +107,7 @@ export function connectMesh(config, handlers) {
     handshakeTimeoutMs: useManual ? 180_000 : 35_000
   })
 
-  // 2. Open named logical channels, chunked blob channels, & headless voice controller.
+  // 2. Open binary channels, typed codec channels, RPC endpoints, blob channels, & voice.
   const pointerChannel = createChannel(room, 'pointer', { delivery: 'unreliable' })
   const drawChannel = createChannel(room, 'draw', { delivery: 'reliable' })
   const snapshotChannel = createBlobChannel(room, 'draw-snap', {
@@ -110,9 +116,20 @@ export function connectMesh(config, handlers) {
   const fileChannel = createBlobChannel(room, 'file', {
     maxReceiveBytes: maxFileBytes + 4096
   })
-  const chatChannel = createChannel(room, 'chat', { delivery: 'reliable' })
-  const directChannel = createChannel(room, 'direct', { delivery: 'reliable' })
-  const profileChannel = createChannel(room, 'profile', { delivery: 'reliable' })
+  const chatChannel = createCodecChannel(room, 'chat', jsonCodec(isChatPayload), {
+    delivery: 'reliable'
+  })
+  const directChannel = createCodecChannel(room, 'direct', jsonCodec(isChatPayload), {
+    delivery: 'reliable'
+  })
+  const profileChannel = createCodecChannel(room, 'profile', jsonCodec(isProfilePayload), {
+    delivery: 'reliable'
+  })
+  const pingRpc = createRpc(room, 'ping', {
+    timeoutMs: 5_000,
+    requestCodec: jsonCodec(isPingRequest),
+    responseCodec: jsonCodec(isPingResponse)
+  })
   const voice = createVoice(room)
 
   // 3. Bind every subscription to one AbortController for clean, leak-free teardown.
@@ -124,14 +141,15 @@ export function connectMesh(config, handlers) {
   room.onPeerJoin(handlers.onPeerJoin, listen)
   room.onPeerLeave(handlers.onPeerLeave, listen)
 
-  profileChannel.onPacket(handlers.onProfile, listen)
+  profileChannel.onMessage(handlers.onProfile, listen)
   pointerChannel.onPacket(handlers.onPointer, listen)
   drawChannel.onPacket(handlers.onDraw, listen)
   snapshotChannel.onBlob(handlers.onSnapshot, listen)
   fileChannel.onProgress(handlers.onFileProgress, listen)
   fileChannel.onBlob(handlers.onFile, listen)
-  chatChannel.onPacket(handlers.onChat, listen)
-  directChannel.onPacket(handlers.onDirect, listen)
+  chatChannel.onMessage(handlers.onChat, listen)
+  directChannel.onMessage(handlers.onDirect, listen)
+  pingRpc.handle(() => ({ serverNow: Date.now() }), listen)
 
   return {
     get id() {
@@ -147,7 +165,8 @@ export function connectMesh(config, handlers) {
     voice,
     privateTopic: effectivePrivateTopic,
     getStats: (peerId) => room.getStats(peerId),
-    sendProfile: (bytes, to) => profileChannel.send(bytes, to ? { to } : undefined),
+    pingPeer: (peerId, options) => pingRpc.call(peerId, { sentAt: Date.now() }, options),
+    sendProfile: (name, to) => profileChannel.send({ name }, to ? { to } : undefined),
     sendPointer: (bytes) => pointerChannel.send(bytes),
     sendDraw: (bytes) => drawChannel.send(bytes),
     sendSnapshot: (bytes, to) => snapshotChannel.send(bytes, { to, signal: abort.signal }),
@@ -157,10 +176,11 @@ export function connectMesh(config, handlers) {
         signal: abort.signal,
         onProgress
       }),
-    sendChat: (bytes) => chatChannel.send(bytes),
-    sendDirect: (bytes, to) => directChannel.send(bytes, { to }),
+    sendChat: (text) => chatChannel.send({ text }),
+    sendDirect: (text, to) => directChannel.send({ text }, { to }),
     leave() {
       abort.abort()
+      pingRpc.close()
       voice.close()
       snapshotChannel.close()
       fileChannel.close()

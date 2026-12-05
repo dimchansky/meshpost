@@ -179,7 +179,7 @@ Creates a room, assigns a random peer ID (`room.id`), and immediately starts loo
 | `room.onPeerStreamEnd(fn, options?: ListenOptions)`   | Runs when a remote peer removes a `MediaStream` or disconnects (`(peerId, stream) => ...`). Returns unsubscribe.                                                                                               |
 | `room.leave()`                                        | Leaves the room, tells peers you left, and closes all connections. Safe to call more than once.                                                                                                                |
 
-All `on*` methods (on `Room`, `Channel`, `BlobChannel`, and `Voice`) optionally accept `ListenOptions` (`{ once?: boolean, signal?: AbortSignal }`) to auto-unsubscribe after the first invocation or when an `AbortSignal` aborts.
+All `on*` methods (on `Room`, `Channel`, `CodecChannel`, `BlobChannel`, `Voice`, plus `rpc.handle()`) optionally accept `ListenOptions` (`{ once?: boolean, signal?: AbortSignal }`) to auto-unsubscribe after the first invocation or when an `AbortSignal` aborts.
 
 `room.onError` emits a `RoomError` object: `{ code: RoomErrorCode, message: string, peerId?: string }`.
 
@@ -295,11 +295,55 @@ for (const track of mic.getTracks()) track.stop()
 
 ### `createChannel(room, name, options?: ChannelOptions)`
 
-Creates a named message stream (such as `'chat'` or `'cursor'`) on your existing room connections. Each channel only receives packets sent to its own name.
+Creates a named message stream (such as `'chat'` or `'cursor'`) on your existing room connections, dispatched in `O(1)` time through a single shared per-`Room` router. Each channel only receives packets sent to its own name and delivery mode.
 
 - `name`: 1–64 UTF-8 bytes. Uses `1 + nameBytes.length` bytes of the 16,384-byte packet limit.
 - `options` (`ChannelOptions`): `{ delivery?: Delivery }`. Defaults to `'unreliable'`.
 - Returns a `Channel` with `{ name, delivery, send(bytes, options?: ChannelSendOptions), onPacket((from, bytes) => ..., options?: ListenOptions) }` (`ChannelSendOptions` is `{ to?: string }`).
+
+### `createCodecChannel(room, name, codec, options?: ChannelOptions)`
+
+Creates a typed logical channel using a synchronous `Codec<T>` (`{ encode(value: T): Uint8Array, decode(bytes: Uint8Array): T }`), **preserving synchronous `ReadonlyMap<string, SendResult>` backpressure** on `send()` while automatically ignoring malformed incoming frames (without consuming `{ once: true }` subscriptions).
+
+- Built-in codecs:
+  - `jsonCodec<T>(validate?)` — UTF-8 JSON serializer/deserializer. Pass a TypeScript type guard (`(v): v is ChatMsg => ...`) to validate untrusted peer input and infer `Codec<ChatMsg>` automatically.
+  - `textCodec` — Strict UTF-8 string codec (`Codec<string>`).
+  - `binaryCodec` — Zero-copy `Uint8Array` identity codec (`Codec<Uint8Array>`).
+- Returns a `CodecChannel<T>` with `{ name, delivery, send(value, options?: ChannelSendOptions), onMessage((from, value) => ..., options?: ListenOptions) }`.
+
+```ts
+import { createCodecChannel, jsonCodec } from '@dimchansky/meshpost'
+
+interface ChatMsg {
+  text: string
+}
+
+const isChatMsg = (v: unknown): v is ChatMsg =>
+  Boolean(v) && typeof v === 'object' && typeof (v as ChatMsg).text === 'string'
+
+const chat = createCodecChannel(room, 'chat', jsonCodec(isChatMsg), { delivery: 'reliable' })
+chat.onMessage((from, msg) => console.log(from, msg.text))
+chat.send({ text: 'hello!' })
+```
+
+### `createRpc<Req, Res>(room, name, options?: RpcOptions<Req, Res>)`
+
+Creates a lightweight reliable request-response RPC endpoint over `createChannel(room, name, { delivery: 'reliable' })` with automatic correlation IDs, `timeoutMs`, `AbortSignal`, `onPeerLeave` disconnect rejection, anti-spoofing peer verification, and immediate structured `RpcError` codes (`'timeout' | 'aborted' | 'disconnected' | 'unavailable' | 'busy' | 'too-large' | 'unhandled' | 'remote-error' | 'closed'`).
+
+- `options` (`RpcOptions<Req, Res>`): `{ timeoutMs?, requestCodec?, responseCodec?, maxPendingCalls?, maxConcurrentPerPeer? }` (defaults: `10_000` ms timeout, `jsonCodec()`, `256` max pending calls, `16` max concurrent incoming requests per peer).
+- Returns an `RpcEndpoint<Req, Res>` with `{ name, call(peerId, request, options?: RpcCallOptions), handle((from, request) => response | Promise<response>, options?: ListenOptions), close() }`.
+
+```ts
+import { createRpc } from '@dimchansky/meshpost'
+
+const ping = createRpc<{ sentAt: number }, { serverNow: number }>(room, 'ping', {
+  timeoutMs: 5_000
+})
+
+ping.handle(() => ({ serverNow: Date.now() }))
+
+const { serverNow } = await ping.call(peerId, { sentAt: Date.now() })
+```
 
 ### `createBlobChannel(room, name, options?: BlobChannelOptions)`
 
@@ -386,7 +430,7 @@ Open **dist/playground.html** directly in two browsers (`file://`). Enter the sa
 
 All `@dimchansky/meshpost` usage in the playground is intentionally concentrated in **one file** so you can learn the full API in one place:
 
-- [examples/playground/mesh.js](examples/playground/mesh.js) — **Start here.** Single facade wiring `joinRoom()`, signaling adapters (`withLocalTabs`, `mqttSignaling`, `wsSignaling`, `manualSignaling`), `fetchTurnCredentials()`, `createChannel()` (`pointer`, `draw`, `chat`, `direct`, `profile`), `createBlobChannel()` (`draw-snap`, `file`), `createVoice()`, `ListenOptions` (`{ signal }`), `room.onError()`, and `room.getStats()`.
+- [examples/playground/mesh.js](examples/playground/mesh.js) — **Start here.** Single facade wiring `joinRoom()`, signaling adapters (`withLocalTabs`, `mqttSignaling`, `wsSignaling`, `manualSignaling`), `fetchTurnCredentials()`, `createChannel()` (`pointer`, `draw`), `createCodecChannel()` + `jsonCodec()` (`chat`, `direct`, `profile`), `createRpc()` (`ping`), `createBlobChannel()` (`draw-snap`, `file`), `createVoice()`, `ListenOptions` (`{ signal }`), `room.onError()`, and `room.getStats()`.
 - [examples/playground/relay.js](examples/playground/relay.js) — `autoSignaling()` composing `tabSignaling()` and `wsSignaling()` with a silent fallback to `tabSignaling()` on plain static localhost servers.
 - [examples/playground/codec.js](examples/playground/codec.js) — Pure binary codecs for pointer updates, canvas strokes, and file metadata envelopes.
 - [examples/playground/canvas.js](examples/playground/canvas.js) — Collaborative 2D drawing canvas and remote cursor/ripple overlays.

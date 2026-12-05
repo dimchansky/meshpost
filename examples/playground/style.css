@@ -782,6 +782,13 @@ button.confirming {
   font-variant-numeric: tabular-nums;
 }
 
+.peer-details-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+}
+
 .peer-details[hidden],
 .rename-row[hidden] {
   display: none;

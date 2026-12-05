@@ -278,9 +278,19 @@
           </form>
           <div id="peerDetails" class="peer-details" hidden>
             <span id="peerDetailsText" class="muted small"></span>
-            <button type="button" id="messagePeerBtn" class="ghost small-btn">
-              Message directly
-            </button>
+            <div class="peer-details-actions">
+              <button
+                type="button"
+                id="pingPeerBtn"
+                class="ghost small-btn"
+                title="Measure reliable P2P round-trip latency and clock offset via createRpc()"
+              >
+                Ping (RPC)
+              </button>
+              <button type="button" id="messagePeerBtn" class="ghost small-btn">
+                Message directly
+              </button>
+            </div>
           </div>
         </div>
 

@@ -4,9 +4,7 @@
 import { createPlaygroundCanvas } from './canvas.js'
 import {
   decodeFileEnvelope,
-  decoder,
   encodeFileEnvelope,
-  encoder,
   formatBytes,
   safePreviewTypes,
   sanitizeFileName,
@@ -57,6 +55,8 @@ const baseTitle = document.title || 'Meshpost playground'
 
 const peerNames = new Map()
 const peerStats = new Map()
+const peerRpcInfo = new Map()
+const pingingPeers = new Set()
 const peerConnectMs = new Map()
 const joinNotices = new Map()
 const joinNoticeTimers = new Map()
@@ -389,7 +389,7 @@ async function connectRoom(name) {
           if (mesh?.manual) el('manualHint').textContent = ''
           const elapsedMs = Math.max(0, Math.round(performance.now() - roomJoinedAt))
           if (!mesh?.manual && elapsedMs < 30_000) peerConnectMs.set(peerId, elapsedMs)
-          if (myName) mesh?.sendProfile(encoder.encode(myName), peerId)
+          if (myName) mesh?.sendProfile(myName, peerId)
           const snapshot = canvas.getMySnapshot()
           if (snapshot) void mesh?.sendSnapshot(snapshot, peerId)
           clearTimeout(joinNoticeTimers.get(peerId))
@@ -418,6 +418,8 @@ async function connectRoom(name) {
           canvas.removePeer(peerId)
           peerNames.delete(peerId)
           peerStats.delete(peerId)
+          peerRpcInfo.delete(peerId)
+          pingingPeers.delete(peerId)
           peerConnectMs.delete(peerId)
           if (directTarget === peerId) directTarget = null
           if (inspectedPeer === peerId) inspectedPeer = null
@@ -425,8 +427,8 @@ async function connectRoom(name) {
           appendSystemMessage(label + ' left')
           renderStatus()
         },
-        onProfile(peerId, bytes) {
-          const clean = sanitizeName(decoder.decode(bytes))
+        onProfile(peerId, payload) {
+          const clean = sanitizeName(payload.name)
           if (clean) peerNames.set(peerId, clean)
           else peerNames.delete(peerId)
           canvas.updatePeerLabel(peerId)
@@ -482,21 +484,21 @@ async function connectRoom(name) {
           })
           markUnread()
         },
-        onChat(peerId, bytes) {
+        onChat(peerId, payload) {
           appendMessage({
             author: peerLabel(peerId),
             color: peerColor(peerId),
-            text: decoder.decode(bytes),
+            text: payload.text,
             mine: false
           })
           markUnread()
         },
-        onDirect(peerId, bytes) {
+        onDirect(peerId, payload) {
           appendMessage({
             author: peerLabel(peerId),
             meta: 'private',
             color: peerColor(peerId),
-            text: decoder.decode(bytes),
+            text: payload.text,
             mine: false,
             direct: true
           })
@@ -598,6 +600,8 @@ function leaveRoom() {
   el('renameForm').hidden = true
   peerNames.clear()
   peerStats.clear()
+  peerRpcInfo.clear()
+  pingingPeers.clear()
   peerConnectMs.clear()
   for (const timer of joinNoticeTimers.values()) clearTimeout(timer)
   joinNoticeTimers.clear()
@@ -791,14 +795,33 @@ function applyPeerStats(pill, stats, peerId) {
 function renderPeerDetails() {
   const details = el('peerDetails')
   const textEl = el('peerDetailsText')
+  const pingBtn = el('pingPeerBtn')
   if (!mesh || !inspectedPeer || !mesh.peers.includes(inspectedPeer)) {
     details.hidden = true
     if (textEl.textContent) textEl.textContent = ''
+    pingBtn.disabled = false
+    pingBtn.textContent = 'Ping (RPC)'
     return
   }
+  const rpc = peerRpcInfo.get(inspectedPeer)
+  let rpcSuffix = ''
+  if (rpc) {
+    if (rpc.error) {
+      rpcSuffix = ' · RPC: ' + rpc.error
+    } else {
+      const sign = rpc.clockOffsetMs >= 0 ? '+' : ''
+      rpcSuffix = ` · RPC ping ${rpc.rttMs} ms (clock Δ ${sign}${rpc.clockOffsetMs} ms)`
+    }
+  }
   const next =
-    peerLabel(inspectedPeer) + ' · ' + formatPeerTitle(peerStats.get(inspectedPeer), inspectedPeer)
+    peerLabel(inspectedPeer) +
+    ' · ' +
+    formatPeerTitle(peerStats.get(inspectedPeer), inspectedPeer) +
+    rpcSuffix
   if (textEl.textContent !== next) textEl.textContent = next
+  const busy = pingingPeers.has(inspectedPeer)
+  pingBtn.disabled = busy
+  pingBtn.textContent = busy ? 'Pinging…' : 'Ping (RPC)'
   details.hidden = false
 }
 
@@ -1106,8 +1129,7 @@ el('chat').onsubmit = (event) => {
   event.preventDefault()
   const text = el('message').value.trim()
   if (!text || !mesh) return
-  const payload = encoder.encode(text)
-  const results = directTarget ? mesh.sendDirect(payload, directTarget) : mesh.sendChat(payload)
+  const results = directTarget ? mesh.sendDirect(text, directTarget) : mesh.sendChat(text)
   const accepted = [...results.values()].filter((status) => status === 'accepted').length
   const meta = directTarget
     ? 'private to ' + peerLabel(directTarget) + (accepted ? '' : ' (not delivered)')
@@ -1167,6 +1189,32 @@ el('chatTargetSelect').onchange = () => {
   el('message').focus()
 }
 
+el('pingPeerBtn').onclick = async () => {
+  const activeMesh = mesh
+  const target = inspectedPeer
+  if (!activeMesh || !target || pingingPeers.has(target) || !activeMesh.peers.includes(target))
+    return
+  pingingPeers.add(target)
+  renderPeerDetails()
+  const t0 = performance.now()
+  const clientSendNow = Date.now()
+  try {
+    const res = await activeMesh.pingPeer(target, { timeoutMs: 4_000 })
+    if (mesh !== activeMesh || !activeMesh.peers.includes(target)) return
+    const rttMs = Math.max(0, Math.round(performance.now() - t0))
+    const midpoint = clientSendNow + rttMs / 2
+    const clockOffsetMs = Math.round(res.serverNow - midpoint)
+    peerRpcInfo.set(target, { rttMs, clockOffsetMs })
+  } catch (error) {
+    if (mesh !== activeMesh || !activeMesh.peers.includes(target)) return
+    const code = error && typeof error.code === 'string' ? error.code : 'failed'
+    peerRpcInfo.set(target, { error: code })
+  } finally {
+    pingingPeers.delete(target)
+    if (mesh === activeMesh) renderPeerDetails()
+  }
+}
+
 el('messagePeerBtn').onclick = () => {
   if (!mesh || !inspectedPeer || !mesh.peers.includes(inspectedPeer)) return
   directTarget = inspectedPeer
@@ -1180,7 +1228,7 @@ el('renameForm').onsubmit = (event) => {
   myName = sanitizeName(el('renameInput').value)
   el('displayName').value = myName
   saveName(myName)
-  mesh.sendProfile(encoder.encode(myName))
+  mesh.sendProfile(myName)
   canvas.updatePeerLabel(mesh.id)
   el('renameForm').hidden = true
   renderPeers()

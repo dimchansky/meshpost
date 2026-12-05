@@ -11,8 +11,10 @@ export type {
   SendOptions,
   SendResult
 } from './room.js'
-export { createChannel } from './channel.js'
-export type { Channel, ChannelOptions, ChannelSendOptions } from './channel.js'
+export { binaryCodec, createChannel, createCodecChannel, jsonCodec, textCodec } from './channel.js'
+export type { Channel, ChannelOptions, ChannelSendOptions, Codec, CodecChannel } from './channel.js'
+export { createRpc, RpcError } from './rpc.js'
+export type { RpcCallOptions, RpcEndpoint, RpcErrorCode, RpcOptions } from './rpc.js'
 export { createBlobChannel } from './blob.js'
 export type {
   BlobChannel,

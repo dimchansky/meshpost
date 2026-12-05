@@ -231,6 +231,43 @@ export function decodeStrokeSnapshot(bytes) {
   return strokes
 }
 
+export function isChatPayload(value) {
+  return (
+    Boolean(value) &&
+    typeof value === 'object' &&
+    typeof value.text === 'string' &&
+    value.text.length > 0 &&
+    value.text.length <= 4000
+  )
+}
+
+export function isProfilePayload(value) {
+  return (
+    Boolean(value) &&
+    typeof value === 'object' &&
+    typeof value.name === 'string' &&
+    value.name.length <= 64
+  )
+}
+
+export function isPingRequest(value) {
+  return (
+    Boolean(value) &&
+    typeof value === 'object' &&
+    typeof value.sentAt === 'number' &&
+    Number.isFinite(value.sentAt)
+  )
+}
+
+export function isPingResponse(value) {
+  return (
+    Boolean(value) &&
+    typeof value === 'object' &&
+    typeof value.serverNow === 'number' &&
+    Number.isFinite(value.serverNow)
+  )
+}
+
 // File envelope: [metaLen (u16 BE), ...utf8(JSON({ name, type, direct })), ...fileBytes].
 export function encodeFileEnvelope(meta, fileBytes) {
   const metaBytes = encoder.encode(JSON.stringify(meta))
