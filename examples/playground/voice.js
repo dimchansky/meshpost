@@ -44,6 +44,7 @@ export function createVoiceController({
   let muted = false
   let requesting = false
   let audioCtx = null
+  let silentSink = null
   let meterTimer
   let autoplayBlocked = false
   let gestureListenersAttached = false
@@ -193,6 +194,8 @@ export function createVoiceController({
     if (audioCtx) {
       const ctx = audioCtx
       audioCtx = null
+      silentSink?.disconnect()
+      silentSink = null
       ctx.onstatechange = null
       void ctx.close().catch(() => {})
     }
@@ -209,7 +212,11 @@ export function createVoiceController({
           if (isAudioCtxPaused(ctx)) attachGestureListeners()
           else reconcileAudioUnlockState()
         }
+        const gain = ctx.createGain()
+        gain.gain.value = 0
+        gain.connect(ctx.destination)
         audioCtx = ctx
+        silentSink = gain
       }
       if (isAudioCtxPaused(audioCtx)) {
         void audioCtx.resume().catch(() => {})
@@ -219,6 +226,7 @@ export function createVoiceController({
       const analyser = audioCtx.createAnalyser()
       analyser.fftSize = 256
       source.connect(analyser)
+      if (silentSink) analyser.connect(silentSink)
       return { source, analyser, data: new Uint8Array(analyser.fftSize) }
     } catch {
       return {}
@@ -230,6 +238,7 @@ export function createVoiceController({
     selfSpeaking = false
     if (localMeter) {
       localMeter.source?.disconnect()
+      localMeter.analyser?.disconnect()
       localMeter = null
     }
     if (!localStream) {
@@ -367,11 +376,13 @@ export function createVoiceController({
       const meter = createAnalyser(stream)
       const entry = { audio, blocked: false, ...meter }
       byPeer.set(stream.id, entry)
-      audio.addEventListener('playing', () => {
-        if (remotePeers.get(peerId)?.get(stream.id) !== entry) return
+      const onPlaybackAccepted = () => {
+        if (remotePeers.get(peerId)?.get(stream.id) !== entry || entry.audio.paused) return
         entry.blocked = false
         reconcileAudioUnlockState()
-      })
+      }
+      audio.addEventListener('play', onPlaybackAccepted)
+      audio.addEventListener('playing', onPlaybackAccepted)
       tryPlayEntry(peerId, stream.id, entry)
       ensureMeter()
       onChange()
@@ -381,6 +392,7 @@ export function createVoiceController({
       const entry = byPeer?.get(stream.id)
       if (!entry) return
       entry.source?.disconnect()
+      entry.analyser?.disconnect()
       entry.audio.srcObject = null
       entry.audio.remove()
       byPeer.delete(stream.id)
@@ -397,6 +409,7 @@ export function createVoiceController({
       for (const byPeer of remotePeers.values()) {
         for (const entry of byPeer.values()) {
           entry.source?.disconnect()
+          entry.analyser?.disconnect()
           entry.audio.srcObject = null
           entry.audio.remove()
         }
