@@ -84,7 +84,14 @@ jobs:
             .flatMap((entry) => [entry.types, entry.import])
             .map((p) => p.replace(/^\.\//, ''));
           const required = [
-            ...new Set([...exportFiles, 'dist/crypto.js', 'docs/behavior.md', 'README.md', 'LICENSE'])
+            ...new Set([
+              ...exportFiles,
+              'dist/crypto.js',
+              'dist/listeners.js',
+              'docs/behavior.md',
+              'README.md',
+              'LICENSE'
+            ])
           ];
           for (const req of required) {
             if (!files.includes(req)) throw new Error('Missing required file in tarball: ' + req);

@@ -1,4 +1,5 @@
 import { createChannel, isValidCodec, jsonCodec, type Codec } from './channel.js'
+import { bindAbort } from './listeners.js'
 import { isRoomClosed, onRoomClose, type ListenOptions, type Room } from './room.js'
 
 /** Structured failure reason on an `RpcError` rejected by `rpc.call()`. */
@@ -402,16 +403,17 @@ export function createRpc<Req = unknown, Res = unknown>(
           })
         }, timeoutMs)
 
+        let unbindAbort: (() => void) | undefined
         pending.set(reqId, {
           peerId,
           resolve,
           reject,
           cleanup() {
             clearTimeout(timer)
-            signal?.removeEventListener('abort', onAbort)
+            unbindAbort?.()
           }
         })
-        signal?.addEventListener('abort', onAbort, { once: true })
+        unbindAbort = bindAbort(signal, onAbort)
 
         let sendStatus: string | undefined
         try {
@@ -448,18 +450,19 @@ export function createRpc<Req = unknown, Res = unknown>(
         throw new Error(`RPC handler already registered for channel "${channel.name}"`)
       }
       let removed = false
+      let unbindAbort: (() => void) | undefined
       const entry: ActiveHandler<Req, Res> = {
         fn,
         once: Boolean(listenOptions?.once),
         off() {
           if (removed) return
           removed = true
-          signal?.removeEventListener('abort', entry.off)
+          unbindAbort?.()
           if (activeHandler === entry) activeHandler = undefined
         }
       }
       activeHandler = entry
-      signal?.addEventListener('abort', entry.off, { once: true })
+      unbindAbort = bindAbort(signal, entry.off)
       return entry.off
     },
     close: shutdown

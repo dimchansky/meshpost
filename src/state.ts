@@ -1,4 +1,5 @@
 import { createChannel, isValidCodec, jsonCodec, type Codec } from './channel.js'
+import { createListeners } from './listeners.js'
 import {
   isRoomClosed,
   onRoomClose,
@@ -97,47 +98,7 @@ function buildClearFrame(seq: number): Uint8Array {
   return frame
 }
 
-function listeners<T extends unknown[]>() {
-  type Entry = { fn: (...args: T) => void; once: boolean; off: () => void }
-  const entries = new Set<Entry>()
-  let closed = false
-  return {
-    add(fn: (...args: T) => void, options?: ListenOptions) {
-      if (typeof fn !== 'function') throw new TypeError('Expected a listener function')
-      const signal = options?.signal
-      if (closed || signal?.aborted) return () => {}
-      let removed = false
-      const entry: Entry = {
-        fn,
-        once: Boolean(options?.once),
-        off() {
-          if (removed) return
-          removed = true
-          entries.delete(entry)
-          signal?.removeEventListener('abort', entry.off)
-        }
-      }
-      entries.add(entry)
-      signal?.addEventListener('abort', entry.off, { once: true })
-      return entry.off
-    },
-    fire(...args: T) {
-      for (const entry of [...entries]) {
-        if (!entries.has(entry)) continue
-        if (entry.once) entry.off()
-        try {
-          entry.fn(...args)
-        } catch (error) {
-          globalThis.reportError?.(error)
-        }
-      }
-    },
-    clear() {
-      closed = true
-      for (const entry of [...entries]) entry.off()
-    }
-  }
-}
+const listeners = createListeners
 
 /**
  * Create a single-writer per-peer state synchronization store over a named logical channel.

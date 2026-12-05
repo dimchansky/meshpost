@@ -1,3 +1,4 @@
+import { bindAbort } from './listeners.js'
 import {
   isRoomClosed,
   onRoomClose,
@@ -175,13 +176,14 @@ function getRouter(room: Room): ChannelRouter {
       }
 
       let removed = false
+      let unbindAbort: (() => void) | undefined
       const entry: SubEntry = {
         fn,
         once: Boolean(options?.once),
         off() {
           if (removed) return
           removed = true
-          signal?.removeEventListener('abort', entry.off)
+          unbindAbort?.()
           const current = table.byName.get(name)
           if (current?.delete(entry)) {
             activeSubs = Math.max(0, activeSubs - 1)
@@ -197,7 +199,7 @@ function getRouter(room: Room): ChannelRouter {
 
       subs.add(entry)
       activeSubs++
-      signal?.addEventListener('abort', entry.off, { once: true })
+      unbindAbort = bindAbort(signal, entry.off)
       return entry.off
     }
   }

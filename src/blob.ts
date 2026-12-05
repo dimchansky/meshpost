@@ -1,4 +1,5 @@
 import { createChannel } from './channel.js'
+import { bindAbort, createListeners } from './listeners.js'
 import type { ListenOptions, Room } from './room.js'
 
 export interface BlobChannelOptions {
@@ -62,43 +63,7 @@ const defaultReceiveTimeoutMs = 30_000
 const defaultMaxConcurrentPerPeer = 4
 const encoder = new TextEncoder()
 
-function listeners<T extends unknown[]>() {
-  type Entry = { fn: (...args: T) => void; once: boolean; off: () => void }
-  const entries = new Set<Entry>()
-  let closed = false
-  return {
-    add(fn: (...args: T) => void, options?: ListenOptions) {
-      const signal = options?.signal
-      if (closed || signal?.aborted) return () => {}
-      const entry: Entry = {
-        fn,
-        once: Boolean(options?.once),
-        off() {
-          if (!entries.delete(entry)) return
-          signal?.removeEventListener('abort', entry.off)
-        }
-      }
-      entries.add(entry)
-      signal?.addEventListener('abort', entry.off, { once: true })
-      return entry.off
-    },
-    fire(...args: T) {
-      for (const entry of [...entries]) {
-        if (!entries.has(entry)) continue
-        if (entry.once) entry.off()
-        try {
-          entry.fn(...args)
-        } catch (error) {
-          globalThis.reportError?.(error)
-        }
-      }
-    },
-    clear() {
-      closed = true
-      for (const entry of [...entries]) entry.off()
-    }
-  }
-}
+const listeners = createListeners
 
 interface IncomingTransfer {
   readonly totalBytes: number
@@ -213,18 +178,19 @@ export function createBlobChannel(
       }
       const ctrl = new AbortController()
       let settled = false
+      let unbindAbort: (() => void) | undefined
       const done = (outcome: 'drain' | 'abort' | 'unavailable') => {
         if (settled) return
         settled = true
         ctrl.abort()
         closeWaiters.delete(onClose)
-        signal?.removeEventListener('abort', onAbort)
+        unbindAbort?.()
         resolve(outcome)
       }
       const onClose = () => done('abort')
       const onAbort = () => done('abort')
       closeWaiters.add(onClose)
-      signal?.addEventListener('abort', onAbort, { once: true })
+      unbindAbort = bindAbort(signal, onAbort)
       room.onDrain(
         (id, delivery) => {
           if (id === peerId && delivery === 'reliable') done('drain')

@@ -6325,3 +6325,103 @@ test('v0.4.2 Step 2: PeerState onChange passes reason (set/clear/leave) and onRo
 
   await Promise.all([pA.close(), pB.close()])
 })
+
+test('v0.4.2 Step 3: AbortSignal fan-out attaches exactly 1 native listener across 20+ subscriptions and keeps listeners private', async ({
+  context
+}) => {
+  // 1. `@dimchansky/meshpost/listeners` is private (ERR_PACKAGE_PATH_NOT_EXPORTED)
+  let listenersBlocked = false
+  try {
+    await import('@dimchansky/meshpost/listeners')
+  } catch (err) {
+    listenersBlocked = err?.code === 'ERR_PACKAGE_PATH_NOT_EXPORTED'
+  }
+  expect(listenersBlocked).toBe(true)
+
+  const page = await context.newPage()
+  await page.goto(origin)
+  await page.addScriptTag({ content: library })
+
+  const res = await page.evaluate(async () => {
+    const ctrl = new AbortController()
+    let addCount = 0
+    let removeCount = 0
+    const origAdd = ctrl.signal.addEventListener.bind(ctrl.signal)
+    const origRemove = ctrl.signal.removeEventListener.bind(ctrl.signal)
+    ctrl.signal.addEventListener = (type, fn, opts) => {
+      if (type === 'abort') addCount++
+      return origAdd(type, fn, opts)
+    }
+    ctrl.signal.removeEventListener = (type, fn, opts) => {
+      if (type === 'abort') removeCount++
+      return origRemove(type, fn, opts)
+    }
+
+    const listen = { signal: ctrl.signal }
+    const makeRoom = (name) =>
+      Meshpost.joinRoom(name, {
+        rtcConfig: { iceServers: [] },
+        signaling: Meshpost.tabSignaling()
+      })
+
+    // Phase A: 20+ subscriptions across all primitives share 1 AbortSignal -> addCount === 1
+    const r1 = makeRoom('abort-hub-1')
+    const ch1 = Meshpost.createChannel(r1, 'ch', { delivery: 'reliable' })
+    const st1 = Meshpost.createPeerState(r1, 'st')
+    const blob1 = Meshpost.createBlobChannel(r1, 'bl')
+    const voice1 = Meshpost.createVoice(r1)
+    const rpc1 = Meshpost.createRpc(r1, 'rpc')
+
+    r1.onPacket(() => {}, listen)
+    r1.onDrain(() => {}, listen)
+    r1.onPeerJoin(() => {}, listen)
+    r1.onPeerLeave(() => {}, listen)
+    r1.onSignalingChange(() => {}, listen)
+    r1.onError(() => {}, listen)
+    r1.onPeerStream(() => {}, listen)
+    r1.onPeerStreamEnd(() => {}, listen)
+    for (let i = 0; i < 6; i++) ch1.onPacket(() => {}, listen)
+    for (let i = 0; i < 3; i++) st1.onChange(() => {}, listen)
+    blob1.onBlob(() => {}, listen)
+    blob1.onProgress(() => {}, listen)
+    voice1.onChange(() => {}, listen)
+    rpc1.handle(() => ({ ok: true }), listen)
+
+    const addAfter21Subs = addCount
+    const removeBeforeLeave = removeCount
+
+    // Leaving r1 cleans up every listener and detaches the single native 'abort' listener (without aborting ctrl!)
+    r1.leave()
+    const removeAfterLeave = removeCount
+
+    // Phase B: Re-subscribing to the same still-live AbortSignal works cleanly, and ctrl.abort() cleans up everything
+    const r2 = makeRoom('abort-hub-2')
+    const rpc2 = Meshpost.createRpc(r2, 'rpc2')
+    const st2 = Meshpost.createPeerState(r2, 'st2')
+    let offSibling = null
+    r2.onPacket(() => {}, listen)
+    offSibling = r2.onPeerJoin(() => {}, listen)
+    // Register a custom abort listener via state + rpc handler, then abort
+    st2.onChange(() => {}, listen)
+    rpc2.handle(() => ({ ok: 2 }), listen)
+    const addAfterResub = addCount
+    offSibling() // manual unsubscribe of one sibling before abort
+    ctrl.abort()
+    r2.leave()
+
+    return {
+      addAfter21Subs,
+      removeBeforeLeave,
+      removeAfterLeave,
+      addAfterResub,
+      finalRemoveCount: removeCount
+    }
+  })
+
+  expect(res.addAfter21Subs).toBe(1)
+  expect(res.removeBeforeLeave).toBe(0)
+  expect(res.removeAfterLeave).toBe(1)
+  expect(res.addAfterResub).toBe(2)
+
+  await page.close()
+})
