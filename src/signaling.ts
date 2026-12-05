@@ -58,7 +58,12 @@ export interface SignalingSession {
 /** Factory function that connects a room to a discovery and SDP exchange transport. */
 export type Signaling = (discovery: Discovery) => SignalingSession
 
+/** Constructor signature for custom or headless `WebSocket` implementations. */
+export type WebSocketConstructor = new (url: string, protocols?: string | string[]) => WebSocket
+
+/** @internal */
 export const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+/** @internal */
 export const maxAttemptNumber = 0x7fffffff
 
 /** Check whether a value is a lowercase hyphenated UUID string. */
@@ -66,7 +71,10 @@ export function isUuid(value: unknown): value is string {
   return typeof value === 'string' && uuidPattern.test(value)
 }
 
-/** Generate an RFC 4122 v4 UUID even in non-secure contexts (e.g. plain HTTP LAN) where crypto.randomUUID is absent. */
+/**
+ * Generate an RFC 4122 v4 UUID even in non-secure contexts (e.g. plain HTTP LAN) where crypto.randomUUID is absent.
+ * @internal
+ */
 export function randomUuid(): string {
   if (typeof crypto.randomUUID === 'function') return crypto.randomUUID()
   const bytes = crypto.getRandomValues(new Uint8Array(16))
@@ -76,7 +84,10 @@ export function randomUuid(): string {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
 }
 
-/** Deterministic 64-bit hex hash (works even in non-secure contexts such as file://). */
+/**
+ * Deterministic 64-bit hex hash (works even in non-secure contexts such as file://).
+ * @internal
+ */
 export function namespaceHash(input: string): string {
   let h1 = 0xdeadbeef ^ input.length
   let h2 = 0x41c6ce57 ^ input.length

@@ -1,4 +1,6 @@
-import { combineSignaling, tabSignaling, wsSignaling } from '../../dist/index.js'
+import { combineSignaling } from '@dimchansky/meshpost/combine'
+import { tabSignaling } from '@dimchansky/meshpost/tabs'
+import { wsSignaling } from '@dimchansky/meshpost/ws'
 
 /**
  * Automatic discovery for localhost / LAN pages:

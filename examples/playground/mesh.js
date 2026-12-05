@@ -17,28 +17,25 @@
 //   - room.onError() structured diagnostics & room.getStats() link metrics
 // =============================================================================
 
-// In your app: import { ... } from '@dimchansky/meshpost'
+// Uses granular `@dimchansky/meshpost/<subpath>` exports (importmap & tree-shaking ready):
+import { createBlobChannel } from '@dimchansky/meshpost/blob'
+import { createChannel, createCodecChannel, jsonCodec } from '@dimchansky/meshpost/channel'
+import { combineSignaling, withLocalTabs } from '@dimchansky/meshpost/combine'
 import {
-  combineSignaling,
-  createBlobChannel,
-  createChannel,
-  createCodecChannel,
   createIdentity,
-  createPeerState,
-  createRpc,
-  createVoice,
   exportIdentity,
-  fetchTurnCredentials,
   importIdentity,
-  isSerializedIdentity,
-  joinRoom,
-  jsonCodec,
-  manualSignaling,
-  mqttSignaling,
-  nostrSignaling,
-  withLocalTabs,
-  wsSignaling
-} from '../../dist/index.js'
+  isSerializedIdentity
+} from '@dimchansky/meshpost/identity'
+import { manualSignaling } from '@dimchansky/meshpost/manual'
+import { mqttSignaling } from '@dimchansky/meshpost/mqtt'
+import { nostrSignaling } from '@dimchansky/meshpost/nostr'
+import { joinRoom } from '@dimchansky/meshpost/room'
+import { createRpc } from '@dimchansky/meshpost/rpc'
+import { createPeerState } from '@dimchansky/meshpost/state'
+import { fetchTurnCredentials } from '@dimchansky/meshpost/turn'
+import { createVoice } from '@dimchansky/meshpost/voice'
+import { wsSignaling } from '@dimchansky/meshpost/ws'
 import {
   cursorCodec,
   isChatPayload,

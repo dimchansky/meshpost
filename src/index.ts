@@ -13,6 +13,7 @@ export type {
   RoomError,
   RoomErrorCode,
   RoomOptions,
+  RTCPeerConnectionConstructor,
   SendOptions,
   SendResult
 } from './room.js'
@@ -59,5 +60,6 @@ export type {
   Signaling,
   SignalingErrorCode,
   SignalingSession,
-  SignalingState
+  SignalingState,
+  WebSocketConstructor
 } from './signaling.js'

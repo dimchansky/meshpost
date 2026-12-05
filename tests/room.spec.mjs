@@ -5206,3 +5206,320 @@ test('Step 6: stream tags (0-RTT, mid-session, glare), createVoice tag isolation
   await Promise.all([u1.locator('#leave').click(), u2.locator('#leave').click()])
   await Promise.all([u1.close(), u2.close()])
 })
+
+test('Step 7: subpath exports, bundler-free <script type="importmap">, and custom RTCPeerConnection/WebSocket constructor injection', async ({
+  context
+}) => {
+  // 1. Node.js ESM subpath resolution check across all 16 public entry points + private ./crypto block
+  const subpaths = [
+    '@dimchansky/meshpost',
+    '@dimchansky/meshpost/room',
+    '@dimchansky/meshpost/channel',
+    '@dimchansky/meshpost/rpc',
+    '@dimchansky/meshpost/state',
+    '@dimchansky/meshpost/blob',
+    '@dimchansky/meshpost/voice',
+    '@dimchansky/meshpost/turn',
+    '@dimchansky/meshpost/identity',
+    '@dimchansky/meshpost/mqtt',
+    '@dimchansky/meshpost/nostr',
+    '@dimchansky/meshpost/ws',
+    '@dimchansky/meshpost/tabs',
+    '@dimchansky/meshpost/manual',
+    '@dimchansky/meshpost/combine',
+    '@dimchansky/meshpost/signaling'
+  ]
+  const loaded = await Promise.all(subpaths.map((sp) => import(sp)))
+  expect(typeof loaded[0].joinRoom).toBe('function')
+  expect(typeof loaded[1].joinRoom).toBe('function')
+  expect(typeof loaded[2].createCodecChannel).toBe('function')
+  expect(typeof loaded[3].createRpc).toBe('function')
+  expect(typeof loaded[4].createPeerState).toBe('function')
+  expect(typeof loaded[5].createBlobChannel).toBe('function')
+  expect(typeof loaded[6].createVoice).toBe('function')
+  expect(typeof loaded[7].fetchTurnCredentials).toBe('function')
+  expect(typeof loaded[8].createIdentity).toBe('function')
+  expect(typeof loaded[9].mqttSignaling).toBe('function')
+  expect(typeof loaded[10].nostrSignaling).toBe('function')
+  expect(typeof loaded[11].wsSignaling).toBe('function')
+  expect(typeof loaded[12].tabSignaling).toBe('function')
+  expect(typeof loaded[13].manualSignaling).toBe('function')
+  expect(typeof loaded[14].withLocalTabs).toBe('function')
+  expect(typeof loaded[15].isSignal).toBe('function')
+
+  let cryptoBlocked = false
+  try {
+    await import('@dimchansky/meshpost/crypto')
+  } catch (err) {
+    cryptoBlocked = err.code === 'ERR_PACKAGE_PATH_NOT_EXPORTED'
+  }
+  expect(cryptoBlocked).toBe(true)
+
+  // Verify examples/serve.mjs /dist/*.js GET, HEAD, and 404 safety
+  const [getRoomJs, headRoomJs, missingJs] = await Promise.all([
+    fetch(`${origin}/dist/room.js`),
+    fetch(`${origin}/dist/room.js`, { method: 'HEAD' }),
+    fetch(`${origin}/dist/does-not-exist.js`)
+  ])
+  expect(getRoomJs.status).toBe(200)
+  expect(getRoomJs.headers.get('content-type')).toContain('text/javascript')
+  expect(getRoomJs.headers.get('x-content-type-options')).toBe('nosniff')
+  expect(headRoomJs.status).toBe(200)
+  expect(missingJs.status).toBe(404)
+
+  // 2. Bundler-free browser <script type="importmap"> E2E (zero bundler, only downloads imported subpaths!)
+  const importmapHtml = `<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <script type="importmap">
+      {
+        "imports": {
+          "@dimchansky/meshpost/room": "${origin}/dist/room.js",
+          "@dimchansky/meshpost/tabs": "${origin}/dist/tabs.js",
+          "@dimchansky/meshpost/channel": "${origin}/dist/channel.js"
+        }
+      }
+    </script>
+  </head>
+  <body>
+    <script type="module">
+      import { joinRoom } from '@dimchansky/meshpost/room'
+      import { tabSignaling } from '@dimchansky/meshpost/tabs'
+      import { createCodecChannel, textCodec } from '@dimchansky/meshpost/channel'
+
+      window.received = []
+      window.room = joinRoom('importmap-room', {
+        rtcConfig: { iceServers: [] },
+        signaling: tabSignaling()
+      })
+      window.chat = createCodecChannel(window.room, 'chat', textCodec, { delivery: 'reliable' })
+      window.chat.onMessage((from, text) => window.received.push([from, text]))
+      window.__ready = true
+    </script>
+  </body>
+</html>`
+
+  await context.route(`${origin}/importmap-test.html`, (route) =>
+    route.fulfill({ status: 200, contentType: 'text/html; charset=utf-8', body: importmapHtml })
+  )
+  const [imA, imB] = await Promise.all([context.newPage(), context.newPage()])
+  await Promise.all([
+    imA.goto(`${origin}/importmap-test.html`),
+    imB.goto(`${origin}/importmap-test.html`)
+  ])
+  await Promise.all([
+    expect
+      .poll(() => imA.evaluate(() => Boolean(window.__ready && window.room.peers.length === 1)))
+      .toBe(true),
+    expect
+      .poll(() => imB.evaluate(() => Boolean(window.__ready && window.room.peers.length === 1)))
+      .toBe(true)
+  ])
+  await imA.evaluate(() => window.chat.send('zero-bundler-hello'))
+  await expect
+    .poll(() => imB.evaluate(() => window.received.map((r) => r[1])))
+    .toEqual(['zero-bundler-hello'])
+  const loadedDistUrls = await imA.evaluate(() =>
+    performance
+      .getEntriesByType('resource')
+      .map((e) => e.name)
+      .filter((u) => u.includes('/dist/'))
+  )
+  expect(loadedDistUrls.some((u) => u.endsWith('/dist/room.js'))).toBe(true)
+  expect(loadedDistUrls.some((u) => u.endsWith('/dist/nostr.js'))).toBe(false)
+  expect(loadedDistUrls.some((u) => u.endsWith('/dist/mqtt.js'))).toBe(false)
+  expect(loadedDistUrls.some((u) => u.endsWith('/dist/voice.js'))).toBe(false)
+  await Promise.all([
+    imA.evaluate(() => window.room.leave()),
+    imB.evaluate(() => window.room.leave())
+  ])
+  await Promise.all([imA.close(), imB.close()])
+  await context.unroute(`${origin}/importmap-test.html`)
+
+  // 3. Headless constructor injection with globalThis.RTCPeerConnection, WebSocket, & MediaStream deleted!
+  const [mqttBroker, nostrRelay] = await Promise.all([startMqttBroker(), startNostrRelay()])
+  try {
+    const [pHeadless, pNormal] = await Promise.all([context.newPage(), context.newPage()])
+    await Promise.all([pHeadless.goto(origin), pNormal.goto(origin)])
+    await Promise.all([
+      pHeadless.addScriptTag({ content: library }),
+      pNormal.addScriptTag({ content: library })
+    ])
+
+    const wsUrl = origin.replace(/^http/, 'ws') + '/ws'
+    const headlessInit = await pHeadless.evaluate(
+      async ([wsRelayUrl, mqttUrl, nostrUrl]) => {
+        const SavedPC = globalThis.RTCPeerConnection
+        const SavedWS = globalThis.WebSocket
+        delete globalThis.RTCPeerConnection
+        delete globalThis.WebSocket
+        delete globalThis.MediaStream
+
+        let badPcType = false
+        let badWsType = false
+        let missingPcErr = false
+        let missingWsErr = false
+        let missingMqttWsErr = false
+        let missingNostrWsErr = false
+
+        try {
+          Meshpost.joinRoom('err', {
+            RTCPeerConnection: 'not-a-fn',
+            signaling: () => ({ send: () => false, close() {} })
+          })
+        } catch (e) {
+          badPcType = e instanceof TypeError
+        }
+        try {
+          Meshpost.wsSignaling(wsRelayUrl, { WebSocket: 123 })
+        } catch (e) {
+          badWsType = e instanceof TypeError
+        }
+        try {
+          Meshpost.joinRoom('err', {
+            signaling: () => ({ send: () => false, close() {} })
+          })
+        } catch (e) {
+          missingPcErr = e instanceof Error && e.message.includes('RTCPeerConnection')
+        }
+        const dummyDiscovery = {
+          appId: 'a',
+          room: 'r',
+          self: '00000000-0000-4000-8000-000000000001',
+          roster() {},
+          receive() {},
+          status() {}
+        }
+        try {
+          Meshpost.wsSignaling(wsRelayUrl)(dummyDiscovery)
+        } catch (e) {
+          missingWsErr = e instanceof Error && e.message.includes('WebSocket')
+        }
+        try {
+          Meshpost.mqttSignaling({ urls: [mqttUrl] })(dummyDiscovery)
+        } catch (e) {
+          missingMqttWsErr = e instanceof Error && e.message.includes('WebSocket')
+        }
+        try {
+          Meshpost.nostrSignaling({ urls: [nostrUrl] })(dummyDiscovery)
+        } catch (e) {
+          missingNostrWsErr = e instanceof Error && e.message.includes('WebSocket')
+        }
+
+        let pcCreated = 0
+        let wsCreated = 0
+        class InjectedPC extends SavedPC {
+          constructor(cfg) {
+            super(cfg)
+            pcCreated++
+          }
+        }
+        class InjectedWS extends SavedWS {
+          constructor(u, protocols) {
+            if (protocols !== undefined) super(u, protocols)
+            else super(u)
+            wsCreated++
+          }
+        }
+
+        const botIdentity = await Meshpost.createIdentity({ extractable: false })
+        window.botRoom = Meshpost.joinRoom('headless-bot-room', {
+          password: 'bot-secret',
+          rtcConfig: { iceServers: [] },
+          identity: botIdentity,
+          RTCPeerConnection: InjectedPC,
+          signaling: Meshpost.combineSignaling(
+            Meshpost.wsSignaling(wsRelayUrl, { WebSocket: InjectedWS }),
+            Meshpost.mqttSignaling({ urls: [mqttUrl], WebSocket: InjectedWS }),
+            Meshpost.nostrSignaling({ urls: [nostrUrl], WebSocket: InjectedWS })
+          )
+        })
+        window.botState = Meshpost.createPeerState(window.botRoom, 'bot-status', {
+          initial: { role: 'bot', ready: true }
+        })
+        window.botRpc = Meshpost.createRpc(window.botRoom, 'bot-echo')
+        window.botRpc.handle((from, req) => ({
+          echo: req.msg,
+          callerVerifiedId: window.botRoom.peerUserId(from)
+        }))
+
+        window.__getInjectedCounts = () => ({ pcCreated, wsCreated })
+        return {
+          badPcType,
+          badWsType,
+          missingPcErr,
+          missingWsErr,
+          missingMqttWsErr,
+          missingNostrWsErr,
+          botUserId: botIdentity.userId
+        }
+      },
+      [wsUrl, mqttBroker.url, nostrRelay.url]
+    )
+
+    expect(headlessInit.badPcType).toBe(true)
+    expect(headlessInit.badWsType).toBe(true)
+    expect(headlessInit.missingPcErr).toBe(true)
+    expect(headlessInit.missingWsErr).toBe(true)
+    expect(headlessInit.missingMqttWsErr).toBe(true)
+    expect(headlessInit.missingNostrWsErr).toBe(true)
+
+    const humanUserId = await pNormal.evaluate(
+      async ([wsRelayUrl, mqttUrl, nostrUrl]) => {
+        const humanId = await Meshpost.createIdentity()
+        window.stateSnapshots = {}
+        window.humanRoom = Meshpost.joinRoom('headless-bot-room', {
+          password: 'bot-secret',
+          rtcConfig: { iceServers: [] },
+          identity: humanId,
+          signaling: Meshpost.combineSignaling(
+            Meshpost.wsSignaling(wsRelayUrl),
+            Meshpost.mqttSignaling({ urls: [mqttUrl] }),
+            Meshpost.nostrSignaling({ urls: [nostrUrl] })
+          )
+        })
+        window.humanState = Meshpost.createPeerState(window.humanRoom, 'bot-status')
+        window.humanState.onChange((pid, next) => {
+          window.stateSnapshots[pid] = next
+        })
+        window.humanRpc = Meshpost.createRpc(window.humanRoom, 'bot-echo')
+        return humanId.userId
+      },
+      [wsUrl, mqttBroker.url, nostrRelay.url]
+    )
+
+    await Promise.all([
+      expect.poll(() => pHeadless.evaluate(() => window.botRoom.peers.length)).toBe(1),
+      expect.poll(() => pNormal.evaluate(() => window.humanRoom.peers.length)).toBe(1)
+    ])
+
+    const botPeerId = await pHeadless.evaluate(() => window.botRoom.id)
+    await expect
+      .poll(() => pNormal.evaluate((id) => window.stateSnapshots[id], botPeerId))
+      .toEqual({ role: 'bot', ready: true })
+
+    const rpcReply = await pNormal.evaluate(async (id) => {
+      return {
+        botVerifiedId: window.humanRoom.peerUserId(id),
+        res: await window.humanRpc.call(id, { msg: 'ping-headless' })
+      }
+    }, botPeerId)
+    expect(rpcReply).toEqual({
+      botVerifiedId: headlessInit.botUserId,
+      res: { echo: 'ping-headless', callerVerifiedId: humanUserId }
+    })
+
+    const counts = await pHeadless.evaluate(() => window.__getInjectedCounts())
+    expect(counts.pcCreated).toBeGreaterThanOrEqual(2)
+    expect(counts.wsCreated).toBeGreaterThanOrEqual(3)
+
+    await Promise.all([
+      pHeadless.evaluate(() => window.botRoom.leave()),
+      pNormal.evaluate(() => window.humanRoom.leave())
+    ])
+    await Promise.all([pHeadless.close(), pNormal.close()])
+  } finally {
+    await Promise.all([mqttBroker.close(), nostrRelay.close()])
+  }
+})

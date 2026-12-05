@@ -14,7 +14,8 @@ import {
   namespaceHash,
   type Discovery,
   type Signal,
-  type Signaling
+  type Signaling,
+  type WebSocketConstructor
 } from './signaling.js'
 
 /** Built-in public port-443 Nostr WebSocket relays used by default. */
@@ -39,8 +40,11 @@ export interface NostrSignalingOptions {
   privateTopic?: boolean
   /** Maximum time in milliseconds to wait for WebSocket open -> REQ -> EOSE per relay. @default 10000 */
   handshakeTimeoutMs?: number
+  /** Optional custom `WebSocket` constructor for headless runtimes or custom transports. */
+  WebSocket?: WebSocketConstructor
 }
 
+const wsOpen = 1
 const encoder = new TextEncoder()
 const decoder = new TextDecoder()
 
@@ -526,8 +530,15 @@ export function nostrSignaling(options: NostrSignalingOptions = {}): Signaling {
   if (options.privateTopic !== undefined && typeof options.privateTopic !== 'boolean') {
     throw new TypeError('Invalid privateTopic option')
   }
+  if (options.WebSocket !== undefined && typeof options.WebSocket !== 'function') {
+    throw new TypeError('Invalid WebSocket constructor')
+  }
 
   return (discovery: Discovery) => {
+    const WsCtor: WebSocketConstructor | undefined = options.WebSocket ?? globalThis.WebSocket
+    if (typeof WsCtor !== 'function') {
+      throw new Error('WebSocket is not available in this runtime; pass options.WebSocket')
+    }
     const appId = options.appId ?? discovery.appId
     const password = options.password ?? discovery.password
     const privateTopic = options.privateTopic ?? false
@@ -664,7 +675,7 @@ export function nostrSignaling(options: NostrSignalingOptions = {}): Signaling {
       )
       const frame = JSON.stringify(['EVENT', event])
       for (const ws of targetSockets ?? readySockets) {
-        if (ws.readyState === WebSocket.OPEN) {
+        if (ws.readyState === wsOpen) {
           try {
             ws.send(frame)
           } catch {
@@ -822,7 +833,7 @@ export function nostrSignaling(options: NostrSignalingOptions = {}): Signaling {
 
       let ws: WebSocket
       try {
-        ws = new WebSocket(url)
+        ws = new WsCtor(url)
       } catch {
         settleInitial()
         updateStatus()
@@ -848,7 +859,7 @@ export function nostrSignaling(options: NostrSignalingOptions = {}): Signaling {
       }
 
       const sendJson = (payload: unknown): boolean => {
-        if (ws.readyState !== WebSocket.OPEN) return false
+        if (ws.readyState !== wsOpen) return false
         try {
           ws.send(JSON.stringify(payload))
           return true
@@ -922,7 +933,7 @@ export function nostrSignaling(options: NostrSignalingOptions = {}): Signaling {
             updateStatus()
             void publishEvent({ type: 'hello' }, [ws], isInitial ? initialHelloMid : undefined)
             keepaliveTimer = setInterval(() => {
-              if (ws.readyState !== WebSocket.OPEN) return
+              if (ws.readyState !== wsOpen) return
               if (awaitingKeepalive) {
                 abortSocket()
                 return
@@ -1031,7 +1042,7 @@ export function nostrSignaling(options: NostrSignalingOptions = {}): Signaling {
 
         const shutdownSocket = (ws: WebSocket, byeFrame?: string) => {
           try {
-            if (ws.readyState === WebSocket.OPEN) {
+            if (ws.readyState === wsOpen) {
               if (byeFrame) ws.send(byeFrame)
               const subId = subMapSnapshot.get(ws)
               if (subId) ws.send(JSON.stringify(['CLOSE', subId]))

@@ -37,6 +37,66 @@
     ".": {
       "types": "./dist/index.d.ts",
       "import": "./dist/index.js"
+    },
+    "./room": {
+      "types": "./dist/room.d.ts",
+      "import": "./dist/room.js"
+    },
+    "./channel": {
+      "types": "./dist/channel.d.ts",
+      "import": "./dist/channel.js"
+    },
+    "./rpc": {
+      "types": "./dist/rpc.d.ts",
+      "import": "./dist/rpc.js"
+    },
+    "./state": {
+      "types": "./dist/state.d.ts",
+      "import": "./dist/state.js"
+    },
+    "./blob": {
+      "types": "./dist/blob.d.ts",
+      "import": "./dist/blob.js"
+    },
+    "./voice": {
+      "types": "./dist/voice.d.ts",
+      "import": "./dist/voice.js"
+    },
+    "./turn": {
+      "types": "./dist/turn.d.ts",
+      "import": "./dist/turn.js"
+    },
+    "./identity": {
+      "types": "./dist/identity.d.ts",
+      "import": "./dist/identity.js"
+    },
+    "./mqtt": {
+      "types": "./dist/mqtt.d.ts",
+      "import": "./dist/mqtt.js"
+    },
+    "./nostr": {
+      "types": "./dist/nostr.d.ts",
+      "import": "./dist/nostr.js"
+    },
+    "./ws": {
+      "types": "./dist/ws.d.ts",
+      "import": "./dist/ws.js"
+    },
+    "./tabs": {
+      "types": "./dist/tabs.d.ts",
+      "import": "./dist/tabs.js"
+    },
+    "./manual": {
+      "types": "./dist/manual.d.ts",
+      "import": "./dist/manual.js"
+    },
+    "./combine": {
+      "types": "./dist/combine.d.ts",
+      "import": "./dist/combine.js"
+    },
+    "./signaling": {
+      "types": "./dist/signaling.d.ts",
+      "import": "./dist/signaling.js"
     }
   },
   "files": [

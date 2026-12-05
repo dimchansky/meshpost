@@ -12,7 +12,8 @@ import {
   namespaceHash,
   type Discovery,
   type Signal,
-  type Signaling
+  type Signaling,
+  type WebSocketConstructor
 } from './signaling.js'
 
 /** Built-in public MQTT-over-WebSocket relay URLs used by default. */
@@ -37,8 +38,11 @@ export interface MqttSignalingOptions {
   privateTopic?: boolean
   /** Maximum time in milliseconds to wait for CONNECT -> CONNACK -> SUBACK per broker. @default 10000 */
   handshakeTimeoutMs?: number
+  /** Optional custom `WebSocket` constructor for headless runtimes or custom transports. */
+  WebSocket?: WebSocketConstructor
 }
 
+const wsOpen = 1
 const encoder = new TextEncoder()
 const decoder = new TextDecoder()
 const maxMqttBuffer = 128 * 1024
@@ -214,8 +218,15 @@ export function mqttSignaling(options: MqttSignalingOptions = {}): Signaling {
   if (options.privateTopic !== undefined && typeof options.privateTopic !== 'boolean') {
     throw new TypeError('Invalid privateTopic option')
   }
+  if (options.WebSocket !== undefined && typeof options.WebSocket !== 'function') {
+    throw new TypeError('Invalid WebSocket constructor')
+  }
 
   return (discovery: Discovery) => {
+    const WsCtor: WebSocketConstructor | undefined = options.WebSocket ?? globalThis.WebSocket
+    if (typeof WsCtor !== 'function') {
+      throw new Error('WebSocket is not available in this runtime; pass options.WebSocket')
+    }
     const appId = options.appId ?? discovery.appId
     const password = options.password ?? discovery.password
     const privateTopic = options.privateTopic ?? false
@@ -300,7 +311,7 @@ export function mqttSignaling(options: MqttSignalingOptions = {}): Signaling {
       if (closed) return
       const frame = buildPublish(targetTopic, payload)
       for (const ws of targetSockets ?? readySockets) {
-        if (ws.readyState === WebSocket.OPEN) {
+        if (ws.readyState === wsOpen) {
           try {
             ws.send(frame)
           } catch {
@@ -401,7 +412,7 @@ export function mqttSignaling(options: MqttSignalingOptions = {}): Signaling {
       }
       let ws: WebSocket
       try {
-        ws = new WebSocket(url, ['mqtt'])
+        ws = new WsCtor(url, ['mqtt'])
       } catch {
         settleInitial()
         updateStatus()
@@ -496,7 +507,7 @@ export function mqttSignaling(options: MqttSignalingOptions = {}): Signaling {
             updateStatus()
             void publishRaw({ type: 'hello' }, [ws], isInitial ? initialHelloMid : undefined)
             pingTimer = setInterval(() => {
-              if (ws.readyState !== WebSocket.OPEN) return
+              if (ws.readyState !== wsOpen) return
               if (awaitingPong) {
                 abortSocket()
                 return
@@ -598,7 +609,7 @@ export function mqttSignaling(options: MqttSignalingOptions = {}): Signaling {
 
         const shutdownSocket = (ws: WebSocket, byeFrame?: Uint8Array) => {
           try {
-            if (ws.readyState === WebSocket.OPEN) {
+            if (ws.readyState === wsOpen) {
               if (byeFrame) ws.send(byeFrame)
               ws.send(disconnectPkt)
             }

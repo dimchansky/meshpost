@@ -60,6 +60,11 @@ export const defaultIceServers: readonly RTCIceServer[] = Object.freeze([
 /** Delivery guarantee for a packet: fast unordered (`'unreliable'`) or ordered reliable (`'reliable'`). */
 export type Delivery = 'unreliable' | 'reliable'
 
+/** Constructor signature for custom or headless WebRTC `RTCPeerConnection` implementations. */
+export type RTCPeerConnectionConstructor = new (
+  configuration?: RTCConfiguration
+) => RTCPeerConnection
+
 export interface RoomOptions {
   /** Signaling adapter used to discover peers and exchange WebRTC setup messages. */
   signaling: Signaling
@@ -79,6 +84,8 @@ export interface RoomOptions {
   maxPeers?: number
   /** Optional persistent WebCrypto ECDSA P-256 identity proven to peers over each WebRTC link. */
   identity?: PeerIdentity
+  /** Optional custom `RTCPeerConnection` constructor for headless runtimes (Node.js, Bun, Deno) or tests. */
+  RTCPeerConnection?: RTCPeerConnectionConstructor
 }
 
 export interface SendOptions {
@@ -462,13 +469,22 @@ export function joinRoom(name: string, options: RoomOptions): Room {
   const identity = options.identity
   if (identity !== undefined && !isValidPeerIdentity(identity))
     throw new TypeError('Expected a valid PeerIdentity')
+  if (options.RTCPeerConnection !== undefined && typeof options.RTCPeerConnection !== 'function')
+    throw new TypeError('Invalid RTCPeerConnection constructor')
+  const PeerConnection: RTCPeerConnectionConstructor | undefined =
+    options.RTCPeerConnection ?? globalThis.RTCPeerConnection
+  if (typeof PeerConnection !== 'function') {
+    throw new Error(
+      'RTCPeerConnection is not available in this runtime; pass options.RTCPeerConnection'
+    )
+  }
   const baseIceServers = options.rtcConfig?.iceServers ?? defaultIceServers
   const rtcConfig: RTCConfiguration = {
     ...options.rtcConfig,
     iceServers: [...baseIceServers, ...(options.turnConfig ?? [])]
   }
   // Fail fast on malformed browser RTC configuration instead of retrying silently.
-  new RTCPeerConnection(rtcConfig).close()
+  new PeerConnection(rtcConfig).close()
 
   const needsRelay = rtcConfig.iceTransportPolicy === 'relay'
   const hasTurn =
@@ -895,7 +911,7 @@ export function joinRoom(name: string, options: RoomOptions): Room {
   function createLink(peer: Peer, attempt: number): Link {
     clearTimeout(peer.retry)
     delete peer.retry
-    const pc = new RTCPeerConnection(rtcConfig)
+    const pc = new PeerConnection!(rtcConfig)
     // Fixed stream IDs let both endpoints create identical channels without glare.
     let channels: Link['channels']
     try {
@@ -954,7 +970,10 @@ export function joinRoom(name: string, options: RoomOptions): Room {
     const earlyStreams: MediaStream[] = []
     pc.ontrack = (event) => {
       if (stopped || peer.link !== link) return
-      const stream = event.streams[0] ?? new MediaStream([event.track])
+      const stream =
+        event.streams[0] ??
+        (typeof MediaStream === 'function' ? new MediaStream([event.track]) : undefined)
+      if (!stream) return
       if (link.remoteStreams.has(stream.id) || link.remoteStreams.size >= maxRemoteStreamsPerPeer)
         return
       link.remoteStreams.set(stream.id, stream)
@@ -1792,12 +1811,11 @@ export function joinRoom(name: string, options: RoomOptions): Room {
             )
             result.set(id, 'accepted')
           } catch (error) {
-            result.set(
-              id,
-              error instanceof DOMException && error.name === 'OperationError'
-                ? 'busy'
-                : 'unavailable'
-            )
+            const isOpError =
+              ((typeof DOMException === 'function' && error instanceof DOMException) ||
+                error instanceof Error) &&
+              error.name === 'OperationError'
+            result.set(id, isOpError ? 'busy' : 'unavailable')
           }
         }
       }

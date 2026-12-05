@@ -148,17 +148,18 @@ Creates a room, assigns a random peer ID (`room.id`), and immediately starts loo
 - `name`: Room name. Must match `^[a-zA-Z0-9_-]{1,64}$`.
 - Throws an error immediately if `name`, `appId`, `password`, timeouts, `maxPeers`, or `rtcConfig` are invalid.
 
-| `RoomOptions` field     | Type                      | Default             | Purpose                                                                                                          |
-| ----------------------- | ------------------------- | ------------------- | ---------------------------------------------------------------------------------------------------------------- |
-| `signaling`             | `Signaling`               | _(required)_        | Adapter that helps browsers find each other and start direct connections.                                        |
-| `appId`                 | `string`                  | `'meshpost'`        | Keeps your app's rooms separate from other apps on the same relay (`[a-zA-Z0-9._-]{1,64}`).                      |
-| `password`              | `string`                  | `undefined`         | Optional shared password. Isolates rooms and end-to-end encrypts setup messages on MQTT, Nostr, & WebSocket.     |
-| `turnConfig`            | `readonly RTCIceServer[]` | `[]`                | Extra TURN (or STUN) servers appended to `rtcConfig.iceServers` (or `defaultIceServers` when omitted).           |
-| `rtcConfig`             | `RTCConfiguration`        | `defaultIceServers` | Custom WebRTC config. Keeps `defaultIceServers` unless you set `iceServers` (pass `{ iceServers: [] }` offline). |
-| `handshakeTimeoutMs`    | `number`                  | `35_000`            | Max time to wait per connection attempt before retrying.                                                         |
-| `iceGatheringTimeoutMs` | `number`                  | `2_500`             | Max time to wait for network addresses before starting a connection.                                             |
-| `maxPeers`              | `number`                  | `32`                | Maximum simultaneous peer connections.                                                                           |
-| `identity`              | `PeerIdentity`            | `undefined`         | Optional persistent WebCrypto `ECDSA P-256` identity proven to peers over each WebRTC link (`room.peerUserId`).  |
+| `RoomOptions` field     | Type                           | Default                        | Purpose                                                                                                          |
+| ----------------------- | ------------------------------ | ------------------------------ | ---------------------------------------------------------------------------------------------------------------- |
+| `signaling`             | `Signaling`                    | _(required)_                   | Adapter that helps browsers find each other and start direct connections.                                        |
+| `appId`                 | `string`                       | `'meshpost'`                   | Keeps your app's rooms separate from other apps on the same relay (`[a-zA-Z0-9._-]{1,64}`).                      |
+| `password`              | `string`                       | `undefined`                    | Optional shared password. Isolates rooms and end-to-end encrypts setup messages on MQTT, Nostr, & WebSocket.     |
+| `turnConfig`            | `readonly RTCIceServer[]`      | `[]`                           | Extra TURN (or STUN) servers appended to `rtcConfig.iceServers` (or `defaultIceServers` when omitted).           |
+| `rtcConfig`             | `RTCConfiguration`             | `defaultIceServers`            | Custom WebRTC config. Keeps `defaultIceServers` unless you set `iceServers` (pass `{ iceServers: [] }` offline). |
+| `handshakeTimeoutMs`    | `number`                       | `35_000`                       | Max time to wait per connection attempt before retrying.                                                         |
+| `iceGatheringTimeoutMs` | `number`                       | `2_500`                        | Max time to wait for network addresses before starting a connection.                                             |
+| `maxPeers`              | `number`                       | `32`                           | Maximum simultaneous peer connections.                                                                           |
+| `identity`              | `PeerIdentity`                 | `undefined`                    | Optional persistent WebCrypto `ECDSA P-256` identity proven to peers over each WebRTC link (`room.peerUserId`).  |
+| `RTCPeerConnection`     | `RTCPeerConnectionConstructor` | `globalThis.RTCPeerConnection` | Optional custom `RTCPeerConnection` constructor for headless runtimes (Node.js, Bun, Deno) or tests.             |
 
 ### `Room`
 
@@ -444,9 +445,9 @@ const results = await files.send(fileBytes, {
 
 ### Signaling exports
 
-- `mqttSignaling({ urls?, appId?, password?, privateTopic?, handshakeTimeoutMs? })` — Connects browsers across different devices and networks using built-in public MQTT relay servers (`defaultMqttRelays`), with optional `AES-256-GCM` E2E encryption and `privateTopic` topic hiding.
-- `nostrSignaling({ urls?, appId?, password?, privateTopic?, handshakeTimeoutMs? })` — Zero-server signaling over public **port-443** NIP-01 Nostr relays (`defaultNostrRelays`) using ephemeral `kind: 25050` events (never persisted by relays), pure-TS BIP-340 Schnorr signatures (0 dependencies, tree-shakeable), and optional `AES-256-GCM` E2E encryption + `privateTopic` tag hiding.
-- `wsSignaling(url, { reconnect?, handshakeTimeoutMs?, pingIntervalMs?, encrypt?, privateTopic? })` — Connects browsers through your own WebSocket (`ws://` / `wss://`) signaling server (defaults: `reconnect: true`, `handshakeTimeoutMs: 10_000`, `pingIntervalMs: 25_000`, `encrypt: true`, `privateTopic: false`). Automatically appends `?room=<roomKey>` for stateless per-room sharding and E2E-encrypts signaling (`box` envelopes) when `password` is set. See [examples/ws-worker/](examples/ws-worker/README.md) for a ready-to-deploy Cloudflare Worker + Durable Object (WebSocket Hibernation) relay, or [examples/serve.mjs](examples/serve.mjs) for Node.js.
+- `mqttSignaling({ urls?, appId?, password?, privateTopic?, handshakeTimeoutMs?, WebSocket? })` — Connects browsers across different devices and networks using built-in public MQTT relay servers (`defaultMqttRelays`), with optional `AES-256-GCM` E2E encryption, `privateTopic` topic hiding, and optional custom `WebSocket` constructor injection.
+- `nostrSignaling({ urls?, appId?, password?, privateTopic?, handshakeTimeoutMs?, WebSocket? })` — Zero-server signaling over public **port-443** NIP-01 Nostr relays (`defaultNostrRelays`) using ephemeral `kind: 25050` events (never persisted by relays), pure-TS BIP-340 Schnorr signatures (0 dependencies, tree-shakeable), optional `AES-256-GCM` E2E encryption + `privateTopic` tag hiding, and optional custom `WebSocket` constructor injection.
+- `wsSignaling(url, { reconnect?, handshakeTimeoutMs?, pingIntervalMs?, encrypt?, privateTopic?, WebSocket? })` — Connects browsers through your own WebSocket (`ws://` / `wss://`) signaling server (defaults: `reconnect: true`, `handshakeTimeoutMs: 10_000`, `pingIntervalMs: 25_000`, `encrypt: true`, `privateTopic: false`). Automatically appends `?room=<roomKey>` for stateless per-room sharding and E2E-encrypts signaling (`box` envelopes) when `password` is set. See [examples/ws-worker/](examples/ws-worker/README.md) for a ready-to-deploy Cloudflare Worker + Durable Object (WebSocket Hibernation) relay, or [examples/serve.mjs](examples/serve.mjs) for Node.js.
 - `withLocalTabs(primary)` — Decorates a network signaling adapter (`mqttSignaling()`, `wsSignaling()`, etc.) with instant same-browser `BroadcastChannel` discovery (`tabSignaling()`) while **preserving `primary`'s `SignalingState`** for `room.signalingState` / `room.onSignalingChange` (avoiding a stuck `'online'` state when internet connectivity drops, while still connecting local tabs offline). Safely falls back to `primary` on `file:` / opaque origins or when `BroadcastChannel` is unavailable.
 - `combineSignaling(...adapters)` — Combines multiple `Signaling` adapters, merging peer rosters and keeping discovery online as long as any child adapter is online (e.g. `combineSignaling(wsSignaling('wss://primary.example/ws'), mqttSignaling())`).
 - `tabSignaling()` — Connects tabs open to the same site (same protocol, domain, and port) in the same browser. Works offline with no server.
@@ -471,6 +472,46 @@ const room = joinRoom('lobby', {
   appId: 'my-app',
   signaling: withLocalTabs(mqttSignaling()),
   turnConfig
+})
+```
+
+### Subpath exports & bundler-free `<script type="importmap">`
+
+Every feature module is available as a dedicated subpath export (`@dimchansky/meshpost/room`, `/channel`, `/rpc`, `/state`, `/blob`, `/voice`, `/turn`, `/identity`, `/mqtt`, `/nostr`, `/ws`, `/tabs`, `/manual`, `/combine`, `/signaling`) so bundler-free `<script type="importmap">` apps only download the modules they actually import:
+
+```html
+<script type="importmap">
+  {
+    "imports": {
+      "@dimchansky/meshpost/room": "https://cdn.jsdelivr.net/npm/@dimchansky/meshpost/dist/room.js",
+      "@dimchansky/meshpost/nostr": "https://cdn.jsdelivr.net/npm/@dimchansky/meshpost/dist/nostr.js",
+      "@dimchansky/meshpost/channel": "https://cdn.jsdelivr.net/npm/@dimchansky/meshpost/dist/channel.js"
+    }
+  }
+</script>
+<script type="module">
+  import { joinRoom } from '@dimchansky/meshpost/room'
+  import { nostrSignaling } from '@dimchansky/meshpost/nostr'
+  import { createCodecChannel, textCodec } from '@dimchansky/meshpost/channel'
+
+  const room = joinRoom('lobby', { password: 'secret', signaling: nostrSignaling() })
+  const chat = createCodecChannel(room, 'chat', textCodec, { delivery: 'reliable' })
+</script>
+```
+
+### Headless peers (Node.js 22+, Bun, Deno)
+
+Inject a userland `RTCPeerConnection` implementation (such as `werift` or `@roamhq/wrtc`) — and optionally a custom `WebSocket` constructor — without mutating `globalThis`:
+
+```ts
+import { RTCPeerConnection } from 'werift'
+import { joinRoom } from '@dimchansky/meshpost/room'
+import { wsSignaling } from '@dimchansky/meshpost/ws'
+
+const botRoom = joinRoom('game-1', {
+  password: 'secret',
+  RTCPeerConnection,
+  signaling: wsSignaling('wss://relay.example/ws') // Node 22+, Bun, & Deno provide global WebSocket (or pass { WebSocket })
 })
 ```
 
@@ -542,10 +583,10 @@ To use an already-installed Google Chrome instead of downloading Chromium, run `
 
 For full limits, wire protocol details, edge cases, and the security model, read [docs/behavior.md](docs/behavior.md).
 
-## Browser support
+## Runtime support
 
-- Runs in modern browsers (Chrome, Firefox, Safari) with WebRTC `RTCDataChannel`, `WebSocket`, and `BroadcastChannel`. Meshpost is a browser library (not for Node.js).
-- `mqttSignaling()`, `nostrSignaling()`, and `wsSignaling()` (unless `encrypt: false`) with `password` use browser Web Crypto (`crypto.subtle`), which requires `https://` or `http://localhost` (`127.0.0.1`).
+- Runs in modern browsers (Chrome, Firefox, Safari) with WebRTC `RTCDataChannel`, `WebSocket`, and `BroadcastChannel`, as well as headless runtimes (Node.js 22+, Bun, Deno) when passing `RTCPeerConnection` (and optional `WebSocket`) constructors.
+- `mqttSignaling()`, `nostrSignaling()`, and `wsSignaling()` (unless `encrypt: false`) with `password` — as well as `createIdentity()` — use Web Crypto (`crypto.subtle`), which in browsers requires `https://` or `http://localhost` (`127.0.0.1`).
 
 ## License
 

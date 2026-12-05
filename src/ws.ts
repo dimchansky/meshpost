@@ -13,7 +13,8 @@ import {
   namespaceHash,
   type Discovery,
   type Signal,
-  type Signaling
+  type Signaling,
+  type WebSocketConstructor
 } from './signaling.js'
 
 export interface WsSignalingOptions {
@@ -36,8 +37,11 @@ export interface WsSignalingOptions {
    * @default false
    */
   privateTopic?: boolean
+  /** Optional custom `WebSocket` constructor for headless runtimes or custom transports. */
+  WebSocket?: WebSocketConstructor
 }
 
+const wsOpen = 1
 const maxFrameBytes = 128 * 1024
 const maxPeers = 256
 const maxEncryptQueueDepth = 128
@@ -85,8 +89,15 @@ export function wsSignaling(url: string, options: WsSignalingOptions = {}): Sign
   if (options.privateTopic !== undefined && typeof options.privateTopic !== 'boolean') {
     throw new TypeError('Invalid privateTopic option')
   }
+  if (options.WebSocket !== undefined && typeof options.WebSocket !== 'function') {
+    throw new TypeError('Invalid WebSocket constructor')
+  }
 
   return (discovery: Discovery) => {
+    const WsCtor: WebSocketConstructor | undefined = options.WebSocket ?? globalThis.WebSocket
+    if (typeof WsCtor !== 'function') {
+      throw new Error('WebSocket is not available in this runtime; pass options.WebSocket')
+    }
     const password = discovery.password
     const encrypt = options.encrypt ?? true
     const privateTopic = options.privateTopic ?? false
@@ -186,7 +197,7 @@ export function wsSignaling(url: string, options: WsSignalingOptions = {}): Sign
     }
 
     const sendJson = (payload: unknown): boolean => {
-      if (closed || !ws || ws.readyState !== WebSocket.OPEN) return false
+      if (closed || !ws || ws.readyState !== wsOpen) return false
       try {
         ws.send(JSON.stringify(payload))
         return true
@@ -224,7 +235,7 @@ export function wsSignaling(url: string, options: WsSignalingOptions = {}): Sign
         if (!targetUrl.searchParams.has('room')) {
           targetUrl.searchParams.set('room', roomKey)
         }
-        socket = new WebSocket(targetUrl.toString())
+        socket = new WsCtor(targetUrl.toString())
       } catch {
         reportOffline('WebSocket signaling connection failed')
         scheduleReconnect()
@@ -452,12 +463,7 @@ export function wsSignaling(url: string, options: WsSignalingOptions = {}): Sign
       trickle: true,
       send(to: string, signal: Signal) {
         if (!useEncryption) return sendJson({ type: 'signal', to, signal })
-        if (
-          closed ||
-          !ws ||
-          ws.readyState !== WebSocket.OPEN ||
-          pendingSendCount >= maxEncryptQueueDepth
-        ) {
+        if (closed || !ws || ws.readyState !== wsOpen || pendingSendCount >= maxEncryptQueueDepth) {
           return false
         }
         const targetSocket = ws
@@ -466,16 +472,15 @@ export function wsSignaling(url: string, options: WsSignalingOptions = {}): Sign
         pendingSendCount++
         sendChain = sendChain
           .then(async () => {
-            if (closed || ws !== targetSocket || targetSocket.readyState !== WebSocket.OPEN) return
+            if (closed || ws !== targetSocket || targetSocket.readyState !== wsOpen) return
             const key = resolvedKey ?? (keysPromise ? (await keysPromise).aeadKey : undefined)
-            if (!key || closed || ws !== targetSocket || targetSocket.readyState !== WebSocket.OPEN)
-              return
+            if (!key || closed || ws !== targetSocket || targetSocket.readyState !== wsOpen) return
             const boxed = await sealEnvelope(
               key,
               { mid, ts, signal },
               'meshpost/1/ws:' + roomKey + ':' + discovery.self + ':' + to
             )
-            if (closed || ws !== targetSocket || targetSocket.readyState !== WebSocket.OPEN) return
+            if (closed || ws !== targetSocket || targetSocket.readyState !== wsOpen) return
             try {
               targetSocket.send(JSON.stringify({ type: 'signal', to, box: toBase64Url(boxed) }))
             } catch {
@@ -499,7 +504,7 @@ export function wsSignaling(url: string, options: WsSignalingOptions = {}): Sign
         const current = ws
         ws = undefined
         if (current) {
-          if (current.readyState === WebSocket.OPEN) {
+          if (current.readyState === wsOpen) {
             try {
               current.send(JSON.stringify({ type: 'leave' }))
             } catch {
