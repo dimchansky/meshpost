@@ -19,6 +19,7 @@ export function createVoiceController({
   onChange
 }) {
   let activeVoice = null
+  let lastSnapshot = null
   let unsubscribe = null
   let prevMicActive = false
   let stoppingManually = false
@@ -184,13 +185,15 @@ export function createVoiceController({
     attach(voice) {
       unsubscribe?.()
       activeVoice = voice
-      prevMicActive = voice.micStatus === 'live' || voice.micStatus === 'muted'
+      lastSnapshot = voice.getSnapshot()
+      prevMicActive = lastSnapshot.micStatus === 'live' || lastSnapshot.micStatus === 'muted'
       if (!deviceChangeAttached && typeof navigator !== 'undefined') {
         navigator.mediaDevices?.addEventListener?.('devicechange', onDeviceChange)
         deviceChangeAttached = true
       }
-      syncUi(voice.getSnapshot())
+      syncUi(lastSnapshot)
       unsubscribe = voice.onChange((snapshot) => {
+        lastSnapshot = snapshot
         const nowActive = snapshot.micStatus === 'live' || snapshot.micStatus === 'muted'
         if (prevMicActive && snapshot.micStatus === 'off' && !stoppingManually) {
           onStatusMessage('Microphone disconnected', true)
@@ -200,17 +203,24 @@ export function createVoiceController({
         onChange()
       })
     },
-    hasRemoteAudio: (peerId) => Boolean(activeVoice?.remotePeers.includes(peerId)),
-    isSpeaking: (peerId) => Boolean(activeVoice?.speakingPeers.includes(peerId)),
-    isSelfSpeaking: () => Boolean(activeVoice?.selfSpeaking),
-    isPeerMuted: (peerId) => Boolean(activeVoice?.isPeerMuted(peerId)),
+    hasRemoteAudio: (peerId) => Boolean(lastSnapshot?.remotePeers.includes(peerId)),
+    isSpeaking: (peerId) =>
+      Boolean(
+        lastSnapshot &&
+          !lastSnapshot.deafened &&
+          !lastSnapshot.mutedPeers.includes(peerId) &&
+          lastSnapshot.speakingPeers.includes(peerId)
+      ),
+    isSelfSpeaking: () => Boolean(lastSnapshot?.selfSpeaking),
+    isPeerMuted: (peerId) => Boolean(lastSnapshot?.mutedPeers.includes(peerId)),
     setPeerMuted: (peerId, muted) => activeVoice?.setPeerMuted(peerId, muted),
-    getPeerVolume: (peerId) => activeVoice?.getPeerVolume(peerId) ?? 1,
+    getPeerVolume: (peerId) => lastSnapshot?.peerVolumes[peerId] ?? 1,
     setPeerVolume: (peerId, vol) => activeVoice?.setPeerVolume(peerId, vol),
     reset() {
       unsubscribe?.()
       unsubscribe = null
       activeVoice = null
+      lastSnapshot = null
       prevMicActive = false
       stoppingManually = false
       enumerateEpoch++

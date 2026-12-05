@@ -6086,3 +6086,134 @@ test('publicSignaling multi-wsUrls + subpath import + validation and combineSign
     await Promise.all([ctxA.close(), ctxB.close(), mqttBroker.close(), nostrRelay.close()])
   }
 })
+
+test('v0.4.2 Step 1: voice switchDevice clears error, preserves ideal vs exact constraints, and exposes peerVolumes in VoiceSnapshot', async ({
+  context
+}) => {
+  const page = await context.newPage()
+  await page.goto(origin)
+  await page.addScriptTag({ content: library })
+
+  const res = await page.evaluate(async () => {
+    const calls = []
+    let failNext = false
+    const makeStream = (devId) => {
+      const ctx = new AudioContext()
+      const dest = ctx.createMediaStreamDestination()
+      const track = dest.stream.getAudioTracks()[0]
+      track.getSettings = () => ({ deviceId: devId })
+      return { stream: dest.stream, ctx }
+    }
+    const createdCtxs = []
+    const origGum = navigator.mediaDevices?.getUserMedia?.bind(navigator.mediaDevices)
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: {
+        async getUserMedia(constraints) {
+          calls.push(structuredClone(constraints))
+          if (failNext) {
+            failNext = false
+            const err = new DOMException('Device not found', 'OverconstrainedError')
+            throw err
+          }
+          const dev = constraints?.audio?.deviceId
+          const resolvedId =
+            typeof dev === 'string'
+              ? dev
+              : typeof dev?.exact === 'string'
+                ? dev.exact
+                : typeof dev?.ideal === 'string'
+                  ? dev.ideal
+                  : 'sys-default-1'
+          const built = makeStream(resolvedId)
+          createdCtxs.push(built.ctx)
+          return built.stream
+        }
+      }
+    })
+
+    try {
+      const room = Meshpost.joinRoom('voice-step1', {
+        rtcConfig: { iceServers: [] },
+        signaling: Meshpost.tabSignaling()
+      })
+
+      // 1. audioConstraints.deviceId.ideal must NOT be forced to exact
+      const vIdeal = Meshpost.createVoice(room, {
+        audioConstraints: { deviceId: { ideal: 'usb-ideal' } }
+      })
+      const idealSnapshots = []
+      vIdeal.onChange((s) => idealSnapshots.push(s))
+
+      await vIdeal.startMic()
+      vIdeal.stopMic()
+
+      // 2. Peer volumes reflected immutably & sparsely in VoiceSnapshot and voice.peerVolumes
+      vIdeal.setPeerVolume('peer-a', 0.4)
+      const snapAfterVol = idealSnapshots[idealSnapshots.length - 1]
+      const volFrozen = Object.isFrozen(snapAfterVol.peerVolumes)
+      const volVal = snapAfterVol.peerVolumes['peer-a']
+      const getterVal = vIdeal.peerVolumes['peer-a']
+      vIdeal.setPeerVolume('peer-a', 1)
+      const snapAfterReset = idealSnapshots[idealSnapshots.length - 1]
+
+      // 3. switchDevice() from 'error' resets micStatus -> 'off' and micError -> null
+      failNext = true
+      await vIdeal.switchDevice('broken-mic')
+      const errStatus = await vIdeal.startMic()
+      const errCodeBefore = vIdeal.micError?.code ?? null
+      const statusAfterSwitch = await vIdeal.switchDevice(null)
+      const errAfterSwitch = vIdeal.micError
+      const devAfterSwitch = vIdeal.deviceId
+
+      // 4. Acquiring system default -> stopMic -> startMic must keep { ideal }, NOT { exact }
+      await vIdeal.startMic()
+      vIdeal.stopMic()
+      await vIdeal.startMic()
+
+      // 5. Explicit live switchDevice('usb-2') uses { exact: 'usb-2' }, then switchDevice(null) drops exact
+      await vIdeal.switchDevice('usb-2')
+      await vIdeal.switchDevice(null)
+      vIdeal.stopMic()
+      await vIdeal.startMic()
+
+      vIdeal.close()
+      room.leave()
+
+      return {
+        calls: calls.map((c) => c.audio?.deviceId ?? null),
+        volFrozen,
+        volVal,
+        getterVal,
+        resetKeys: Object.keys(snapAfterReset.peerVolumes),
+        errStatus,
+        errCodeBefore,
+        statusAfterSwitch,
+        errAfterSwitch,
+        devAfterSwitch
+      }
+    } finally {
+      for (const c of createdCtxs) await c.close().catch(() => {})
+      if (origGum) navigator.mediaDevices.getUserMedia = origGum
+    }
+  })
+
+  expect(res.calls).toEqual([
+    { ideal: 'usb-ideal' }, // 1. initial ideal preserved
+    { exact: 'broken-mic' }, // 3. explicit switchDevice before failed startMic
+    null, // 4a. system default after switchDevice(null)
+    { ideal: 'sys-default-1' }, // 4b. stopMic -> startMic preserves ideal (not exact!)
+    { exact: 'usb-2' }, // 5a. explicit live switchDevice('usb-2') uses exact
+    null, // 5b. live switchDevice(null) uses system default
+    { ideal: 'sys-default-1' } // 5c. subsequent stopMic -> startMic stays ideal!
+  ])
+  expect(res.volFrozen).toBe(true)
+  expect(res.volVal).toBe(0.4)
+  expect(res.getterVal).toBe(0.4)
+  expect(res.resetKeys).toEqual([])
+  expect(res.errStatus).toBe('error')
+  expect(res.errCodeBefore).toBe('not-found')
+  expect(res.statusAfterSwitch).toBe('off')
+  expect(res.errAfterSwitch).toBeNull()
+  expect(res.devAfterSwitch).toBeNull()
+})

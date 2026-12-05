@@ -35,8 +35,11 @@ export interface VoiceSnapshot {
   readonly volume: number
   readonly selfSpeaking: boolean
   readonly remotePeers: readonly string[]
+  /** Remote peer IDs whose incoming audio currently exceeds `speakingThreshold` (independent of `deafened` / `mutedPeers`). */
   readonly speakingPeers: readonly string[]
   readonly mutedPeers: readonly string[]
+  /** Sparse map of overridden per-peer playback volumes (`!== 1`). Peers absent from this map default to `1`. */
+  readonly peerVolumes: Readonly<Record<string, number>>
 }
 
 /** Configuration options for `createVoice()`. */
@@ -334,28 +337,33 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
   const speakingDetection = options?.speakingDetection !== false
 
   let selectedDeviceId: string | null = null
+  let selectedDeviceExact = false
   if (typeof baseConstraints === 'object' && baseConstraints.deviceId !== undefined) {
     const rawDev = baseConstraints.deviceId
     if (typeof rawDev === 'string' && rawDev.trim().length > 0) {
       selectedDeviceId = rawDev
+      selectedDeviceExact = false
     } else if (rawDev && typeof rawDev === 'object' && !Array.isArray(rawDev)) {
-      const candidate =
-        typeof rawDev.exact === 'string'
-          ? rawDev.exact
-          : typeof rawDev.ideal === 'string'
-            ? rawDev.ideal
-            : null
-      if (candidate && candidate.trim().length > 0) selectedDeviceId = candidate
+      if (typeof rawDev.exact === 'string' && rawDev.exact.trim().length > 0) {
+        selectedDeviceId = rawDev.exact
+        selectedDeviceExact = true
+      } else if (typeof rawDev.ideal === 'string' && rawDev.ideal.trim().length > 0) {
+        selectedDeviceId = rawDev.ideal
+        selectedDeviceExact = false
+      }
     }
   }
 
-  function buildAudioConstraints(deviceOverride: string | null): MediaTrackConstraints | boolean {
+  function buildAudioConstraints(
+    deviceOverride: string | null,
+    exact: boolean
+  ): MediaTrackConstraints | boolean {
     if (deviceOverride !== null) {
       const base =
         typeof baseConstraints === 'object'
           ? { ...baseConstraints }
           : { ...defaultAudioConstraints }
-      base.deviceId = { exact: deviceOverride }
+      base.deviceId = exact ? { exact: deviceOverride } : { ideal: deviceOverride }
       return base
     }
     if (baseConstraints === true) return true
@@ -409,6 +417,10 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
     }
   }
 
+  function buildPeerVolumes(): Readonly<Record<string, number>> {
+    return Object.freeze(Object.fromEntries(peerVolumes))
+  }
+
   function buildSnapshot(): VoiceSnapshot {
     return Object.freeze({
       micStatus,
@@ -420,7 +432,8 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
       selfSpeaking,
       remotePeers: Object.freeze([...remotePeers.keys()]),
       speakingPeers: Object.freeze([...speakingPeers]),
-      mutedPeers: Object.freeze([...mutedPeers])
+      mutedPeers: Object.freeze([...mutedPeers]),
+      peerVolumes: buildPeerVolumes()
     })
   }
 
@@ -729,6 +742,7 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
 
     const epoch = ++micEpoch
     const requestedDeviceId = selectedDeviceId
+    const requestedDeviceExact = selectedDeviceExact
     micStatus = 'requesting'
     micError = null
     emitChange()
@@ -740,7 +754,7 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
       let stream: MediaStream
       try {
         stream = await navigator.mediaDevices.getUserMedia({
-          audio: buildAudioConstraints(requestedDeviceId)
+          audio: buildAudioConstraints(requestedDeviceId, requestedDeviceExact)
         })
       } catch (err) {
         if (closed || epoch !== micEpoch) return 'off'
@@ -983,6 +997,9 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
     get mutedPeers() {
       return Object.freeze([...mutedPeers])
     },
+    get peerVolumes() {
+      return buildPeerVolumes()
+    },
     getSnapshot: buildSnapshot,
     toggleMic(): Promise<MicStatus> {
       if (closed) return Promise.resolve('off')
@@ -1052,11 +1069,19 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
         switchEpoch++
         inFlightMic = null
         selectedDeviceId = nextDeviceId
+        selectedDeviceExact = nextDeviceId !== null
         return acquireMic()
       }
       if (!localStream || (micStatus !== 'live' && micStatus !== 'muted')) {
-        if (selectedDeviceId !== nextDeviceId) {
-          selectedDeviceId = nextDeviceId
+        const hadError = micStatus === 'error' || micError !== null
+        const deviceChanged = selectedDeviceId !== nextDeviceId
+        selectedDeviceId = nextDeviceId
+        selectedDeviceExact = nextDeviceId !== null
+        if (hadError) {
+          micStatus = 'off'
+          micError = null
+        }
+        if (hadError || deviceChanged) {
           emitChange()
         }
         return micStatus
@@ -1078,7 +1103,7 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
       let newStream: MediaStream
       try {
         newStream = await navigator.mediaDevices.getUserMedia({
-          audio: buildAudioConstraints(nextDeviceId)
+          audio: buildAudioConstraints(nextDeviceId, nextDeviceId !== null)
         })
       } catch (err) {
         if (closed) return 'off'
@@ -1179,6 +1204,7 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
         selectedDeviceId =
           nextDeviceId ??
           (typeof actualDeviceId === 'string' && actualDeviceId.length > 0 ? actualDeviceId : null)
+        selectedDeviceExact = nextDeviceId !== null
         micError = null
         emitChange()
         resultStatus = micStatus
