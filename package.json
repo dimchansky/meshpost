@@ -1,6 +1,6 @@
 {
   "name": "@dimchansky/meshpost",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "author": "Dmitrij Koniajev",
   "license": "MIT",
   "type": "module",
@@ -98,6 +98,10 @@
     "./combine": {
       "types": "./dist/combine.d.ts",
       "import": "./dist/combine.js"
+    },
+    "./public": {
+      "types": "./dist/public.d.ts",
+      "import": "./dist/public.js"
     },
     "./signaling": {
       "types": "./dist/signaling.d.ts",

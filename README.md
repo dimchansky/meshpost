@@ -32,15 +32,16 @@ Meshpost connects peers directly over WebRTC to exchange binary packets, typed m
 2. Import `joinRoom` and a signaling adapter (used only to help browsers find each other) in your browser app (use `@dimchansky/meshpost` if installed as a package, or `./dist/index.js` from a local build):
 
    ```ts
-   import { joinRoom, mqttSignaling } from '@dimchansky/meshpost'
+   import { joinRoom, publicSignaling } from '@dimchansky/meshpost'
 
    const encoder = new TextEncoder()
    const decoder = new TextDecoder()
 
-   // Join a room. Browsers with the same appId and room name connect automatically.
+   // Join a room. Browsers with the same appId and room name connect automatically
+   // over local tabs + public MQTT + port-443 Nostr relays (plus optional wsUrls).
    const room = joinRoom('lobby', {
      appId: 'my-chat-app',
-     signaling: mqttSignaling()
+     signaling: publicSignaling()
    })
 
    room.onPeerJoin((peerId) => console.log('Joined:', peerId))
@@ -92,16 +93,18 @@ Meshpost connects peers directly over WebRTC to exchange binary packets, typed m
 
 Browsers need a signaling adapter only to find each other and start the connection. After that, data travels directly between browsers.
 
-| Adapter                      | Best for                                                                      | Server needed?      |
-| ---------------------------- | ----------------------------------------------------------------------------- | ------------------- |
-| `mqttSignaling(options?)`    | Different browsers, devices, and networks out of the box                      | No (public relays)  |
-| `nostrSignaling(options?)`   | Corporate/school Wi-Fi blocking MQTT ports (runs over port-443 `wss://`)      | No (public relays)  |
-| `wsSignaling(url, options?)` | Production apps with your own WebSocket relay (see `examples/ws-worker/`)     | Your WS / CF Worker |
-| `tabSignaling()`             | Multiple tabs in the same browser profile (works offline)                     | No                  |
-| `manualSignaling(outgoing)`  | Completely offline browsers (no network needed) by copying and pasting text   | No                  |
-| `withLocalTabs(primary)`     | Instant same-browser tabs + remote MQTT/Nostr/WS with accurate network state  | Same as `primary`   |
-| `combineSignaling(...list)`  | Composing multiple network adapters (e.g. `mqttSignaling` + `nostrSignaling`) | Depends on list     |
-| Custom `Signaling`           | Custom transports (such as Server-Sent Events or an existing backend channel) | Your server         |
+| Adapter                           | Best for                                                                              | Server needed?      |
+| --------------------------------- | ------------------------------------------------------------------------------------- | ------------------- |
+| `publicSignaling(options?)`       | All-in-one preset: local tabs + MQTT + port-443 Nostr + optional fast `wsUrls`        | No (optional WS)    |
+| `mqttSignaling(options?)`         | Different browsers, devices, and networks out of the box                              | No (public relays)  |
+| `nostrSignaling(options?)`        | Corporate/school Wi-Fi blocking MQTT ports (runs over port-443 `wss://`)              | No (public relays)  |
+| `wsSignaling(url, options?)`      | Production apps with a primary WebSocket relay (see `examples/ws-worker/`)            | Your WS / CF Worker |
+| `optionalWsSignaling(url, opts?)` | Opportunistic WS fast-path inside `combineSignaling` (silent fallback if unreachable) | Optional WS         |
+| `tabSignaling()`                  | Multiple tabs in the same browser profile (works offline)                             | No                  |
+| `manualSignaling(outgoing)`       | Completely offline browsers (no network needed) by copying and pasting text           | No                  |
+| `withLocalTabs(primary)`          | Instant same-browser tabs + remote MQTT/Nostr/WS with accurate network state          | Same as `primary`   |
+| `combineSignaling(...list)`       | Composing multiple network adapters (e.g. `mqttSignaling` + `nostrSignaling`)         | Depends on list     |
+| Custom `Signaling`                | Custom transports (such as Server-Sent Events or an existing backend channel)         | Your server         |
 
 ### Local tabs (`tabSignaling`)
 
@@ -442,15 +445,17 @@ const results = await files.send(fileBytes, {
 
 ### Signaling exports
 
+- `publicSignaling({ wsUrls?, mqtt?, nostr?, localTabs?, wsEncrypt?, privateTopic?, appId?, wsHandshakeTimeoutMs?, handshakeTimeoutMs?, WebSocket? })` — Ready-made URL-agnostic composite adapter combining `mqttSignaling()` + port-443 `nostrSignaling()`, wrapped in `withLocalTabs(...)` (defaults: `mqtt: true`, `nostr: true`, `localTabs: true`, `wsEncrypt: true`, `privateTopic: false`, `wsHandshakeTimeoutMs: 4_000`, `handshakeTimeoutMs: 10_000`), plus zero or more app-supplied opportunistic WebSocket relays (`wsUrls?: string | readonly string[]`, max `8` unique URLs). Any unreachable or `403`-rejected `wsUrls` entry closes silently without reconnect storms while public relays carry the room.
 - `mqttSignaling({ urls?, appId?, password?, privateTopic?, handshakeTimeoutMs?, WebSocket? })` — Connects browsers across different devices and networks using built-in public MQTT relay servers (`defaultMqttRelays`), with optional `AES-256-GCM` E2E encryption, `privateTopic` topic hiding, and optional custom `WebSocket` constructor injection.
 - `nostrSignaling({ urls?, appId?, password?, privateTopic?, handshakeTimeoutMs?, WebSocket? })` — Zero-server signaling over public **port-443** NIP-01 Nostr relays (`defaultNostrRelays`) using ephemeral `kind: 25050` events (never persisted by relays), pure-TS BIP-340 Schnorr signatures (0 dependencies, tree-shakeable), optional `AES-256-GCM` E2E encryption + `privateTopic` tag hiding, and optional custom `WebSocket` constructor injection.
 - `wsSignaling(url, { reconnect?, handshakeTimeoutMs?, pingIntervalMs?, encrypt?, privateTopic?, WebSocket? })` — Connects browsers through your own WebSocket (`ws://` / `wss://`) signaling server (defaults: `reconnect: true`, `handshakeTimeoutMs: 10_000`, `pingIntervalMs: 25_000`, `encrypt: true`, `privateTopic: false`). Automatically appends `?room=<roomKey>` for stateless per-room sharding and E2E-encrypts signaling (`box` envelopes) when `password` is set. See [examples/ws-worker/](examples/ws-worker/README.md) for a ready-to-deploy Cloudflare Worker + Durable Object (WebSocket Hibernation) relay, or [examples/serve.mjs](examples/serve.mjs) for Node.js.
+- `optionalWsSignaling(url, { handshakeTimeoutMs?, pingIntervalMs?, encrypt?, privateTopic?, WebSocket? })` — Opportunistic `wsSignaling` wrapper (`reconnect: false`, `4,000` ms default handshake timeout) that transitions cleanly to `'closed'` and suppresses `'signaling-error'` if unreachable while preserving `'decrypt-failed'` and `'clock-skew'` diagnostics.
 - `withLocalTabs(primary)` — Decorates a network signaling adapter (`mqttSignaling()`, `wsSignaling()`, etc.) with instant same-browser `BroadcastChannel` discovery (`tabSignaling()`) while **preserving `primary`'s `SignalingState`** for `room.signalingState` / `room.onSignalingChange` (avoiding a stuck `'online'` state when internet connectivity drops, while still connecting local tabs offline). Safely falls back to `primary` on `file:` / opaque origins or when `BroadcastChannel` is unavailable.
 - `combineSignaling(...adapters)` — Combines multiple `Signaling` adapters, merging peer rosters and keeping discovery online as long as any child adapter is online (e.g. `combineSignaling(wsSignaling('wss://primary.example/ws'), mqttSignaling())`).
 - `tabSignaling()` — Connects tabs open to the same site (same protocol, domain, and port) in the same browser. Works offline with no server.
 - `manualSignaling(outgoing)` — Connects completely offline browsers by copying and pasting text. Returns `{ signaling, contact(), accept(text), forget(peerId) }`.
 - `defaultIceServers` — Built-in Cloudflare and Google public servers (STUN) that help browsers find their public network address.
-- Custom adapter types and helpers: `Signaling`, `Discovery`, `SignalingSession`, `SignalingState`, `SignalingErrorCode`, `Signal`, `IceCandidatePayload`, `RoomError`, `RoomErrorCode`, `ListenOptions`, `ManualSignaling`, `MqttSignalingOptions`, `NostrSignalingOptions`, `WsSignalingOptions`, `RTCPeerConnectionConstructor`, `WebSocketConstructor`, `defaultMqttRelays`, `defaultNostrRelays`, `isSignal`, `isUuid`, and `withLoopbackFallback` (adds a local `127.0.0.1` fallback for same-machine connections).
+- Custom adapter types and helpers: `Signaling`, `Discovery`, `SignalingSession`, `SignalingState`, `SignalingErrorCode`, `Signal`, `IceCandidatePayload`, `RoomError`, `RoomErrorCode`, `ListenOptions`, `ManualSignaling`, `PublicSignalingOptions`, `MqttSignalingOptions`, `NostrSignalingOptions`, `WsSignalingOptions`, `OptionalWsSignalingOptions`, `RTCPeerConnectionConstructor`, `WebSocketConstructor`, `defaultMqttRelays`, `defaultNostrRelays`, `isSignal`, `isUuid`, and `withLoopbackFallback` (adds a local `127.0.0.1` fallback for same-machine connections).
 
 ## Connecting through strict firewalls (TURN)
 
@@ -474,7 +479,7 @@ const room = joinRoom('lobby', {
 
 ### Subpath exports & bundler-free `<script type="importmap">`
 
-Every feature module is available as a dedicated subpath export (`@dimchansky/meshpost/room`, `/channel`, `/rpc`, `/state`, `/blob`, `/voice`, `/turn`, `/identity`, `/mqtt`, `/nostr`, `/ws`, `/tabs`, `/manual`, `/combine`, `/signaling`) so bundler-free `<script type="importmap">` apps only download the modules they actually import:
+Every feature module is available as a dedicated subpath export (`@dimchansky/meshpost/room`, `/channel`, `/rpc`, `/state`, `/blob`, `/voice`, `/turn`, `/identity`, `/public`, `/mqtt`, `/nostr`, `/ws`, `/tabs`, `/manual`, `/combine`, `/signaling`) so bundler-free `<script type="importmap">` apps only download the modules they actually import:
 
 ```html
 <script type="importmap">

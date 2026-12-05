@@ -3,7 +3,7 @@
 //
 // This is the SINGLE file in the playground that uses @dimchansky/meshpost.
 // Read this file (plus ./relay.js) to see every library API in one place:
-//   - Signaling adapters & composition (withLocalTabs, combineSignaling, MQTT, Nostr :443, WS, Manual)
+//   - Signaling adapters & composition (publicSignaling, withLocalTabs, MQTT, Nostr :443, WS, Manual)
 //   - createIdentity() / exportIdentity() / importIdentity() for WebCrypto P-256 peer identity
 //   - fetchTurnCredentials() with built-in timeout & validation
 //   - joinRoom() with password encryption, verified peerUserId(), F5 session reclaim, & Trickle ICE
@@ -20,7 +20,7 @@
 // Uses granular `@dimchansky/meshpost/<subpath>` exports (importmap & tree-shaking ready):
 import { createBlobChannel } from '@dimchansky/meshpost/blob'
 import { createChannel, createCodecChannel, jsonCodec } from '@dimchansky/meshpost/channel'
-import { combineSignaling, withLocalTabs } from '@dimchansky/meshpost/combine'
+import { withLocalTabs } from '@dimchansky/meshpost/combine'
 import {
   createIdentity,
   exportIdentity,
@@ -28,8 +28,7 @@ import {
   isSerializedIdentity
 } from '@dimchansky/meshpost/identity'
 import { manualSignaling } from '@dimchansky/meshpost/manual'
-import { mqttSignaling } from '@dimchansky/meshpost/mqtt'
-import { nostrSignaling } from '@dimchansky/meshpost/nostr'
+import { publicSignaling } from '@dimchansky/meshpost/public'
 import { joinRoom } from '@dimchansky/meshpost/room'
 import { createRpc } from '@dimchansky/meshpost/rpc'
 import { createPeerState } from '@dimchansky/meshpost/state'
@@ -43,7 +42,7 @@ import {
   isPingResponse,
   isPresencePayload
 } from './codec.js'
-import { autoSignaling, optionalWsSignaling } from './relay.js'
+import { autoSignaling } from './relay.js'
 import { canEncryptSignaling, isLocalHost, validateRelayUrl } from './session.js'
 
 export {
@@ -55,31 +54,33 @@ export {
 }
 export const maxFileBytes = 8 * 1024 * 1024
 const hostedOrigin = 'https://dimchansky.github.io'
-const hostedWsRelayUrl = 'wss://meshpost-ws-relay.dimchansky.workers.dev/ws'
+const hostedWsRelays = ['wss://meshpost-ws-relay.dimchansky.workers.dev/ws']
 
-function buildPublicSignaling(
+function buildPublicSignaling({
   publicTransport,
   effectivePrivateTopic,
   customRelayUrl,
-  extraAdapters = []
-) {
+  localTabs = true,
+  wsUrls = [],
+  wsEncrypt = true
+}) {
   if (customRelayUrl) {
     const validated = validateRelayUrl(customRelayUrl)
-    return publicTransport === 'nostr'
-      ? nostrSignaling({ urls: [validated], privateTopic: effectivePrivateTopic })
-      : mqttSignaling({ urls: [validated], privateTopic: effectivePrivateTopic })
+    return publicSignaling({
+      localTabs,
+      privateTopic: effectivePrivateTopic,
+      mqtt: publicTransport === 'nostr' ? false : [validated],
+      nostr: publicTransport === 'nostr' ? [validated] : false
+    })
   }
-  if (publicTransport === 'nostr') {
-    return nostrSignaling({ privateTopic: effectivePrivateTopic })
-  }
-  if (publicTransport === 'mqtt') {
-    return mqttSignaling({ privateTopic: effectivePrivateTopic })
-  }
-  return combineSignaling(
-    ...extraAdapters,
-    mqttSignaling({ privateTopic: effectivePrivateTopic }),
-    nostrSignaling({ privateTopic: effectivePrivateTopic })
-  )
+  return publicSignaling({
+    wsUrls: publicTransport === 'auto' ? wsUrls : [],
+    wsEncrypt,
+    localTabs,
+    privateTopic: effectivePrivateTopic,
+    mqtt: publicTransport !== 'nostr',
+    nostr: publicTransport !== 'mqtt'
+  })
 }
 
 function pickSignaling({
@@ -106,40 +107,46 @@ function pickSignaling({
   }
   if (relayUrl) {
     return {
-      signaling: buildPublicSignaling(publicTransport, effectivePrivateTopic, relayUrl),
+      signaling: buildPublicSignaling({
+        publicTransport,
+        effectivePrivateTopic,
+        customRelayUrl: relayUrl,
+        localTabs: false
+      }),
       manual: undefined,
       effectivePrivateTopic
     }
   }
   if (location.protocol === 'file:') {
     return {
-      signaling: buildPublicSignaling(publicTransport, effectivePrivateTopic),
+      signaling: buildPublicSignaling({
+        publicTransport,
+        effectivePrivateTopic,
+        localTabs: false
+      }),
       manual: undefined,
       effectivePrivateTopic
     }
   }
   if (!isLocalHost(location.hostname)) {
-    const hostedFastPath =
-      location.origin === hostedOrigin && publicTransport === 'auto'
-        ? [
-            optionalWsSignaling(hostedWsRelayUrl, {
-              encrypt: canEncrypt,
-              privateTopic: effectivePrivateTopic
-            })
-          ]
-        : []
-    // Combine instant same-browser tabs with hosted Cloudflare WS (on dimchansky.github.io) + MQTT + port-443 Nostr.
     return {
-      signaling: withLocalTabs(
-        buildPublicSignaling(publicTransport, effectivePrivateTopic, undefined, hostedFastPath)
-      ),
+      signaling: buildPublicSignaling({
+        publicTransport,
+        effectivePrivateTopic,
+        wsUrls: location.origin === hostedOrigin ? hostedWsRelays : [],
+        wsEncrypt: canEncrypt
+      }),
       manual: undefined,
       effectivePrivateTopic
     }
   }
   if (publicTransport === 'nostr' || publicTransport === 'mqtt') {
     return {
-      signaling: withLocalTabs(buildPublicSignaling(publicTransport, effectivePrivateTopic)),
+      signaling: buildPublicSignaling({
+        publicTransport,
+        effectivePrivateTopic,
+        wsEncrypt: canEncrypt
+      }),
       manual: undefined,
       effectivePrivateTopic
     }

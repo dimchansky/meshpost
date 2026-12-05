@@ -72,16 +72,16 @@ flowchart LR
 ## Use with `@dimchansky/meshpost` or the Playground
 
 ```ts
-import { joinRoom, withLocalTabs, wsSignaling } from '@dimchansky/meshpost'
+import { joinRoom, publicSignaling } from '@dimchansky/meshpost'
 
 const room = joinRoom('lobby', {
   appId: 'my-app',
   password: 'shared-room-password', // E2E-encrypts SDP/ICE with AES-256-GCM (Worker sees opaque `box`)
-  signaling: withLocalTabs(
-    wsSignaling('wss://meshpost-ws-relay.<your-subdomain>.workers.dev/ws', {
-      privateTopic: true // Optional: hides room correlation on the Worker via HKDF privateId
-    })
-  )
+  signaling: publicSignaling({
+    // Pass 1 or more fast WS relays; automatically falls back to built-in MQTT + port-443 Nostr if unreachable:
+    wsUrls: ['wss://meshpost-ws-relay.<your-subdomain>.workers.dev/ws'],
+    privateTopic: true // Optional: hides room correlation across WS, MQTT, and Nostr via HKDF privateId
+  })
 })
 ```
 

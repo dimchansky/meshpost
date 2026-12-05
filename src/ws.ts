@@ -14,6 +14,7 @@ import {
   type Discovery,
   type Signal,
   type Signaling,
+  type SignalingSession,
   type WebSocketConstructor
 } from './signaling.js'
 
@@ -41,7 +42,30 @@ export interface WsSignalingOptions {
   WebSocket?: WebSocketConstructor
 }
 
+export interface OptionalWsSignalingOptions {
+  /** Maximum time in milliseconds to wait for the WebSocket handshake before abandoning it. @default 4000 */
+  handshakeTimeoutMs?: number
+  /** Interval in milliseconds for client keepalive pings (`{ type: 'ping' }`). @default 25000 */
+  pingIntervalMs?: number
+  /**
+   * Encrypt signaling payloads end-to-end with AES-256-GCM when a room `password` is set
+   * so the WebSocket server sees only opaque `box` ciphertexts.
+   * Set `false` only for plain HTTP LAN testing where `crypto.subtle` is unavailable.
+   * @default true
+   */
+  encrypt?: boolean
+  /**
+   * Derive the WebSocket room key cryptographically from `password` so room membership is isolated on the server
+   * (disables `'decrypt-failed'` detection when a peer enters the wrong password).
+   * @default false
+   */
+  privateTopic?: boolean
+  /** Optional custom `WebSocket` constructor for headless runtimes or custom transports. */
+  WebSocket?: WebSocketConstructor
+}
+
 const wsOpen = 1
+const defaultOptionalHandshakeTimeoutMs = 4_000
 const maxFrameBytes = 128 * 1024
 const maxPeers = 256
 const maxEncryptQueueDepth = 128
@@ -517,6 +541,65 @@ export function wsSignaling(url: string, options: WsSignalingOptions = {}): Sign
             // Ignore close errors.
           }
         }
+      }
+    }
+  }
+}
+
+/**
+ * Opportunistic WebSocket signaling adapter designed for composition inside `combineSignaling(...)` or `publicSignaling(...)`:
+ * - Uses `reconnect: false` so an absent `/ws` endpoint, `403` origin check, ISP block, or exhausted quota
+ *   transitions cleanly to `'closed'` without reconnect storms.
+ * - Suppresses `'signaling-error'` so sibling relays (`tabSignaling`, `mqttSignaling`, `nostrSignaling`) carry
+ *   the room silently, while still forwarding `'decrypt-failed'` and `'clock-skew'` diagnostics.
+ */
+export function optionalWsSignaling(
+  url: string,
+  options: OptionalWsSignalingOptions = {}
+): Signaling {
+  const baseWs = wsSignaling(url, {
+    handshakeTimeoutMs: options.handshakeTimeoutMs ?? defaultOptionalHandshakeTimeoutMs,
+    ...(options.pingIntervalMs !== undefined ? { pingIntervalMs: options.pingIntervalMs } : {}),
+    ...(options.encrypt !== undefined ? { encrypt: options.encrypt } : {}),
+    ...(options.privateTopic !== undefined ? { privateTopic: options.privateTopic } : {}),
+    ...(options.WebSocket !== undefined ? { WebSocket: options.WebSocket } : {}),
+    reconnect: false
+  })
+
+  return (discovery: Discovery): SignalingSession => {
+    let abandoned = false
+    let session: SignalingSession | undefined
+    session = baseWs({
+      ...discovery,
+      status(state, reason) {
+        if (abandoned) return
+        if (state === 'online') {
+          discovery.status('online', reason)
+        } else {
+          abandoned = true
+          session?.close()
+          discovery.status('closed')
+        }
+      },
+      error(code, message) {
+        if (abandoned) return
+        if (code === 'decrypt-failed' || code === 'clock-skew') {
+          discovery.error?.(code, message)
+        }
+      }
+    })
+    if (abandoned) {
+      session.close()
+    }
+    return {
+      ...(session.trickle !== undefined ? { trickle: session.trickle } : {}),
+      send(to, signal) {
+        if (abandoned) return false
+        return session.send(to, signal)
+      },
+      close() {
+        abandoned = true
+        session.close()
       }
     }
   }

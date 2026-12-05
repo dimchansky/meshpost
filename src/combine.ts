@@ -12,6 +12,7 @@ import { tabSignaling } from './tabs.js'
 const maxSeenIcePeers = 256
 const maxSeenIceAttemptsPerPeer = 4
 const maxSeenIceKeysPerAttempt = 64
+const compositeErrorCooldownMs = 15_000
 
 function iceCandidateKey(item: IceCandidatePayload): string {
   return item.candidate + '\0' + (item.sdpMid ?? '') + '\0' + (item.sdpMLineIndex ?? '')
@@ -58,6 +59,8 @@ function createCompositeSession(
   let closed = false
   let aggState: SignalingState = 'connecting'
   let lastReason: string | undefined
+  let lastDecryptErrorAt = -Infinity
+  let lastClockSkewErrorAt = -Infinity
   let publishedRoster = new Set<string>()
   let rosterDirty = false
 
@@ -212,6 +215,15 @@ function createCompositeSession(
     error(code, message) {
       if (closed) return
       if (primaryIndex !== null && index !== primaryIndex) return
+      if (code === 'decrypt-failed') {
+        const now = Date.now()
+        if (now - lastDecryptErrorAt < compositeErrorCooldownMs) return
+        lastDecryptErrorAt = now
+      } else if (code === 'clock-skew') {
+        const now = Date.now()
+        if (now - lastClockSkewErrorAt < compositeErrorCooldownMs) return
+        lastClockSkewErrorAt = now
+      }
       if (initializing) {
         buffered.push({ kind: 'error', code, message })
         return

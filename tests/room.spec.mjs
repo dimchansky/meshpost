@@ -5851,3 +5851,238 @@ test('ws-worker zombie eviction + token bucket and Playground hosted Cloudflare 
     await Promise.all([ctxA.close(), ctxB.close(), nostrRelay.close()])
   }
 })
+
+test('publicSignaling multi-wsUrls + subpath import + validation and combineSignaling cross-transport error dedupe', async ({
+  browser
+}) => {
+  const mqttBroker = await startMqttBroker()
+  const nostrRelay = await startNostrRelay()
+  const wsUrl = origin.replace('http://', 'ws://') + '/ws'
+  const ctxA = await browser.newContext()
+  const ctxB = await browser.newContext()
+  try {
+    const [pA, pB] = await Promise.all([ctxA.newPage(), ctxB.newPage()])
+    await Promise.all([pA.goto(origin), pB.goto(origin)])
+    await Promise.all([
+      pA.addScriptTag({ content: library }),
+      pB.addScriptTag({ content: library })
+    ])
+
+    // 1. Subpath `/dist/public.js` import + eager validation matrix
+    const validation = await pA.evaluate(async () => {
+      const pubMod = await import('/dist/public.js')
+      const catches = (fn, ErrType) => {
+        try {
+          fn()
+          return false
+        } catch (err) {
+          return err instanceof ErrType
+        }
+      }
+      return {
+        hasSubpathExport: typeof pubMod.publicSignaling === 'function',
+        bothDisabled: catches(
+          () =>
+            Meshpost.publicSignaling({ mqtt: false, nostr: false, wsUrls: ['wss://a.example/ws'] }),
+          RangeError
+        ),
+        emptyMqttArr: catches(() => Meshpost.publicSignaling({ mqtt: [] }), RangeError),
+        emptyNostrArr: catches(() => Meshpost.publicSignaling({ nostr: [] }), RangeError),
+        emptyWsStr: catches(() => Meshpost.publicSignaling({ wsUrls: '' }), TypeError),
+        badWsScheme: catches(
+          () => Meshpost.publicSignaling({ wsUrls: ['https://not-ws.example/ws'] }),
+          TypeError
+        ),
+        tooManyWs: catches(
+          () =>
+            Meshpost.publicSignaling({
+              wsUrls: Array.from({ length: 9 }, (_, i) => `wss://r${i}.example/ws`)
+            }),
+          RangeError
+        ),
+        badTimeout: catches(
+          () => Meshpost.publicSignaling({ wsHandshakeTimeoutMs: 0 }),
+          RangeError
+        ),
+        badLocalTabs: catches(() => Meshpost.publicSignaling({ localTabs: 'yes' }), TypeError),
+        emptyWsArrOk: typeof Meshpost.publicSignaling({ wsUrls: [] }) === 'function'
+      }
+    })
+    expect(validation).toEqual({
+      hasSubpathExport: true,
+      bothDisabled: true,
+      emptyMqttArr: true,
+      emptyNostrArr: true,
+      emptyWsStr: true,
+      badWsScheme: true,
+      tooManyWs: true,
+      badTimeout: true,
+      badLocalTabs: true,
+      emptyWsArrOk: true
+    })
+
+    // 2. Multi-URL wsUrls (`[deadWs, liveWs, duplicateLiveWs]`) connects isolated contexts with 0 signaling-error
+    //    even while MQTT & Nostr relays are unreachable!
+    const deadWs = 'ws://127.0.0.1:1/dead-ws'
+    const deadMqtt = 'ws://127.0.0.1:1/dead-mqtt'
+    const deadNostr = 'ws://127.0.0.1:1/dead-nostr'
+
+    await Promise.all([
+      pA.evaluate(
+        ([dWs, lWs, dMqtt, dNostr]) => {
+          window.errorsA = []
+          window.wsCountA = 0
+          const NativeWs = window.WebSocket
+          class CountingWs extends NativeWs {
+            constructor(url, protocols) {
+              if (String(url).startsWith(lWs)) window.wsCountA++
+              super(url, protocols)
+            }
+          }
+          window.roomA = Meshpost.joinRoom('multi-ws-room', {
+            password: 'multi-ws-secret',
+            rtcConfig: { iceServers: [] },
+            signaling: Meshpost.publicSignaling({
+              wsUrls: [dWs, lWs, lWs],
+              mqtt: [dMqtt],
+              nostr: [dNostr],
+              localTabs: false,
+              wsHandshakeTimeoutMs: 1500,
+              handshakeTimeoutMs: 1500,
+              WebSocket: CountingWs
+            })
+          })
+          window.roomA.onError((e) => window.errorsA.push(e.code))
+        },
+        [deadWs, wsUrl, deadMqtt, deadNostr]
+      ),
+      pB.evaluate(
+        ([dWs, lWs, dMqtt, dNostr]) => {
+          window.errorsB = []
+          window.roomB = Meshpost.joinRoom('multi-ws-room', {
+            password: 'multi-ws-secret',
+            rtcConfig: { iceServers: [] },
+            signaling: Meshpost.publicSignaling({
+              wsUrls: [dWs, lWs],
+              mqtt: [dMqtt],
+              nostr: [dNostr],
+              localTabs: false,
+              wsHandshakeTimeoutMs: 1500,
+              handshakeTimeoutMs: 1500
+            })
+          })
+          window.roomB.onError((e) => window.errorsB.push(e.code))
+        },
+        [deadWs, wsUrl, deadMqtt, deadNostr]
+      )
+    ])
+
+    await Promise.all([
+      expect.poll(() => pA.evaluate(() => window.roomA.peers.length)).toBe(1),
+      expect.poll(() => pB.evaluate(() => window.roomB.peers.length)).toBe(1)
+    ])
+    // Duplicate `lWs` in `[dWs, lWs, lWs]` was deduplicated to exactly 1 socket!
+    expect(await pA.evaluate(() => window.wsCountA)).toBe(1)
+    expect(await pA.evaluate(() => window.errorsA.includes('signaling-error'))).toBe(false)
+
+    await Promise.all([
+      pA.evaluate(() => window.roomA.leave()),
+      pB.evaluate(() => window.roomB.leave())
+    ])
+
+    // 3. Cross-transport 'decrypt-failed' deduplication in combineSignaling / publicSignaling:
+    //    Peer A & Peer B join across live WS + live MQTT + live Nostr simultaneously with WRONG passwords ->
+    //    each peer receives at most 1 'decrypt-failed' event (not 3)!
+    await Promise.all([
+      pA.evaluate(
+        ([lWs, mUrl, nUrl]) => {
+          window.decryptErrorsA = []
+          window.roomBadA = Meshpost.joinRoom('dedupe-err-room', {
+            password: 'correct-password-1',
+            rtcConfig: { iceServers: [] },
+            signaling: Meshpost.publicSignaling({
+              wsUrls: [lWs],
+              mqtt: [mUrl],
+              nostr: [nUrl],
+              localTabs: false
+            })
+          })
+          window.roomBadA.onError((e) => {
+            if (e.code === 'decrypt-failed') window.decryptErrorsA.push(e)
+          })
+        },
+        [wsUrl, mqttBroker.url, nostrRelay.url]
+      ),
+      pB.evaluate(
+        ([lWs, mUrl, nUrl]) => {
+          window.decryptErrorsB = []
+          window.roomBadB = Meshpost.joinRoom('dedupe-err-room', {
+            password: 'wrong-password-2',
+            rtcConfig: { iceServers: [] },
+            signaling: Meshpost.publicSignaling({
+              wsUrls: [lWs],
+              mqtt: [mUrl],
+              nostr: [nUrl],
+              localTabs: false
+            })
+          })
+          window.roomBadB.onError((e) => {
+            if (e.code === 'decrypt-failed') window.decryptErrorsB.push(e)
+          })
+        },
+        [wsUrl, mqttBroker.url, nostrRelay.url]
+      )
+    ])
+
+    await expect
+      .poll(async () => {
+        const [a, b] = await Promise.all([
+          pA.evaluate(() => window.decryptErrorsA.length),
+          pB.evaluate(() => window.decryptErrorsB.length)
+        ])
+        return a + b
+      })
+      .toBeGreaterThanOrEqual(1)
+    // Wait briefly for all 3 transports to deliver the bad-password signals and confirm deduplication (<= 1 per peer)!
+    await new Promise((r) => setTimeout(r, 350))
+    expect(await pA.evaluate(() => window.decryptErrorsA.length)).toBeLessThanOrEqual(1)
+    expect(await pB.evaluate(() => window.decryptErrorsB.length)).toBeLessThanOrEqual(1)
+
+    await Promise.all([
+      pA.evaluate(() => window.roomBadA.leave()),
+      pB.evaluate(() => window.roomBadB.leave())
+    ])
+
+    // 4. When ALL transports in publicSignaling fail, aggregate status becomes 'offline' and emits exactly 1 'signaling-error'
+    const allDeadResult = await pA.evaluate(
+      async ([dWs, dMqtt, dNostr]) => {
+        const errors = []
+        const states = []
+        const r = Meshpost.joinRoom('all-dead-room', {
+          rtcConfig: { iceServers: [] },
+          signaling: Meshpost.publicSignaling({
+            wsUrls: [dWs],
+            mqtt: [dMqtt],
+            nostr: [dNostr],
+            localTabs: false,
+            wsHandshakeTimeoutMs: 500,
+            handshakeTimeoutMs: 500
+          })
+        })
+        r.onSignalingChange((s) => states.push(s))
+        r.onError((e) => errors.push(e.code))
+        await new Promise((res) => setTimeout(res, 650))
+        const finalState = r.signalingState
+        r.leave()
+        return { finalState, states, errors }
+      },
+      [deadWs, deadMqtt, deadNostr]
+    )
+    expect(allDeadResult.finalState).toBe('offline')
+    expect(allDeadResult.errors).toEqual(['signaling-error'])
+
+    await Promise.all([pA.close(), pB.close()])
+  } finally {
+    await Promise.all([ctxA.close(), ctxB.close(), mqttBroker.close(), nostrRelay.close()])
+  }
+})
