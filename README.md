@@ -200,7 +200,7 @@ room.removeStream(mic)
 for (const track of mic.getTracks()) track.stop()
 ```
 
-> **Note:** `removeStream()` does not stop local `MediaStreamTrack`s (call `track.stop()` when done), and streams with 0 tracks or tracks added to a `MediaStream` _after_ `addStream()` are not renegotiated automatically. On auto-rejoined tabs (e.g. after a reload), browsers may reject `audio.play()` with `NotAllowedError` until a user gesture — catch it and retry on the first `pointerdown`/`click`/`keydown` (see [examples/playground/voice.js](examples/playground/voice.js)).
+> **Note:** `removeStream()` does not stop local `MediaStreamTrack`s (call `track.stop()` when done), and streams with 0 tracks or tracks added to a `MediaStream` _after_ `addStream()` are not renegotiated automatically. On auto-rejoined tabs (e.g. after a reload), browsers may reject `audio.play()` with `NotAllowedError` until a user gesture — catch it and retry on the first `pointerdown`/`touchend`/`click`/`keydown` (see [examples/playground/voice.js](examples/playground/voice.js)).
 
 ### `SendResult`
 

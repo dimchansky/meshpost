@@ -3,9 +3,13 @@
 // layout-independent `M` shortcut, and a shared lazy AudioContext speaking meter
 // for both remote peers and the local microphone.
 
-const GESTURE_EVENTS = ['pointerdown', 'click', 'keydown']
+const GESTURE_EVENTS = ['pointerdown', 'touchend', 'click', 'keydown']
 const CAPTURE_OPTS = { capture: true }
 const SPEAKING_THRESHOLD = 0.03
+
+function isAudioCtxPaused(ctx) {
+  return Boolean(ctx && ctx.state !== 'running' && ctx.state !== 'closed')
+}
 
 function isEditableTarget(target) {
   return (
@@ -91,7 +95,7 @@ export function createVoiceController({
   function clearAutoplayBlocked() {
     autoplayBlocked = false
     audioUnlockBtn.hidden = true
-    if (!audioCtx || audioCtx.state !== 'suspended') {
+    if (!isAudioCtxPaused(audioCtx)) {
       detachGestureListeners()
     }
   }
@@ -101,7 +105,7 @@ export function createVoiceController({
       autoplayBlocked = false
       audioUnlockBtn.hidden = true
     }
-    if (!autoplayBlocked && (!audioCtx || audioCtx.state !== 'suspended')) {
+    if (!autoplayBlocked && !isAudioCtxPaused(audioCtx)) {
       detachGestureListeners()
     }
   }
@@ -109,7 +113,7 @@ export function createVoiceController({
   function unlockAudio() {
     if (unlocking) return
     const tasks = []
-    if (audioCtx?.state === 'suspended') {
+    if (isAudioCtxPaused(audioCtx)) {
       tasks.push(audioCtx.resume())
     }
     for (const streams of remotePeers.values()) {
@@ -174,6 +178,7 @@ export function createVoiceController({
     if (audioCtx) {
       const ctx = audioCtx
       audioCtx = null
+      ctx.onstatechange = null
       void ctx.close().catch(() => {})
     }
     detachGestureListeners()
@@ -182,8 +187,16 @@ export function createVoiceController({
   function createAnalyser(stream) {
     if (typeof AudioContext !== 'function') return {}
     try {
-      audioCtx ??= new AudioContext()
-      if (audioCtx.state === 'suspended') {
+      if (!audioCtx) {
+        const ctx = new AudioContext()
+        ctx.onstatechange = () => {
+          if (audioCtx !== ctx) return
+          if (isAudioCtxPaused(ctx)) attachGestureListeners()
+          else reconcileAudioUnlockState()
+        }
+        audioCtx = ctx
+      }
+      if (isAudioCtxPaused(audioCtx)) {
         void audioCtx.resume().catch(() => {})
         attachGestureListeners()
       }
@@ -301,6 +314,27 @@ export function createVoiceController({
     if (e.code !== 'KeyM') return
     if (isEditableTarget(e.target)) return
     void toggleMic()
+  })
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState !== 'visible' || !getMesh()) return
+    if (isAudioCtxPaused(audioCtx)) {
+      void audioCtx.resume().catch(() => {})
+      attachGestureListeners()
+    }
+    for (const [peerId, streams] of remotePeers) {
+      for (const [streamId, entry] of streams) {
+        if (!entry.audio.paused) continue
+        void entry.audio
+          .play()
+          .then(() => reconcileAudioUnlockState())
+          .catch((err) => {
+            if (err?.name !== 'NotAllowedError') return
+            if (remotePeers.get(peerId)?.get(streamId) !== entry) return
+            markAutoplayBlocked()
+          })
+      }
+    }
   })
 
   return {
