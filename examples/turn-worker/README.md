@@ -70,7 +70,7 @@ sequenceDiagram
     Worker-->>User: 200 { iceServers: [...] } (Cache-Control: no-store)
   end
 
-  User->>Peer: Exchange SDP via signaling (MQTT / WS)
+  User->>Peer: Exchange SDP via signaling (MQTT / Nostr / WS)
   alt Direct NAT traversal succeeds
     User<<->>Peer: Direct P2P WebRTC DataChannel (0 bytes via TURN)
   else Strict NAT / Firewall blocks direct path
@@ -227,7 +227,7 @@ Best if you run your own `coturn` server (on a VPS, Raspberry Pi, or a **Keeneti
 ## Use it in the Meshpost Playground
 
 1. Open the playground (for example, `https://dimchansky.github.io/meshpost/`).
-2. Expand **Advanced (TURN relay)**.
+2. Expand **Advanced (Privacy, TURN & WebSocket)**.
 3. Paste your deployed Worker URL (`https://meshpost-turn-broker.<your-subdomain>.workers.dev`) into **TURN broker URL**.
 4. Paste your `ACCESS_KEY` into **Access key**.
 5. Optionally check **Remember TURN settings on this device** so new rooms you create reuse your TURN settings automatically.

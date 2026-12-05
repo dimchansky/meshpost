@@ -75,10 +75,17 @@ jobs:
           npm run build
           PACK_JSON="$(npm pack --dry-run --json --ignore-scripts)"
           PACK_JSON="$PACK_JSON" node <<'EOF'
+          const fs = require('node:fs');
+          const pkg = JSON.parse(fs.readFileSync('package.json', 'utf8'));
           const info = JSON.parse(process.env.PACK_JSON);
           const files = info[0].files.map((f) => f.path);
           console.log('Tarball files:', files);
-          const required = ['dist/index.js', 'dist/index.d.ts', 'docs/behavior.md', 'README.md', 'LICENSE'];
+          const exportFiles = Object.values(pkg.exports)
+            .flatMap((entry) => [entry.types, entry.import])
+            .map((p) => p.replace(/^\.\//, ''));
+          const required = [
+            ...new Set([...exportFiles, 'dist/crypto.js', 'docs/behavior.md', 'README.md', 'LICENSE'])
+          ];
           for (const req of required) {
             if (!files.includes(req)) throw new Error('Missing required file in tarball: ' + req);
           }

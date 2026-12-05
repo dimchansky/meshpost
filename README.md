@@ -5,12 +5,12 @@
 
 **Live demo:** [dimchansky.github.io/meshpost](https://dimchansky.github.io/meshpost/) — open on two devices or browser tabs to test direct peer-to-peer cursors and chat.
 
-Meshpost connects browsers directly to send small binary packets (up to 16 KiB) with no backend server for app traffic.
+Meshpost connects peers directly over WebRTC to exchange binary packets, typed messages, RPC calls, per-peer state, large files, and voice/media with **no central backend for app traffic**.
 
-- **Direct peer-to-peer:** Browsers connect directly to each other. There is no host or central relay for your data.
-- **Two delivery modes:** Send fast unreliable packets (for cursors or game positions) or ordered reliable packets (for chat or commands).
-- **Resilient:** Connected peers keep talking even if the first person leaves or the discovery server goes offline.
-- **Zero runtime dependencies:** TypeScript ES modules built on native browser WebRTC.
+- **Direct peer-to-peer:** Browsers (and headless Node.js / Bun / Deno peers) connect directly to each other with no host election or central data relay.
+- **Two delivery modes + batteries included:** Fast unreliable or ordered reliable packets, plus tree-shakeable typed codecs (`createCodecChannel`), request-response RPC (`createRpc`), per-peer state sync (`createPeerState`), chunked transfers (`createBlobChannel`), headless P2P voice (`createVoice`), and DTLS-bound `ECDSA P-256` identity (`createIdentity`).
+- **Flexible E2E-encrypted discovery:** Built-in MQTT, port-443 Nostr (`kind: 25050`), WebSocket (with a ready-to-deploy Cloudflare Durable Object Worker), `BroadcastChannel`, and offline copy-paste signaling — connected peers keep talking even if discovery goes offline.
+- **Zero runtime dependencies:** Pure TypeScript ES modules with granular `@dimchansky/meshpost/*` subpath exports (`importmap`-ready).
 
 ## Quick start: 2-browser chat in 30 lines
 
@@ -62,33 +62,30 @@ Meshpost connects browsers directly to send small binary packets (up to 16 KiB) 
      }
    }
 
-   // Clean up when the tab closes.
-   window.addEventListener(
-     'pagehide',
-     () => {
-       stop()
-       room.leave()
-     },
-     { once: true }
-   )
+   // Explicitly leave when your UI unmounts or the user clicks "Leave".
+   // (Tab closes and F5 page reloads are handled automatically by Meshpost.)
+   function leaveChat() {
+     stop()
+     room.leave()
+   }
    ```
 
-3. Use `createChannel` when your app has multiple message types (so modules do not collide):
+3. Use `createChannel` (or typed `createCodecChannel` with `jsonCodec` / `textCodec`) when your app has multiple message types so modules do not collide:
 
    ```ts
-   import { createChannel } from '@dimchansky/meshpost'
+   import { createChannel, createCodecChannel, textCodec } from '@dimchansky/meshpost'
 
    const cursors = createChannel(room, 'cursor', { delivery: 'unreliable' })
-   const chat = createChannel(room, 'chat', { delivery: 'reliable' })
+   const chat = createCodecChannel(room, 'chat', textCodec, { delivery: 'reliable' })
 
    cursors.onPacket((from, bytes) => updateCursor(from, bytes))
-   chat.onPacket((from, bytes) => showChat(from, decoder.decode(bytes)))
+   chat.onMessage((from, text) => showChat(from, text))
 
    // Broadcast a cursor update to everyone.
    cursors.send(cursorBytes)
 
-   // Send a reliable command to one specific peer and inspect the result.
-   const status = chat.send(encoder.encode('hello'), { to: peerId }).get(peerId)
+   // Send a reliable message to one specific peer and inspect the synchronous SendResult.
+   const status = chat.send('hello', { to: peerId }).get(peerId)
    ```
 
 ## Choose a signaling adapter
@@ -178,8 +175,8 @@ Creates a room, assigns a random peer ID (`room.id`), and immediately starts loo
 | `room.onPeerLeave(fn, options?: ListenOptions)`       | Runs when a connected peer disconnects (`(peerId) => ...`). Returns unsubscribe.                                                                                                                                                |
 | `room.onSignalingChange(fn, options?: ListenOptions)` | Runs on future `signalingState` changes (`(state, reason?) => ...`). Returns unsubscribe.                                                                                                                                       |
 | `room.onError(fn, options?: ListenOptions)`           | Runs on structured room or signaling errors (`(error: RoomError) => ...`, codes `'room-full' \| 'ice-failed' \| 'media-error' \| 'auth-failed' \| 'decrypt-failed' \| 'clock-skew' \| 'signaling-error'`). Returns unsubscribe. |
-| `room.addStream(stream, toOrOptions?)`                | Attaches a local `MediaStream` to all connected/future peers, or selectively via `peerId` or `{ to?: string, tag?: string }`.                                                                                                   |
-| `room.removeStream(stream, toOrOptions?)`             | Detaches a previously added local `MediaStream` from all peers, or from one peer (`peerId` or `{ to?: string }`).                                                                                                               |
+| `room.addStream(stream, toOrOptions?)`                | Attaches a local `MediaStream` to all connected/future peers, or selectively via `peerId` or `AddStreamOptions` (`{ to?: string, tag?: string }`).                                                                              |
+| `room.removeStream(stream, toOrOptions?)`             | Detaches a previously added local `MediaStream` from all peers, or from one peer (`peerId` or `RemoveStreamOptions` `{ to?: string }`).                                                                                         |
 | `room.replaceStreamTrack(stream, oldTrack, newTrack)` | Hot-swaps a track inside an attached `MediaStream` via `RTCRtpSender.replaceTrack()` with zero WebRTC SDP renegotiation (`Promise<void>`).                                                                                      |
 | `room.onPeerStream(fn, options?: ListenOptions)`      | Runs when a remote peer adds a `MediaStream` (`(peerId, stream, meta: PeerStreamMeta) => ...`, where `meta` has `{ tag?: string }`). Fires strictly after `onPeerJoin`. Returns unsubscribe.                                    |
 | `room.onPeerStreamEnd(fn, options?: ListenOptions)`   | Runs when a remote peer removes a `MediaStream` or disconnects (`(peerId, stream, meta: PeerStreamMeta) => ...`). Returns unsubscribe.                                                                                          |
@@ -383,7 +380,7 @@ chat.send({ text: 'hello!' })
 Creates a lightweight reliable request-response RPC endpoint over `createChannel(room, name, { delivery: 'reliable' })` with automatic correlation IDs, `timeoutMs`, `AbortSignal`, `onPeerLeave` disconnect rejection, anti-spoofing peer verification, and immediate structured `RpcError` codes (`'timeout' | 'aborted' | 'disconnected' | 'unavailable' | 'busy' | 'too-large' | 'unhandled' | 'remote-error' | 'closed'`).
 
 - `options` (`RpcOptions<Req, Res>`): `{ timeoutMs?, requestCodec?, responseCodec?, maxPendingCalls?, maxConcurrentPerPeer? }` (defaults: `10_000` ms timeout, `jsonCodec()`, `256` max pending calls, `16` max concurrent incoming requests per peer).
-- Returns an `RpcEndpoint<Req, Res>` with `{ name, call(peerId, request, options?: RpcCallOptions), handle((from, request) => response | Promise<response>, options?: ListenOptions), close() }`.
+- Returns an `RpcEndpoint<Req, Res>` with `{ name, call(peerId, request, options?: RpcCallOptions), handle((from, request) => response | Promise<response>, options?: ListenOptions), close() }` (`RpcCallOptions` is `{ timeoutMs?: number, signal?: AbortSignal }`; exported error types: `RpcError`, `RpcErrorCode`).
 
 ```ts
 import { createRpc } from '@dimchansky/meshpost'
@@ -453,7 +450,7 @@ const results = await files.send(fileBytes, {
 - `tabSignaling()` — Connects tabs open to the same site (same protocol, domain, and port) in the same browser. Works offline with no server.
 - `manualSignaling(outgoing)` — Connects completely offline browsers by copying and pasting text. Returns `{ signaling, contact(), accept(text), forget(peerId) }`.
 - `defaultIceServers` — Built-in Cloudflare and Google public servers (STUN) that help browsers find their public network address.
-- Custom adapter types and helpers: `Signaling`, `Discovery`, `SignalingSession`, `SignalingState`, `SignalingErrorCode`, `Signal`, `IceCandidatePayload`, `RoomError`, `RoomErrorCode`, `ListenOptions`, `ManualSignaling`, `MqttSignalingOptions`, `NostrSignalingOptions`, `WsSignalingOptions`, `defaultMqttRelays`, `defaultNostrRelays`, `isSignal`, `isUuid`, and `withLoopbackFallback` (adds a local `127.0.0.1` fallback for same-machine connections).
+- Custom adapter types and helpers: `Signaling`, `Discovery`, `SignalingSession`, `SignalingState`, `SignalingErrorCode`, `Signal`, `IceCandidatePayload`, `RoomError`, `RoomErrorCode`, `ListenOptions`, `ManualSignaling`, `MqttSignalingOptions`, `NostrSignalingOptions`, `WsSignalingOptions`, `RTCPeerConnectionConstructor`, `WebSocketConstructor`, `defaultMqttRelays`, `defaultNostrRelays`, `isSignal`, `isUuid`, and `withLoopbackFallback` (adds a local `127.0.0.1` fallback for same-machine connections).
 
 ## Connecting through strict firewalls (TURN)
 
@@ -547,11 +544,11 @@ Open **dist/playground.html** directly in two browsers (`file://`). Enter the sa
 
 All `@dimchansky/meshpost` usage in the playground is intentionally concentrated in **one file** so you can learn the full API in one place:
 
-- [examples/playground/mesh.js](examples/playground/mesh.js) — **Start here.** Single facade wiring `joinRoom()`, signaling adapters (`withLocalTabs`, `combineSignaling`, `mqttSignaling`, `nostrSignaling`, `wsSignaling`, `manualSignaling`), `fetchTurnCredentials()`, `createPeerState()` (`presence`, `cursor`), `createChannel()` (`ripple`, `draw`), `createCodecChannel()` + `jsonCodec()` (`chat`, `direct`), `createRpc()` (`ping`), `createBlobChannel()` (`draw-snap`, `file`), `createVoice()`, `ListenOptions` (`{ signal }`), `room.onError()`, and `room.getStats()`.
+- [examples/playground/mesh.js](examples/playground/mesh.js) — **Start here.** Single facade using `@dimchansky/meshpost/*` subpath imports to wire `joinRoom()`, `createIdentity()` / `exportIdentity()` / `importIdentity()` / `isSerializedIdentity()`, signaling adapters (`withLocalTabs`, `combineSignaling`, `mqttSignaling`, `nostrSignaling`, `wsSignaling`, `manualSignaling`), `fetchTurnCredentials()`, `createPeerState()` (`presence`, `cursor`), `createChannel()` (`ripple`, `draw`), `createCodecChannel()` + `jsonCodec()` (`chat`, `direct`), `createRpc()` (`ping`), `createBlobChannel()` (`draw-snap`, `file`), `createVoice()`, `ListenOptions` (`{ signal }`), `room.onError()`, and `room.getStats()`.
 - [examples/playground/relay.js](examples/playground/relay.js) — `autoSignaling()` composing `tabSignaling()` and `wsSignaling()` with a silent fallback to `tabSignaling()` on plain static localhost servers.
-- [examples/playground/codec.js](examples/playground/codec.js) — Pure binary codecs for pointer updates, canvas strokes, and file metadata envelopes.
+- [examples/playground/codec.js](examples/playground/codec.js) — Pure binary codecs (`cursorCodec`, canvas strokes, file metadata envelopes) and payload type guards.
 - [examples/playground/canvas.js](examples/playground/canvas.js) — Collaborative 2D drawing canvas and remote cursor/ripple overlays.
-- [examples/playground/voice.js](examples/playground/voice.js) — Thin DOM binding connecting microphone buttons, autoplay banner, and `KeyM` to `createVoice()`.
+- [examples/playground/voice.js](examples/playground/voice.js) — Thin DOM binding connecting microphone buttons, zero-renegotiation mic switcher (`switchDevice`), per-peer volume/mute controls, autoplay banner, and `KeyM` to `createVoice()`.
 - [examples/playground/session.js](examples/playground/session.js) — Compact `#c=` invite URLs and `sessionStorage` auto-rejoin.
 - [examples/playground/app.js](examples/playground/app.js) — Thin UI controller connecting DOM controls to `mesh.js` and the helper modules.
 - [examples/playground/index.html](examples/playground/index.html) — Minimal HTML markup for the playground.
