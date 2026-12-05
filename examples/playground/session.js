@@ -5,6 +5,7 @@ import { decoder, encoder, sanitizeName } from './codec.js'
 const sessionStorageKey = 'meshpost-session'
 const turnStorageKey = 'meshpost-turn'
 const identityStorageKey = 'meshpost-identity'
+const micDeviceStorageKey = 'meshpost-mic-device'
 
 export function randomRoomSuffix() {
   const bytes = crypto.getRandomValues(new Uint8Array(4))
@@ -67,6 +68,27 @@ export function isLocalHost(host) {
     host.endsWith('.local') ||
     /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(host)
   )
+}
+
+export function loadSavedMicDevice() {
+  try {
+    const raw = localStorage.getItem(micDeviceStorageKey)
+    return typeof raw === 'string' && raw.trim().length > 0 && raw.length <= 256 ? raw : null
+  } catch {
+    return null
+  }
+}
+
+export function saveMicDevice(deviceId) {
+  try {
+    if (typeof deviceId === 'string' && deviceId.trim().length > 0 && deviceId.length <= 256) {
+      localStorage.setItem(micDeviceStorageKey, deviceId)
+    } else {
+      localStorage.removeItem(micDeviceStorageKey)
+    }
+  } catch {
+    // Ignore storage errors on restricted origins.
+  }
 }
 
 export function loadSavedName() {

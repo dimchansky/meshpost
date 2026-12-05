@@ -5175,10 +5175,11 @@ test('Step 6: stream tags (0-RTT, mid-session, glare), createVoice tag isolation
     expect(u2.locator('#status')).toContainText('Connected peers: 1')
   ])
 
-  // u1 turns mic ON -> #micSelect appears with 2 mics -> switches to 'headset-mic'!
+  // u1 sees #micSelect immediately (System default + 2 mics), turns mic ON, and switches to 'headset-mic'!
+  await expect(u1.locator('#micSelect')).toBeVisible()
+  await expect(u1.locator('#micSelect option')).toHaveCount(3)
   await u1.locator('#voiceToggle').click()
   await expect(u1.locator('#micSelect')).toBeVisible()
-  await expect(u1.locator('#micSelect option')).toHaveCount(2)
   await u1.locator('#micSelect').selectOption('headset-mic')
   await expect
     .poll(() => u1.evaluate(() => window.__switchedDevices))
@@ -6424,4 +6425,175 @@ test('v0.4.2 Step 3: AbortSignal fan-out attaches exactly 1 native listener acro
   expect(res.addAfterResub).toBe(2)
 
   await page.close()
+})
+
+test('v0.5.0 Step 4: VoiceOptions.deviceId + fallbackToDefaultOnNotFound, listAudioInputs/onAudioInputsChange, and Playground persistent mic selector', async ({
+  context
+}) => {
+  const page = await context.newPage()
+  await page.goto(origin)
+  await page.addScriptTag({ content: library })
+
+  // 1. Unit/integration checks on VoiceOptions.deviceId, fallbackToDefaultOnNotFound, listAudioInputs & onAudioInputsChange
+  const libRes = await page.evaluate(async () => {
+    const gumCalls = []
+    const deviceChangeListeners = new Set()
+    let devicesList = [
+      { kind: 'audiooutput', deviceId: 'spk-1', label: 'Speaker', groupId: 'g0' },
+      { kind: 'audioinput', deviceId: '', label: '', groupId: '' },
+      { kind: 'audioinput', deviceId: 'usb-1', label: '  USB Mic  ', groupId: 'g1' },
+      { kind: 'audioinput', deviceId: 'usb-1', label: 'Duplicate USB', groupId: 'g1' },
+      { kind: 'audioinput', deviceId: 'usb-2', label: 'Headset', groupId: 'g2' }
+    ]
+    const createdCtxs = []
+    const makeStream = (devId) => {
+      const ctx = new AudioContext()
+      createdCtxs.push(ctx)
+      const dest = ctx.createMediaStreamDestination()
+      const track = dest.stream.getAudioTracks()[0]
+      track.getSettings = () => ({ deviceId: devId })
+      return dest.stream
+    }
+    const brokenIds = new Set(['unplugged-usb', 'broken-live'])
+
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: {
+        enumerateDevices: async () => [...devicesList],
+        addEventListener: (t, fn) => {
+          if (t === 'devicechange') deviceChangeListeners.add(fn)
+        },
+        removeEventListener: (t, fn) => {
+          if (t === 'devicechange') deviceChangeListeners.delete(fn)
+        },
+        async getUserMedia(constraints) {
+          gumCalls.push(structuredClone(constraints))
+          const dev = constraints?.audio?.deviceId
+          const exactId = dev && typeof dev === 'object' ? dev.exact : null
+          if (exactId && brokenIds.has(exactId)) {
+            throw new DOMException('Requested device not found', 'OverconstrainedError')
+          }
+          return makeStream(exactId ?? 'sys-default')
+        }
+      }
+    })
+
+    try {
+      const listed = await Meshpost.listAudioInputs()
+      const changeEvents = []
+      const abort = new AbortController()
+      Meshpost.onAudioInputsChange((devs) => changeEvents.push(devs.map((d) => d.deviceId)), {
+        signal: abort.signal
+      })
+      devicesList = [{ kind: 'audioinput', deviceId: 'usb-3', label: 'New Mic', groupId: 'g3' }]
+      for (const fn of [...deviceChangeListeners]) fn()
+      await new Promise((r) => setTimeout(r, 30))
+      const listenersBeforeAbort = deviceChangeListeners.size
+      abort.abort()
+      const listenersAfterAbort = deviceChangeListeners.size
+
+      const room = Meshpost.joinRoom('voice-step4', {
+        rtcConfig: { iceServers: [] },
+        signaling: Meshpost.tabSignaling()
+      })
+      const v = Meshpost.createVoice(room, {
+        deviceId: 'unplugged-usb',
+        fallbackToDefaultOnNotFound: true
+      })
+      const statuses = []
+      v.onChange((s) => statuses.push(s.micStatus))
+
+      // Initial toggleMic fails on 'unplugged-usb' -> falls back silently without emitting 'error'!
+      const status1 = await v.toggleMic()
+      const devAfterFallback = v.deviceId
+      const hadErrorFlash = statuses.includes('error')
+
+      // Explicit live switchDevice('broken-live') must NOT auto-fallback; preserves live mic + sets micError
+      const statusAfterBrokenLive = await v.switchDevice('broken-live')
+      const liveErrCode = v.micError?.code ?? null
+      const devAfterBrokenLive = v.deviceId
+
+      v.close()
+      room.leave()
+
+      return {
+        listed: listed.map((d) => ({ deviceId: d.deviceId, label: d.label })),
+        changeEvents,
+        listenersBeforeAbort,
+        listenersAfterAbort,
+        status1,
+        devAfterFallback,
+        hadErrorFlash,
+        statusAfterBrokenLive,
+        liveErrCode,
+        devAfterBrokenLive,
+        gumCalls: gumCalls.map((c) => c.audio?.deviceId ?? null)
+      }
+    } finally {
+      for (const c of createdCtxs) await c.close().catch(() => {})
+    }
+  })
+
+  expect(libRes.listed).toEqual([
+    { deviceId: 'usb-1', label: 'USB Mic' },
+    { deviceId: 'usb-2', label: 'Headset' }
+  ])
+  expect(libRes.changeEvents).toEqual([['usb-3']])
+  expect(libRes.listenersBeforeAbort).toBe(1)
+  expect(libRes.listenersAfterAbort).toBe(0)
+  expect(libRes.status1).toBe('live')
+  expect(libRes.devAfterFallback).toBe('sys-default')
+  expect(libRes.hadErrorFlash).toBe(false)
+  expect(libRes.statusAfterBrokenLive).toBe('live')
+  expect(libRes.liveErrCode).toBe('not-found')
+  expect(libRes.devAfterBrokenLive).toBe('sys-default')
+  expect(libRes.gumCalls).toEqual([{ exact: 'unplugged-usb' }, null, { exact: 'broken-live' }])
+  await page.close()
+
+  // 2. Playground E2E: #micSelect visible BEFORE Mic: ON, persists choice, and auto-falls back if saved mic is unplugged
+  const pg = await context.newPage()
+  await pg.addInitScript(() => {
+    const makeStream = (devId) => {
+      const ctx = new AudioContext()
+      const dest = ctx.createMediaStreamDestination()
+      const track = dest.stream.getAudioTracks()[0]
+      track.getSettings = () => ({ deviceId: devId })
+      return dest.stream
+    }
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: {
+        addEventListener() {},
+        removeEventListener() {},
+        enumerateDevices: async () => [
+          {
+            kind: 'audioinput',
+            deviceId: 'default',
+            label: 'Default - Built-in Mic',
+            groupId: 'g0'
+          },
+          { kind: 'audioinput', deviceId: 'builtin-mic', label: 'Built-in Mic', groupId: 'g0' }
+        ],
+        async getUserMedia(c) {
+          const exact = c?.audio?.deviceId?.exact
+          if (exact === 'gone-usb-mic') {
+            throw new DOMException('Gone', 'OverconstrainedError')
+          }
+          return makeStream(exact ?? 'builtin-mic')
+        }
+      }
+    })
+    localStorage.setItem('meshpost-mic-device', 'gone-usb-mic')
+  })
+  await pg.goto(`${origin}/#room=pg-mic-fallback&pass=secret123`)
+  await pg.locator('#joinBtn').click()
+  // Visible BEFORE Mic: ON with System default + Built-in Mic (raw 'default' filtered out -> 2 options)
+  await expect(pg.locator('#micSelect')).toBeVisible()
+  await expect(pg.locator('#micSelect option')).toHaveCount(2)
+  await pg.locator('#voiceToggle').click()
+  await expect(pg.locator('#voiceToggle')).toHaveText('Mic: ON')
+  await expect(pg.locator('#messages')).toContainText('Saved microphone unavailable; using default')
+  expect(await pg.evaluate(() => localStorage.getItem('meshpost-mic-device'))).toBeNull()
+  await pg.locator('#leave').click()
+  await pg.close()
 })

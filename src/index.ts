@@ -31,8 +31,9 @@ export type {
   BlobSendOptions,
   BlobSendStatus
 } from './blob.js'
-export { createVoice } from './voice.js'
+export { createVoice, listAudioInputs, onAudioInputsChange } from './voice.js'
 export type {
+  AudioInputDevice,
   MicError,
   MicErrorCode,
   MicStatus,

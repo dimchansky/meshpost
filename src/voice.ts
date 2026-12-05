@@ -1,4 +1,4 @@
-import { createListeners } from './listeners.js'
+import { bindAbort, createListeners } from './listeners.js'
 import {
   getRoomRemoteStreams,
   isRoomClosed,
@@ -43,12 +43,32 @@ export interface VoiceSnapshot {
   readonly peerVolumes: Readonly<Record<string, number>>
 }
 
+/** Audio input device descriptor returned by `listAudioInputs()` and `onAudioInputsChange()`. */
+export interface AudioInputDevice {
+  readonly deviceId: string
+  readonly label: string
+  readonly groupId: string
+}
+
 /** Configuration options for `createVoice()`. */
 export interface VoiceOptions {
   /** Initial playback volume for incoming peer audio (`0` to `1`). @default 1 */
   volume?: number
   /** Start with incoming peer audio muted locally (`audio.muted = true`). @default false */
   deafened?: boolean
+  /**
+   * Preferred local microphone `deviceId` (or `null` / `''` for system default).
+   * Takes precedence over `audioConstraints.deviceId` without overwriting `defaultAudioConstraints`.
+   */
+  deviceId?: string | null
+  /**
+   * When `true` and initial microphone acquisition (`toggleMic()` / `startMic()`) fails with `'not-found'`
+   * for a non-null `deviceId` (e.g. an unplugged saved USB headset), automatically retry once using
+   * the system default microphone within the same request (no `'error'` flash).
+   * Does not auto-fallback during an explicit live `switchDevice(brokenId)` call.
+   * @default false
+   */
+  fallbackToDefaultOnNotFound?: boolean
   /**
    * Custom audio track constraints passed to `getUserMedia`.
    * @default { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
@@ -210,6 +230,105 @@ function classifyMicError(err: unknown): MicError {
   })
 }
 
+function normalizeDeviceIdArg(deviceId: string | null | undefined): string | null {
+  if (deviceId === undefined || deviceId === null || deviceId === '') return null
+  if (typeof deviceId !== 'string' || deviceId.trim().length === 0) {
+    throw new TypeError('Expected deviceId to be a non-empty string, null, or undefined')
+  }
+  return deviceId
+}
+
+/**
+ * List available audio input (microphone) devices safely across browser and non-DOM runtimes.
+ * Returns an empty frozen array if `navigator.mediaDevices.enumerateDevices()` is unavailable or rejects.
+ * Entries are deduplicated by non-empty `deviceId` and returned with trimmed labels (may be `''` before first `getUserMedia`).
+ */
+export async function listAudioInputs(): Promise<readonly AudioInputDevice[]> {
+  if (
+    typeof navigator === 'undefined' ||
+    typeof navigator.mediaDevices?.enumerateDevices !== 'function'
+  ) {
+    return Object.freeze([])
+  }
+  let raw: MediaDeviceInfo[]
+  try {
+    raw = await navigator.mediaDevices.enumerateDevices()
+  } catch {
+    return Object.freeze([])
+  }
+  const seen = new Set<string>()
+  const result: AudioInputDevice[] = []
+  for (const dev of raw) {
+    if (!dev || dev.kind !== 'audioinput') continue
+    if (typeof dev.deviceId !== 'string' || dev.deviceId.length === 0) continue
+    if (seen.has(dev.deviceId)) continue
+    seen.add(dev.deviceId)
+    result.push(
+      Object.freeze({
+        deviceId: dev.deviceId,
+        label: typeof dev.label === 'string' ? dev.label.trim() : '',
+        groupId: typeof dev.groupId === 'string' ? dev.groupId : ''
+      })
+    )
+  }
+  return Object.freeze(result)
+}
+
+/**
+ * Subscribe to `navigator.mediaDevices` `'devicechange'` events and receive the updated
+ * `listAudioInputs()` array (guarded against out-of-order async enumerations and supporting `ListenOptions`).
+ * Returns an idempotent unsubscribe function.
+ */
+export function onAudioInputsChange(
+  fn: (devices: readonly AudioInputDevice[]) => void,
+  options?: ListenOptions
+): () => void {
+  if (typeof fn !== 'function') throw new TypeError('Expected a listener function')
+  const signal = options?.signal
+  if (signal?.aborted) return () => {}
+  if (
+    typeof navigator === 'undefined' ||
+    typeof navigator.mediaDevices?.addEventListener !== 'function'
+  ) {
+    return () => {}
+  }
+  const mediaDevices = navigator.mediaDevices
+  const once = Boolean(options?.once)
+  let active = true
+  let epoch = 0
+  let unbindAbort: (() => void) | undefined
+
+  const off = () => {
+    if (!active) return
+    active = false
+    epoch++
+    unbindAbort?.()
+    try {
+      mediaDevices.removeEventListener('devicechange', handleChange)
+    } catch {
+      // Ignore cleanup errors on restricted runtimes.
+    }
+  }
+
+  const handleChange = () => {
+    if (!active) return
+    const myEpoch = ++epoch
+    void listAudioInputs().then((devices) => {
+      if (!active || myEpoch !== epoch) return
+      if (once) off()
+      try {
+        fn(devices)
+      } catch (error) {
+        globalThis.reportError?.(error)
+      }
+    })
+  }
+
+  mediaDevices.addEventListener('devicechange', handleChange)
+  unbindAbort = bindAbort(signal, off)
+  return off
+}
+
 const listeners = createListeners
 
 function applyAudioVolume(audio: HTMLAudioElement, volume: number): void {
@@ -298,12 +417,23 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
   }
   const strictStreamTag = options?.strictStreamTag ?? false
 
+  if (
+    options?.fallbackToDefaultOnNotFound !== undefined &&
+    typeof options.fallbackToDefaultOnNotFound !== 'boolean'
+  ) {
+    throw new TypeError('Expected fallbackToDefaultOnNotFound to be a boolean')
+  }
+  const fallbackToDefaultOnNotFound = options?.fallbackToDefaultOnNotFound ?? false
+
   const autoUnlock = options?.autoUnlock !== false
   const speakingDetection = options?.speakingDetection !== false
 
   let selectedDeviceId: string | null = null
   let selectedDeviceExact = false
-  if (typeof baseConstraints === 'object' && baseConstraints.deviceId !== undefined) {
+  if (options?.deviceId !== undefined) {
+    selectedDeviceId = normalizeDeviceIdArg(options.deviceId)
+    selectedDeviceExact = selectedDeviceId !== null
+  } else if (typeof baseConstraints === 'object' && baseConstraints.deviceId !== undefined) {
     const rawDev = baseConstraints.deviceId
     if (typeof rawDev === 'string' && rawDev.trim().length > 0) {
       selectedDeviceId = rawDev
@@ -717,17 +847,39 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
 
     const promise = (async (): Promise<MicStatus> => {
       let stream: MediaStream
+      let fellBackToDefault = false
       try {
         stream = await navigator.mediaDevices.getUserMedia({
           audio: buildAudioConstraints(requestedDeviceId, requestedDeviceExact)
         })
       } catch (err) {
         if (closed || epoch !== micEpoch) return 'off'
-        restoreAudioSession()
-        micStatus = 'error'
-        micError = classifyMicError(err)
-        emitChange()
-        return 'error'
+        const classified = classifyMicError(err)
+        if (
+          fallbackToDefaultOnNotFound &&
+          requestedDeviceId !== null &&
+          classified.code === 'not-found'
+        ) {
+          try {
+            stream = await navigator.mediaDevices.getUserMedia({
+              audio: buildAudioConstraints(null, false)
+            })
+            fellBackToDefault = true
+          } catch (fallbackErr) {
+            if (closed || epoch !== micEpoch) return 'off'
+            restoreAudioSession()
+            micStatus = 'error'
+            micError = classifyMicError(fallbackErr)
+            emitChange()
+            return 'error'
+          }
+        } else {
+          restoreAudioSession()
+          micStatus = 'error'
+          micError = classified
+          emitChange()
+          return 'error'
+        }
       }
 
       if (closed || epoch !== micEpoch || isRoomClosed(room)) {
@@ -764,9 +916,14 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
 
       localStream = stream
       const actualDeviceId = stream.getAudioTracks()[0]?.getSettings?.().deviceId
-      selectedDeviceId =
-        requestedDeviceId ??
-        (typeof actualDeviceId === 'string' && actualDeviceId.length > 0 ? actualDeviceId : null)
+      const resolvedActual =
+        typeof actualDeviceId === 'string' && actualDeviceId.length > 0 ? actualDeviceId : null
+      if (fellBackToDefault) {
+        selectedDeviceId = resolvedActual
+        selectedDeviceExact = false
+      } else {
+        selectedDeviceId = requestedDeviceId ?? resolvedActual
+      }
       micStatus = 'live'
       micError = null
 
@@ -1021,13 +1178,7 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
       if (changed || wasRequesting) emitChange()
     },
     async switchDevice(deviceId?: string | null): Promise<MicStatus> {
-      let nextDeviceId: string | null = null
-      if (deviceId !== undefined && deviceId !== null && deviceId !== '') {
-        if (typeof deviceId !== 'string' || deviceId.trim().length === 0) {
-          throw new TypeError('Expected deviceId to be a non-empty string, null, or undefined')
-        }
-        nextDeviceId = deviceId
-      }
+      const nextDeviceId = normalizeDeviceIdArg(deviceId)
       if (closed) return 'off'
       if (inFlightMic !== null) {
         micEpoch++

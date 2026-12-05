@@ -1,6 +1,9 @@
 // Thin DOM controller binding playground buttons, zero-renegotiation mic switcher,
 // per-peer audio controls, autoplay banner, and the `KeyM` shortcut to `createVoice()`.
 
+import { listAudioInputs, onAudioInputsChange } from './mesh.js'
+import { loadSavedMicDevice, saveMicDevice } from './session.js'
+
 function isEditableTarget(target) {
   return (
     target instanceof HTMLElement &&
@@ -21,9 +24,9 @@ export function createVoiceController({
   let activeVoice = null
   let lastSnapshot = null
   let unsubscribe = null
+  let unsubscribeDevices = null
   let prevMicActive = false
   let stoppingManually = false
-  let deviceChangeAttached = false
   let enumerateEpoch = 0
 
   function hideMicSelect() {
@@ -34,55 +37,42 @@ export function createVoiceController({
     micSelect.replaceChildren()
   }
 
-  async function refreshMicDevices() {
-    if (!micSelect) return
-    const voice = activeVoice
-    const status = voice?.micStatus ?? 'off'
-    if (!voice || (status !== 'live' && status !== 'muted')) {
+  function renderMicOptions(devices) {
+    if (!micSelect || !activeVoice) {
       hideMicSelect()
       return
     }
-    if (
-      typeof navigator === 'undefined' ||
-      typeof navigator.mediaDevices?.enumerateDevices !== 'function'
-    ) {
-      hideMicSelect()
-      return
-    }
-    const myEpoch = ++enumerateEpoch
-    let devices
-    try {
-      devices = await navigator.mediaDevices.enumerateDevices()
-    } catch {
-      if (myEpoch === enumerateEpoch) hideMicSelect()
-      return
-    }
-    if (
-      myEpoch !== enumerateEpoch ||
-      activeVoice !== voice ||
-      (voice.micStatus !== 'live' && voice.micStatus !== 'muted')
-    ) {
-      return
-    }
-    const inputs = devices.filter(
-      (d) => d && d.kind === 'audioinput' && typeof d.deviceId === 'string' && d.deviceId.length > 0
-    )
-    if (inputs.length < 2) {
+    const selectable = devices.filter((d) => d.deviceId !== 'default')
+    if (selectable.length < 1) {
       hideMicSelect()
       return
     }
     micSelect.replaceChildren()
-    inputs.forEach((dev, idx) => {
-      const label = (dev.label && dev.label.trim()) || `Microphone ${idx + 1}`
+    micSelect.add(new Option('System default', ''))
+    selectable.forEach((dev, idx) => {
+      const label = dev.label || `Microphone ${idx + 1}`
       micSelect.add(new Option(label, dev.deviceId))
     })
-    const currentId = voice.deviceId
-    if (currentId && inputs.some((d) => d.deviceId === currentId)) {
+    const savedId = loadSavedMicDevice()
+    const currentId = activeVoice.deviceId ?? savedId
+    if (currentId && selectable.some((d) => d.deviceId === currentId)) {
       micSelect.value = currentId
-    } else if (inputs[0]) {
-      micSelect.value = inputs[0].deviceId
+    } else {
+      micSelect.value = ''
     }
     micSelect.hidden = false
+  }
+
+  async function refreshMicDevices() {
+    if (!micSelect || !activeVoice) {
+      hideMicSelect()
+      return
+    }
+    const voice = activeVoice
+    const myEpoch = ++enumerateEpoch
+    const devices = await listAudioInputs()
+    if (myEpoch !== enumerateEpoch || activeVoice !== voice) return
+    renderMicOptions(devices)
   }
 
   function syncUi(snapshot) {
@@ -100,11 +90,13 @@ export function createVoiceController({
     stopMicBtn.hidden = !hasMic
     audioUnlockBtn.hidden = !snapshot?.autoplayBlocked
 
-    if (hasMic) {
-      void refreshMicDevices()
-    } else {
+    if (!activeVoice) {
       enumerateEpoch++
       hideMicSelect()
+    } else if (micSelect && !micSelect.hidden && document.activeElement !== micSelect) {
+      const target = snapshot?.deviceId ?? loadSavedMicDevice() ?? ''
+      const nextVal = target && [...micSelect.options].some((o) => o.value === target) ? target : ''
+      if (micSelect.value !== nextVal) micSelect.value = nextVal
     }
   }
 
@@ -112,10 +104,16 @@ export function createVoiceController({
     const voice = activeVoice ?? getMesh()?.voice ?? null
     if (!voice || voice.micStatus === 'requesting') return
     const wasInactive = voice.micStatus === 'off' || voice.micStatus === 'error'
+    const requestedId = wasInactive ? (voice.deviceId ?? loadSavedMicDevice()) : null
     const next = await voice.toggleMic()
     if (activeVoice !== voice) return
     if (wasInactive && next === 'live') {
-      onStatusMessage('Microphone on')
+      if (requestedId && voice.deviceId !== requestedId) {
+        saveMicDevice('')
+        onStatusMessage('Saved microphone unavailable; using default')
+      } else {
+        onStatusMessage('Microphone on')
+      }
       void refreshMicDevices()
     } else if (next === 'error') {
       onStatusMessage(
@@ -151,9 +149,13 @@ export function createVoiceController({
         if (activeVoice !== voice) return
         if (voice.micError) {
           onStatusMessage(voice.micError.message, true)
-          if (voice.deviceId && [...micSelect.options].some((o) => o.value === voice.deviceId)) {
-            micSelect.value = voice.deviceId
-          }
+          const fallbackVal =
+            voice.deviceId && [...micSelect.options].some((o) => o.value === voice.deviceId)
+              ? voice.deviceId
+              : ''
+          micSelect.value = fallbackVal
+        } else {
+          saveMicDevice(targetDeviceId ?? '')
         }
       } catch (err) {
         if (activeVoice === voice) {
@@ -163,10 +165,6 @@ export function createVoiceController({
         if (activeVoice === voice && micSelect) micSelect.disabled = false
       }
     }
-  }
-
-  const onDeviceChange = () => {
-    void refreshMicDevices()
   }
 
   audioUnlockBtn.onclick = () => {
@@ -184,14 +182,17 @@ export function createVoiceController({
   return {
     attach(voice) {
       unsubscribe?.()
+      unsubscribeDevices?.()
       activeVoice = voice
       lastSnapshot = voice.getSnapshot()
       prevMicActive = lastSnapshot.micStatus === 'live' || lastSnapshot.micStatus === 'muted'
-      if (!deviceChangeAttached && typeof navigator !== 'undefined') {
-        navigator.mediaDevices?.addEventListener?.('devicechange', onDeviceChange)
-        deviceChangeAttached = true
-      }
+      unsubscribeDevices = onAudioInputsChange((devices) => {
+        if (activeVoice !== voice) return
+        enumerateEpoch++
+        renderMicOptions(devices)
+      })
       syncUi(lastSnapshot)
+      void refreshMicDevices()
       unsubscribe = voice.onChange((snapshot) => {
         lastSnapshot = snapshot
         const nowActive = snapshot.micStatus === 'live' || snapshot.micStatus === 'muted'
@@ -219,15 +220,13 @@ export function createVoiceController({
     reset() {
       unsubscribe?.()
       unsubscribe = null
+      unsubscribeDevices?.()
+      unsubscribeDevices = null
       activeVoice = null
       lastSnapshot = null
       prevMicActive = false
       stoppingManually = false
       enumerateEpoch++
-      if (deviceChangeAttached && typeof navigator !== 'undefined') {
-        navigator.mediaDevices?.removeEventListener?.('devicechange', onDeviceChange)
-        deviceChangeAttached = false
-      }
       syncUi(null)
     }
   }

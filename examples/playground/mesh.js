@@ -33,7 +33,7 @@ import { joinRoom } from '@dimchansky/meshpost/room'
 import { createRpc } from '@dimchansky/meshpost/rpc'
 import { createPeerState } from '@dimchansky/meshpost/state'
 import { fetchTurnCredentials } from '@dimchansky/meshpost/turn'
-import { createVoice } from '@dimchansky/meshpost/voice'
+import { createVoice, listAudioInputs, onAudioInputsChange } from '@dimchansky/meshpost/voice'
 import { wsSignaling } from '@dimchansky/meshpost/ws'
 import {
   cursorCodec,
@@ -43,14 +43,21 @@ import {
   isPresencePayload
 } from './codec.js'
 import { autoSignaling } from './relay.js'
-import { canEncryptSignaling, isLocalHost, validateRelayUrl } from './session.js'
+import {
+  canEncryptSignaling,
+  isLocalHost,
+  loadSavedMicDevice,
+  validateRelayUrl
+} from './session.js'
 
 export {
   createIdentity,
   exportIdentity,
   fetchTurnCredentials,
   importIdentity,
-  isSerializedIdentity
+  isSerializedIdentity,
+  listAudioInputs,
+  onAudioInputsChange
 }
 export const maxFileBytes = 8 * 1024 * 1024
 const hostedOrigin = 'https://dimchansky.github.io'
@@ -224,7 +231,11 @@ export function connectMesh(config, handlers) {
     requestCodec: jsonCodec(isPingRequest),
     responseCodec: jsonCodec(isPingResponse)
   })
-  const voice = createVoice(room)
+  const savedMicDevice = loadSavedMicDevice()
+  const voice = createVoice(room, {
+    ...(savedMicDevice ? { deviceId: savedMicDevice } : {}),
+    fallbackToDefaultOnNotFound: true
+  })
 
   // 3. Bind every subscription to one AbortController for clean, leak-free teardown.
   const abort = new AbortController()
