@@ -54,7 +54,7 @@ export interface RoomOptions {
   signaling: Signaling
   /** Application namespace isolating rooms across different apps. @default 'meshpost' */
   appId?: string
-  /** Optional non-empty shared password isolating (and on MQTT, encrypting) room signaling. */
+  /** Optional non-empty shared password isolating and end-to-end encrypting room signaling. */
   password?: string
   /** Custom WebRTC configuration. Keeps `defaultIceServers` unless `iceServers` is specified. */
   rtcConfig?: RTCConfiguration
@@ -1082,14 +1082,20 @@ export function joinRoom(name: string, options: RoomOptions): Room {
       }
     },
     error(code, message) {
-      if (stopped || (code !== 'decrypt-failed' && code !== 'signaling-error')) return
+      if (
+        stopped ||
+        (code !== 'decrypt-failed' && code !== 'clock-skew' && code !== 'signaling-error')
+      )
+        return
       errors.fire({
         code,
         message:
           message ??
           (code === 'decrypt-failed'
             ? 'Failed to decrypt signaling message'
-            : 'Signaling adapter error')
+            : code === 'clock-skew'
+              ? 'Signaling message rejected due to system clock skew (>60s)'
+              : 'Signaling adapter error')
       })
     },
     roster(ids) {

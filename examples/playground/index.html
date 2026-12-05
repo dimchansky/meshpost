@@ -139,8 +139,12 @@
             <p id="passwordNote" class="hint" hidden></p>
           </div>
           <details id="advanced" class="advanced-box">
-            <summary id="advancedSummary">Advanced (TURN &amp; WebSocket)</summary>
+            <summary id="advancedSummary">Advanced (Privacy, TURN &amp; WebSocket)</summary>
             <div class="advanced-body">
+              <label class="checkbox-label">
+                <input id="privateTopic" type="checkbox" />
+                <span>Hide room activity on relays (private topic)</span>
+              </label>
               <label>
                 Signaling WebSocket URL <span class="muted">(optional)</span>
                 <input

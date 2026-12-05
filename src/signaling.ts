@@ -18,7 +18,7 @@ export type Signal =
 export type SignalingState = 'connecting' | 'online' | 'offline' | 'closed'
 
 /** Structured error codes that a signaling adapter may report via `Discovery.error`. */
-export type SignalingErrorCode = 'decrypt-failed' | 'signaling-error'
+export type SignalingErrorCode = 'decrypt-failed' | 'clock-skew' | 'signaling-error'
 
 /** Callbacks and room metadata passed by `joinRoom()` into a `Signaling` adapter factory. */
 export interface Discovery {
@@ -36,7 +36,7 @@ export interface Discovery {
   receive(from: string, signal: Signal): void
   /** Report a signaling state transition (with an optional human-readable reason). */
   status(state: SignalingState, reason?: string): void
-  /** Optional: report a structured signaling error (e.g. `'decrypt-failed'` or `'signaling-error'`). */
+  /** Optional: report a structured signaling error (e.g. `'decrypt-failed'`, `'clock-skew'`, or `'signaling-error'`). */
   error?(code: SignalingErrorCode, message?: string): void
 }
 

@@ -14,7 +14,7 @@ import {
 } from './codec.js'
 import { connectMesh, fetchTurnCredentials, maxFileBytes } from './mesh.js'
 import {
-  canEncryptOverMqtt,
+  canEncryptSignaling,
   clearSavedTurn,
   clearSession,
   decodeInvite,
@@ -147,10 +147,25 @@ function initTheme() {
 // ---------------------------------------------------------------------------
 
 function updateAdvancedSummary() {
-  const configured = el('turnUrl').value.trim().length > 0 || el('wsUrl').value.trim().length > 0
+  const configured =
+    el('privateTopic').checked ||
+    el('turnUrl').value.trim().length > 0 ||
+    el('wsUrl').value.trim().length > 0
   el('advancedSummary').textContent = configured
-    ? 'Advanced (TURN & WebSocket · configured)'
-    : 'Advanced (TURN & WebSocket)'
+    ? 'Advanced (Privacy, TURN & WebSocket · configured)'
+    : 'Advanced (Privacy, TURN & WebSocket)'
+}
+
+function syncPrivateTopicAvailability() {
+  const checkbox = el('privateTopic')
+  const allowed =
+    !activeMode &&
+    canEncryptSignaling() &&
+    !el('password').disabled &&
+    el('password').value.trim().length > 0
+  checkbox.disabled = !allowed
+  if (!allowed && checkbox.checked) checkbox.checked = false
+  updateAdvancedSummary()
 }
 
 function updateModeToggleHref() {
@@ -170,18 +185,19 @@ function updateModeToggleHref() {
 }
 
 function applyPasswordAvailability() {
-  const passwordSupported = activeMode || canEncryptOverMqtt()
+  const passwordSupported = activeMode || canEncryptSignaling()
   el('password').disabled = !passwordSupported
   el('togglePassword').disabled = !passwordSupported
   el('regenPassword').disabled = !passwordSupported
   if (!passwordSupported) {
     el('password').value = ''
     el('passwordNote').textContent =
-      'Passwords over public relays require HTTPS or localhost (use npm run demo:tabs).'
+      'Passwords over relays require HTTPS or localhost (use npm run demo:tabs).'
     el('passwordNote').hidden = false
   } else {
     el('passwordNote').hidden = true
   }
+  syncPrivateTopicAvailability()
   return passwordSupported
 }
 
@@ -191,6 +207,8 @@ function applySavedSessionToForm(saved) {
   el('name').value = saved.room
   const passwordSupported = applyPasswordAvailability()
   el('password').value = passwordSupported ? saved.pass : ''
+  el('privateTopic').checked = Boolean(saved.privateTopic && passwordSupported && saved.pass)
+  syncPrivateTopicAvailability()
   el('wsUrl').value = saved.wsUrl || ''
   if (saved.turnUrl) {
     el('turnUrl').value = saved.turnUrl
@@ -221,6 +239,8 @@ async function tryAutoRejoin(saved) {
 function initSetupForm() {
   el('displayName').value = loadSavedName()
   el('name').addEventListener('input', updateModeToggleHref)
+  el('password').addEventListener('input', syncPrivateTopicAvailability)
+  el('privateTopic').addEventListener('change', updateAdvancedSummary)
   el('turnUrl').addEventListener('input', updateAdvancedSummary)
   el('wsUrl').addEventListener('input', updateAdvancedSummary)
   el('rememberTurn').addEventListener('change', () => {
@@ -252,12 +272,16 @@ function initSetupForm() {
   if (passwordSupported) {
     if (invite?.hasPass) {
       el('password').value = invite.pass
-    } else if (!hasRoomInUrl && !activeMode && canEncryptOverMqtt()) {
+    } else if (!hasRoomInUrl && !activeMode && canEncryptSignaling()) {
       el('password').value = generatePassword()
     } else {
       el('password').value = ''
     }
   }
+  el('privateTopic').checked = Boolean(
+    invite?.privateTopic && !activeMode && el('password').value.trim().length > 0
+  )
+  syncPrivateTopicAvailability()
 
   el('wsUrl').value = invite?.wsUrl || ''
 
@@ -302,6 +326,9 @@ async function connectRoom(name) {
     const relayUrl = activeRelay
     const wsUrl = useManual ? '' : el('wsUrl').value.trim()
     const pass = el('password').disabled ? '' : el('password').value.trim()
+    const privateTopic = Boolean(
+      !useManual && pass && !el('privateTopic').disabled && el('privateTopic').checked
+    )
     const turnUrl = useManual ? '' : el('turnUrl').value.trim()
     const turnKey = useManual || !turnUrl ? '' : el('turnKey').value.trim()
     myName = sanitizeName(el('displayName').value)
@@ -327,7 +354,7 @@ async function connectRoom(name) {
 
     roomJoinedAt = performance.now()
     mesh = connectMesh(
-      { roomName: name, password: pass, useManual, relayUrl, wsUrl, turnConfig },
+      { roomName: name, password: pass, privateTopic, useManual, relayUrl, wsUrl, turnConfig },
       {
         onManualOutgoing: handleManualOutgoing,
         onSignalingChange: renderStatus,
@@ -337,6 +364,11 @@ async function connectRoom(name) {
           } else if (err.code === 'decrypt-failed') {
             appendSystemMessage(
               'Could not decrypt signaling messages — check the room password',
+              true
+            )
+          } else if (err.code === 'clock-skew') {
+            appendSystemMessage(
+              'Signaling rejected due to clock skew (>60s) — check system time on both devices',
               true
             )
           } else if (err.code === 'ice-failed') {
@@ -474,9 +506,11 @@ async function connectRoom(name) {
     )
 
     voice.attach(mesh.voice)
+    const effectivePrivateTopic = Boolean(mesh.privateTopic)
     saveSession({
       room: name,
       pass,
+      ...(effectivePrivateTopic ? { privateTopic: true } : {}),
       ...(useManual ? { mode: 'manual' } : {}),
       ...(relayUrl ? { relay: relayUrl } : {}),
       ...(wsUrl ? { wsUrl } : {}),
@@ -490,6 +524,7 @@ async function connectRoom(name) {
       encodeInvite({
         room: name,
         pass,
+        privateTopic: effectivePrivateTopic,
         mode: useManual ? 'manual' : undefined,
         relay: relayUrl,
         wsUrl,
@@ -508,7 +543,20 @@ async function connectRoom(name) {
     el('invite').hidden = useManual
     el('copyInvite').hidden = useManual
     el('shareInvite').hidden = useManual || typeof navigator.share !== 'function'
-    el('lockBadge').hidden = !pass
+    const lockBadge = el('lockBadge')
+    lockBadge.hidden = !pass
+    if (pass) {
+      if (effectivePrivateTopic) {
+        lockBadge.textContent = 'E2E · Private'
+        lockBadge.title = 'Signaling is E2E encrypted and room topic is cryptographically hidden'
+      } else if (!useManual && canEncryptSignaling()) {
+        lockBadge.textContent = 'E2E Encrypted'
+        lockBadge.title = 'Signaling payloads are end-to-end encrypted with AES-256-GCM'
+      } else {
+        lockBadge.textContent = 'Protected'
+        lockBadge.title = 'Room isolated with a shared password'
+      }
+    }
     el('turnBadge').hidden = !turnConfig
     el('contact').value = mesh.manual?.contact() ?? ''
     el('roomTitle').textContent = name
@@ -1006,6 +1054,7 @@ el('togglePassword').onclick = () => {
 
 el('regenPassword').onclick = () => {
   el('password').value = generatePassword()
+  syncPrivateTopicAvailability()
 }
 
 el('modeToggle').onclick = (event) => {

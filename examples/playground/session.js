@@ -10,9 +10,11 @@ export function randomRoomSuffix() {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
 }
 
-export function canEncryptOverMqtt() {
+export function canEncryptSignaling() {
   return Boolean(globalThis.crypto?.subtle)
 }
+
+export const canEncryptOverMqtt = canEncryptSignaling
 
 export function generatePassword() {
   const bytes = crypto.getRandomValues(new Uint8Array(12))
@@ -66,9 +68,21 @@ function fromBase64Url(encoded) {
   return decoder.decode(bytes)
 }
 
-export function encodeInvite({ room: roomName, pass, mode, relay, wsUrl, turnUrl, turnKey }) {
+export function encodeInvite({
+  room: roomName,
+  pass,
+  privateTopic,
+  mode,
+  relay,
+  wsUrl,
+  turnUrl,
+  turnKey
+}) {
   const payload = { r: roomName }
-  if (pass) payload.p = pass
+  if (pass) {
+    payload.p = pass
+    if (privateTopic && mode !== 'manual') payload.pt = 1
+  }
   if (mode === 'manual') payload.m = 'manual'
   if (relay) payload.rl = relay
   if (wsUrl && mode !== 'manual') payload.ws = wsUrl
@@ -89,6 +103,7 @@ export function decodeInvite(params) {
       if (typeof parsed.r !== 'string' || parsed.r.length === 0 || parsed.r.length > 64) return null
       if (parsed.p !== undefined && (typeof parsed.p !== 'string' || parsed.p.length > 64))
         return null
+      if (parsed.pt !== undefined && parsed.pt !== 1) return null
       if (parsed.m !== undefined && parsed.m !== 'manual') return null
       if (parsed.rl !== undefined && (typeof parsed.rl !== 'string' || parsed.rl.length > 256))
         return null
@@ -102,6 +117,7 @@ export function decodeInvite(params) {
         room: parsed.r,
         pass: parsed.p ?? '',
         hasPass: parsed.p !== undefined,
+        privateTopic: Boolean(parsed.pt === 1 && parsed.p && parsed.m !== 'manual'),
         mode: parsed.m === 'manual' ? 'manual' : undefined,
         relay: parsed.rl || undefined,
         wsUrl: parsed.ws || '',
@@ -121,6 +137,7 @@ export function decodeInvite(params) {
     hasRoom: params.has('room'),
     pass: params.get('pass') || '',
     hasPass: params.has('pass'),
+    privateTopic: false,
     mode: params.get('mode') === 'manual' ? 'manual' : undefined,
     relay: params.get('relay') || undefined,
     wsUrl: '',
@@ -215,6 +232,7 @@ export function loadSession() {
       parsed.room.length > 64 ||
       typeof parsed.pass !== 'string' ||
       parsed.pass.length > 64 ||
+      (parsed.privateTopic !== undefined && typeof parsed.privateTopic !== 'boolean') ||
       (parsed.mode !== undefined && parsed.mode !== 'manual') ||
       (parsed.relay !== undefined && typeof parsed.relay !== 'string') ||
       (parsed.wsUrl !== undefined &&
@@ -230,6 +248,9 @@ export function loadSession() {
     return {
       room: parsed.room,
       pass: parsed.pass,
+      ...(parsed.privateTopic && parsed.pass && parsed.mode !== 'manual'
+        ? { privateTopic: true }
+        : {}),
       ...(parsed.mode === 'manual' ? { mode: 'manual' } : {}),
       ...(parsed.relay ? { relay: parsed.relay } : {}),
       ...(parsed.wsUrl ? { wsUrl: parsed.wsUrl } : {}),

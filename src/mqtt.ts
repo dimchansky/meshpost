@@ -1,4 +1,12 @@
 import {
+  createReplayGuard,
+  deriveSignalingKeys,
+  errorCooldownMs,
+  maxMidLength,
+  openPayload,
+  sealPayload
+} from './crypto.js'
+import {
   isSignal,
   isUuid,
   namespaceHash,
@@ -21,6 +29,12 @@ export interface MqttSignalingOptions {
   appId?: string
   /** Optional shared password to encrypt signaling payloads with AES-256-GCM (requires secure context). */
   password?: string
+  /**
+   * Derive the MQTT room topic cryptographically from `password` so room activity is hidden from outsiders
+   * (disables `'decrypt-failed'` detection when a peer enters the wrong password).
+   * @default false
+   */
+  privateTopic?: boolean
   /** Maximum time in milliseconds to wait for CONNECT -> CONNACK -> SUBACK per broker. @default 10000 */
   handshakeTimeoutMs?: number
 }
@@ -29,12 +43,7 @@ const encoder = new TextEncoder()
 const decoder = new TextDecoder()
 const maxMqttBuffer = 128 * 1024
 const maxSeenPeers = 256
-const maxSeenMids = 2048
-const maxMidLength = 64
-const replayWindowMs = 60_000
-const midTtlMs = replayWindowMs * 2
 const defaultMqttHandshakeTimeoutMs = 10_000
-const decryptErrorCooldownMs = 15_000
 
 function encodeRemainingLength(length: number): number[] {
   const bytes: number[] = []
@@ -172,56 +181,6 @@ function parseMqttFrames(buffer: Uint8Array, handlers: FrameHandlers): Uint8Arra
       : buffer.subarray(offset)
 }
 
-async function deriveKey(password: string, salt: string): Promise<CryptoKey> {
-  const subtle = globalThis.crypto?.subtle
-  if (!subtle) throw new Error('Password encryption requires a secure context (crypto.subtle)')
-  const base = await subtle.importKey('raw', encoder.encode(password), 'PBKDF2', false, [
-    'deriveKey'
-  ])
-  return subtle.deriveKey(
-    { name: 'PBKDF2', salt: encoder.encode(salt), iterations: 100_000, hash: 'SHA-256' },
-    base,
-    { name: 'AES-GCM', length: 256 },
-    false,
-    ['encrypt', 'decrypt']
-  )
-}
-
-async function sealPayload(key: CryptoKey, plain: Uint8Array, aad: string): Promise<Uint8Array> {
-  const iv = crypto.getRandomValues(new Uint8Array(12))
-  const cipher = new Uint8Array(
-    await crypto.subtle.encrypt(
-      { name: 'AES-GCM', iv, additionalData: encoder.encode(aad) },
-      key,
-      plain.buffer instanceof ArrayBuffer
-        ? new Uint8Array(plain.buffer, plain.byteOffset, plain.byteLength)
-        : Uint8Array.from(plain)
-    )
-  )
-  return concatBytes(iv, cipher)
-}
-
-async function openPayload(
-  key: CryptoKey,
-  boxed: Uint8Array,
-  aad: string
-): Promise<Uint8Array | null> {
-  if (boxed.length < 28) return null
-  try {
-    const iv = Uint8Array.from(boxed.subarray(0, 12))
-    const cipher = Uint8Array.from(boxed.subarray(12))
-    return new Uint8Array(
-      await crypto.subtle.decrypt(
-        { name: 'AES-GCM', iv, additionalData: encoder.encode(aad) },
-        key,
-        cipher
-      )
-    )
-  } catch {
-    return null
-  }
-}
-
 interface MqttMessage {
   type: 'hello' | 'heartbeat' | 'present' | 'bye' | 'signal'
   from: string
@@ -252,10 +211,17 @@ export function mqttSignaling(options: MqttSignalingOptions = {}): Signaling {
     (typeof options.password !== 'string' || options.password.length === 0)
   )
     throw new TypeError('Invalid password')
+  if (options.privateTopic !== undefined && typeof options.privateTopic !== 'boolean') {
+    throw new TypeError('Invalid privateTopic option')
+  }
 
   return (discovery: Discovery) => {
     const appId = options.appId ?? discovery.appId
     const password = options.password ?? discovery.password
+    const privateTopic = options.privateTopic ?? false
+    if (privateTopic && password === undefined) {
+      throw new TypeError('privateTopic requires a room password')
+    }
     if (password !== undefined) {
       if (typeof password !== 'string' || password.length === 0)
         throw new TypeError('Invalid password')
@@ -263,11 +229,12 @@ export function mqttSignaling(options: MqttSignalingOptions = {}): Signaling {
         throw new Error('Password encryption requires a secure context (crypto.subtle)')
       }
     }
-    const roomTopic = 'meshpost/1/' + namespaceHash(appId + ':' + discovery.room)
-    const inboxTopic = roomTopic + '/' + discovery.self
+    const baseScope = appId + ':' + discovery.room
+    let roomTopic = privateTopic ? '' : 'meshpost/1/' + namespaceHash(baseScope)
+    let inboxTopic = privateTopic ? '' : roomTopic + '/' + discovery.self
     const initialHelloMid = discovery.self.slice(0, 8) + ':h0'
     const seen = new Map<string, number>()
-    const seenMids = new Map<string, number>()
+    const replayGuard = createReplayGuard()
     const readySockets = new Set<WebSocket>()
     const allSockets = new Set<WebSocket>()
     const reconnectTimers = new Set<ReturnType<typeof setTimeout>>()
@@ -278,14 +245,10 @@ export function mqttSignaling(options: MqttSignalingOptions = {}): Signaling {
     let nextPacketId = 1
     let msgSeq = 0
     let lastDecryptErrorAt = -Infinity
+    let lastClockSkewErrorAt = -Infinity
     let resolvedKey: CryptoKey | undefined
-    const keyPromise: Promise<CryptoKey> | undefined =
-      password !== undefined
-        ? deriveKey(password, roomTopic).then((k) => {
-            resolvedKey = k
-            return k
-          })
-        : undefined
+    const keysPromise =
+      password !== undefined ? deriveSignalingKeys(password, baseScope) : undefined
 
     const roster = () => discovery.roster([...seen.keys()])
     const touch = (id: string) => {
@@ -298,23 +261,6 @@ export function mqttSignaling(options: MqttSignalingOptions = {}): Signaling {
       seen.set(id, Date.now())
       if (!known) roster()
       return known
-    }
-
-    const recordMid = (mid: string): boolean => {
-      const now = Date.now()
-      const prev = seenMids.get(mid)
-      if (prev !== undefined && now - prev < midTtlMs) return false
-      if (seenMids.size >= maxSeenMids) {
-        for (const [key, at] of seenMids) {
-          if (now - at >= midTtlMs || seenMids.size >= maxSeenMids) {
-            seenMids.delete(key)
-            if (seenMids.size < maxSeenMids) break
-          }
-        }
-      }
-      seenMids.delete(mid)
-      seenMids.set(mid, now)
-      return true
     }
 
     const updateStatus = () => {
@@ -338,7 +284,7 @@ export function mqttSignaling(options: MqttSignalingOptions = {}): Signaling {
       targetSockets?: Iterable<WebSocket>,
       fixedMid?: string
     ) => {
-      if (closed) return
+      if (closed || !roomTopic) return
       const targetTopic = body.to ? roomTopic + '/' + body.to : roomTopic
       const mid = fixedMid ?? discovery.self.slice(0, 8) + ':' + ++msgSeq
       const plain = encoder.encode(
@@ -346,7 +292,7 @@ export function mqttSignaling(options: MqttSignalingOptions = {}): Signaling {
       )
       let payload: Uint8Array
       try {
-        const key = resolvedKey ?? (keyPromise ? await keyPromise : undefined)
+        const key = resolvedKey ?? (keysPromise ? (await keysPromise).aeadKey : undefined)
         payload = key ? await sealPayload(key, plain, targetTopic) : plain
       } catch {
         return
@@ -368,7 +314,7 @@ export function mqttSignaling(options: MqttSignalingOptions = {}): Signaling {
       if (closed) return
       let key: CryptoKey | undefined
       try {
-        key = resolvedKey ?? (keyPromise ? await keyPromise : undefined)
+        key = resolvedKey ?? (keysPromise ? (await keysPromise).aeadKey : undefined)
       } catch {
         return
       }
@@ -383,7 +329,7 @@ export function mqttSignaling(options: MqttSignalingOptions = {}): Signaling {
       if (!plain) {
         if (key) {
           const now = Date.now()
-          if (now - lastDecryptErrorAt >= decryptErrorCooldownMs) {
+          if (now - lastDecryptErrorAt >= errorCooldownMs) {
             lastDecryptErrorAt = now
             discovery.error?.('decrypt-failed', 'Failed to decrypt MQTT signaling message')
           }
@@ -398,16 +344,29 @@ export function mqttSignaling(options: MqttSignalingOptions = {}): Signaling {
       }
       if (!data || !isUuid(data.from) || data.from === discovery.self) return
       if (data.to !== undefined && data.to !== discovery.self) return
-      if (
-        data.mid !== undefined &&
-        (typeof data.mid !== 'string' || data.mid.length === 0 || data.mid.length > maxMidLength)
-      )
-        return
       if (key) {
-        if (typeof data.mid !== 'string') return
-        if (typeof data.ts !== 'number' || Math.abs(Date.now() - data.ts) > replayWindowMs) return
+        const check = replayGuard.checkAuthenticated(data.from, data)
+        if (check === 'clock-skew') {
+          const now = Date.now()
+          if (now - lastClockSkewErrorAt >= errorCooldownMs) {
+            lastClockSkewErrorAt = now
+            discovery.error?.(
+              'clock-skew',
+              'MQTT signaling message rejected due to system clock skew (>60s)'
+            )
+          }
+          return
+        }
+        if (check !== 'ok') return
+      } else {
+        if (
+          data.mid !== undefined &&
+          (typeof data.mid !== 'string' || data.mid.length === 0 || data.mid.length > maxMidLength)
+        )
+          return
+        if (typeof data.mid === 'string' && !replayGuard.recordMid(data.from + ':' + data.mid))
+          return
       }
-      if (typeof data.mid === 'string' && !recordMid(data.from + ':' + data.mid)) return
       switch (data.type) {
         case 'hello':
           touch(data.from)
@@ -576,16 +535,48 @@ export function mqttSignaling(options: MqttSignalingOptions = {}): Signaling {
         }
       }
       if (changed) roster()
-      for (const [mid, at] of seenMids) {
-        if (now - at >= midTtlMs) seenMids.delete(mid)
-      }
+      replayGuard.prune(now)
       if (readySockets.size > 0) void publishRaw({ type: 'heartbeat' })
     }, 5_000)
 
-    queueMicrotask(() => {
-      if (closed) return
-      for (const url of urls) connectBroker(url)
-    })
+    if (keysPromise && privateTopic) {
+      void keysPromise
+        .then((keys) => {
+          if (closed) return
+          roomTopic = 'meshpost/1/p/' + keys.privateId
+          inboxTopic = roomTopic + '/' + discovery.self
+          resolvedKey = keys.aeadKey
+          for (const url of urls) connectBroker(url)
+        })
+        .catch(() => {
+          if (closed) return
+          initialPending = 0
+          updateStatus()
+        })
+    } else {
+      if (keysPromise) {
+        void keysPromise
+          .then((keys) => {
+            resolvedKey = keys.aeadKey
+          })
+          .catch(() => {
+            if (closed) return
+            initialPending = 0
+            for (const ws of [...allSockets]) {
+              try {
+                ws.close()
+              } catch {
+                // Ignore close errors.
+              }
+            }
+            updateStatus()
+          })
+      }
+      queueMicrotask(() => {
+        if (closed) return
+        for (const url of urls) connectBroker(url)
+      })
+    }
 
     return {
       trickle: true,
@@ -626,12 +617,12 @@ export function mqttSignaling(options: MqttSignalingOptions = {}): Signaling {
           })
         )
 
-        if (!keyPromise) {
+        if (!keysPromise && roomTopic) {
           const byeFrame = buildPublish(roomTopic, byePlain)
           for (const ws of socketsToClose) {
             shutdownSocket(ws, readyToNotify.includes(ws) ? byeFrame : undefined)
           }
-        } else if (resolvedKey && readyToNotify.length > 0) {
+        } else if (resolvedKey && roomTopic && readyToNotify.length > 0) {
           const nonReady = socketsToClose.filter((ws) => !readyToNotify.includes(ws))
           for (const ws of nonReady) shutdownSocket(ws)
           const fallbackTimer = setTimeout(() => {

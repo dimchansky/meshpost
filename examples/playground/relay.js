@@ -7,10 +7,14 @@ import { combineSignaling, tabSignaling, wsSignaling } from '../../dist/index.js
  * - If `/ws` is absent (plain static localhost server), silently closes the WS child and
  *   suppresses `'signaling-error'` so `tabSignaling()` continues cleanly without reconnect spam.
  */
-export function autoSignaling() {
+export function autoSignaling({ encrypt = true, privateTopic = false } = {}) {
   const wsUrl = new URL('./ws', location.href)
   wsUrl.protocol = wsUrl.protocol === 'https:' ? 'wss:' : 'ws:'
-  const baseWs = wsSignaling(wsUrl.toString(), { handshakeTimeoutMs: 2500 })
+  const baseWs = wsSignaling(wsUrl.toString(), {
+    handshakeTimeoutMs: 2500,
+    encrypt,
+    privateTopic
+  })
 
   const optionalLocalWs = (discovery) => {
     let everOnline = false

@@ -136,7 +136,7 @@ manual.accept(pastedTextFromPeer) // Paste incoming contact cards and replies he
 manual.forget(oldPeerId) // Optional: stop retrying an old contact.
 ```
 
-> **Password note:** Pass `password: 'secret'` to `joinRoom()` so only peers with the same password can join the room. With `mqttSignaling()`, this also encrypts setup messages. Browsers allow encryption only on `https://` pages or `http://localhost` (`127.0.0.1`), so using `password` with `mqttSignaling()` on `file://` or plain `http://<lan-ip>` throws an error. (`tabSignaling()`, `wsSignaling()`, and `manualSignaling()` support `password` everywhere.)
+> **Password note:** Pass `password: 'secret'` to `joinRoom()` so only peers with the same password can join the room. With `mqttSignaling()` and `wsSignaling()` (by default), this also end-to-end encrypts setup messages with `AES-256-GCM` so relays only see opaque ciphertexts. Browsers expose Web Crypto (`crypto.subtle`) only on `https://` pages or `http://localhost` (`127.0.0.1`), so using `password` with `mqttSignaling()` or default `wsSignaling()` on `file://` or plain `http://<lan-ip>` throws an error (pass `{ encrypt: false }` to `wsSignaling()` only for plaintext HTTP LAN testing; `tabSignaling()` and `manualSignaling()` work everywhere). Pass `{ privateTopic: true }` to `mqttSignaling()` or `wsSignaling()` when you also want to derive the relay topic/room key cryptographically from `password` (disabling `'decrypt-failed'` wrong-password hints).
 
 ## Public API reference
 
@@ -151,7 +151,7 @@ Creates a room, assigns a random peer ID (`room.id`), and immediately starts loo
 | ----------------------- | ------------------------- | ------------------- | ---------------------------------------------------------------------------------------------------------------- |
 | `signaling`             | `Signaling`               | _(required)_        | Adapter that helps browsers find each other and start direct connections.                                        |
 | `appId`                 | `string`                  | `'meshpost'`        | Keeps your app's rooms separate from other apps on the same relay (`[a-zA-Z0-9._-]{1,64}`).                      |
-| `password`              | `string`                  | `undefined`         | Optional shared password. Keeps rooms separate and encrypts setup messages on MQTT.                              |
+| `password`              | `string`                  | `undefined`         | Optional shared password. Isolates rooms and end-to-end encrypts setup messages on MQTT & WebSocket.             |
 | `turnConfig`            | `readonly RTCIceServer[]` | `[]`                | Extra TURN (or STUN) servers appended to `rtcConfig.iceServers` (or `defaultIceServers` when omitted).           |
 | `rtcConfig`             | `RTCConfiguration`        | `defaultIceServers` | Custom WebRTC config. Keeps `defaultIceServers` unless you set `iceServers` (pass `{ iceServers: [] }` offline). |
 | `handshakeTimeoutMs`    | `number`                  | `35_000`            | Max time to wait per connection attempt before retrying.                                                         |
@@ -160,24 +160,24 @@ Creates a room, assigns a random peer ID (`room.id`), and immediately starts loo
 
 ### `Room`
 
-| Member                                                | Description                                                                                                                                                                                     |
-| ----------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `room.id`                                             | Your peer ID (`string`). A page reload creates a new peer ID.                                                                                                                                   |
-| `room.peers`                                          | Current list of connected peer IDs (returns a fresh copy each time).                                                                                                                            |
-| `room.signalingState`                                 | Current adapter state: `'connecting' \| 'online' \| 'offline' \| 'closed'`.                                                                                                                     |
-| `room.send(bytes, options?: SendOptions)`             | Sends a `Uint8Array`. `options` accepts `{ to?: string, delivery?: Delivery }` (`Delivery` is `'unreliable' \| 'reliable'`, default `'unreliable'`). Returns `ReadonlyMap<string, SendResult>`. |
-| `room.getStats(peerId)`                               | Returns `Promise<PeerStats \| null>` with ping, route, byte counts, and send buffer sizes (`null` if not connected).                                                                            |
-| `room.onPacket(fn, options?: ListenOptions)`          | Runs when a packet arrives (`(from, bytes, delivery) => ...`). Returns an unsubscribe function.                                                                                                 |
-| `room.onDrain(fn, options?: ListenOptions)`           | Runs when a full send buffer has space again (`(peerId, delivery) => ...`, after `send()` returned `'busy'`). Returns unsubscribe.                                                              |
-| `room.onPeerJoin(fn, options?: ListenOptions)`        | Runs when a peer finishes connecting and is ready to exchange packets (`(peerId) => ...`). Returns unsubscribe.                                                                                 |
-| `room.onPeerLeave(fn, options?: ListenOptions)`       | Runs when a connected peer disconnects (`(peerId) => ...`). Returns unsubscribe.                                                                                                                |
-| `room.onSignalingChange(fn, options?: ListenOptions)` | Runs on future `signalingState` changes (`(state, reason?) => ...`). Returns unsubscribe.                                                                                                       |
-| `room.onError(fn, options?: ListenOptions)`           | Runs on structured room or signaling errors (`(error: RoomError) => ...`, codes `'room-full' \| 'ice-failed' \| 'media-error' \| 'decrypt-failed' \| 'signaling-error'`). Returns unsubscribe.  |
-| `room.addStream(stream, to?)`                         | Attaches a local `MediaStream` (audio/video) to all connected and future peers, or selectively to one peer (`to`).                                                                              |
-| `room.removeStream(stream, to?)`                      | Detaches a previously added local `MediaStream` from all peers, or from one peer (`to`).                                                                                                        |
-| `room.onPeerStream(fn, options?: ListenOptions)`      | Runs when a remote peer adds a `MediaStream` (`(peerId, stream) => ...`). Fires strictly after `onPeerJoin`. Returns unsubscribe.                                                               |
-| `room.onPeerStreamEnd(fn, options?: ListenOptions)`   | Runs when a remote peer removes a `MediaStream` or disconnects (`(peerId, stream) => ...`). Returns unsubscribe.                                                                                |
-| `room.leave()`                                        | Leaves the room, tells peers you left, and closes all connections. Safe to call more than once.                                                                                                 |
+| Member                                                | Description                                                                                                                                                                                                    |
+| ----------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `room.id`                                             | Your peer ID (`string`). A page reload creates a new peer ID.                                                                                                                                                  |
+| `room.peers`                                          | Current list of connected peer IDs (returns a fresh copy each time).                                                                                                                                           |
+| `room.signalingState`                                 | Current adapter state: `'connecting' \| 'online' \| 'offline' \| 'closed'`.                                                                                                                                    |
+| `room.send(bytes, options?: SendOptions)`             | Sends a `Uint8Array`. `options` accepts `{ to?: string, delivery?: Delivery }` (`Delivery` is `'unreliable' \| 'reliable'`, default `'unreliable'`). Returns `ReadonlyMap<string, SendResult>`.                |
+| `room.getStats(peerId)`                               | Returns `Promise<PeerStats \| null>` with ping, route, byte counts, and send buffer sizes (`null` if not connected).                                                                                           |
+| `room.onPacket(fn, options?: ListenOptions)`          | Runs when a packet arrives (`(from, bytes, delivery) => ...`). Returns an unsubscribe function.                                                                                                                |
+| `room.onDrain(fn, options?: ListenOptions)`           | Runs when a full send buffer has space again (`(peerId, delivery) => ...`, after `send()` returned `'busy'`). Returns unsubscribe.                                                                             |
+| `room.onPeerJoin(fn, options?: ListenOptions)`        | Runs when a peer finishes connecting and is ready to exchange packets (`(peerId) => ...`). Returns unsubscribe.                                                                                                |
+| `room.onPeerLeave(fn, options?: ListenOptions)`       | Runs when a connected peer disconnects (`(peerId) => ...`). Returns unsubscribe.                                                                                                                               |
+| `room.onSignalingChange(fn, options?: ListenOptions)` | Runs on future `signalingState` changes (`(state, reason?) => ...`). Returns unsubscribe.                                                                                                                      |
+| `room.onError(fn, options?: ListenOptions)`           | Runs on structured room or signaling errors (`(error: RoomError) => ...`, codes `'room-full' \| 'ice-failed' \| 'media-error' \| 'decrypt-failed' \| 'clock-skew' \| 'signaling-error'`). Returns unsubscribe. |
+| `room.addStream(stream, to?)`                         | Attaches a local `MediaStream` (audio/video) to all connected and future peers, or selectively to one peer (`to`).                                                                                             |
+| `room.removeStream(stream, to?)`                      | Detaches a previously added local `MediaStream` from all peers, or from one peer (`to`).                                                                                                                       |
+| `room.onPeerStream(fn, options?: ListenOptions)`      | Runs when a remote peer adds a `MediaStream` (`(peerId, stream) => ...`). Fires strictly after `onPeerJoin`. Returns unsubscribe.                                                                              |
+| `room.onPeerStreamEnd(fn, options?: ListenOptions)`   | Runs when a remote peer removes a `MediaStream` or disconnects (`(peerId, stream) => ...`). Returns unsubscribe.                                                                                               |
+| `room.leave()`                                        | Leaves the room, tells peers you left, and closes all connections. Safe to call more than once.                                                                                                                |
 
 All `on*` methods (on `Room`, `Channel`, `BlobChannel`, and `Voice`) optionally accept `ListenOptions` (`{ once?: boolean, signal?: AbortSignal }`) to auto-unsubscribe after the first invocation or when an `AbortSignal` aborts.
 
@@ -325,8 +325,8 @@ const results = await files.send(fileBytes, {
 
 ### Signaling exports
 
-- `mqttSignaling({ urls?, appId?, password?, handshakeTimeoutMs? })` — Connects browsers across different devices and networks using built-in public MQTT relay servers (`defaultMqttRelays`).
-- `wsSignaling(url, { reconnect?, handshakeTimeoutMs?, pingIntervalMs? })` — Connects browsers through your own WebSocket (`ws://` / `wss://`) signaling server (defaults: `reconnect: true`, `handshakeTimeoutMs: 10_000`, `pingIntervalMs: 25_000`). See [docs/behavior.md](docs/behavior.md) and [examples/serve.mjs](examples/serve.mjs) for the minimal JSON server protocol.
+- `mqttSignaling({ urls?, appId?, password?, privateTopic?, handshakeTimeoutMs? })` — Connects browsers across different devices and networks using built-in public MQTT relay servers (`defaultMqttRelays`), with optional `AES-256-GCM` E2E encryption and `privateTopic` topic hiding.
+- `wsSignaling(url, { reconnect?, handshakeTimeoutMs?, pingIntervalMs?, encrypt?, privateTopic? })` — Connects browsers through your own WebSocket (`ws://` / `wss://`) signaling server (defaults: `reconnect: true`, `handshakeTimeoutMs: 10_000`, `pingIntervalMs: 25_000`, `encrypt: true`, `privateTopic: false`). When `password` is set, signaling is E2E-encrypted (`box` envelopes) by default. See [docs/behavior.md](docs/behavior.md) and [examples/serve.mjs](examples/serve.mjs) for the minimal JSON server protocol.
 - `withLocalTabs(primary)` — Decorates a network signaling adapter (`mqttSignaling()`, `wsSignaling()`, etc.) with instant same-browser `BroadcastChannel` discovery (`tabSignaling()`) while **preserving `primary`'s `SignalingState`** for `room.signalingState` / `room.onSignalingChange` (avoiding a stuck `'online'` state when internet connectivity drops, while still connecting local tabs offline). Safely falls back to `primary` on `file:` / opaque origins or when `BroadcastChannel` is unavailable.
 - `combineSignaling(...adapters)` — Combines multiple `Signaling` adapters, merging peer rosters and keeping discovery online as long as any child adapter is online (e.g. `combineSignaling(wsSignaling('wss://primary.example/ws'), mqttSignaling())`).
 - `tabSignaling()` — Connects tabs open to the same site (same protocol, domain, and port) in the same browser. Works offline with no server.
@@ -423,7 +423,7 @@ For full limits, wire protocol details, edge cases, and the security model, read
 ## Browser support
 
 - Runs in modern browsers (Chrome, Firefox, Safari) with WebRTC `RTCDataChannel`, `WebSocket`, and `BroadcastChannel`. Meshpost is a browser library (not for Node.js).
-- `mqttSignaling()` with `password` uses browser Web Crypto (`crypto.subtle`), which requires `https://` or `http://localhost` (`127.0.0.1`).
+- `mqttSignaling()` and `wsSignaling()` (unless `encrypt: false`) with `password` use browser Web Crypto (`crypto.subtle`), which requires `https://` or `http://localhost` (`127.0.0.1`).
 
 ## License
 

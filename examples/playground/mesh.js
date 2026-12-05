@@ -26,31 +26,55 @@ import {
   wsSignaling
 } from '../../dist/index.js'
 import { autoSignaling } from './relay.js'
-import { isLocalHost, validateRelayUrl } from './session.js'
+import { canEncryptSignaling, isLocalHost, validateRelayUrl } from './session.js'
 
 export { fetchTurnCredentials }
 export const maxFileBytes = 8 * 1024 * 1024
 
-function pickSignaling({ useManual, relayUrl, wsUrl, onManualOutgoing }) {
+function pickSignaling({ useManual, relayUrl, wsUrl, password, privateTopic, onManualOutgoing }) {
   if (useManual) {
     const manual = manualSignaling(onManualOutgoing)
-    return { signaling: manual.signaling, manual }
+    return { signaling: manual.signaling, manual, effectivePrivateTopic: false }
   }
+  const canEncrypt = canEncryptSignaling()
+  const effectivePrivateTopic = Boolean(privateTopic && password && canEncrypt)
   if (wsUrl) {
-    const ws = wsSignaling(validateRelayUrl(wsUrl))
-    return { signaling: withLocalTabs(ws), manual: undefined }
+    const ws = wsSignaling(validateRelayUrl(wsUrl), {
+      encrypt: canEncrypt,
+      privateTopic: effectivePrivateTopic
+    })
+    return { signaling: withLocalTabs(ws), manual: undefined, effectivePrivateTopic }
   }
   if (relayUrl) {
-    return { signaling: mqttSignaling({ urls: [validateRelayUrl(relayUrl)] }), manual: undefined }
+    return {
+      signaling: mqttSignaling({
+        urls: [validateRelayUrl(relayUrl)],
+        privateTopic: effectivePrivateTopic
+      }),
+      manual: undefined,
+      effectivePrivateTopic
+    }
   }
   if (location.protocol === 'file:') {
-    return { signaling: mqttSignaling(), manual: undefined }
+    return {
+      signaling: mqttSignaling({ privateTopic: effectivePrivateTopic }),
+      manual: undefined,
+      effectivePrivateTopic
+    }
   }
   if (!isLocalHost(location.hostname)) {
     // Combine instant same-browser tabs with public MQTT relays while keeping network status accurate.
-    return { signaling: withLocalTabs(mqttSignaling()), manual: undefined }
+    return {
+      signaling: withLocalTabs(mqttSignaling({ privateTopic: effectivePrivateTopic })),
+      manual: undefined,
+      effectivePrivateTopic
+    }
   }
-  return { signaling: autoSignaling(), manual: undefined }
+  return {
+    signaling: autoSignaling({ encrypt: canEncrypt, privateTopic: effectivePrivateTopic }),
+    manual: undefined,
+    effectivePrivateTopic
+  }
 }
 
 /**
@@ -58,11 +82,13 @@ function pickSignaling({ useManual, relayUrl, wsUrl, onManualOutgoing }) {
  * event to a single AbortController, and return a clean handle for the UI layer.
  */
 export function connectMesh(config, handlers) {
-  const { roomName, password, useManual, relayUrl, wsUrl, turnConfig } = config
-  const { signaling, manual } = pickSignaling({
+  const { roomName, password, privateTopic, useManual, relayUrl, wsUrl, turnConfig } = config
+  const { signaling, manual, effectivePrivateTopic } = pickSignaling({
     useManual,
     relayUrl,
     wsUrl,
+    password,
+    privateTopic,
     onManualOutgoing: handlers.onManualOutgoing
   })
 
@@ -119,6 +145,7 @@ export function connectMesh(config, handlers) {
     },
     manual,
     voice,
+    privateTopic: effectivePrivateTopic,
     getStats: (peerId) => room.getStats(peerId),
     sendProfile: (bytes, to) => profileChannel.send(bytes, to ? { to } : undefined),
     sendPointer: (bytes) => pointerChannel.send(bytes),

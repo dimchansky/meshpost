@@ -8,9 +8,21 @@ import { readFile } from 'node:fs/promises'
 const file = new URL('../dist/playground.html', import.meta.url)
 const roomName = /^[a-zA-Z0-9_-]{1,64}$/
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+const boxPattern = /^[A-Za-z0-9_-]+$/
 const maxBodyBytes = 128 * 1024
+const maxBoxChars = 96 * 1024
 const maxRooms = 256
 const maxMembersPerRoom = 64
+
+function isValidBox(box) {
+  return (
+    typeof box === 'string' &&
+    box.length >= 38 &&
+    box.length <= maxBoxChars &&
+    box.length % 4 !== 1 &&
+    boxPattern.test(box)
+  )
+}
 
 function isValidSignal(signal) {
   if (!signal || typeof signal !== 'object') return false
@@ -383,11 +395,15 @@ server.on('upgrade', (req, socket, head) => {
         joinedRoom &&
         joinedId &&
         typeof msg.to === 'string' &&
-        uuid.test(msg.to) &&
-        isValidSignal(msg.signal)
+        uuid.test(msg.to)
       ) {
         const target = wsRooms.get(joinedRoom)?.get(msg.to)
-        if (target) target({ type: 'signal', from: joinedId, signal: msg.signal })
+        if (!target) continue
+        if (msg.box === undefined && isValidSignal(msg.signal)) {
+          target({ type: 'signal', from: joinedId, signal: msg.signal })
+        } else if (msg.signal === undefined && isValidBox(msg.box)) {
+          target({ type: 'signal', from: joinedId, box: msg.box })
+        }
       }
     }
   })

@@ -1917,7 +1917,11 @@ test('wsSignaling connects peers, recovers on disconnect/missed pong, and report
           m.set(peerId, sendJson)
           broadcast(roomKey)
         } else if (msg.type === 'signal' && roomKey && peerId) {
-          wsRooms.get(roomKey)?.get(msg.to)?.({ type: 'signal', from: peerId, signal: msg.signal })
+          wsRooms.get(roomKey)?.get(msg.to)?.({
+            type: 'signal',
+            from: peerId,
+            ...(msg.box !== undefined ? { box: msg.box } : { signal: msg.signal })
+          })
         }
       }
     })
@@ -3398,4 +3402,372 @@ test('playground drawing v2: non-blocking brush ring, custom RGB color picker, a
   await expect(a.locator('#eraserToggle')).toHaveAttribute('aria-pressed', 'false')
 
   await Promise.all([a.locator('#leave').click(), b.locator('#leave').click()])
+})
+
+test('Step 1: wsSignaling E2E encryption, clock-skew diagnostics (MQTT & WS), privateTopic isolation, and playground E2E · Private invite', async ({
+  context
+}) => {
+  const { createHash } = await import('node:crypto')
+  const wsGuid = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
+  const observedFrames = []
+  const wsRooms = new Map()
+  const sockets = new Set()
+
+  function makeFrame(opcode, payload) {
+    const len = payload.length
+    const header =
+      len < 126
+        ? Buffer.from([0x80 | opcode, len])
+        : Buffer.from([0x80 | opcode, 126, (len >> 8) & 0xff, len & 0xff])
+    return Buffer.concat([header, payload])
+  }
+
+  const srv = createServer((_req, res) => res.writeHead(404).end())
+  srv.on('upgrade', (req, socket) => {
+    const key = req.headers['sec-websocket-key']
+    const accept = createHash('sha1')
+      .update(key + wsGuid)
+      .digest('base64')
+    socket.write(
+      'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n' +
+        `Sec-WebSocket-Accept: ${accept}\r\n\r\n`
+    )
+    sockets.add(socket)
+    let roomKey = null
+    let peerId = null
+    let buf = Buffer.alloc(0)
+    const sendJson = (msg) => {
+      if (!socket.destroyed) socket.write(makeFrame(0x1, Buffer.from(JSON.stringify(msg), 'utf8')))
+    }
+    const broadcast = (r) => {
+      const m = wsRooms.get(r)
+      if (!m) return
+      const peers = [...m.keys()]
+      for (const fn of m.values()) fn({ type: 'roster', peers })
+    }
+    const cleanup = () => {
+      sockets.delete(socket)
+      if (roomKey && peerId) {
+        const m = wsRooms.get(roomKey)
+        if (m?.get(peerId) === sendJson) {
+          m.delete(peerId)
+          if (m.size === 0) wsRooms.delete(roomKey)
+          else broadcast(roomKey)
+        }
+      }
+      roomKey = null
+      peerId = null
+    }
+    socket.on('data', (chunk) => {
+      buf = Buffer.concat([buf, chunk])
+      while (buf.length >= 2) {
+        const opcode = buf[0] & 0x0f
+        let len = buf[1] & 0x7f
+        let off = 2
+        if (len === 126) {
+          if (buf.length < 4) return
+          len = buf.readUInt16BE(2)
+          off = 4
+        }
+        if (buf.length < off + 4 + len) return
+        const mask = buf.subarray(off, off + 4)
+        const payload = Buffer.allocUnsafe(len)
+        for (let i = 0; i < len; i++) payload[i] = buf[off + 4 + i] ^ mask[i & 3]
+        buf = buf.subarray(off + 4 + len)
+        if (opcode === 0x8) {
+          cleanup()
+          socket.end()
+          return
+        }
+        if (opcode !== 0x1) continue
+        const msg = JSON.parse(payload.toString('utf8'))
+        observedFrames.push(msg)
+        if (msg.type === 'ping') {
+          sendJson({ type: 'pong' })
+        } else if (msg.type === 'join') {
+          roomKey = msg.room
+          peerId = msg.id
+          let m = wsRooms.get(roomKey)
+          if (!m) {
+            m = new Map()
+            wsRooms.set(roomKey, m)
+          }
+          m.set(peerId, sendJson)
+          broadcast(roomKey)
+        } else if (msg.type === 'signal' && roomKey && peerId) {
+          wsRooms.get(roomKey)?.get(msg.to)?.({
+            type: 'signal',
+            from: peerId,
+            ...(msg.box !== undefined ? { box: msg.box } : { signal: msg.signal })
+          })
+        }
+      }
+    })
+    socket.on('close', cleanup)
+    socket.on('error', cleanup)
+  })
+
+  await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve))
+  const wsUrl = `ws://127.0.0.1:${srv.address().port}/ws`
+  const broker = await startMqttBroker()
+
+  try {
+    const [pA, pB] = await Promise.all([context.newPage(), context.newPage()])
+    await Promise.all([pA.goto(origin), pB.goto(origin)])
+    await Promise.all([
+      pA.addScriptTag({ content: library }),
+      pB.addScriptTag({ content: library })
+    ])
+
+    // 1. Fail-closed synchronous validation for privateTopic without password / encrypt: false
+    const syncErrors = await pA.evaluate((url) => {
+      const results = []
+      try {
+        Meshpost.joinRoom('no-pass-ws', {
+          signaling: Meshpost.wsSignaling(url, { privateTopic: true })
+        })
+      } catch (e) {
+        results.push(e.name + ':' + e.message)
+      }
+      try {
+        Meshpost.joinRoom('no-enc-ws', {
+          password: 'secret',
+          signaling: Meshpost.wsSignaling(url, { privateTopic: true, encrypt: false })
+        })
+      } catch (e) {
+        results.push(e.name + ':' + e.message)
+      }
+      try {
+        Meshpost.joinRoom('no-pass-mqtt', {
+          signaling: Meshpost.mqttSignaling({ urls: [url], privateTopic: true })
+        })
+      } catch (e) {
+        results.push(e.name + ':' + e.message)
+      }
+      return results
+    }, wsUrl)
+    expect(syncErrors).toEqual([
+      'TypeError:privateTopic requires a room password',
+      'Error:privateTopic requires encrypt: true',
+      'TypeError:privateTopic requires a room password'
+    ])
+
+    // 2. wsSignaling with password encrypts SDP/ICE into opaque `box` & detects wrong password ('decrypt-failed') + anti-downgrade
+    await pA.evaluate((url) => {
+      window.errors = []
+      window.room = Meshpost.joinRoom('ws-e2e-room', {
+        appId: 'e2e-app',
+        password: 'correct-ws-password',
+        rtcConfig: { iceServers: [] },
+        signaling: Meshpost.wsSignaling(url)
+      })
+      window.room.onError((e) => window.errors.push(e))
+    }, wsUrl)
+    await expect.poll(() => pA.evaluate(() => window.room.signalingState)).toBe('online')
+
+    await pB.evaluate((url) => {
+      window.errors = []
+      window.room = Meshpost.joinRoom('ws-e2e-room', {
+        appId: 'e2e-app',
+        password: 'wrong-ws-password',
+        rtcConfig: { iceServers: [] },
+        signaling: Meshpost.wsSignaling(url)
+      })
+      window.room.onError((e) => window.errors.push(e))
+    }, wsUrl)
+
+    await expect
+      .poll(() =>
+        pA.evaluate(() => window.errors.some((e) => e.code === 'decrypt-failed') || false)
+      )
+      .toBe(true)
+    await pB.evaluate(() => window.room.leave())
+
+    // Matching password connects P2P while WS server sees ONLY opaque `box` (never `signal`/`sdp`)
+    observedFrames.length = 0
+    await pB.evaluate((url) => {
+      window.room = Meshpost.joinRoom('ws-e2e-room', {
+        appId: 'e2e-app',
+        password: 'correct-ws-password',
+        rtcConfig: { iceServers: [] },
+        signaling: Meshpost.wsSignaling(url)
+      })
+    }, wsUrl)
+
+    await expect.poll(() => pA.evaluate(() => window.room.peers.length)).toBe(1)
+    const signalFrames = observedFrames.filter((f) => f.type === 'signal')
+    expect(signalFrames.length).toBeGreaterThan(0)
+    for (const frame of signalFrames) {
+      expect(typeof frame.box).toBe('string')
+      expect(frame.signal).toBeUndefined()
+      expect(JSON.stringify(frame)).not.toContain('v=0')
+    }
+    await Promise.all([
+      pA.evaluate(() => window.room.leave()),
+      pB.evaluate(() => window.room.leave())
+    ])
+
+    // 3. 'clock-skew' emitted on BOTH wsSignaling and mqttSignaling when valid AEAD peer is skewed > 60s
+    await pA.evaluate((url) => {
+      window.errors = []
+      window.room = Meshpost.joinRoom('skew-ws', {
+        appId: 'skew-app',
+        password: 'same-password',
+        rtcConfig: { iceServers: [] },
+        signaling: Meshpost.wsSignaling(url)
+      })
+      window.room.onError((e) => window.errors.push(e))
+    }, wsUrl)
+    await expect.poll(() => pA.evaluate(() => window.room.signalingState)).toBe('online')
+
+    await pB.evaluate((url) => {
+      const realNow = Date.now.bind(Date)
+      window.__restoreNow = () => {
+        Date.now = realNow
+      }
+      Date.now = () => realNow() + 120_000
+      window.room = Meshpost.joinRoom('skew-ws', {
+        appId: 'skew-app',
+        password: 'same-password',
+        rtcConfig: { iceServers: [] },
+        signaling: Meshpost.wsSignaling(url)
+      })
+    }, wsUrl)
+
+    await expect
+      .poll(() => pA.evaluate(() => window.errors.some((e) => e.code === 'clock-skew')))
+      .toBe(true)
+    await Promise.all([
+      pA.evaluate(() => window.room.leave()),
+      pB.evaluate(() => {
+        window.room.leave()
+        window.__restoreNow()
+      })
+    ])
+
+    // Same 'clock-skew' check on mqttSignaling (and verify skewed peer is NOT added to peers)
+    await pA.evaluate((url) => {
+      window.errors = []
+      window.room = Meshpost.joinRoom('skew-mqtt', {
+        appId: 'skew-app',
+        password: 'same-password',
+        rtcConfig: { iceServers: [] },
+        signaling: Meshpost.mqttSignaling({ urls: [url] })
+      })
+      window.room.onError((e) => window.errors.push(e))
+    }, broker.url)
+    await expect.poll(() => pA.evaluate(() => window.room.signalingState)).toBe('online')
+
+    await pB.evaluate((url) => {
+      const realNow = Date.now.bind(Date)
+      window.__restoreNow = () => {
+        Date.now = realNow
+      }
+      Date.now = () => realNow() - 120_000
+      window.room = Meshpost.joinRoom('skew-mqtt', {
+        appId: 'skew-app',
+        password: 'same-password',
+        rtcConfig: { iceServers: [] },
+        signaling: Meshpost.mqttSignaling({ urls: [url] })
+      })
+    }, broker.url)
+
+    await expect
+      .poll(() => pA.evaluate(() => window.errors.some((e) => e.code === 'clock-skew')))
+      .toBe(true)
+    expect(await pA.evaluate(() => window.room.peers.length)).toBe(0)
+    await Promise.all([
+      pA.evaluate(() => window.room.leave()),
+      pB.evaluate(() => {
+        window.room.leave()
+        window.__restoreNow()
+      })
+    ])
+
+    // 4. privateTopic: true isolates topics cryptographically (wrong password = zero decrypt-failed, matching = connects)
+    observedFrames.length = 0
+    await pA.evaluate(
+      ({ mUrl }) => {
+        window.errors = []
+        window.room = Meshpost.joinRoom('secret-lobby', {
+          appId: 'priv-app',
+          password: 'alpha-password',
+          rtcConfig: { iceServers: [] },
+          signaling: Meshpost.mqttSignaling({ urls: [mUrl], privateTopic: true })
+        })
+        window.room.onError((e) => window.errors.push(e))
+      },
+      { mUrl: broker.url }
+    )
+    await expect.poll(() => pA.evaluate(() => window.room.signalingState)).toBe('online')
+
+    await pB.evaluate(
+      ({ mUrl }) => {
+        window.room = Meshpost.joinRoom('secret-lobby', {
+          appId: 'priv-app',
+          password: 'beta-wrong-password',
+          rtcConfig: { iceServers: [] },
+          signaling: Meshpost.mqttSignaling({ urls: [mUrl], privateTopic: true })
+        })
+      },
+      { mUrl: broker.url }
+    )
+    await expect.poll(() => pB.evaluate(() => window.room.signalingState)).toBe('online')
+    await pA.waitForTimeout(250)
+    expect(await pA.evaluate(() => window.errors.length)).toBe(0)
+    await pB.evaluate(() => window.room.leave())
+
+    await pB.evaluate(
+      ({ mUrl }) => {
+        window.room = Meshpost.joinRoom('secret-lobby', {
+          appId: 'priv-app',
+          password: 'alpha-password',
+          rtcConfig: { iceServers: [] },
+          signaling: Meshpost.mqttSignaling({ urls: [mUrl], privateTopic: true })
+        })
+      },
+      { mUrl: broker.url }
+    )
+    await expect.poll(() => pA.evaluate(() => window.room.peers.length)).toBe(1)
+    await Promise.all([
+      pA.evaluate(() => window.room.leave()),
+      pB.evaluate(() => window.room.leave())
+    ])
+    await Promise.all([pA.close(), pB.close()])
+
+    // 5. Playground E2E: #privateTopic toggle -> 'E2E · Private' badge -> #c= invite (pt: 1) across isolated contexts over /ws
+    const ctx1 = await context.browser().newContext()
+    const ctx2 = await context.browser().newContext()
+    try {
+      const [u1, u2] = await Promise.all([ctx1.newPage(), ctx2.newPage()])
+      await u1.goto(origin)
+      await u1.locator('#name').fill('priv-demo-room')
+      await u1.locator('#password').fill('top-secret-pass')
+      await u1.locator('#advancedSummary').click()
+      await u1.locator('#privateTopic').check()
+      await expect(u1.locator('#advancedSummary')).toContainText('configured')
+      await u1.locator('#joinBtn').click()
+
+      await expect(u1.locator('#lockBadge')).toHaveText('E2E · Private')
+      const inviteHref = await u1.locator('#invite').getAttribute('href')
+      expect(inviteHref).toContain('#c=')
+
+      await u2.goto(inviteHref)
+      await expect(u2.locator('#privateTopic')).toBeChecked()
+      await expect(u2.locator('#advancedSummary')).toContainText('configured')
+      await u2.locator('#joinBtn').click()
+
+      await expect(u2.locator('#lockBadge')).toHaveText('E2E · Private')
+      await expect(u1.locator('#status')).toContainText('Connected peers: 1')
+      await expect(u2.locator('#status')).toContainText('Connected peers: 1')
+
+      await Promise.all([u1.locator('#leave').click(), u2.locator('#leave').click()])
+    } finally {
+      await Promise.all([ctx1.close(), ctx2.close()])
+    }
+  } finally {
+    for (const s of sockets) s.destroy()
+    await new Promise((resolve) => srv.close(resolve))
+    await broker.close()
+  }
 })
