@@ -44,6 +44,11 @@ export interface Discovery {
 export interface SignalingSession {
   /** Set `true` if this adapter supports incremental Trickle ICE (`{ kind: 'ice' }`) messages. */
   readonly trickle?: boolean
+  /**
+   * Optional per-peer reachability check for composite adapters (such as `withLocalTabs`) whose
+   * outer `SignalingState` reflects a primary transport while secondary local transports remain online.
+   */
+  canReach?(peerId: string): boolean
   /** Send a signal to a peer. Return `true` if accepted, or `false` if signaling is unavailable. */
   send(to: string, signal: Signal): boolean
   /** Shut down the signaling adapter and release all sockets/timers. */

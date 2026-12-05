@@ -12,14 +12,13 @@ import {
   sanitizeFileName,
   sanitizeName
 } from './codec.js'
-import { connectMesh, maxFileBytes } from './mesh.js'
+import { connectMesh, fetchTurnCredentials, maxFileBytes } from './mesh.js'
 import {
   canEncryptOverMqtt,
   clearSavedTurn,
   clearSession,
   decodeInvite,
   encodeInvite,
-  fetchTurnConfig,
   generatePassword,
   loadSavedName,
   loadSavedTurn,
@@ -293,11 +292,6 @@ async function connectRoom(name) {
 
   const controller = new AbortController()
   connectAbort = controller
-  let timedOut = false
-  const timeoutId = setTimeout(() => {
-    timedOut = true
-    controller.abort()
-  }, 6000)
 
   try {
     if (!/^[a-zA-Z0-9_-]{1,64}$/.test(name)) {
@@ -315,9 +309,11 @@ async function connectRoom(name) {
     let turnConfig
     if (turnUrl) {
       try {
-        turnConfig = await fetchTurnConfig(turnUrl, turnKey, controller.signal)
+        turnConfig = await fetchTurnCredentials(turnUrl, {
+          ...(turnKey ? { accessKey: turnKey } : {}),
+          signal: controller.signal
+        })
       } catch (error) {
-        if (timedOut) throw new Error('TURN credential request timed out')
         if (controller.signal.aborted) return
         throw error
       }
@@ -396,8 +392,6 @@ async function connectRoom(name) {
           appendSystemMessage(label + ' left')
           renderStatus()
         },
-        onPeerStream: (peerId, stream) => voice.addRemoteStream(peerId, stream),
-        onPeerStreamEnd: (peerId, stream) => voice.removeRemoteStream(peerId, stream),
         onProfile(peerId, bytes) {
           const clean = sanitizeName(decoder.decode(bytes))
           if (clean) peerNames.set(peerId, clean)
@@ -478,6 +472,7 @@ async function connectRoom(name) {
       }
     )
 
+    voice.attach(mesh.voice)
     saveSession({
       room: name,
       pass,
@@ -526,7 +521,6 @@ async function connectRoom(name) {
     statsTimer = setInterval(() => void refreshPeerStats(), statsPollIntervalMs)
     renderStatus()
   } finally {
-    clearTimeout(timeoutId)
     if (connectAbort === controller) connectAbort = null
     joining = false
     joinBtn.disabled = false

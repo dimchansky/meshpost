@@ -1,10 +1,9 @@
-// Session persistence, compact #c= invite URLs, TURN credential broker, and URL validation.
+// Session persistence, compact #c= invite URLs, localStorage helpers, and relay URL validation.
 
 import { decoder, encoder, sanitizeName } from './codec.js'
 
 const sessionStorageKey = 'meshpost-session'
 const turnStorageKey = 'meshpost-turn'
-const iceUrlPattern = /^(stuns?|turns?):/i
 
 export function randomRoomSuffix() {
   const bytes = crypto.getRandomValues(new Uint8Array(4))
@@ -185,68 +184,6 @@ export function validateRelayUrl(raw) {
     throw new Error('Relay URL must use wss:// (or ws://localhost for local testing)')
   }
   return parsed.toString()
-}
-
-function validateTurnUrl(raw) {
-  let parsed
-  try {
-    parsed = new URL(raw)
-  } catch {
-    throw new Error('TURN broker URL must be a valid https:// URL')
-  }
-  const isLocalHttp =
-    parsed.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname)
-  if (parsed.protocol !== 'https:' && !isLocalHttp) {
-    throw new Error('TURN broker URL must use https:// (or http://localhost for local testing)')
-  }
-  if (parsed.username || parsed.password) {
-    throw new Error('TURN broker URL must not include embedded credentials')
-  }
-  return parsed.toString()
-}
-
-function sanitizeIceServers(raw) {
-  if (!Array.isArray(raw)) return []
-  const valid = []
-  for (const entry of raw) {
-    if (!entry || typeof entry !== 'object') continue
-    const urls =
-      typeof entry.urls === 'string'
-        ? iceUrlPattern.test(entry.urls)
-          ? entry.urls
-          : null
-        : Array.isArray(entry.urls)
-          ? entry.urls.filter((u) => typeof u === 'string' && iceUrlPattern.test(u))
-          : null
-    if (!urls || (Array.isArray(urls) && urls.length === 0)) continue
-    if (entry.username !== undefined && typeof entry.username !== 'string') continue
-    if (entry.credential !== undefined && typeof entry.credential !== 'string') continue
-    valid.push({
-      urls,
-      ...(entry.username !== undefined ? { username: entry.username } : {}),
-      ...(entry.credential !== undefined ? { credential: entry.credential } : {})
-    })
-    if (valid.length >= 16) break
-  }
-  return valid
-}
-
-export async function fetchTurnConfig(rawUrl, key, signal) {
-  const url = validateTurnUrl(rawUrl)
-  const headers = key ? { Authorization: 'Bearer ' + key } : {}
-  const response = await fetch(url, { method: 'POST', headers, signal })
-  if (response.status === 401) throw new Error('TURN access key rejected (401)')
-  if (response.status === 403) throw new Error('TURN broker rejected this origin (403)')
-  if (!response.ok) throw new Error('TURN broker failed with HTTP ' + response.status)
-  let data
-  try {
-    data = await response.json()
-  } catch {
-    throw new Error('TURN broker returned invalid JSON')
-  }
-  const servers = sanitizeIceServers(data?.iceServers)
-  if (servers.length === 0) throw new Error('TURN broker returned no valid ICE servers')
-  return servers
 }
 
 export function clearSession() {

@@ -13,7 +13,13 @@ export function tabSignaling(): Signaling {
     const channel = new BroadcastChannel('meshpost/1/' + namespaceHash(scope))
     const seen = new Map<string, number>()
     let closed = false
-    const post = (body: object) => channel.postMessage({ ...body, from: discovery.self })
+    const post = (body: object) => {
+      try {
+        channel.postMessage({ ...body, from: discovery.self })
+      } catch {
+        // Ignore asynchronous partition or bfcache restrictions.
+      }
+    }
     const roster = () => discovery.roster([...seen.keys()])
     const touch = (id: string) => {
       const known = seen.has(id)

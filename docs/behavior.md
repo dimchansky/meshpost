@@ -21,6 +21,8 @@ This document specifies limits, lifecycle rules, wire formats, and security boun
 | MQTT replay window / MID TTL | `±60,000` ms / `120,000` ms              | Anti-replay window for password-encrypted MQTT signaling (`mid` required, max `64` chars).      |
 | WS handshake / ping timeout  | `10,000` ms / `25,000` ms                | `wsSignaling()` open deadline and keepalive ping interval (`awaitingPong` dead-socket check).   |
 | In-band `rtc:` queue / cap   | `16` pending / `32` remote streams       | Max queued incoming `'meshpost/1/rtc:'` frames and max tracked remote `MediaStream`s per peer.  |
+| `createVoice` remote cap     | `4` audio streams per peer               | Max concurrent incoming audio streams played/metered per peer (`180` ms meter default).         |
+| `fetchTurnCredentials` caps  | `5,000` ms / `64 KiB` / `16` servers     | Default request timeout, max JSON response body, and max sanitized `RTCIceServer` entries.      |
 
 ## Room lifecycle
 
@@ -29,7 +31,7 @@ This document specifies limits, lifecycle rules, wire formats, and security boun
 - `joinRoom(name, options)` generates a fresh random peer ID (UUID v4, exposed as `room.id`). A page reload creates a new peer ID.
 - `joinRoom()` returns synchronously and starts discovery immediately.
 - `room.peers` returns a snapshot array of remote peer IDs whose unreliable and reliable channels are both open.
-- Subscribe to `onPeerJoin` and `onPeerLeave` for future changes. Each subscription (`onPacket`, `onDrain`, `onPeerJoin`, `onPeerLeave`, `onSignalingChange`, `onError`, `onPeerStream`, `onPeerStreamEnd`, `channel.onPacket`, `blobChannel.onBlob`, and `blobChannel.onProgress`) returns an idempotent unsubscribe function and optionally accepts `ListenOptions` (`{ once?: boolean, signal?: AbortSignal }`).
+- Subscribe to `onPeerJoin` and `onPeerLeave` for future changes. Each subscription (`onPacket`, `onDrain`, `onPeerJoin`, `onPeerLeave`, `onSignalingChange`, `onError`, `onPeerStream`, `onPeerStreamEnd`, `channel.onPacket`, `blobChannel.onBlob`, `blobChannel.onProgress`, and `voice.onChange`) returns an idempotent unsubscribe function and optionally accepts `ListenOptions` (`{ once?: boolean, signal?: AbortSignal }`).
 - Subscribing with an already-aborted `signal` (or after `room.leave()`) is a no-op. Unsubscribing, firing a `once` listener, or calling `room.leave()` detaches any registered `'abort'` listener from `signal`. On `channel.onPacket`, `once` unsubscribes only after a packet matches both delivery mode and channel name.
 - A room of `N` peers forms up to `N(N - 1) / 2` direct connections (bounded per peer by `maxPeers`).
 - There is no host election, packet forwarding, or history replay. Any peer can join first.
@@ -74,8 +76,10 @@ Note: on public MQTT topics, `roomTopic` hashes `(appId, room)` without `passwor
 - `createChannel()` throws `TypeError` for an empty name or invalid `delivery`, and `RangeError` if the UTF-8 name exceeds 64 bytes.
 - `createBlobChannel()` throws `RangeError` for invalid `maxReceiveBytes`, `chunkSize`, `receiveTimeoutMs`, or `maxConcurrentPerPeer`. `blobChannel.send()` rejects with `Error` when closed and `TypeError` for non-`Uint8Array` payloads.
 - `wsSignaling()` throws `TypeError` for non-`ws:`/`wss:` URLs and `RangeError` for invalid `handshakeTimeoutMs` or `pingIntervalMs`.
-- `combineSignaling()` throws `RangeError` when given 0 adapters and `TypeError` if any argument is not a function.
+- `combineSignaling()` throws `RangeError` when given 0 adapters and `TypeError` if any argument is not a function; `withLocalTabs()` throws `TypeError` if `primary` is not a function.
 - `mqttSignaling()` throws `RangeError` for empty `urls` or invalid `handshakeTimeoutMs`, and `TypeError` for an empty `password`.
+- `createVoice()` throws `TypeError` for invalid `room`, `audioConstraints`, or `to`, and `RangeError` for out-of-range `volume`, `speakingThreshold`, or `speakingIntervalMs`. `voice.setVolume()` throws `RangeError` for non-finite numbers.
+- `fetchTurnCredentials()` rejects with `TypeError` for invalid URLs, disallowed protocols, embedded URL credentials, or invalid `accessKey`, and `RangeError` for invalid `timeoutMs`.
 
 ## Sending and receiving
 
@@ -125,7 +129,7 @@ Note: on public MQTT topics, `roomTopic` hashes `(appId, room)` without `passwor
 
 ### ICE gathering, opt-in Trickle ICE, and loopback fallback
 
-- Adapters can opt in to **Trickle ICE** by setting `trickle: true` on their returned `SignalingSession` (enabled by default in `tabSignaling()`, `wsSignaling()`, and `mqttSignaling()`, and in `combineSignaling()` when every child session sets `trickle: true`).
+- Adapters can opt in to **Trickle ICE** by setting `trickle: true` on their returned `SignalingSession` (enabled by default in `tabSignaling()`, `wsSignaling()`, `mqttSignaling()`, `withLocalTabs(primary)` when `primary` sets `trickle: true`, and in `combineSignaling()` when every child session sets `trickle: true`).
 - When `trickle` is `true`, Meshpost publishes `offer` and `answer` immediately after `setLocalDescription()` without waiting for `iceGatheringTimeoutMs`, batches outgoing ICE candidates over a `50 ms` window (up to `16` per batch, capped at `64` per link), and buffers incoming candidates that arrive before `setRemoteDescription()` resolves (including early candidates arriving before the `offer` on the answerer).
 - When `trickle` is omitted or `false` (such as `manualSignaling()` or simple custom adapters), each side waits to publish one complete SDP (no trickle ICE required). Publication occurs when `iceGatheringState` reaches `'complete'` or when `iceGatheringTimeoutMs` elapses, whichever comes first.
 - In non-trickle mode, when you configure TURN servers (or `iceTransportPolicy: 'relay'`) and omit `iceGatheringTimeoutMs`, Meshpost waits up to `min(10,000 ms, handshakeTimeoutMs / 2)` for the first `relay` or public (`srflx`) candidate.
@@ -174,7 +178,7 @@ Each `RTCPeerConnection` creates two pre-negotiated channels with `protocol` set
 
 ### Custom `Signaling` contract
 
-- A `Signaling` factory receives `Discovery` (`appId`, `room`, `self`, optional `password`, `roster`, `receive`, `status`, optional `error`) and returns `{ send(to, signal), close() }`.
+- A `Signaling` factory receives `Discovery` (`appId`, `room`, `self`, optional `password`, `roster`, `receive`, `status`, optional `error`) and returns a `SignalingSession` (`{ trickle?, canReach?(peerId), send(to, signal), close() }`).
 - `send(to, signal)` must return `boolean` (`true` when accepted for delivery; returning `false` drops the pending link).
 - Report `status('online')` before publishing a roster.
 - Deliver a roster containing a sender before calling `receive(from, signal)`.
@@ -215,8 +219,19 @@ Each `RTCPeerConnection` creates two pre-negotiated channels with `protocol` set
 - Composes one or more `Signaling` adapters into a single adapter (returning the single adapter directly when given one).
 - Pre-initializes all child states as `'connecting'` and buffers synchronous startup callbacks until every child factory returns without throwing (closing already-started children if any factory throws).
 - Aggregate `SignalingState` is `'online'` if any child is `'online'`, `'connecting'` if none is `'online'` and any is `'connecting'`, `'offline'` if none is `'online'`/`'connecting'` and any is `'offline'`, and `'closed'` when all children are `'closed'`.
-- Maintains per-child peer sets, publishes their union to `Discovery.roster`, clears a child's entries when that child goes `'offline'`/`'closed'` (preserving already-open WebRTC links), routes `send(to, signal)` to every online child advertising `to`, and forwards child `error` reports.
+- Maintains per-child peer sets, publishes their union to `Discovery.roster`, clears unreachable entries when a child goes `'offline'`/`'closed'` (preserving already-open WebRTC links and any peers still reachable via nested `canReach`), routes `send(to, signal)` to every reachable child advertising `to`, and forwards child `error` reports.
 - Advertises `trickle: true` only when every child session advertises `trickle === true`, and deduplicates incoming `{ kind: 'ice' }` candidates per `(from, attempt)` across child adapters.
+
+### `withLocalTabs(primary)`
+
+- Composes `tabSignaling()` with `primary`, publishing the union roster and deduplicating Trickle ICE across both transports while forwarding **only `primary`'s `SignalingState` and `error` events** to the room.
+- Exposes `SignalingSession.canReach(peerId)` so same-browser tabs still negotiate and connect even while `primary` (and `room.signalingState`) is `'connecting'` or `'offline'` (including when nested inside `combineSignaling()`).
+- Delegates directly to `primary` without error when `BroadcastChannel` is undefined, on `file:` or opaque (`origin === 'null'`) origins, or if `new BroadcastChannel(...)` throws `SecurityError`.
+
+### `createVoice(room, options?)` and `fetchTurnCredentials(url, options?)`
+
+- `createVoice(room, options?)` attaches hidden `<audio autoplay>` elements for up to `4` remote audio streams per peer (hydrating any streams already active on `room` at construction), coalesces concurrent `startMic()`/`toggleMic()` calls, cancels pending `getUserMedia` via `micEpoch` on `stopMic()`/`close()`, saves/restores `navigator.audioSession.type` (`'play-and-record'`) across all exit paths, routes `AnalyserNode` through a zero-gain `GainNode` to `destination` for WebKit pull-graph compatibility, unlocks blocked audio via lock-free `{ capture: true }` gestures + `visibilitychange`, and closes automatically on `room.leave()` without redundant `removeStream()` renegotiation.
+- `fetchTurnCredentials(url, options?)` validates `https://` (or `http://localhost` / `127.0.0.1` / `[::1]`) without embedded credentials, sends `POST` with `redirect: 'error'`, `credentials: 'omit'`, `cache: 'no-store'`, enforces `timeoutMs` (`5,000` ms default) and a `64 KiB` streaming body limit, and returns `1..16` sanitized `RTCIceServer` entries (`^(stuns?|turns?):[^\s]+$`).
 
 ### `manualSignaling(outgoing)`
 

@@ -10,6 +10,35 @@ import {
   type SignalingState
 } from './signaling.js'
 
+interface RoomInternals {
+  isClosed(): boolean
+  onClose(fn: () => void): () => void
+  getRemoteStreams(): Array<[string, MediaStream]>
+}
+
+const roomInternals = new WeakMap<Room, RoomInternals>()
+
+/** @internal */
+export function isRoomClosed(room: Room): boolean {
+  const internal = roomInternals.get(room)
+  return internal ? internal.isClosed() : room.signalingState === 'closed'
+}
+
+/** @internal */
+export function onRoomClose(room: Room, fn: () => void): () => void {
+  const internal = roomInternals.get(room)
+  if (!internal) {
+    if (room.signalingState === 'closed') fn()
+    return () => {}
+  }
+  return internal.onClose(fn)
+}
+
+/** @internal */
+export function getRoomRemoteStreams(room: Room): Array<[string, MediaStream]> {
+  return roomInternals.get(room)?.getRemoteStreams() ?? []
+}
+
 /** Built-in Cloudflare and Google public STUN servers used by default. */
 export const defaultIceServers: readonly RTCIceServer[] = Object.freeze([
   Object.freeze({ urls: 'stun:stun.cloudflare.com:3478' }),
@@ -561,8 +590,13 @@ export function joinRoom(name: string, options: RoomOptions): Room {
     })
   }
 
+  const canReachPeer = (id: string): boolean => {
+    if (!signaling) return false
+    return typeof signaling.canReach === 'function' ? signaling.canReach(id) : state === 'online'
+  }
+
   function retry(peer: Peer) {
-    if (stopped || state !== 'online' || !peer.advertised || peer.retry || peer.link) return
+    if (stopped || !canReachPeer(peer.id) || !peer.advertised || peer.retry || peer.link) return
     const base = Math.min(8000, 350 * 2 ** Math.min(peer.failures++, 5))
     const delay = Math.round(base * (0.75 + Math.random() * 0.5))
     peer.retry = setTimeout(() => {
@@ -913,7 +947,14 @@ export function joinRoom(name: string, options: RoomOptions): Room {
   }
 
   function discover(peer: Peer) {
-    if (stopped || !signaling || !peer.advertised || state !== 'online' || peer.link || peer.retry)
+    if (
+      stopped ||
+      !signaling ||
+      !peer.advertised ||
+      !canReachPeer(peer.id) ||
+      peer.link ||
+      peer.retry
+    )
       return
     if (self < peer.id) void negotiate(peer, ++nextAttempt)
     else {
@@ -1024,14 +1065,16 @@ export function joinRoom(name: string, options: RoomOptions): Room {
       state = next
       if (next !== 'online') {
         for (const peer of peers.values()) {
-          clearTimeout(peer.retry)
-          delete peer.retry
+          if (!canReachPeer(peer.id)) {
+            clearTimeout(peer.retry)
+            delete peer.retry
+          }
         }
       }
       status.fire(next, reason)
       if (!stopped && state === 'online') {
         for (const peer of peers.values()) {
-          if (peer.advertised && !peer.link) {
+          if (peer.advertised && !peer.link && !peer.retry) {
             peer.failures = 0
             discover(peer)
           }
@@ -1091,9 +1134,10 @@ export function joinRoom(name: string, options: RoomOptions): Room {
 
   for (const peer of peers.values()) discover(peer)
 
+  const closeHooks = new Set<() => void>()
   const connected = () => [...peers.values()].filter((p) => p.link?.ready).map((p) => p.id)
 
-  return {
+  const room: Room = {
     id: self,
     get peers() {
       return connected()
@@ -1217,6 +1261,14 @@ export function joinRoom(name: string, options: RoomOptions): Room {
       stopped = true
       const wasClosed = state === 'closed'
       state = 'closed'
+      for (const fn of [...closeHooks]) {
+        closeHooks.delete(fn)
+        try {
+          fn()
+        } catch (error) {
+          globalThis.reportError?.(error)
+        }
+      }
       signaling?.close()
       for (const peer of peers.values()) {
         peer.advertised = false
@@ -1242,4 +1294,31 @@ export function joinRoom(name: string, options: RoomOptions): Room {
         group.clear()
     }
   }
+
+  roomInternals.set(room, {
+    isClosed: () => stopped,
+    onClose(fn) {
+      if (stopped) {
+        fn()
+        return () => {}
+      }
+      closeHooks.add(fn)
+      return () => {
+        closeHooks.delete(fn)
+      }
+    },
+    getRemoteStreams() {
+      const out: Array<[string, MediaStream]> = []
+      if (stopped) return out
+      for (const peer of peers.values()) {
+        if (!peer.link?.ready) continue
+        for (const stream of peer.link.remoteStreams.values()) {
+          out.push([peer.id, stream])
+        }
+      }
+      return out
+    }
+  })
+
+  return room
 }

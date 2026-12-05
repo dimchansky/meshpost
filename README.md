@@ -101,7 +101,8 @@ Browsers need a signaling adapter only to find each other and start the connecti
 | `wsSignaling(url, options?)` | Production apps with your own WebSocket signaling server (`wss://`)           | Your WS server     |
 | `tabSignaling()`             | Multiple tabs in the same browser profile (works offline)                     | No                 |
 | `manualSignaling(outgoing)`  | Completely offline browsers (no network needed) by copying and pasting text   | No                 |
-| `combineSignaling(...list)`  | Composing multiple adapters (e.g. instant local tabs + remote MQTT/WebSocket) | Depends on list    |
+| `withLocalTabs(primary)`     | Instant same-browser tabs + remote MQTT/WebSocket with accurate network state | Same as `primary`  |
+| `combineSignaling(...list)`  | Composing multiple network adapters (stays `'online'` if any child is online) | Depends on list    |
 | Custom `Signaling`           | Custom transports (such as Server-Sent Events or an existing backend channel) | Your server        |
 
 ### Local tabs (`tabSignaling`)
@@ -178,11 +179,77 @@ Creates a room, assigns a random peer ID (`room.id`), and immediately starts loo
 | `room.onPeerStreamEnd(fn, options?: ListenOptions)`   | Runs when a remote peer removes a `MediaStream` or disconnects (`(peerId, stream) => ...`). Returns unsubscribe.                                                                                |
 | `room.leave()`                                        | Leaves the room, tells peers you left, and closes all connections. Safe to call more than once.                                                                                                 |
 
-All `on*` methods (on `Room`, `Channel`, and `BlobChannel`) optionally accept `ListenOptions` (`{ once?: boolean, signal?: AbortSignal }`) to auto-unsubscribe after the first invocation or when an `AbortSignal` aborts.
+All `on*` methods (on `Room`, `Channel`, `BlobChannel`, and `Voice`) optionally accept `ListenOptions` (`{ once?: boolean, signal?: AbortSignal }`) to auto-unsubscribe after the first invocation or when an `AbortSignal` aborts.
 
 `room.onError` emits a `RoomError` object: `{ code: RoomErrorCode, message: string, peerId?: string }`.
 
-#### P2P Voice / MediaStreams
+### `createVoice(room, options?: VoiceOptions)`
+
+Headless P2P voice chat controller built on top of `room.addStream()` / `room.onPeerStream()`:
+
+- Plays incoming peer audio streams automatically via hidden `<audio autoplay playsinline>` elements (hydrating any streams already active when `createVoice(room)` is called, up to `4` streams per peer).
+- Manages local microphone capture with instant soft-mute (`track.enabled`, zero WebRTC renegotiation) vs full hardware release (`stopMic()`), plus automatic cleanup when `room.leave()` runs.
+- Tracks speaking peers (`speakingPeers`) and local mic activity (`selfSpeaking`) via a shared lazy `AudioContext` + `AnalyserNode` (routed through a `GainNode(0)` sink for WebKit/iOS Safari compatibility).
+- Handles browser Autoplay Policy & iOS Safari quirks out of the box (lock-free `{ capture: true }` gesture unlocking on `pointerdown`/`pointerup`/`touchend`/`click`/`keydown`, iOS `'interrupted'` `AudioContext` recovery, `visibilitychange` foreground resume, and 6-path `navigator.audioSession` `'play-and-record'` save/restore).
+
+| `VoiceOptions` field | Type                            | Default                                                                     | Purpose                                                                                              |
+| -------------------- | ------------------------------- | --------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| `volume`             | `number`                        | `1`                                                                         | Initial playback volume (`0` to `1`) for incoming peer audio.                                        |
+| `deafened`           | `boolean`                       | `false`                                                                     | Start with incoming peer audio muted locally (`audio.muted = true`).                                 |
+| `audioConstraints`   | `MediaTrackConstraints \| true` | `{ echoCancellation: true, noiseSuppression: true, autoGainControl: true }` | Audio track constraints passed to `getUserMedia`.                                                    |
+| `autoUnlock`         | `boolean`                       | `true`                                                                      | Attach global `{ capture: true }` gesture & `visibilitychange` listeners to unlock blocked playback. |
+| `speakingDetection`  | `boolean`                       | `true`                                                                      | Enable shared lazy `AudioContext` + `AnalyserNode` speaking detection.                               |
+| `speakingThreshold`  | `number`                        | `0.03`                                                                      | RMS amplitude threshold (`0` to `1`) for `selfSpeaking` and `speakingPeers`.                         |
+| `speakingIntervalMs` | `number`                        | `180`                                                                       | Polling interval in milliseconds (`50` to `60_000`) for speaking detection.                          |
+| `to`                 | `string`                        | `undefined`                                                                 | Scope outgoing microphone audio to a single target peer ID (incoming audio from all peers plays).    |
+
+| `Voice` member                                | Description                                                                                                                                                                  |
+| --------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `voice.micStatus`                             | Current `MicStatus`: `'off' \| 'requesting' \| 'live' \| 'muted' \| 'error'`.                                                                                                |
+| `voice.micError`                              | `MicError \| null` (`{ code: MicErrorCode, message: string }`; codes: `'permission-denied' \| 'not-found' \| 'in-use' \| 'insecure-context' \| 'room-closed' \| 'unknown'`). |
+| `voice.autoplayBlocked`                       | `true` while any incoming `<audio>` element was blocked by browser Autoplay Policy and awaits a user gesture.                                                                |
+| `voice.deafened`                              | Whether incoming peer audio is muted locally.                                                                                                                                |
+| `voice.volume`                                | Current incoming playback volume (`0` to `1`).                                                                                                                               |
+| `voice.selfSpeaking`                          | `true` when local microphone is `'live'` and exceeds `speakingThreshold`.                                                                                                    |
+| `voice.remotePeers`                           | Snapshot array of peer IDs currently sending audio.                                                                                                                          |
+| `voice.speakingPeers`                         | Snapshot array of remote peer IDs currently exceeding `speakingThreshold`.                                                                                                   |
+| `voice.getSnapshot()`                         | Returns an immutable `VoiceSnapshot` object with all 8 state fields above (`Voice extends VoiceSnapshot`).                                                                   |
+| `voice.toggleMic()`                           | Acquires mic on first call (`'off' \| 'error'` → `'requesting'` → `'live'`), or toggles soft-mute (`'live'` ↔ `'muted'`). Coalesces concurrent `'requesting'` calls.        |
+| `voice.startMic()`                            | Acquires mic if inactive, or unmutes if `'muted'`. Coalesces concurrent `'requesting'` calls; resolves to `'off'` if closed.                                                 |
+| `voice.setMuted(muted)`                       | Soft-mutes (`true`) or unmutes (`false`) an already-acquired mic (`'live' \| 'muted'`). No-op otherwise.                                                                     |
+| `voice.stopMic()`                             | Detaches stream from room (`removeStream`), cancels any pending `getUserMedia`, and stops hardware tracks (`track.stop()`).                                                  |
+| `voice.setVolume(volume)`                     | Sets incoming playback volume (`0` to `1`, clamped; throws `RangeError` if non-finite).                                                                                      |
+| `voice.setDeafened(deafened)`                 | Mutes (`true`) or unmutes (`false`) incoming remote `<audio>` elements locally (unmuting also calls `unlockAudio()`).                                                        |
+| `voice.unlockAudio()`                         | Synchronously retries `AudioContext.resume()` and `audio.play()` on paused remote streams (e.g. from a custom unlock banner click).                                          |
+| `voice.onChange(fn, options?: ListenOptions)` | Subscribes to `VoiceSnapshot` changes (`(snapshot: VoiceSnapshot) => ...`). Returns unsubscribe.                                                                             |
+| `voice.close()`                               | Releases mic tracks, removes hidden `<audio>` elements, closes `AudioContext`, restores `audioSession`, and detaches all listeners (runs automatically on `room.leave()`).   |
+
+Exported voice types: `Voice`, `VoiceOptions`, `VoiceSnapshot`, `MicStatus`, `MicError`, `MicErrorCode`.
+
+```ts
+import { createVoice } from '@dimchansky/meshpost'
+
+const voice = createVoice(room)
+
+// Synchronous state inspection (e.g. exit Pointer Lock in 3D games only before first permission prompt)
+if (voice.micStatus === 'off' || voice.micStatus === 'error') {
+  document.exitPointerLock?.()
+}
+await voice.toggleMic() // 1st call: getUserMedia + addStream ('live'); next calls: soft-mute ('muted' <-> 'live')
+
+voice.onChange((snap) => {
+  // snap: { micStatus, micError, autoplayBlocked, deafened, volume, selfSpeaking, remotePeers, speakingPeers }
+  if (snap.autoplayBlocked) showUnlockBanner()
+})
+
+voice.setVolume(0.8)
+voice.setDeafened(false)
+voice.stopMic() // Release microphone hardware while staying in the room (voice.close() runs automatically on room.leave())
+```
+
+#### Low-level `MediaStream` API (`addStream` / `onPeerStream`)
+
+For custom video, screen sharing, or bespoke audio pipelines, use the low-level `Room` methods directly:
 
 ```ts
 const mic = await navigator.mediaDevices.getUserMedia({ audio: true })
@@ -200,7 +267,7 @@ room.removeStream(mic)
 for (const track of mic.getTracks()) track.stop()
 ```
 
-> **Note:** `removeStream()` does not stop local `MediaStreamTrack`s (call `track.stop()` when done), and streams with 0 tracks or tracks added to a `MediaStream` _after_ `addStream()` are not renegotiated automatically. On auto-rejoined tabs (e.g. after a reload), browsers may reject `audio.play()` with `NotAllowedError` until a user gesture — catch it and retry on the first `pointerdown`/`touchend`/`click`/`keydown` (see [examples/playground/voice.js](examples/playground/voice.js)).
+> **Note:** `removeStream()` does not stop local `MediaStreamTrack`s (call `track.stop()` when done, or use `createVoice()`), and streams with 0 tracks or tracks added to a `MediaStream` _after_ `addStream()` are not renegotiated automatically.
 
 ### `SendResult`
 
@@ -260,7 +327,8 @@ const results = await files.send(fileBytes, {
 
 - `mqttSignaling({ urls?, appId?, password?, handshakeTimeoutMs? })` — Connects browsers across different devices and networks using built-in public MQTT relay servers (`defaultMqttRelays`).
 - `wsSignaling(url, { reconnect?, handshakeTimeoutMs?, pingIntervalMs? })` — Connects browsers through your own WebSocket (`ws://` / `wss://`) signaling server (defaults: `reconnect: true`, `handshakeTimeoutMs: 10_000`, `pingIntervalMs: 25_000`). See [docs/behavior.md](docs/behavior.md) and [examples/serve.mjs](examples/serve.mjs) for the minimal JSON server protocol.
-- `combineSignaling(...adapters)` — Combines multiple `Signaling` adapters, merging peer rosters and keeping discovery online as long as any child adapter is online (e.g. `combineSignaling(tabSignaling(), wsSignaling('wss://relay.example/ws'))`).
+- `withLocalTabs(primary)` — Decorates a network signaling adapter (`mqttSignaling()`, `wsSignaling()`, etc.) with instant same-browser `BroadcastChannel` discovery (`tabSignaling()`) while **preserving `primary`'s `SignalingState`** for `room.signalingState` / `room.onSignalingChange` (avoiding a stuck `'online'` state when internet connectivity drops, while still connecting local tabs offline). Safely falls back to `primary` on `file:` / opaque origins or when `BroadcastChannel` is unavailable.
+- `combineSignaling(...adapters)` — Combines multiple `Signaling` adapters, merging peer rosters and keeping discovery online as long as any child adapter is online (e.g. `combineSignaling(wsSignaling('wss://primary.example/ws'), mqttSignaling())`).
 - `tabSignaling()` — Connects tabs open to the same site (same protocol, domain, and port) in the same browser. Works offline with no server.
 - `manualSignaling(outgoing)` — Connects completely offline browsers by copying and pasting text. Returns `{ signaling, contact(), accept(text), forget(peerId) }`.
 - `defaultIceServers` — Built-in Cloudflare and Google public servers (STUN) that help browsers find their public network address.
@@ -270,13 +338,19 @@ const results = await files.send(fileBytes, {
 
 - Most home, mobile, and same-computer connections work out of the box using Meshpost's built-in public STUN servers (`defaultIceServers`) and local-device fallback.
 - Strict corporate firewalls and restrictive routers block direct connections. For those networks, add a TURN relay server (a server that forwards traffic when a direct link fails).
-- Add your TURN credentials without replacing the default servers:
+- Add your TURN credentials directly or fetch short-lived credentials from Meshpost's reference Cloudflare Worker ([examples/turn-worker/](examples/turn-worker/README.md)) using `fetchTurnCredentials(url, options?: FetchTurnOptions)` (`options`: `{ accessKey?, signal?, timeoutMs? }`; `5,000` ms default timeout, `timeoutMs: 0` disables timeout, `redirect: 'error'`, `64 KiB` response cap):
 
 ```ts
+import { fetchTurnCredentials, joinRoom, mqttSignaling, withLocalTabs } from '@dimchansky/meshpost'
+
+const turnConfig = await fetchTurnCredentials('https://your-turn.workers.dev', {
+  accessKey: 'shared-key'
+})
+
 const room = joinRoom('lobby', {
   appId: 'my-app',
-  signaling: mqttSignaling(),
-  turnConfig: [{ urls: 'turns:turn.example.org:5349', username: 'user', credential: 'secret' }]
+  signaling: withLocalTabs(mqttSignaling()),
+  turnConfig
 })
 ```
 
@@ -304,7 +378,7 @@ npm run demo
 
 Open **dist/playground.html** directly in two browsers (`file://`). Enter the same room name and click **Join room**.
 
-- By default, `dist/playground.html` uses `mqttSignaling()` when opened via `file://` or hosted on a public `https://` origin (such as GitHub Pages).
+- By default, `dist/playground.html` uses `mqttSignaling()` when opened via `file://` and `withLocalTabs(mqttSignaling())` when hosted on a public `https://` origin (such as GitHub Pages).
 - For completely offline copy-paste exchange with zero network requests, open `dist/playground.html#mode=manual` (or click **Offline mode** on the join screen).
 - When hosted on `localhost` or a LAN host without the demo's local `/ws` relay server, it automatically falls back to `tabSignaling()` (same-browser tabs only).
 
@@ -312,12 +386,12 @@ Open **dist/playground.html** directly in two browsers (`file://`). Enter the sa
 
 All `@dimchansky/meshpost` usage in the playground is intentionally concentrated in **one file** so you can learn the full API in one place:
 
-- [examples/playground/mesh.js](examples/playground/mesh.js) — **Start here.** Single facade wiring `joinRoom()`, signaling adapters (`combineSignaling`, `mqttSignaling`, `wsSignaling`, `tabSignaling`, `manualSignaling`), `createChannel()` (`pointer`, `draw`, `chat`, `direct`, `profile`), `createBlobChannel()` (`draw-snap`, `file`), `ListenOptions` (`{ signal }`), `room.onError()`, `room.getStats()`, and `room.addStream()` / `onPeerStream()`.
+- [examples/playground/mesh.js](examples/playground/mesh.js) — **Start here.** Single facade wiring `joinRoom()`, signaling adapters (`withLocalTabs`, `mqttSignaling`, `wsSignaling`, `manualSignaling`), `fetchTurnCredentials()`, `createChannel()` (`pointer`, `draw`, `chat`, `direct`, `profile`), `createBlobChannel()` (`draw-snap`, `file`), `createVoice()`, `ListenOptions` (`{ signal }`), `room.onError()`, and `room.getStats()`.
 - [examples/playground/relay.js](examples/playground/relay.js) — `autoSignaling()` composing `tabSignaling()` and `wsSignaling()` with a silent fallback to `tabSignaling()` on plain static localhost servers.
 - [examples/playground/codec.js](examples/playground/codec.js) — Pure binary codecs for pointer updates, canvas strokes, and file metadata envelopes.
 - [examples/playground/canvas.js](examples/playground/canvas.js) — Collaborative 2D drawing canvas and remote cursor/ripple overlays.
-- [examples/playground/voice.js](examples/playground/voice.js) — Local microphone capture, mute toggle, remote `<audio>` playback, and `AnalyserNode` speaking indicator.
-- [examples/playground/session.js](examples/playground/session.js) — Compact `#c=` invite URLs, `sessionStorage` auto-rejoin, and TURN credential broker fetch.
+- [examples/playground/voice.js](examples/playground/voice.js) — Thin DOM binding connecting microphone buttons, autoplay banner, and `KeyM` to `createVoice()`.
+- [examples/playground/session.js](examples/playground/session.js) — Compact `#c=` invite URLs and `sessionStorage` auto-rejoin.
 - [examples/playground/app.js](examples/playground/app.js) — Thin UI controller connecting DOM controls to `mesh.js` and the helper modules.
 - [examples/playground/index.html](examples/playground/index.html) — Minimal HTML markup for the playground.
 - [examples/turn-worker/](examples/turn-worker/README.md) — Ready-to-deploy Cloudflare Worker template that issues short-lived TURN credentials (supporting Metered Open Relay, Cloudflare Realtime TURN, and self-hosted `coturn`) behind an `Origin` allowlist and shared access key.

@@ -3,29 +3,32 @@
 //
 // This is the SINGLE file in the playground that uses @dimchansky/meshpost.
 // Read this file (plus ./relay.js) to see every library API in one place:
-//   - Signaling adapters & composition (MQTT, WebSocket, BroadcastChannel, Manual)
+//   - Signaling adapters & composition (withLocalTabs, MQTT, WebSocket, Manual)
+//   - fetchTurnCredentials() with built-in timeout & validation
 //   - joinRoom() with password encryption, TURN config, and Trickle ICE
 //   - createChannel() for unreliable cursors & reliable drawing/chat/direct/profile
 //   - createBlobChannel() for >16 KiB canvas snapshots & P2P file/image transfers
+//   - createVoice() for headless P2P voice chat, soft-mute, & iOS autoplay unlock
 //   - ListenOptions ({ signal }) for one-line teardown of all subscriptions
 //   - room.onError() structured diagnostics & room.getStats() link metrics
-//   - room.addStream() / removeStream() / onPeerStream() for in-band P2P voice
 // =============================================================================
 
 // In your app: import { ... } from '@dimchansky/meshpost'
 import {
-  combineSignaling,
   createBlobChannel,
   createChannel,
+  createVoice,
+  fetchTurnCredentials,
   joinRoom,
   manualSignaling,
   mqttSignaling,
-  tabSignaling,
+  withLocalTabs,
   wsSignaling
 } from '../../dist/index.js'
 import { autoSignaling } from './relay.js'
 import { isLocalHost, validateRelayUrl } from './session.js'
 
+export { fetchTurnCredentials }
 export const maxFileBytes = 8 * 1024 * 1024
 
 function pickSignaling({ useManual, relayUrl, wsUrl, onManualOutgoing }) {
@@ -35,8 +38,7 @@ function pickSignaling({ useManual, relayUrl, wsUrl, onManualOutgoing }) {
   }
   if (wsUrl) {
     const ws = wsSignaling(validateRelayUrl(wsUrl))
-    const signaling = location.protocol === 'file:' ? ws : combineSignaling(tabSignaling(), ws)
-    return { signaling, manual: undefined }
+    return { signaling: withLocalTabs(ws), manual: undefined }
   }
   if (relayUrl) {
     return { signaling: mqttSignaling({ urls: [validateRelayUrl(relayUrl)] }), manual: undefined }
@@ -45,15 +47,15 @@ function pickSignaling({ useManual, relayUrl, wsUrl, onManualOutgoing }) {
     return { signaling: mqttSignaling(), manual: undefined }
   }
   if (!isLocalHost(location.hostname)) {
-    // Combine instant same-browser tabs with public MQTT relays for cross-device peers.
-    return { signaling: combineSignaling(tabSignaling(), mqttSignaling()), manual: undefined }
+    // Combine instant same-browser tabs with public MQTT relays while keeping network status accurate.
+    return { signaling: withLocalTabs(mqttSignaling()), manual: undefined }
   }
   return { signaling: autoSignaling(), manual: undefined }
 }
 
 /**
- * Join a Meshpost room, open all logical & chunked channels, wire every event
- * to a single AbortController, and return a clean handle for the UI layer.
+ * Join a Meshpost room, open all logical, chunked, & voice controllers, wire every
+ * event to a single AbortController, and return a clean handle for the UI layer.
  */
 export function connectMesh(config, handlers) {
   const { roomName, password, useManual, relayUrl, wsUrl, turnConfig } = config
@@ -73,7 +75,7 @@ export function connectMesh(config, handlers) {
     handshakeTimeoutMs: useManual ? 180_000 : 35_000
   })
 
-  // 2. Open named logical channels & chunked blob channels over the room's links.
+  // 2. Open named logical channels, chunked blob channels, & headless voice controller.
   const pointerChannel = createChannel(room, 'pointer', { delivery: 'unreliable' })
   const drawChannel = createChannel(room, 'draw', { delivery: 'reliable' })
   const snapshotChannel = createBlobChannel(room, 'draw-snap', {
@@ -85,6 +87,7 @@ export function connectMesh(config, handlers) {
   const chatChannel = createChannel(room, 'chat', { delivery: 'reliable' })
   const directChannel = createChannel(room, 'direct', { delivery: 'reliable' })
   const profileChannel = createChannel(room, 'profile', { delivery: 'reliable' })
+  const voice = createVoice(room)
 
   // 3. Bind every subscription to one AbortController for clean, leak-free teardown.
   const abort = new AbortController()
@@ -94,8 +97,6 @@ export function connectMesh(config, handlers) {
   room.onError(handlers.onError, listen)
   room.onPeerJoin(handlers.onPeerJoin, listen)
   room.onPeerLeave(handlers.onPeerLeave, listen)
-  room.onPeerStream(handlers.onPeerStream, listen)
-  room.onPeerStreamEnd(handlers.onPeerStreamEnd, listen)
 
   profileChannel.onPacket(handlers.onProfile, listen)
   pointerChannel.onPacket(handlers.onPointer, listen)
@@ -117,6 +118,7 @@ export function connectMesh(config, handlers) {
       return room.signalingState
     },
     manual,
+    voice,
     getStats: (peerId) => room.getStats(peerId),
     sendProfile: (bytes, to) => profileChannel.send(bytes, to ? { to } : undefined),
     sendPointer: (bytes) => pointerChannel.send(bytes),
@@ -130,10 +132,9 @@ export function connectMesh(config, handlers) {
       }),
     sendChat: (bytes) => chatChannel.send(bytes),
     sendDirect: (bytes, to) => directChannel.send(bytes, { to }),
-    addStream: (stream) => room.addStream(stream),
-    removeStream: (stream) => room.removeStream(stream),
     leave() {
       abort.abort()
+      voice.close()
       snapshotChannel.close()
       fileChannel.close()
       room.leave()

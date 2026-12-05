@@ -2955,3 +2955,362 @@ test('playground pro UX: stroke undo/redo sync, brush color/size, inline rename,
 
   await Promise.all([a.locator('#leave').click(), b.locator('#leave').click()])
 })
+
+test('v0.3 withLocalTabs and fetchTurnCredentials: offline local-tab connect, primary signalingState, SecurityError fallback, and hardened TURN fetch', async ({
+  context
+}) => {
+  const [p1, p2] = await Promise.all([context.newPage(), context.newPage()])
+  await Promise.all([p1.goto(origin), p2.goto(origin)])
+  await Promise.all([p1.addScriptTag({ content: library }), p2.addScriptTag({ content: library })])
+
+  // 1. Two tabs using withLocalTabs(offlinePrimary) connect P2P while room.signalingState === 'offline'
+  const setupOfflineWithTabs = () => {
+    window.__states = []
+    const primary = (d) => {
+      window.__primaryDiscovery = d
+      queueMicrotask(() => d.status('offline', 'no-internet'))
+      return { trickle: true, send: () => false, close() {} }
+    }
+    const otherOffline = (d) => {
+      queueMicrotask(() => d.status('offline'))
+      return { trickle: true, send: () => false, close() {} }
+    }
+    window.room = Meshpost.joinRoom('with-local-tabs-test', {
+      rtcConfig: { iceServers: [] },
+      // Also test nested inside combineSignaling!
+      signaling: Meshpost.combineSignaling(Meshpost.withLocalTabs(primary), otherOffline)
+    })
+    window.room.onSignalingChange((s) => window.__states.push(s))
+  }
+
+  await Promise.all([p1.evaluate(setupOfflineWithTabs), p2.evaluate(setupOfflineWithTabs)])
+
+  // Both rooms report 'offline' (reflecting network adapters), yet local tabs connect P2P!
+  await expect.poll(() => p1.evaluate(() => window.room.signalingState)).toBe('offline')
+  await expect.poll(() => p2.evaluate(() => window.room.signalingState)).toBe('offline')
+  await expect.poll(() => p1.evaluate(() => window.room.peers.length), { timeout: 10_000 }).toBe(1)
+  await expect.poll(() => p2.evaluate(() => window.room.peers.length), { timeout: 10_000 }).toBe(1)
+
+  // Bringing primary back 'online' transitions room.signalingState -> 'online' cleanly
+  await p1.evaluate(() => window.__primaryDiscovery.status('online'))
+  await expect.poll(() => p1.evaluate(() => window.room.signalingState)).toBe('online')
+
+  // 2. withLocalTabs falls back cleanly when BroadcastChannel throws SecurityError
+  const fallbackOk = await p1.evaluate(() => {
+    const OrigBC = window.BroadcastChannel
+    window.BroadcastChannel = function () {
+      throw new DOMException('Blocked', 'SecurityError')
+    }
+    try {
+      let primaryCalled = false
+      const session = Meshpost.withLocalTabs(() => {
+        primaryCalled = true
+        return { send: () => false, close() {} }
+      })({
+        appId: 'a',
+        room: 'r',
+        self: '00000000-0000-4000-8000-000000000001',
+        status() {},
+        roster() {},
+        receive() {}
+      })
+      session.close()
+      return primaryCalled
+    } finally {
+      window.BroadcastChannel = OrigBC
+    }
+  })
+  expect(fallbackOk).toBe(true)
+
+  // 3. fetchTurnCredentials validation, redirect:'error', 64 KiB cap, timeoutMs, and sanitization
+  const turnAudit = await p1.evaluate(async () => {
+    const checks = {}
+    const expectReject = async (fn, errType) => {
+      try {
+        await fn()
+        return false
+      } catch (e) {
+        return e instanceof errType || e?.name === errType.name
+      }
+    }
+
+    checks.httpNonLocal = await expectReject(
+      () => Meshpost.fetchTurnCredentials('http://example.com/turn'),
+      TypeError
+    )
+    checks.embeddedCreds = await expectReject(
+      () => Meshpost.fetchTurnCredentials('https://user:pass@example.com/turn'),
+      TypeError
+    )
+    checks.badKey = await expectReject(
+      () =>
+        Meshpost.fetchTurnCredentials('https://example.com/turn', { accessKey: 'bad\r\nheader' }),
+      TypeError
+    )
+    checks.badTimeout = await expectReject(
+      () => Meshpost.fetchTurnCredentials('https://example.com/turn', { timeoutMs: -5 }),
+      RangeError
+    )
+
+    const origFetch = window.fetch
+    let fetchCalls = 0
+    let lastInit = null
+    try {
+      const preAborted = new AbortController()
+      preAborted.abort()
+      window.fetch = async () => {
+        fetchCalls++
+        return new Response('{}')
+      }
+      await Meshpost.fetchTurnCredentials('https://example.com/turn', {
+        signal: preAborted.signal
+      }).catch(() => {})
+      checks.preAbortedNoFetch = fetchCalls === 0
+
+      // Timeout check
+      window.fetch = (_url, init) =>
+        new Promise((_resolve, reject) => {
+          init.signal.addEventListener('abort', () => reject(init.signal.reason))
+        })
+      try {
+        await Meshpost.fetchTurnCredentials('https://example.com/turn', { timeoutMs: 40 })
+      } catch (e) {
+        checks.timedOut = e?.name === 'TimeoutError'
+      }
+
+      // >64 KiB body cap check
+      window.fetch = async () =>
+        new Response('{"iceServers":[],"pad":"' + 'x'.repeat(70_000) + '"}', { status: 200 })
+      try {
+        await Meshpost.fetchTurnCredentials('https://example.com/turn')
+      } catch (e) {
+        checks.oversizeRejected = String(e.message).includes('64 KiB')
+      }
+
+      // Valid broker response + sanitization + fetch options check
+      window.fetch = async (_url, init) => {
+        lastInit = init
+        return new Response(
+          JSON.stringify({
+            iceServers: [
+              { urls: 'https://evil.example', username: 'x' },
+              {
+                urls: ['stun:stun.example.org:3478', 'turns:turn.example.org:5349'],
+                username: 'u1',
+                credential: 'c1',
+                extra: 'ignored'
+              }
+            ]
+          }),
+          { status: 200 }
+        )
+      }
+      const servers = await Meshpost.fetchTurnCredentials('http://[::1]:8787/turn', {
+        accessKey: ' secret-token '
+      })
+      checks.redirectError = lastInit.redirect === 'error'
+      checks.credentialsOmit = lastInit.credentials === 'omit'
+      checks.authHeader = lastInit.headers.Authorization === 'Bearer secret-token'
+      checks.sanitized =
+        servers.length === 1 &&
+        Array.isArray(servers[0].urls) &&
+        servers[0].urls.length === 2 &&
+        servers[0].username === 'u1' &&
+        !('extra' in servers[0])
+    } finally {
+      window.fetch = origFetch
+    }
+    return checks
+  })
+
+  expect(turnAudit).toEqual({
+    httpNonLocal: true,
+    embeddedCreds: true,
+    badKey: true,
+    badTimeout: true,
+    preAbortedNoFetch: true,
+    timedOut: true,
+    oversizeRejected: true,
+    redirectError: true,
+    credentialsOmit: true,
+    authHeader: true,
+    sanitized: true
+  })
+
+  await Promise.all([
+    p1.evaluate(() => window.room.leave()),
+    p2.evaluate(() => window.room.leave())
+  ])
+})
+
+test('v0.3 createVoice: late-mount hydration, 4-stream cap, coalesced getUserMedia, micEpoch stopMic race, 6-path audioSession restore, and room.leave auto-close', async ({
+  context
+}) => {
+  const [a, b] = await Promise.all([
+    peer(context, 'voice-headless-v03'),
+    peer(context, 'voice-headless-v03')
+  ])
+  await Promise.all([count(a, 1), count(b, 1)])
+
+  // 1. Peer A attaches 5 audio streams BEFORE Peer B instantiates createVoice(room).
+  await a.evaluate(() => {
+    const ctx = new AudioContext()
+    const osc = ctx.createOscillator()
+    osc.start()
+    window.__streams = []
+    for (let i = 0; i < 5; i++) {
+      const dest = ctx.createMediaStreamDestination()
+      osc.connect(dest)
+      window.__streams.push(dest.stream)
+      room.addStream(dest.stream)
+    }
+  })
+
+  await b.evaluate(() => {
+    window.__rawStreamCount = 0
+    room.onPeerStream(() => window.__rawStreamCount++)
+  })
+  await expect
+    .poll(() =>
+      b.evaluate(() => {
+        if (!window.__voice && window.__rawStreamCount >= 1) {
+          window.__voice = Meshpost.createVoice(room)
+        }
+        return document.querySelectorAll('audio').length
+      })
+    )
+    .toBe(4)
+
+  const aId = await self(a)
+  expect(await b.evaluate(() => window.__voice.remotePeers)).toEqual([aId])
+
+  // 2. Coalesced toggleMic/startMic, micEpoch cancellation on stopMic(), and 6-path navigator.audioSession save/restore
+  const micAudit = await b.evaluate(async () => {
+    const voice = window.__voice
+    const fakeSession = { type: 'playback' }
+    Object.defineProperty(navigator, 'audioSession', {
+      configurable: true,
+      value: fakeSession
+    })
+
+    let gumCalls = 0
+    let pendingResolve = null
+    let stoppedPendingTracks = 0
+
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: {
+        getUserMedia: () => {
+          gumCalls++
+          if (gumCalls === 1) {
+            return new Promise((resolve) => {
+              pendingResolve = resolve
+            })
+          }
+          if (gumCalls === 2) {
+            return Promise.reject(new DOMException('Denied', 'NotAllowedError'))
+          }
+          const ctx = new AudioContext()
+          const osc = ctx.createOscillator()
+          const dest = ctx.createMediaStreamDestination()
+          osc.connect(dest)
+          osc.start()
+          window.__liveTrack = dest.stream.getAudioTracks()[0]
+          return Promise.resolve(dest.stream)
+        }
+      }
+    })
+
+    // Double call coalesces onto one getUserMedia and switches audioSession to 'play-and-record'
+    const p1 = voice.toggleMic()
+    const p2 = voice.startMic()
+    const coalesced = p1 === p2 && voice.micStatus === 'requesting' && gumCalls === 1
+    const switchedDuringPending = fakeSession.type === 'play-and-record'
+
+    // Cancel mid-flight via stopMic() -> audioSession restores immediately to 'playback'!
+    voice.stopMic()
+    const restoredOnStopPending = fakeSession.type === 'playback' && voice.micStatus === 'off'
+
+    // Resolve the stale getUserMedia -> its track must be stopped immediately and NOT attached!
+    const dummyCtx = new AudioContext()
+    const dummyDest = dummyCtx.createMediaStreamDestination()
+    const dummyTrack = dummyDest.stream.getAudioTracks()[0]
+    const origStop = dummyTrack.stop.bind(dummyTrack)
+    dummyTrack.stop = () => {
+      stoppedPendingTracks++
+      origStop()
+    }
+    pendingResolve(dummyDest.stream)
+    const cancelledResult = await p1
+
+    // Rejection path restores audioSession and sets 'permission-denied'
+    const rejectedResult = await voice.toggleMic()
+    const errCode = voice.micError?.code
+    const restoredOnReject = fakeSession.type === 'playback'
+
+    // Success path -> soft-mute -> unmute -> volume & deafen -> ListenOptions
+    const liveResult = await voice.toggleMic()
+    const liveSession = fakeSession.type === 'play-and-record'
+
+    let onceCount = 0
+    voice.onChange(() => onceCount++, { once: true })
+    await voice.toggleMic() // 'muted'
+    voice.setMuted(false) // 'live'
+    voice.setVolume(0.5)
+    voice.setDeafened(true)
+    voice.setDeafened(false)
+
+    // External track 'ended' restores audioSession and resets micStatus to 'off'
+    window.__liveTrack.dispatchEvent(new Event('ended'))
+    const restoredOnTrackEnd = fakeSession.type === 'playback' && voice.micStatus === 'off'
+
+    // Re-acquire mic, then call room.leave() -> auto-closes voice, stops track, removes <audio>, restores audioSession!
+    await voice.startMic()
+    room.leave()
+    const afterRoomLeave = {
+      session: fakeSession.type,
+      trackState: window.__liveTrack.readyState,
+      audioEls: document.querySelectorAll('audio').length,
+      postCloseToggle: await voice.toggleMic()
+    }
+
+    return {
+      coalesced,
+      switchedDuringPending,
+      restoredOnStopPending,
+      cancelledResult,
+      stoppedPendingTracks,
+      rejectedResult,
+      errCode,
+      restoredOnReject,
+      liveResult,
+      liveSession,
+      onceCount,
+      restoredOnTrackEnd,
+      afterRoomLeave
+    }
+  })
+
+  expect(micAudit).toEqual({
+    coalesced: true,
+    switchedDuringPending: true,
+    restoredOnStopPending: true,
+    cancelledResult: 'off',
+    stoppedPendingTracks: 1,
+    rejectedResult: 'error',
+    errCode: 'permission-denied',
+    restoredOnReject: true,
+    liveResult: 'live',
+    liveSession: true,
+    onceCount: 1,
+    restoredOnTrackEnd: true,
+    afterRoomLeave: {
+      session: 'playback',
+      trackState: 'ended',
+      audioEls: 0,
+      postCloseToggle: 'off'
+    }
+  })
+
+  await a.evaluate(() => room.leave())
+})
