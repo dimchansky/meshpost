@@ -39,8 +39,26 @@ export function isRoomClosed(room: Room): boolean {
 export function onRoomClose(room: Room, fn: () => void): () => void {
   const internal = roomInternals.get(room)
   if (!internal) {
-    if (room.signalingState === 'closed') fn()
-    return () => {}
+    if (room.signalingState === 'closed') {
+      fn()
+      return () => {}
+    }
+    if (typeof room.onSignalingChange !== 'function') return () => {}
+    let active = true
+    let off: (() => void) | undefined
+    const unsubscribe = () => {
+      if (!active) return
+      active = false
+      if (typeof off === 'function') off()
+    }
+    off = room.onSignalingChange((state) => {
+      if (state === 'closed' && active) {
+        unsubscribe()
+        fn()
+      }
+    })
+    if (!active && typeof off === 'function') off()
+    return unsubscribe
   }
   return internal.onClose(fn)
 }

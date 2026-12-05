@@ -8,6 +8,9 @@ import {
   type SendResult
 } from './room.js'
 
+/** Reason why a remote peer's `PeerState` changed in `onChange()`. */
+export type PeerStateChangeReason = 'set' | 'clear' | 'leave'
+
 export interface PeerStateOptions<T> {
   /**
    * Delivery mode for live `set()` updates (`initial`, `onPeerJoin` hydration, and `clear()` always use `'reliable'`).
@@ -50,11 +53,17 @@ export interface PeerState<T> {
    */
   clear(): ReadonlyMap<string, SendResult>
   /**
-   * Subscribe to remote peer state updates and removals (`next` is `undefined` when cleared or when the peer leaves).
+   * Subscribe to remote peer state updates and removals (`next` is `undefined` when cleared or when the peer leaves;
+   * inspect `reason` (`'set' | 'clear' | 'leave'`) to distinguish explicit `clear()` from `onPeerLeave`).
    * Returns an idempotent unsubscribe function.
    */
   onChange(
-    fn: (peerId: string, next: T | undefined, prev: T | undefined) => void,
+    fn: (
+      peerId: string,
+      next: T | undefined,
+      prev: T | undefined,
+      reason: PeerStateChangeReason
+    ) => void,
     options?: ListenOptions
   ): () => void
   /** Detach internal room listeners without broadcasting a clear frame (also runs automatically on `room.leave()`). */
@@ -201,7 +210,10 @@ export function createPeerState<T = unknown>(
   const lastSeqByPeer = new Map<string, number>()
   const dirtyLive = new Set<string>()
   const dirtyReliable = new Set<string>()
-  const changes = listeners<[peerId: string, next: T | undefined, prev: T | undefined]>()
+  const changes =
+    listeners<
+      [peerId: string, next: T | undefined, prev: T | undefined, reason: PeerStateChangeReason]
+    >()
   let closed = isRoomClosed(room)
   if (closed) changes.clear()
   const internalAbort = new AbortController()
@@ -251,14 +263,14 @@ export function createPeerState<T = unknown>(
       lastSeqByPeer.set(from, seq)
       const prev = peersState.get(from)
       peersState.set(from, decoded)
-      changes.fire(from, decoded, prev)
+      changes.fire(from, decoded, prev, 'set')
     } else if (op === opClear) {
       if (bytes.byteLength !== headerBytes) return
       lastSeqByPeer.set(from, seq)
       if (peersState.has(from)) {
         const prev = peersState.get(from)
         peersState.delete(from)
-        changes.fire(from, undefined, prev)
+        changes.fire(from, undefined, prev, 'clear')
       }
     }
   }
@@ -300,7 +312,7 @@ export function createPeerState<T = unknown>(
       if (peersState.has(peerId)) {
         const prev = peersState.get(peerId)
         peersState.delete(peerId)
-        changes.fire(peerId, undefined, prev)
+        changes.fire(peerId, undefined, prev, 'leave')
       }
     }, internalListen)
 

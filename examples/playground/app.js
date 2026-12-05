@@ -537,13 +537,18 @@ async function connectRoom(name) {
           appendSystemMessage(label + ' left')
           renderStatus()
         },
-        onPresenceChange(peerId, next, prev) {
-          if (!next) {
+        onPresenceChange(peerId, next, prev, reason) {
+          if (reason === 'leave') {
             // Peer left: preserve their last known display name on the upcoming departure notice if needed
             if (prev?.name) lastKnownLeaveName.set(peerId, sanitizeName(prev.name))
             return
           }
           lastKnownLeaveName.delete(peerId)
+          if (!next) {
+            canvas.updatePeerLabel(peerId)
+            renderPeers()
+            return
+          }
           canvas.updatePeerLabel(peerId)
           if (joinNoticeTimers.has(peerId)) {
             clearTimeout(joinNoticeTimers.get(peerId))

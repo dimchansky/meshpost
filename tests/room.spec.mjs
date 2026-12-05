@@ -6217,3 +6217,111 @@ test('v0.4.2 Step 1: voice switchDevice clears error, preserves ideal vs exact c
   expect(res.errAfterSwitch).toBeNull()
   expect(res.devAfterSwitch).toBeNull()
 })
+
+test('v0.4.2 Step 2: PeerState onChange passes reason (set/clear/leave) and onRoomClose falls back cleanly on duck-typed mock Rooms', async ({
+  context
+}) => {
+  const [pA, pB] = await Promise.all([context.newPage(), context.newPage()])
+  await Promise.all([pA.goto(origin), pB.goto(origin)])
+  await Promise.all([pA.addScriptTag({ content: library }), pB.addScriptTag({ content: library })])
+
+  // 1. Live WebRTC E2E: set -> clear -> set -> leave emit exact reasons 'set' | 'clear' | 'set' | 'leave'
+  await Promise.all([
+    pA.evaluate(() => {
+      window.roomA = Meshpost.joinRoom('state-reason-room', {
+        rtcConfig: { iceServers: [] },
+        signaling: Meshpost.tabSignaling()
+      })
+      window.stateA = Meshpost.createPeerState(window.roomA, 'pilot', {
+        initial: { callsign: 'Alpha' }
+      })
+      window.eventsA = []
+      window.stateA.onChange((peerId, next, prev, reason) => {
+        window.eventsA.push({ next, prev, reason })
+      })
+    }),
+    pB.evaluate(() => {
+      window.roomB = Meshpost.joinRoom('state-reason-room', {
+        rtcConfig: { iceServers: [] },
+        signaling: Meshpost.tabSignaling()
+      })
+      window.stateB = Meshpost.createPeerState(window.roomB, 'pilot', {
+        initial: { callsign: 'Bravo' }
+      })
+    })
+  ])
+
+  await expect.poll(() => pA.evaluate(() => window.eventsA.length)).toBe(1)
+  await pB.evaluate(() => window.stateB.clear())
+  await expect.poll(() => pA.evaluate(() => window.eventsA.length)).toBe(2)
+  await pB.evaluate(() => window.stateB.set({ callsign: 'Bravo-2' }))
+  await expect.poll(() => pA.evaluate(() => window.eventsA.length)).toBe(3)
+  await pB.evaluate(() => window.roomB.leave())
+  await expect.poll(() => pA.evaluate(() => window.eventsA.length)).toBe(4)
+
+  const eventsA = await pA.evaluate(() => window.eventsA)
+  expect(eventsA).toEqual([
+    { next: { callsign: 'Bravo' }, prev: undefined, reason: 'set' },
+    { next: undefined, prev: { callsign: 'Bravo' }, reason: 'clear' },
+    { next: { callsign: 'Bravo-2' }, prev: undefined, reason: 'set' },
+    { next: undefined, prev: { callsign: 'Bravo-2' }, reason: 'leave' }
+  ])
+  await pA.evaluate(() => window.roomA.leave())
+
+  // 2. Duck-typed mock Room (not created by joinRoom): createPeerState & createRpc shut down cleanly via onSignalingChange('closed')
+  const mockRes = await pA.evaluate(async () => {
+    const sigListeners = new Set()
+    let signalingState = 'online'
+    const mockRoom = {
+      id: '00000000-0000-4000-8000-000000000001',
+      userId: null,
+      peers: ['00000000-0000-4000-8000-000000000002'],
+      get signalingState() {
+        return signalingState
+      },
+      send: () => new Map([['00000000-0000-4000-8000-000000000002', 'accepted']]),
+      onPacket: () => () => {},
+      onDrain: () => () => {},
+      onPeerJoin: () => () => {},
+      onPeerLeave: () => () => {},
+      onSignalingChange(fn) {
+        sigListeners.add(fn)
+        return () => sigListeners.delete(fn)
+      },
+      onError: () => () => {},
+      leave() {
+        signalingState = 'closed'
+        for (const fn of [...sigListeners]) fn('closed')
+        // Deliberately emit 'closed' twice to confirm idempotency
+        for (const fn of [...sigListeners]) fn('closed')
+      }
+    }
+
+    const st = Meshpost.createPeerState(mockRoom, 'mock-st')
+    const rpc = Meshpost.createRpc(mockRoom, 'mock-rpc')
+    const pendingCall = rpc.call('00000000-0000-4000-8000-000000000002', { hi: 1 })
+    mockRoom.leave()
+
+    let rpcErrCode = null
+    try {
+      await pendingCall
+    } catch (err) {
+      rpcErrCode = err?.code ?? null
+    }
+    let stateClosedThrows = false
+    try {
+      st.set({ x: 1 })
+    } catch {
+      stateClosedThrows = true
+    }
+    return { rpcErrCode, stateClosedThrows, remainingListeners: sigListeners.size }
+  })
+
+  expect(mockRes).toEqual({
+    rpcErrCode: 'closed',
+    stateClosedThrows: true,
+    remainingListeners: 0
+  })
+
+  await Promise.all([pA.close(), pB.close()])
+})
