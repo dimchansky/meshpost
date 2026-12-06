@@ -1,4 +1,4 @@
-import { bindAbort } from './listeners.js'
+import { createListeners } from './listeners.js'
 import {
   isRoomClosed,
   onRoomClose,
@@ -54,14 +54,10 @@ const encoder = new TextEncoder()
 const strictDecoder = new TextDecoder('utf-8', { fatal: true })
 const maxNameBytes = 64
 
-interface SubEntry {
-  readonly fn: (from: string, bytes: Uint8Array) => void
-  readonly once: boolean
-  readonly off: () => void
-}
+type PacketListeners = ReturnType<typeof createListeners<[string, Uint8Array]>>
 
 interface ModeTable {
-  readonly byName: Map<string, Set<SubEntry>>
+  readonly byName: Map<string, PacketListeners>
   readonly lengthCounts: Uint32Array
 }
 
@@ -125,23 +121,12 @@ function getRouter(room: Room): ChannelRouter {
     }
     const subs = table.byName.get(channelName)
     if (!subs || subs.size === 0) return
-    const payload = bytes.subarray(1 + len)
-    for (const entry of [...subs]) {
-      if (!subs.has(entry)) continue
-      if (entry.once) entry.off()
-      try {
-        entry.fn(from, payload)
-      } catch (error) {
-        globalThis.reportError?.(error)
-      }
-    }
+    subs.fire(from, bytes.subarray(1 + len))
   }
 
   const clearAll = () => {
     for (const table of [unreliable, reliable]) {
-      for (const subs of [...table.byName.values()]) {
-        for (const entry of [...subs]) entry.off()
-      }
+      for (const subs of [...table.byName.values()]) subs.clear()
       table.byName.clear()
       table.lengthCounts.fill(0)
     }
@@ -170,37 +155,22 @@ function getRouter(room: Room): ChannelRouter {
       const table = delivery === 'reliable' ? reliable : unreliable
       let subs = table.byName.get(name)
       if (!subs) {
-        subs = new Set()
+        const group = createListeners<[string, Uint8Array]>(() => {
+          activeSubs = Math.max(0, activeSubs - 1)
+          if (group.size === 0 && table.byName.get(name) === group) {
+            table.byName.delete(name)
+            const prevLenCount = table.lengthCounts[nameLen] ?? 0
+            table.lengthCounts[nameLen] = prevLenCount > 0 ? prevLenCount - 1 : 0
+          }
+          detachIfIdle()
+        })
+        subs = group
         table.byName.set(name, subs)
         table.lengthCounts[nameLen] = (table.lengthCounts[nameLen] ?? 0) + 1
       }
 
-      let removed = false
-      let unbindAbort: (() => void) | undefined
-      const entry: SubEntry = {
-        fn,
-        once: Boolean(options?.once),
-        off() {
-          if (removed) return
-          removed = true
-          unbindAbort?.()
-          const current = table.byName.get(name)
-          if (current?.delete(entry)) {
-            activeSubs = Math.max(0, activeSubs - 1)
-            if (current.size === 0) {
-              table.byName.delete(name)
-              const prevLenCount = table.lengthCounts[nameLen] ?? 0
-              table.lengthCounts[nameLen] = prevLenCount > 0 ? prevLenCount - 1 : 0
-            }
-          }
-          detachIfIdle()
-        }
-      }
-
-      subs.add(entry)
       activeSubs++
-      unbindAbort = bindAbort(signal, entry.off)
-      return entry.off
+      return subs.add(fn, options)
     }
   }
 

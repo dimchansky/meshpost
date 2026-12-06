@@ -98,8 +98,6 @@ function buildClearFrame(seq: number): Uint8Array {
   return frame
 }
 
-const listeners = createListeners
-
 /**
  * Create a single-writer per-peer state synchronization store over a named logical channel.
  * Filters out-of-order updates via RFC 1982 `u32` sequence numbers, hydrates state reliably
@@ -172,7 +170,7 @@ export function createPeerState<T = unknown>(
   const dirtyLive = new Set<string>()
   const dirtyReliable = new Set<string>()
   const changes =
-    listeners<
+    createListeners<
       [peerId: string, next: T | undefined, prev: T | undefined, reason: PeerStateChangeReason]
     >()
   let closed = isRoomClosed(room)

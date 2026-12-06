@@ -161,27 +161,27 @@ export function toBase64Url(bytes: Uint8Array): string {
   return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
 }
 
-export function fromBase64Url(value: unknown, maxChars = maxBoxChars): Uint8Array | null {
-  if (
-    typeof value !== 'string' ||
-    value.length < minBoxChars ||
-    value.length > maxChars ||
-    value.length % 4 === 1 ||
-    !base64UrlPattern.test(value)
-  ) {
-    return null
-  }
+/** @internal */
+export function decodeBase64UrlBytes(value: string): Uint8Array | null {
+  if (value.length % 4 === 1 || !base64UrlPattern.test(value)) return null
   try {
     const base64 = value.replace(/-/g, '+').replace(/_/g, '/')
     const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4)
     const binary = atob(padded)
-    if (binary.length < minBoxBytes) return null
     const out = new Uint8Array(binary.length)
     for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i)
     return out
   } catch {
     return null
   }
+}
+
+export function fromBase64Url(value: unknown, maxChars = maxBoxChars): Uint8Array | null {
+  if (typeof value !== 'string' || value.length < minBoxChars || value.length > maxChars) {
+    return null
+  }
+  const out = decodeBase64UrlBytes(value)
+  return out && out.byteLength >= minBoxBytes ? out : null
 }
 
 export function createReplayGuard(): ReplayGuard {

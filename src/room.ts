@@ -1,5 +1,5 @@
 import { isValidPeerIdentity, type PeerIdentity } from './identity.js'
-import { createListeners } from './listeners.js'
+import { createListeners, reportAsyncError } from './listeners.js'
 import { buildHelloFrame, helloPrefix, parseHelloFrame, verifyHelloFrame } from './room-hello.js'
 import { maxTrickleCandidates, setAndPublishLocalDescription } from './room-ice.js'
 import {
@@ -1051,7 +1051,7 @@ export function joinRoom(name: string, options: RoomOptions): Room {
         try {
           fn()
         } catch (error) {
-          globalThis.reportError?.(error)
+          reportAsyncError(error)
         }
       }
       reclaim.cleanup()

@@ -1,5 +1,5 @@
 import { createChannel } from './channel.js'
-import { bindAbort, createListeners } from './listeners.js'
+import { bindAbort, createListeners, reportAsyncError } from './listeners.js'
 import { isRoomClosed, onRoomClose, type ListenOptions, type Room } from './room.js'
 
 export interface BlobChannelOptions {
@@ -63,8 +63,6 @@ const defaultReceiveTimeoutMs = 30_000
 const defaultMaxConcurrentPerPeer = 4
 const encoder = new TextEncoder()
 
-const listeners = createListeners
-
 interface IncomingTransfer {
   readonly totalBytes: number
   readonly maxFrames: number
@@ -111,8 +109,8 @@ export function createBlobChannel(
   )
     throw new RangeError('Invalid maxConcurrentPerPeer')
 
-  const blobs = listeners<[string, Uint8Array]>()
-  const progresses = listeners<[string, BlobProgress]>()
+  const blobs = createListeners<[string, Uint8Array]>()
+  const progresses = createListeners<[string, BlobProgress]>()
   const incoming = new Map<string, Map<number, IncomingTransfer>>()
   const closeWaiters = new Set<() => void>()
   const internalAbort = new AbortController()
@@ -253,7 +251,7 @@ export function createBlobChannel(
         try {
           onProgress?.(peerId, offset, totalBytes)
         } catch (error) {
-          globalThis.reportError?.(error)
+          reportAsyncError(error)
         }
         if (offset >= totalBytes) return 'sent'
       } else if (status === 'busy') {

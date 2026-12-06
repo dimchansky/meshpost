@@ -95,6 +95,8 @@ jobs:
               'dist/room-media.js',
               'dist/room-reclaim.js',
               'dist/room-stats.js',
+              'dist/voice-helpers.js',
+              'dist/voice-meter.js',
               'docs/behavior.md',
               'README.md',
               'LICENSE'

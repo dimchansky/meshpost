@@ -1,4 +1,4 @@
-import { bindAbort, createListeners } from './listeners.js'
+import { bindAbort, createListeners, reportAsyncError } from './listeners.js'
 import {
   getRoomRemoteStreams,
   isRoomClosed,
@@ -7,6 +7,17 @@ import {
   type PeerStreamMeta,
   type Room
 } from './room.js'
+import {
+  applyAudioVolume,
+  buildAudioConstraints,
+  classifyMicError,
+  defaultAudioConstraints,
+  evictPeerPref,
+  getIosAudioSession,
+  normalizeDeviceIdArg,
+  validatePeerIdArg
+} from './voice-helpers.js'
+import { createVoiceMeter, type MeterEntry } from './voice-meter.js'
 
 /** Current state of the local microphone managed by `createVoice()`. */
 export type MicStatus = 'off' | 'requesting' | 'live' | 'muted' | 'error'
@@ -142,34 +153,10 @@ export interface Voice extends VoiceSnapshot {
   close(): void
 }
 
-interface AudioSessionLike {
-  type: string
-}
-
-interface NavigatorWithAudioSession {
-  readonly audioSession?: AudioSessionLike
-}
-
-interface AudioContextWithInterrupted extends Omit<AudioContext, 'state'> {
-  readonly state: AudioContextState | 'interrupted'
-}
-
-interface MeterEntry {
-  source?: MediaStreamAudioSourceNode
-  analyser?: AnalyserNode
-  data?: Uint8Array<ArrayBuffer>
-}
-
 interface RemoteStreamEntry extends MeterEntry {
   audio: HTMLAudioElement
   blocked: boolean
 }
-
-const defaultAudioConstraints: MediaTrackConstraints = Object.freeze({
-  echoCancellation: true,
-  noiseSuppression: true,
-  autoGainControl: true
-})
 
 const gestureEvents = ['pointerdown', 'pointerup', 'touchend', 'click', 'keydown'] as const
 const captureOpts: AddEventListenerOptions = { capture: true }
@@ -181,62 +168,6 @@ const defaultSpeakingThreshold = 0.03
 const defaultSpeakingIntervalMs = 180
 const defaultStreamTag = 'voice'
 const streamTagPattern = /^[a-zA-Z0-9._-]{1,32}$/
-
-function isAudioCtxPaused(ctx: AudioContextWithInterrupted | null): boolean {
-  return ctx !== null && ctx.state !== 'running' && ctx.state !== 'closed'
-}
-
-function getIosAudioSession(): AudioSessionLike | null {
-  if (typeof navigator === 'undefined') return null
-  const session = (navigator as unknown as NavigatorWithAudioSession).audioSession
-  return session && typeof session === 'object' && typeof session.type === 'string' ? session : null
-}
-
-function classifyMicError(err: unknown): MicError {
-  const name =
-    err && typeof err === 'object' && 'name' in err ? String((err as { name: unknown }).name) : ''
-  if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
-    return Object.freeze({
-      code: 'permission-denied',
-      message: 'Microphone permission denied'
-    })
-  }
-  if (
-    name === 'NotFoundError' ||
-    name === 'DevicesNotFoundError' ||
-    name === 'OverconstrainedError' ||
-    name === 'ConstraintNotSatisfiedError'
-  ) {
-    return Object.freeze({
-      code: 'not-found',
-      message: 'No matching microphone device found'
-    })
-  }
-  if (name === 'NotReadableError' || name === 'TrackStartError') {
-    return Object.freeze({
-      code: 'in-use',
-      message: 'Microphone is already in use by another application'
-    })
-  }
-  if (name === 'SecurityError') {
-    return Object.freeze({
-      code: 'insecure-context',
-      message: 'Microphone access requires HTTPS or localhost'
-    })
-  }
-  return Object.freeze({
-    code: 'unknown',
-    message: 'Could not access microphone'
-  })
-}
-
-function normalizeDeviceIdArg(deviceId: string | null | undefined): string | null {
-  if (deviceId === undefined || deviceId === null || deviceId === '') return null
-  if (typeof deviceId !== 'string' || deviceId.trim().length === 0) {
-    throw new TypeError('Expected deviceId to be a non-empty string, null, or undefined')
-  }
-  return deviceId
-}
 
 /**
  * List available audio input (microphone) devices safely across browser and non-DOM runtimes.
@@ -334,7 +265,7 @@ export function onAudioInputsChange(
       try {
         fn(devices)
       } catch (error) {
-        globalThis.reportError?.(error)
+        reportAsyncError(error)
       }
     })
   }
@@ -345,16 +276,6 @@ export function onAudioInputsChange(
   unbindAbort = bindAbort(signal, off)
   if (immediate) handleChange()
   return off
-}
-
-const listeners = createListeners
-
-function applyAudioVolume(audio: HTMLAudioElement, volume: number): void {
-  try {
-    audio.volume = volume
-  } catch {
-    // Ignore read-only volume property on certain iOS WebKit builds.
-  }
 }
 
 /**
@@ -467,24 +388,6 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
     }
   }
 
-  function buildAudioConstraints(
-    deviceOverride: string | null,
-    exact: boolean
-  ): MediaTrackConstraints | boolean {
-    if (deviceOverride !== null) {
-      const base =
-        typeof baseConstraints === 'object'
-          ? { ...baseConstraints }
-          : { ...defaultAudioConstraints }
-      base.deviceId = exact ? { exact: deviceOverride } : { ideal: deviceOverride }
-      return base
-    }
-    if (baseConstraints === true) return true
-    const copy = { ...baseConstraints }
-    delete copy.deviceId
-    return copy
-  }
-
   let volume = initialVolume
   let deafened = Boolean(options?.deafened)
   let micStatus: MicStatus = 'off'
@@ -504,8 +407,6 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
   let audioSessionSwitched = false
   let prevAudioSessionType: string | null = null
 
-  let audioCtx: AudioContextWithInterrupted | null = null
-  let silentSink: GainNode | null = null
   let meterTimer: ReturnType<typeof setInterval> | undefined
   let gestureListenersAttached = false
   let visibilityListenerAttached = false
@@ -514,7 +415,18 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
   const speakingPeers = new Set<string>()
   const peerVolumes = new Map<string, number>()
   const mutedPeers = new Set<string>()
-  const changes = listeners<[VoiceSnapshot]>()
+  const changes = createListeners<[VoiceSnapshot]>()
+
+  const meter = createVoiceMeter({
+    enabled: speakingDetection,
+    threshold: speakingThreshold,
+    isClosed: () => closed,
+    onContextPaused: attachGestureListeners,
+    onContextRunning: reconcileUnlockState
+  })
+
+  const buildConstraints = (deviceOverride: string | null, exact: boolean) =>
+    buildAudioConstraints(baseConstraints, deviceOverride, exact)
 
   function effectiveVolumeFor(peerId: string): number {
     return Math.max(0, Math.min(1, volume * (peerVolumes.get(peerId) ?? 1)))
@@ -522,12 +434,6 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
 
   function effectiveMutedFor(peerId: string): boolean {
     return deafened || mutedPeers.has(peerId)
-  }
-
-  function validatePeerIdArg(peerId: unknown): asserts peerId is string {
-    if (typeof peerId !== 'string' || peerId.length === 0 || peerId.length > 128) {
-      throw new TypeError('Expected a non-empty peerId string')
-    }
   }
 
   function buildPeerVolumes(): Readonly<Record<string, number>> {
@@ -626,7 +532,7 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
       autoplayBlocked = false
       changed = true
     }
-    if (!autoplayBlocked && !isAudioCtxPaused(audioCtx)) {
+    if (!autoplayBlocked && !meter.isPaused()) {
       detachGestureListeners()
     }
     if (changed) emitChange()
@@ -661,13 +567,11 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
   // Never gate on an in-flight boolean or await audioCtx.resume(): on iOS Safari,
   // pointerdown is not a media activation gesture and leaves audioCtx.resume()
   // pending forever until a subsequent touchend/pointerup/click calls resume() again.
-  function unlockAudio(): void {
+  function unlockRemoteAudio(reattachOnPausedCtx = false): void {
     if (closed) return
-    if (isAudioCtxPaused(audioCtx)) {
-      void audioCtx!
-        .resume()
-        .then(() => reconcileUnlockState())
-        .catch(() => {})
+    if (meter.isPaused()) {
+      meter.resume(reconcileUnlockState)
+      if (reattachOnPausedCtx) attachGestureListeners()
     }
     let attemptedPlay = false
     for (const [peerId, streams] of remotePeers) {
@@ -678,20 +582,13 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
         }
       }
     }
-    if (!attemptedPlay) {
+    if (!attemptedPlay && !reattachOnPausedCtx) {
       reconcileUnlockState()
     }
   }
 
-  function isAnalyserActive(entry: MeterEntry | null): boolean {
-    if (!entry?.analyser || !entry.data) return false
-    entry.analyser.getByteTimeDomainData(entry.data)
-    let sum = 0
-    for (let i = 0; i < entry.data.length; i++) {
-      const d = (entry.data[i]! - 128) / 128
-      sum += d * d
-    }
-    return Math.sqrt(sum / entry.data.length) > speakingThreshold
+  function unlockAudio(): void {
+    unlockRemoteAudio(false)
   }
 
   function ensureMeter(): void {
@@ -703,7 +600,7 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
       for (const [peerId, streams] of remotePeers) {
         let active = false
         for (const entry of streams.values()) {
-          if (isAnalyserActive(entry)) {
+          if (meter.isActive(entry)) {
             active = true
             break
           }
@@ -718,7 +615,7 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
         }
       }
 
-      const nextSelf = micStatus === 'live' && isAnalyserActive(localMeter)
+      const nextSelf = micStatus === 'live' && meter.isActive(localMeter)
       if (nextSelf !== selfSpeaking) {
         selfSpeaking = nextSelf
         changed = true
@@ -732,7 +629,7 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
     if (remotePeers.size === 0) {
       speakingPeers.clear()
       autoplayBlocked = false
-      if (!isAudioCtxPaused(audioCtx)) {
+      if (!meter.isPaused()) {
         detachGestureListeners()
       }
     }
@@ -741,48 +638,8 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
       clearInterval(meterTimer)
       meterTimer = undefined
     }
-    if (audioCtx) {
-      const ctx = audioCtx
-      audioCtx = null
-      silentSink?.disconnect()
-      silentSink = null
-      ;(ctx as unknown as AudioContext).onstatechange = null
-      void ctx.close().catch(() => {})
-    }
+    meter.closeContext()
     detachGestureListeners()
-  }
-
-  function createAnalyser(stream: MediaStream): MeterEntry {
-    if (!speakingDetection || typeof AudioContext !== 'function') return {}
-    try {
-      if (!audioCtx) {
-        const rawCtx = new AudioContext()
-        const ctx = rawCtx as unknown as AudioContextWithInterrupted
-        rawCtx.onstatechange = () => {
-          if (closed || audioCtx !== ctx) return
-          if (isAudioCtxPaused(ctx)) attachGestureListeners()
-          else reconcileUnlockState()
-        }
-        const gain = rawCtx.createGain()
-        gain.gain.value = 0
-        gain.connect(rawCtx.destination)
-        audioCtx = ctx
-        silentSink = gain
-      }
-      if (isAudioCtxPaused(audioCtx)) {
-        void audioCtx.resume().catch(() => {})
-        attachGestureListeners()
-      }
-      const rawCtx = audioCtx as unknown as AudioContext
-      const source = rawCtx.createMediaStreamSource(stream)
-      const analyser = rawCtx.createAnalyser()
-      analyser.fftSize = 256
-      source.connect(analyser)
-      if (silentSink) analyser.connect(silentSink)
-      return { source, analyser, data: new Uint8Array(analyser.fftSize) }
-    } catch {
-      return {}
-    }
   }
 
   function teardownLocalStream(detachFromRoom: boolean): boolean {
@@ -791,8 +648,7 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
     localTrackCleanups = []
 
     if (localMeter) {
-      localMeter.source?.disconnect()
-      localMeter.analyser?.disconnect()
+      meter.disconnect(localMeter)
       localMeter = null
     }
     if (selfSpeaking) {
@@ -839,18 +695,41 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
     }
   }
 
+  function failMic(error: MicError): 'error' {
+    restoreAudioSession()
+    micStatus = 'error'
+    micError = error
+    emitChange()
+    return 'error'
+  }
+
+  function applySoftMute(muted: boolean): void {
+    if (closed || !localStream) return
+    const next = Boolean(muted)
+    const nextStatus: MicStatus = next ? 'muted' : 'live'
+    if (micStatus === nextStatus) return
+    for (const track of localStream.getAudioTracks()) {
+      track.enabled = !next
+    }
+    micStatus = nextStatus
+    micError = null
+    if (next) selfSpeaking = false
+    emitChange()
+  }
+
   function acquireMic(): Promise<MicStatus> {
     if (closed) return Promise.resolve('off')
     if (inFlightMic) return inFlightMic
 
     if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
-      micStatus = 'error'
-      micError = Object.freeze({
-        code: 'insecure-context',
-        message: 'Microphone access requires HTTPS or localhost'
-      })
-      emitChange()
-      return Promise.resolve('error')
+      return Promise.resolve(
+        failMic(
+          Object.freeze({
+            code: 'insecure-context',
+            message: 'Microphone access requires HTTPS or localhost'
+          })
+        )
+      )
     }
 
     const epoch = ++micEpoch
@@ -868,7 +747,7 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
       let fellBackToDefault = false
       try {
         stream = await navigator.mediaDevices.getUserMedia({
-          audio: buildAudioConstraints(requestedDeviceId, requestedDeviceExact)
+          audio: buildConstraints(requestedDeviceId, requestedDeviceExact)
         })
       } catch (err) {
         if (closed || epoch !== micEpoch) return 'off'
@@ -880,37 +759,22 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
         ) {
           try {
             stream = await navigator.mediaDevices.getUserMedia({
-              audio: buildAudioConstraints(null, false)
+              audio: buildConstraints(null, false)
             })
             fellBackToDefault = true
           } catch (fallbackErr) {
             if (closed || epoch !== micEpoch) return 'off'
-            restoreAudioSession()
-            micStatus = 'error'
-            micError = classifyMicError(fallbackErr)
-            emitChange()
-            return 'error'
+            return failMic(classifyMicError(fallbackErr))
           }
         } else {
-          restoreAudioSession()
-          micStatus = 'error'
-          micError = classified
-          emitChange()
-          return 'error'
+          return failMic(classified)
         }
       }
 
       if (closed || epoch !== micEpoch || isRoomClosed(room)) {
         for (const track of stream.getTracks()) track.stop()
         if (!closed && epoch === micEpoch) {
-          restoreAudioSession()
-          micStatus = 'error'
-          micError = Object.freeze({
-            code: 'room-closed',
-            message: 'Room is closed'
-          })
-          emitChange()
-          return 'error'
+          return failMic(Object.freeze({ code: 'room-closed', message: 'Room is closed' }))
         }
         return 'off'
       }
@@ -921,15 +785,8 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
           tag: streamTag
         })
       } catch {
-        restoreAudioSession()
         for (const track of stream.getTracks()) track.stop()
-        micStatus = 'error'
-        micError = Object.freeze({
-          code: 'room-closed',
-          message: 'Room is closed'
-        })
-        emitChange()
-        return 'error'
+        return failMic(Object.freeze({ code: 'room-closed', message: 'Room is closed' }))
       }
 
       localStream = stream
@@ -947,8 +804,8 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
 
       bindLocalTrackEnded(stream)
 
-      const meter = createAnalyser(stream)
-      localMeter = meter.analyser ? meter : null
+      const m = meter.createAnalyser(stream)
+      localMeter = m.analyser ? m : null
       ensureMeter()
       unlockAudio()
       emitChange()
@@ -965,8 +822,7 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
   }
 
   function teardownRemoteEntry(entry: RemoteStreamEntry): void {
-    entry.source?.disconnect()
-    entry.analyser?.disconnect()
+    meter.disconnect(entry)
     try {
       entry.audio.pause()
     } catch {
@@ -1000,8 +856,8 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
     audio.srcObject = stream
     document.body.append(audio)
 
-    const meter = createAnalyser(stream)
-    const entry: RemoteStreamEntry = { audio, blocked: false, ...meter }
+    const m = meter.createAnalyser(stream)
+    const entry: RemoteStreamEntry = { audio, blocked: false, ...m }
     byPeer.set(stream.id, entry)
 
     const onPlaybackAccepted = () => {
@@ -1036,20 +892,7 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
 
   const onVisibilityChange = () => {
     if (closed || typeof document === 'undefined' || document.visibilityState !== 'visible') return
-    if (isAudioCtxPaused(audioCtx)) {
-      void audioCtx!
-        .resume()
-        .then(() => reconcileUnlockState())
-        .catch(() => {})
-      attachGestureListeners()
-    }
-    for (const [peerId, streams] of remotePeers) {
-      for (const [streamId, entry] of streams) {
-        if (entry.audio.paused) {
-          tryPlayEntry(peerId, streamId, entry)
-        }
-      }
-    }
+    unlockRemoteAudio(true)
   }
 
   function closeInternal(roomClosing: boolean): void {
@@ -1145,14 +988,7 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
       if (closed) return Promise.resolve('off')
       if (inFlightMic) return inFlightMic
       if (localStream) {
-        const nextMuted = micStatus === 'live'
-        for (const track of localStream.getAudioTracks()) {
-          track.enabled = !nextMuted
-        }
-        micStatus = nextMuted ? 'muted' : 'live'
-        micError = null
-        if (nextMuted) selfSpeaking = false
-        emitChange()
+        applySoftMute(micStatus === 'live')
         return Promise.resolve(micStatus)
       }
       return acquireMic()
@@ -1161,31 +997,12 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
       if (closed) return Promise.resolve('off')
       if (inFlightMic) return inFlightMic
       if (localStream) {
-        if (micStatus === 'muted') {
-          for (const track of localStream.getAudioTracks()) {
-            track.enabled = true
-          }
-          micStatus = 'live'
-          micError = null
-          emitChange()
-        }
+        applySoftMute(false)
         return Promise.resolve('live')
       }
       return acquireMic()
     },
-    setMuted(muted: boolean): void {
-      if (closed || !localStream) return
-      const next = Boolean(muted)
-      const nextStatus: MicStatus = next ? 'muted' : 'live'
-      if (micStatus === nextStatus) return
-      for (const track of localStream.getAudioTracks()) {
-        track.enabled = !next
-      }
-      micStatus = nextStatus
-      micError = null
-      if (next) selfSpeaking = false
-      emitChange()
-    },
+    setMuted: applySoftMute,
     stopMic(): void {
       if (closed) return
       const wasRequesting = inFlightMic !== null
@@ -1234,10 +1051,13 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
 
       const epoch = micEpoch
       const sEpoch = ++switchEpoch
+      const isStale = () =>
+        closed || epoch !== micEpoch || sEpoch !== switchEpoch || !localStream || isRoomClosed(room)
+
       let newStream: MediaStream
       try {
         newStream = await navigator.mediaDevices.getUserMedia({
-          audio: buildAudioConstraints(nextDeviceId, nextDeviceId !== null)
+          audio: buildConstraints(nextDeviceId, nextDeviceId !== null)
         })
       } catch (err) {
         if (closed) return 'off'
@@ -1247,26 +1067,14 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
         return micStatus
       }
 
-      if (
-        closed ||
-        epoch !== micEpoch ||
-        sEpoch !== switchEpoch ||
-        !localStream ||
-        isRoomClosed(room)
-      ) {
+      if (isStale()) {
         for (const t of newStream.getTracks()) t.stop()
         return closed ? 'off' : micStatus
       }
 
       let resultStatus: MicStatus = micStatus
       const runSwap = swapQueue.then(async () => {
-        if (
-          closed ||
-          epoch !== micEpoch ||
-          sEpoch !== switchEpoch ||
-          !localStream ||
-          isRoomClosed(room)
-        ) {
+        if (isStale()) {
           for (const t of newStream.getTracks()) t.stop()
           resultStatus = closed ? 'off' : micStatus
           return
@@ -1276,7 +1084,7 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
         for (const extra of newStream.getTracks()) {
           if (extra !== newTrack) extra.stop()
         }
-        const targetStream = localStream
+        const targetStream = localStream!
         const oldTrack = targetStream.getAudioTracks()[0]
         if (!newTrack || !oldTrack) {
           newTrack?.stop()
@@ -1287,12 +1095,10 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
         for (const cleanup of localTrackCleanups) cleanup()
         localTrackCleanups = []
 
-        let replaceInvoked = false
         try {
-          replaceInvoked = true
           await room.replaceStreamTrack(targetStream, oldTrack, newTrack)
         } catch (err) {
-          if (replaceInvoked && !targetStream.getTracks().includes(oldTrack)) {
+          if (!targetStream.getTracks().includes(oldTrack)) {
             oldTrack.stop()
           }
           newTrack.stop()
@@ -1326,12 +1132,11 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
 
         bindLocalTrackEnded(targetStream)
         if (localMeter) {
-          localMeter.source?.disconnect()
-          localMeter.analyser?.disconnect()
+          meter.disconnect(localMeter)
           localMeter = null
         }
-        const meter = createAnalyser(targetStream)
-        localMeter = meter.analyser ? meter : null
+        const m = meter.createAnalyser(targetStream)
+        localMeter = m.analyser ? m : null
         ensureMeter()
 
         const actualDeviceId = newTrack.getSettings?.().deviceId
@@ -1375,16 +1180,8 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
       if (clamped === 1) {
         peerVolumes.delete(peerId)
       } else {
-        if (!peerVolumes.has(peerId) && peerVolumes.size >= maxPeerAudioPrefs) {
-          let victim: string | undefined
-          for (const k of peerVolumes.keys()) {
-            if (!remotePeers.has(k)) {
-              victim = k
-              break
-            }
-          }
-          victim ??= peerVolumes.keys().next().value
-          if (victim !== undefined) peerVolumes.delete(victim)
+        if (!peerVolumes.has(peerId)) {
+          evictPeerPref(peerVolumes, remotePeers, maxPeerAudioPrefs)
         }
         peerVolumes.delete(peerId)
         peerVolumes.set(peerId, clamped)
@@ -1423,17 +1220,7 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
       const was = mutedPeers.has(peerId)
       if (next === was) return
       if (next) {
-        if (mutedPeers.size >= maxPeerAudioPrefs) {
-          let victim: string | undefined
-          for (const k of mutedPeers) {
-            if (!remotePeers.has(k)) {
-              victim = k
-              break
-            }
-          }
-          victim ??= mutedPeers.values().next().value
-          if (victim !== undefined) mutedPeers.delete(victim)
-        }
+        evictPeerPref(mutedPeers, remotePeers, maxPeerAudioPrefs)
         mutedPeers.add(peerId)
       } else {
         mutedPeers.delete(peerId)

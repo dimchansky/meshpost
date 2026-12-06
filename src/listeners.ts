@@ -5,6 +5,17 @@ interface AbortHubEntry {
 
 const abortHub = new WeakMap<AbortSignal, AbortHubEntry>()
 
+/** @internal */
+export function reportAsyncError(error: unknown): void {
+  if (typeof globalThis.reportError === 'function') {
+    globalThis.reportError(error)
+  } else {
+    queueMicrotask(() => {
+      throw error
+    })
+  }
+}
+
 /**
  * Subscribe `fn` to an `AbortSignal` while attaching at most ONE native `'abort'`
  * listener per `AbortSignal` across all Meshpost primitives (preventing Node.js
@@ -28,7 +39,7 @@ export function bindAbort(signal: AbortSignal | undefined, fn: () => void): () =
         try {
           cb()
         } catch (error) {
-          globalThis.reportError?.(error)
+          reportAsyncError(error)
         }
       }
     }
@@ -57,7 +68,7 @@ export interface ListenerOptionsLike {
 }
 
 /** @internal */
-export function createListeners<T extends unknown[]>() {
+export function createListeners<T extends unknown[]>(onRemove?: () => void) {
   type Entry = {
     fn: (...args: T) => void
     once: boolean
@@ -66,6 +77,9 @@ export function createListeners<T extends unknown[]>() {
   const entries = new Set<Entry>()
   let closed = false
   return {
+    get size() {
+      return entries.size
+    },
     add(fn: (...args: T) => void, options?: ListenerOptionsLike) {
       if (typeof fn !== 'function') throw new TypeError('Expected a listener function')
       const signal = options?.signal
@@ -77,6 +91,7 @@ export function createListeners<T extends unknown[]>() {
         off() {
           if (!entries.delete(entry)) return
           unbindAbort?.()
+          onRemove?.()
         }
       }
       entries.add(entry)
@@ -90,7 +105,7 @@ export function createListeners<T extends unknown[]>() {
         try {
           entry.fn(...args)
         } catch (error) {
-          globalThis.reportError?.(error)
+          reportAsyncError(error)
         }
       }
     },

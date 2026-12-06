@@ -1,7 +1,6 @@
-import { toBase64Url } from './crypto.js'
+import { decodeBase64UrlBytes, toBase64Url } from './crypto.js'
 
 const encoder = new TextEncoder()
-const base64UrlPattern = /^[A-Za-z0-9_-]+$/
 const userIdDomainPrefix = encoder.encode('meshpost/1/userid:')
 const dtlsFingerprintLinePattern =
   /^a=fingerprint:(sha-256|sha-384|sha-512)\s+([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2})+)\s*$/i
@@ -95,24 +94,9 @@ export function decodeCanonicalBase64Url(
   expectedChars: number,
   expectedBytes: number
 ): Uint8Array | null {
-  if (
-    typeof value !== 'string' ||
-    value.length !== expectedChars ||
-    !base64UrlPattern.test(value)
-  ) {
-    return null
-  }
-  try {
-    const base64 = value.replace(/-/g, '+').replace(/_/g, '/')
-    const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4)
-    const binary = atob(padded)
-    if (binary.length !== expectedBytes) return null
-    const out = new Uint8Array(expectedBytes)
-    for (let i = 0; i < expectedBytes; i++) out[i] = binary.charCodeAt(i)
-    return toBase64Url(out) === value ? out : null
-  } catch {
-    return null
-  }
+  if (typeof value !== 'string' || value.length !== expectedChars) return null
+  const out = decodeBase64UrlBytes(value)
+  return out && out.byteLength === expectedBytes && toBase64Url(out) === value ? out : null
 }
 
 async function deriveUserIdFromRawPublicKey(
@@ -218,15 +202,17 @@ export async function importIdentity(
   options?: CreateIdentityOptions
 ): Promise<PeerIdentity> {
   const extractable = parseExtractableOption(options)
-  if (!isSerializedIdentity(data)) {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    throw new TypeError('Invalid serialized identity')
+  }
+  const rec = data as Record<string, unknown>
+  const xBytes = rec.v === 1 && rec.crv === 'P-256' ? decodeCanonicalBase64Url(rec.x, 43, 32) : null
+  const yBytes = xBytes ? decodeCanonicalBase64Url(rec.y, 43, 32) : null
+  const dBytes = yBytes ? decodeCanonicalBase64Url(rec.d, 43, 32) : null
+  if (!xBytes || !yBytes || !dBytes) {
     throw new TypeError('Invalid serialized identity')
   }
   const subtle = requireSubtleCrypto()
-  const xBytes = decodeCanonicalBase64Url(data.x, 43, 32)
-  const yBytes = decodeCanonicalBase64Url(data.y, 43, 32)
-  if (!xBytes || !yBytes) {
-    throw new TypeError('Invalid serialized identity')
-  }
   const rawCandidate = new Uint8Array(65)
   rawCandidate[0] = 0x04
   rawCandidate.set(xBytes, 1)
@@ -239,9 +225,9 @@ export async function importIdentity(
         {
           kty: 'EC',
           crv: 'P-256',
-          x: data.x,
-          y: data.y,
-          d: data.d,
+          x: rec.x as string,
+          y: rec.y as string,
+          d: rec.d as string,
           key_ops: ['sign'],
           ext: extractable
         },
@@ -480,6 +466,31 @@ export function createIdentityStore(options: IdentityStoreOptions): IdentityStor
     }
   }
 
+  const resolveStale = (
+    fallback: PeerIdentity,
+    selfPromise?: Promise<PeerIdentity> | null
+  ): Promise<PeerIdentity> | PeerIdentity => {
+    if (cached) return cached
+    if (inFlightRotate && inFlightRotate !== selfPromise) return inFlightRotate
+    return fallback
+  }
+
+  const createAndPersist = async (
+    myEpoch: number,
+    storage: IdentityStorage | null,
+    selfPromise?: () => Promise<PeerIdentity> | null
+  ): Promise<PeerIdentity> => {
+    const fresh = await createIdentity()
+    if (myEpoch !== epoch) return resolveStale(fresh, selfPromise?.())
+    if (storage) {
+      const exported = await exportIdentity(fresh)
+      if (myEpoch !== epoch) return resolveStale(fresh, selfPromise?.())
+      safeWrite(storage, exported)
+    }
+    cached = fresh
+    return fresh
+  }
+
   return {
     get current() {
       return cached
@@ -520,24 +531,7 @@ export function createIdentityStore(options: IdentityStoreOptions): IdentityStor
           }
           safeRemove(storage)
         }
-
-        const fresh = await createIdentity()
-        if (myEpoch !== epoch) {
-          if (cached) return cached
-          if (inFlightRotate) return inFlightRotate
-          return fresh
-        }
-        if (storage) {
-          const exported = await exportIdentity(fresh)
-          if (myEpoch !== epoch) {
-            if (cached) return cached
-            if (inFlightRotate) return inFlightRotate
-            return fresh
-          }
-          safeWrite(storage, exported)
-        }
-        cached = fresh
-        return fresh
+        return createAndPersist(myEpoch, storage)
       })().finally(() => {
         if (inFlightLoad === promise) inFlightLoad = null
       })
@@ -554,24 +548,7 @@ export function createIdentityStore(options: IdentityStoreOptions): IdentityStor
       let promise: Promise<PeerIdentity> | null = null
       promise = (async (): Promise<PeerIdentity> => {
         requireSubtleCrypto()
-        const storage = resolveStorage()
-        const fresh = await createIdentity()
-        if (myEpoch !== epoch) {
-          if (cached) return cached
-          if (inFlightRotate && inFlightRotate !== promise) return inFlightRotate
-          return fresh
-        }
-        if (storage) {
-          const exported = await exportIdentity(fresh)
-          if (myEpoch !== epoch) {
-            if (cached) return cached
-            if (inFlightRotate && inFlightRotate !== promise) return inFlightRotate
-            return fresh
-          }
-          safeWrite(storage, exported)
-        }
-        cached = fresh
-        return fresh
+        return createAndPersist(myEpoch, resolveStorage(), () => promise)
       })().finally(() => {
         if (inFlightRotate === promise) inFlightRotate = null
       })
