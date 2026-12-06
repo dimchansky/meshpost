@@ -4,40 +4,46 @@
 export const encoder = new TextEncoder()
 export const decoder = new TextDecoder()
 
-export const presetColors = Object.freeze([
-  Object.freeze(['Teal', '#0f6b64']),
-  Object.freeze(['Charcoal', '#1f2937']),
-  Object.freeze(['Red', '#dc2626']),
-  Object.freeze(['Orange', '#ea580c']),
-  Object.freeze(['Yellow', '#eab308']),
-  Object.freeze(['Green', '#16a34a']),
-  Object.freeze(['Sky', '#0284c7']),
-  Object.freeze(['Blue', '#2563eb']),
-  Object.freeze(['Violet', '#7c3aed']),
-  Object.freeze(['Pink', '#db2777']),
-  Object.freeze(['Brown', '#854d0e']),
-  Object.freeze(['White', '#ffffff'])
-])
+export const presetColors = [
+  ['Teal', '#0f6b64'],
+  ['Charcoal', '#1f2937'],
+  ['Red', '#dc2626'],
+  ['Orange', '#ea580c'],
+  ['Yellow', '#eab308'],
+  ['Green', '#16a34a'],
+  ['Sky', '#0284c7'],
+  ['Blue', '#2563eb'],
+  ['Violet', '#7c3aed'],
+  ['Pink', '#db2777'],
+  ['Brown', '#854d0e'],
+  ['White', '#ffffff']
+]
 
-export const brushWidths = Object.freeze([2, 5, 10])
-export const eraserWidths = Object.freeze([8, 20, 42])
+export const brushWidths = [2, 5, 10]
+export const eraserWidths = [8, 20, 42]
 
-export const strokeMode = Object.freeze({
+export const strokeMode = {
   brush: 0,
   eraser: 1
-})
+}
 
-export const drawOp = Object.freeze({
+export const drawOp = {
   strokeChunk: 1,
   clearMine: 2,
   clearAll: 3,
   snapshot: 4,
   undoStroke: 5
-})
+}
+
+export const drawChunkHeaderBytes = 14
+export const maxStrokesPerPeer = 500
+export const maxSegmentsPerPeer = 10_000
+// Max valid snapshot: 3 + 500 * 15 + 10_000 * 8 = 87,503 B; cap at 128 KiB to block decode OOM.
+export const maxSnapshotBytes = 128 * 1024
 
 export const safePreviewTypes = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif'])
 
-export function hexToRgb(hex) {
+function hexToRgb(hex) {
   if (typeof hex !== 'string') return [15, 107, 100]
   const clean = hex.startsWith('#') ? hex.slice(1) : hex
   if (!/^[0-9a-fA-F]{6}$/.test(clean)) return [15, 107, 100]
@@ -48,7 +54,7 @@ export function hexToRgb(hex) {
   ]
 }
 
-export function rgbToHex(r, g, b) {
+function rgbToHex(r, g, b) {
   const byte = (n) =>
     Math.max(0, Math.min(255, n | 0))
       .toString(16)
@@ -80,8 +86,8 @@ function clampUnit(n) {
   return Math.max(0, Math.min(1, n))
 }
 
-// Compact 4-byte cursor state codec for createPeerState ({ x, y } in [0, 1] -> 2x uint16 BE).
-export const cursorCodec = Object.freeze({
+// Compact 4-byte position codec shared by cursor PeerState and ripple CodecChannel ([u16 x, u16 y]).
+export const cursorCodec = {
   encode(value) {
     if (!value || typeof value !== 'object') throw new TypeError('Invalid cursor state')
     const packet = new Uint8Array(4)
@@ -98,18 +104,26 @@ export const cursorCodec = Object.freeze({
       y: view.getUint16(2) / 65535
     }
   }
-})
-
-// Ephemeral 4-byte click ripple packet shares the exact [uint16 x, uint16 y] layout with cursorCodec.
-export function encodeRipple(x, y) {
-  return cursorCodec.encode({ x, y })
 }
 
-export function decodeRipple(bytes) {
-  try {
-    return cursorCodec.decode(bytes)
-  } catch {
-    return null
+function writeStrokeHeader(view, bytes, offset, stroke) {
+  const [r, g, b] = hexToRgb(stroke.hex)
+  view.setUint32(offset, stroke.id >>> 0)
+  view.setUint32(offset + 4, stroke.order >>> 0)
+  bytes[offset + 8] = stroke.mode === strokeMode.eraser ? strokeMode.eraser : strokeMode.brush
+  bytes[offset + 9] = Math.min(brushWidths.length - 1, Math.max(0, stroke.widthIdx | 0))
+  bytes[offset + 10] = r
+  bytes[offset + 11] = g
+  bytes[offset + 12] = b
+}
+
+function readStrokeHeader(view, bytes, offset) {
+  return {
+    id: view.getUint32(offset),
+    order: view.getUint32(offset + 4),
+    mode: bytes[offset + 8] === strokeMode.eraser ? strokeMode.eraser : strokeMode.brush,
+    widthIdx: Math.min(brushWidths.length - 1, bytes[offset + 9]),
+    hex: rgbToHex(bytes[offset + 10], bytes[offset + 11], bytes[offset + 12])
   }
 }
 
@@ -117,10 +131,10 @@ function writeSegments(view, offset, segments, count = segments.length) {
   for (let i = 0; i < count; i++) {
     const [x1, y1, x2, y2] = segments[i]
     const off = offset + i * 8
-    view.setUint16(off, Math.round(x1 * 65535))
-    view.setUint16(off + 2, Math.round(y1 * 65535))
-    view.setUint16(off + 4, Math.round(x2 * 65535))
-    view.setUint16(off + 6, Math.round(y2 * 65535))
+    view.setUint16(off, Math.round(clampUnit(x1) * 65535))
+    view.setUint16(off + 2, Math.round(clampUnit(y1) * 65535))
+    view.setUint16(off + 4, Math.round(clampUnit(x2) * 65535))
+    view.setUint16(off + 6, Math.round(clampUnit(y2) * 65535))
   }
 }
 
@@ -138,61 +152,69 @@ function readSegments(view, offset, count) {
   return out
 }
 
-// Stroke chunk (14-byte header):
-// [op(1), strokeId(u32), order(u32), mode(u8), widthIdx(u8), r(u8), g(u8), b(u8), ...N * 8-byte u16 segments].
-export function encodeStrokeChunk(strokeId, order, mode, widthIdx, hex, segments) {
-  const packet = new Uint8Array(14 + segments.length * 8)
-  const view = new DataView(packet.buffer)
-  const [r, g, b] = hexToRgb(hex)
-  packet[0] = drawOp.strokeChunk
-  view.setUint32(1, strokeId >>> 0)
-  view.setUint32(5, order >>> 0)
-  packet[9] = mode === strokeMode.eraser ? strokeMode.eraser : strokeMode.brush
-  packet[10] = Math.min(brushWidths.length - 1, Math.max(0, widthIdx | 0))
-  packet[11] = r
-  packet[12] = g
-  packet[13] = b
-  writeSegments(view, 14, segments)
-  return packet
-}
-
-export function decodeStrokeChunk(bytes) {
-  if (bytes.length < 22 || bytes[0] !== drawOp.strokeChunk || (bytes.length - 14) % 8 !== 0) {
-    return null
+// Binary Codec<DrawOp> for createCodecChannel(room, 'draw', drawCodec, { delivery: 'reliable' }):
+// - chunk:     [0x01, ...13B stroke header, ...N * 8B segments]
+// - clearMine: [0x02]
+// - clearAll:  [0x03]
+// - undo:      [0x05, strokeId(u32)]
+export const drawCodec = {
+  encode(op) {
+    if (!op || typeof op !== 'object') throw new TypeError('Invalid draw op')
+    if (op.kind === 'chunk') {
+      const segs = op.segments
+      if (!Array.isArray(segs) || segs.length === 0) throw new TypeError('Empty stroke chunk')
+      const packet = new Uint8Array(drawChunkHeaderBytes + segs.length * 8)
+      const view = new DataView(packet.buffer)
+      packet[0] = drawOp.strokeChunk
+      writeStrokeHeader(view, packet, 1, op.stroke)
+      writeSegments(view, drawChunkHeaderBytes, segs)
+      return packet
+    }
+    if (op.kind === 'undo') {
+      const packet = new Uint8Array(5)
+      packet[0] = drawOp.undoStroke
+      new DataView(packet.buffer).setUint32(1, op.id >>> 0)
+      return packet
+    }
+    if (op.kind === 'clearMine') return new Uint8Array([drawOp.clearMine])
+    if (op.kind === 'clearAll') return new Uint8Array([drawOp.clearAll])
+    throw new TypeError('Unknown draw op')
+  },
+  decode(bytes) {
+    if (bytes.length === 0) throw new Error('Empty draw packet')
+    const op = bytes[0]
+    if (op === drawOp.strokeChunk) {
+      if (
+        bytes.length < drawChunkHeaderBytes + 8 ||
+        (bytes.length - drawChunkHeaderBytes) % 8 !== 0
+      ) {
+        throw new Error('Invalid stroke chunk')
+      }
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+      const count = (bytes.length - drawChunkHeaderBytes) / 8
+      return {
+        kind: 'chunk',
+        stroke: readStrokeHeader(view, bytes, 1),
+        segments: readSegments(view, drawChunkHeaderBytes, count)
+      }
+    }
+    if (op === drawOp.undoStroke) {
+      if (bytes.length !== 5) throw new Error('Invalid undo packet')
+      const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+      return { kind: 'undo', id: view.getUint32(1) }
+    }
+    if (op === drawOp.clearMine && bytes.length === 1) return { kind: 'clearMine' }
+    if (op === drawOp.clearAll && bytes.length === 1) return { kind: 'clearAll' }
+    throw new Error('Unknown draw op')
   }
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-  const count = (bytes.length - 14) / 8
-  return {
-    id: view.getUint32(1),
-    order: view.getUint32(5),
-    mode: bytes[9] === strokeMode.eraser ? strokeMode.eraser : strokeMode.brush,
-    widthIdx: Math.min(brushWidths.length - 1, bytes[10]),
-    hex: rgbToHex(bytes[11], bytes[12], bytes[13]),
-    segments: readSegments(view, 14, count)
-  }
 }
 
-// Undo stroke: [op(1), strokeId(u32)].
-export function encodeUndoStroke(strokeId) {
-  const packet = new Uint8Array(5)
-  const view = new DataView(packet.buffer)
-  packet[0] = drawOp.undoStroke
-  view.setUint32(1, strokeId >>> 0)
-  return packet
-}
-
-export function decodeUndoStroke(bytes) {
-  if (bytes.length !== 5 || bytes[0] !== drawOp.undoStroke) return null
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-  return view.getUint32(1)
-}
-
-// Snapshot: [op(1), strokeCount(u16), ...[strokeId(u32), order(u32), mode(u8), widthIdx(u8), r(u8), g(u8), b(u8), segCount(u16), ...segments]].
+// Snapshot: [op(1), strokeCount(u16), ...[13B header, segCount(u16), ...segments]].
 export function encodeStrokeSnapshot(strokes) {
-  const nonEmpty = strokes.filter((s) => s.segments.length > 0).slice(0, 0xffff)
+  const nonEmpty = strokes.filter((s) => s.segments.length > 0).slice(0, maxStrokesPerPeer)
   let totalBytes = 3
   for (const s of nonEmpty) {
-    totalBytes += 15 + Math.min(s.segments.length, 0xffff) * 8
+    totalBytes += 15 + Math.min(s.segments.length, maxSegmentsPerPeer) * 8
   }
   const packet = new Uint8Array(totalBytes)
   const view = new DataView(packet.buffer)
@@ -200,15 +222,8 @@ export function encodeStrokeSnapshot(strokes) {
   view.setUint16(1, nonEmpty.length)
   let off = 3
   for (const s of nonEmpty) {
-    const segCount = Math.min(s.segments.length, 0xffff)
-    const [r, g, b] = hexToRgb(s.hex)
-    view.setUint32(off, s.id >>> 0)
-    view.setUint32(off + 4, s.order >>> 0)
-    packet[off + 8] = s.mode === strokeMode.eraser ? strokeMode.eraser : strokeMode.brush
-    packet[off + 9] = Math.min(brushWidths.length - 1, Math.max(0, s.widthIdx | 0))
-    packet[off + 10] = r
-    packet[off + 11] = g
-    packet[off + 12] = b
+    const segCount = Math.min(s.segments.length, maxSegmentsPerPeer)
+    writeStrokeHeader(view, packet, off, s)
     view.setUint16(off + 13, segCount)
     writeSegments(view, off + 15, s.segments, segCount)
     off += 15 + segCount * 8
@@ -216,26 +231,34 @@ export function encodeStrokeSnapshot(strokes) {
   return packet
 }
 
-export function decodeStrokeSnapshot(bytes) {
-  if (bytes.length < 3 || bytes[0] !== drawOp.snapshot) return null
+export function decodeStrokeSnapshot(
+  bytes,
+  { maxStrokes = maxStrokesPerPeer, maxSegments = maxSegmentsPerPeer } = {}
+) {
+  if (bytes.length < 3 || bytes.length > maxSnapshotBytes || bytes[0] !== drawOp.snapshot) {
+    return null
+  }
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
   const strokeCount = view.getUint16(1)
+  if (strokeCount > maxStrokes) return null
   const strokes = []
+  const seenIds = new Set()
+  let totalSegments = 0
   let off = 3
   for (let i = 0; i < strokeCount; i++) {
     if (off + 15 > bytes.length) return null
-    const id = view.getUint32(off)
-    const order = view.getUint32(off + 4)
-    const mode = bytes[off + 8] === strokeMode.eraser ? strokeMode.eraser : strokeMode.brush
-    const widthIdx = Math.min(brushWidths.length - 1, bytes[off + 9])
-    const hex = rgbToHex(bytes[off + 10], bytes[off + 11], bytes[off + 12])
+    const header = readStrokeHeader(view, bytes, off)
     const segCount = view.getUint16(off + 13)
     off += 15
     const segBytes = segCount * 8
     if (off + segBytes > bytes.length) return null
+    if (totalSegments + segCount > maxSegments) return null
+    if (seenIds.has(header.id)) return null
+    seenIds.add(header.id)
     const segments = readSegments(view, off, segCount)
     off += segBytes
-    if (segments.length > 0) strokes.push({ id, order, mode, widthIdx, hex, segments })
+    totalSegments += segCount
+    if (segments.length > 0) strokes.push({ ...header, segments })
   }
   if (off !== bytes.length) return null
   return strokes

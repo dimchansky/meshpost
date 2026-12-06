@@ -1,19 +1,15 @@
-// Collaborative 2D drawing canvas with stroke-based Undo/Redo, 12-color palette +
-// custom color picker, adaptive trajectory Eraser, Lamport z-ordering, non-blocking
-// brush size ring, offset remote cursors, click-to-dot, and HiDPI PNG export.
+// Collaborative 2D drawing canvas DOM & rendering adapter built over `createCanvasDocument()`.
+// Handles Canvas 2D rendering, HiDPI PNG export, toolbar controls, brush ring, offset remote
+// cursors, rate-limited click ripples, 120Hz-safe pointer throttling, and keyboard shortcuts.
 
+import { createCanvasDocument } from './canvas-model.js'
 import {
   brushWidths,
-  decodeRipple,
-  decodeStrokeChunk,
   decodeStrokeSnapshot,
-  decodeUndoStroke,
-  drawOp,
-  encodeRipple,
-  encodeStrokeChunk,
+  drawChunkHeaderBytes,
   encodeStrokeSnapshot,
-  encodeUndoStroke,
   eraserWidths,
+  maxSegmentsPerPeer,
   presetColors,
   sanitizeFileName,
   strokeMode
@@ -21,18 +17,9 @@ import {
 import { isEditableTarget } from './session.js'
 
 const minPointerSendIntervalMs = 20
-const maxSegmentsPerPeer = 10_000
-const maxStrokesPerPeer = 500
-const maxRedoStrokes = 100
-const maxChunkSegments = 1500
-const maxLamportSafe = 0xffff_fffe
+const minRemoteRippleIntervalMs = 100
+const maxActiveRipples = 24
 const minDrawStepPx = 2.5
-
-function compareStrokeOrder(a, b) {
-  if (a.order !== b.order) return a.order - b.order
-  if (a.peerId !== b.peerId) return a.peerId < b.peerId ? -1 : 1
-  return a.id - b.id
-}
 
 export function createPlaygroundCanvas({
   fieldEl,
@@ -48,7 +35,10 @@ export function createPlaygroundCanvas({
   clearMineBtn,
   clearAllBtn,
   getSelfId,
+  getPeerIds,
+  getMaxDrawPayloadBytes,
   getRoomName,
+  isShortcutBlocked,
   peerLabel,
   peerColor,
   onMoveCursor,
@@ -56,10 +46,13 @@ export function createPlaygroundCanvas({
   onToolChange,
   onSendDraw
 }) {
-  const peerStrokes = new Map() // peerId -> Array<{ id, peerId, order, mode, widthIdx, hex, segments }>
-  const localRedoStack = []
+  const doc = createCanvasDocument()
+  const ctx = canvasEl.getContext('2d')
   const pointers = new Map()
   const pointerCoords = new Map()
+  const lastRemoteRippleAt = new Map()
+  const rippleTimers = new Set()
+  let activeRipples = 0
 
   const brushRingEl = document.createElement('span')
   brushRingEl.className = 'brush-ring'
@@ -67,13 +60,11 @@ export function createPlaygroundCanvas({
   brushRingEl.setAttribute('aria-hidden', 'true')
   fieldEl.append(brushRingEl)
 
-  let frame
-  let pendingPoint
+  let cursorFrame
+  let cursorTimer
+  let pendingPoint = null
   let lastLocalHover = null
   let lastSentAt = 0
-  let nextStrokeId = 1
-  let lamportOrder = 0
-  let lastRendered = null // { order, peerId, id } | null
 
   let selectedPresetIdx = 0
   let usingCustomColor = false
@@ -81,37 +72,25 @@ export function createPlaygroundCanvas({
   let selectedHex = presetColors[0][1]
   let selectedWidthIdx = 1
   let eraserMode = false
-  let lastEmittedTool = ''
-  let lastEmittedColor = ''
+  let lastEmittedTool = 'brush'
+  let lastEmittedColor = selectedHex
 
-  let drawing = false
+  // Active local stroke state (null when not drawing).
+  let activeStroke = null // { id, peerId, order, mode, widthIdx, hex } | null
   let activePointerId = null
-  let activeStrokeId = 0
-  let activeStrokeOrder = 0
-  let activeStrokeMode = strokeMode.brush
-  let activeStrokeWidthIdx = 1
-  let activeStrokeHex = selectedHex
   let strokeStartPoint = null
   let strokeHasSegments = false
   let lastDrawPoint = null
   let drawFrame
   let pendingSegments = []
+
   let clearAllConfirmTimer
   let clearAllArmed = false
   let expanded = false
 
-  function advanceLamport(incomingOrder = 0) {
-    if (incomingOrder > lamportOrder) {
-      lamportOrder = Math.min(maxLamportSafe, incomingOrder)
-    }
-  }
-
-  function nextLocalOrder() {
-    if (lamportOrder < maxLamportSafe) {
-      lamportOrder += 1
-      return lamportOrder
-    }
-    return 0xffff_ffff
+  function maxChunkSegments() {
+    const budget = getMaxDrawPayloadBytes()
+    return Math.max(1, Math.floor((budget - drawChunkHeaderBytes) / 8))
   }
 
   function currentToolWidthPx() {
@@ -157,16 +136,24 @@ export function createPlaygroundCanvas({
   }
 
   function drawRipple(x, y, color) {
+    if (activeRipples >= maxActiveRipples) return
+    activeRipples++
     const ring = document.createElement('span')
     ring.className = 'ripple'
     ring.style.left = x * 100 + '%'
     ring.style.top = y * 100 + '%'
     ring.style.borderColor = color
     fieldEl.append(ring)
-    setTimeout(() => ring.remove(), 600)
+    const timer = setTimeout(() => {
+      rippleTimers.delete(timer)
+      ring.remove()
+      activeRipples = Math.max(0, activeRipples - 1)
+    }, 600)
+    rippleTimers.add(timer)
   }
 
-  function drawStrokeSegments(ctx, w, h, stroke, segments) {
+  function drawStrokeSegments(w, h, stroke, segments) {
+    if (!ctx) return
     const isEraser = stroke.mode === strokeMode.eraser
     const widthTable = isEraser ? eraserWidths : brushWidths
     const width = widthTable[stroke.widthIdx] ?? widthTable[1]
@@ -196,26 +183,18 @@ export function createPlaygroundCanvas({
     ctx.restore()
   }
 
-  function redraw() {
+  function redraw(orderedStrokes) {
+    if (!ctx) return
     const w = canvasEl.clientWidth
     const h = canvasEl.clientHeight
     if (!w || !h) return
-    const ctx = canvasEl.getContext('2d')
-    if (!ctx) return
     const dpr = Math.min(window.devicePixelRatio || 1, 2)
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
     ctx.clearRect(0, 0, w, h)
-
-    const all = []
-    for (const strokes of peerStrokes.values()) {
-      for (const stroke of strokes) all.push(stroke)
+    const strokes = orderedStrokes ?? doc.getOrderedStrokes()
+    for (const stroke of strokes) {
+      drawStrokeSegments(w, h, stroke, stroke.segments)
     }
-    all.sort(compareStrokeOrder)
-    for (const stroke of all) {
-      drawStrokeSegments(ctx, w, h, stroke, stroke.segments)
-    }
-    const last = all[all.length - 1]
-    lastRendered = last ? { order: last.order, peerId: last.peerId, id: last.id } : null
   }
 
   function resize() {
@@ -228,10 +207,24 @@ export function createPlaygroundCanvas({
     if (canvasEl.width === targetW && canvasEl.height === targetH) return false
     canvasEl.width = targetW
     canvasEl.height = targetH
-    const ctx = canvasEl.getContext('2d')
     if (ctx) ctx.setTransform(dpr, 0, 0, dpr, 0, 0)
     redraw()
     return true
+  }
+
+  function renderPlan(plan) {
+    if (plan.kind === 'noop') return
+    const resized = resize()
+    if (!resized) {
+      if (plan.kind === 'append') {
+        const w = canvasEl.clientWidth
+        const h = canvasEl.clientHeight
+        if (w && h) drawStrokeSegments(w, h, plan.stroke, plan.segments)
+      } else {
+        redraw(plan.strokes)
+      }
+    }
+    updateButtons()
   }
 
   function disarmClearAll() {
@@ -245,98 +238,28 @@ export function createPlaygroundCanvas({
   }
 
   function updateButtons() {
-    const selfId = getSelfId()
-    const myStrokes = selfId ? peerStrokes.get(selfId) : undefined
-    const hasMine = Boolean(myStrokes && myStrokes.length > 0)
-    let hasAny = false
-    for (const strokes of peerStrokes.values()) {
-      if (strokes.length > 0) {
-        hasAny = true
-        break
-      }
-    }
+    const { hasMine, hasAny, hasRedo } = doc.getCounts(getSelfId())
     undoBtn.disabled = !hasMine
-    redoBtn.disabled = localRedoStack.length === 0
+    redoBtn.disabled = !hasRedo
     savePngBtn.disabled = !hasAny
     clearMineBtn.disabled = !hasMine
     clearAllBtn.disabled = !hasAny
     if (!hasAny) disarmClearAll()
   }
 
-  function enforcePeerCaps(strokes) {
-    let evicted = false
-    if (strokes.length > maxStrokesPerPeer) {
-      strokes.splice(0, strokes.length - maxStrokesPerPeer)
-      evicted = true
-    }
-    let totalSegments = 0
-    for (const s of strokes) totalSegments += s.segments.length
-    while (totalSegments > maxSegmentsPerPeer && strokes.length > 0) {
-      const oldest = strokes[0]
-      const excess = totalSegments - maxSegmentsPerPeer
-      if (oldest.segments.length <= excess) {
-        totalSegments -= oldest.segments.length
-        strokes.shift()
-      } else {
-        oldest.segments.splice(0, excess)
-        totalSegments -= excess
-      }
-      evicted = true
-    }
-    return evicted
-  }
-
-  function appendStrokeChunk(peerId, strokeId, order, mode, widthIdx, hex, segments) {
-    if (segments.length === 0) return
-    advanceLamport(order)
-    let strokes = peerStrokes.get(peerId)
-    if (!strokes) {
-      strokes = []
-      peerStrokes.set(peerId, strokes)
-    }
-    let target = null
-    for (let i = strokes.length - 1; i >= 0; i--) {
-      if (strokes[i].id === strokeId) {
-        target = strokes[i]
-        break
-      }
-    }
-    if (!target) {
-      target = { id: strokeId, peerId, order, mode, widthIdx, hex, segments: [] }
-      strokes.push(target)
-    }
-    target.segments.push(...segments)
-    const evicted = enforcePeerCaps(strokes)
-    const resized = resize()
-    if (!resized) {
-      if (!evicted && (!lastRendered || compareStrokeOrder(target, lastRendered) >= 0)) {
-        const w = canvasEl.clientWidth
-        const h = canvasEl.clientHeight
-        const ctx = canvasEl.getContext('2d')
-        if (w && h && ctx) {
-          drawStrokeSegments(ctx, w, h, target, segments)
-          lastRendered = { order: target.order, peerId: target.peerId, id: target.id }
-        }
-      } else {
-        redraw()
-      }
-    }
-    updateButtons()
-  }
-
-  function sendStrokeChunks(strokeId, order, mode, widthIdx, hex, segments) {
-    for (let i = 0; i < segments.length; i += maxChunkSegments) {
-      const slice = segments.slice(i, i + maxChunkSegments)
-      onSendDraw(encodeStrokeChunk(strokeId, order, mode, widthIdx, hex, slice))
+  function sendStrokeChunks(stroke, segments) {
+    const limit = maxChunkSegments()
+    for (let i = 0; i < segments.length; i += limit) {
+      onSendDraw({ kind: 'chunk', stroke, segments: segments.slice(i, i + limit) })
     }
   }
 
-  function flushPendingSegments() {
+  function flushPendingSegments(stroke = activeStroke) {
     if (drawFrame) {
       cancelAnimationFrame(drawFrame)
       drawFrame = undefined
     }
-    if (!getSelfId() || pendingSegments.length === 0) {
+    if (!getSelfId() || !stroke || pendingSegments.length === 0) {
       pendingSegments = []
       return
     }
@@ -345,91 +268,63 @@ export function createPlaygroundCanvas({
         ? pendingSegments.slice(-maxSegmentsPerPeer)
         : pendingSegments
     pendingSegments = []
-    sendStrokeChunks(
-      activeStrokeId,
-      activeStrokeOrder,
-      activeStrokeMode,
-      activeStrokeWidthIdx,
-      activeStrokeHex,
-      batch
-    )
+    sendStrokeChunks(stroke, batch)
   }
 
-  function discardPendingSegments() {
+  function clearActiveStrokeState() {
+    fieldEl.classList.remove('is-drawing')
+    activeStroke = null
+    activePointerId = null
+    lastDrawPoint = null
+    strokeStartPoint = null
+    strokeHasSegments = false
+  }
+
+  function cancelActiveStroke() {
     if (drawFrame) {
       cancelAnimationFrame(drawFrame)
       drawFrame = undefined
     }
     pendingSegments = []
+    clearActiveStrokeState()
   }
 
   function stopDrawing(pointerType) {
     fieldEl.classList.remove('is-drawing')
-    if (pointerType === 'touch') {
-      brushRingEl.hidden = true
-    }
-    if (!drawing) return
+    if (pointerType === 'touch') brushRingEl.hidden = true
+    if (!activeStroke) return
+    const stroke = activeStroke
     const selfId = getSelfId()
     if (selfId && !strokeHasSegments && strokeStartPoint) {
       const [x, y] = strokeStartPoint
       const dotSeg = [x, y, x, y]
       strokeHasSegments = true
-      localRedoStack.length = 0
-      appendStrokeChunk(
-        selfId,
-        activeStrokeId,
-        activeStrokeOrder,
-        activeStrokeMode,
-        activeStrokeWidthIdx,
-        activeStrokeHex,
-        [dotSeg]
-      )
+      renderPlan(doc.applyLocalSegments(selfId, stroke, [dotSeg]))
       pendingSegments.push(dotSeg)
     }
-    drawing = false
-    activePointerId = null
-    lastDrawPoint = null
-    strokeStartPoint = null
-    flushPendingSegments()
+    clearActiveStrokeState()
+    flushPendingSegments(stroke)
   }
 
   function undo() {
     const selfId = getSelfId()
     if (!selfId) return
     stopDrawing()
-    const strokes = peerStrokes.get(selfId)
-    if (!strokes || strokes.length === 0) return
-    const popped = strokes.pop()
-    if (strokes.length === 0) peerStrokes.delete(selfId)
-    localRedoStack.push(popped)
-    if (localRedoStack.length > maxRedoStrokes) localRedoStack.shift()
-    redraw()
+    const res = doc.undoLocal(selfId)
+    if (!res) return
+    redraw(res.strokes)
     updateButtons()
-    onSendDraw(encodeUndoStroke(popped.id))
+    onSendDraw({ kind: 'undo', id: res.strokeId })
   }
 
   function redo() {
     const selfId = getSelfId()
-    if (!selfId || localRedoStack.length === 0) return
+    if (!selfId) return
     stopDrawing()
-    const restored = localRedoStack.pop()
-    appendStrokeChunk(
-      selfId,
-      restored.id,
-      restored.order,
-      restored.mode,
-      restored.widthIdx,
-      restored.hex,
-      restored.segments
-    )
-    sendStrokeChunks(
-      restored.id,
-      restored.order,
-      restored.mode,
-      restored.widthIdx,
-      restored.hex,
-      restored.segments
-    )
+    const res = doc.redoLocal(selfId)
+    if (!res) return
+    renderPlan(res.plan)
+    sendStrokeChunks(res.stroke, res.stroke.segments)
   }
 
   function savePng() {
@@ -437,14 +332,13 @@ export function createPlaygroundCanvas({
     const out = document.createElement('canvas')
     out.width = canvasEl.width
     out.height = canvasEl.height
-    const ctx = out.getContext('2d')
-    if (!ctx) return
-    ctx.fillStyle = '#ffffff'
-    ctx.fillRect(0, 0, out.width, out.height)
-    ctx.drawImage(canvasEl, 0, 0)
+    const outCtx = out.getContext('2d')
+    if (!outCtx) return
+    outCtx.fillStyle = '#ffffff'
+    outCtx.fillRect(0, 0, out.width, out.height)
+    outCtx.drawImage(canvasEl, 0, 0)
     const link = document.createElement('a')
-    const base = sanitizeFileName(getRoomName?.() || 'meshpost')
-    link.download = base + '-canvas.png'
+    link.download = sanitizeFileName(getRoomName() || 'meshpost') + '-canvas.png'
     link.href = out.toDataURL('image/png')
     link.click()
   }
@@ -454,7 +348,7 @@ export function createPlaygroundCanvas({
   let customSwatchLabel = null
   let customSwatchDot = null
 
-  function syncBrushControls() {
+  function syncBrushControls(emit = true) {
     colorButtons.forEach((btn, idx) => {
       const active = !eraserMode && !usingCustomColor && idx === selectedPresetIdx
       btn.classList.toggle('active', active)
@@ -486,10 +380,10 @@ export function createPlaygroundCanvas({
 
     syncBrushRingStyle()
     const currentTool = eraserMode ? 'eraser' : 'brush'
-    if (currentTool !== lastEmittedTool || selectedHex !== lastEmittedColor) {
+    if (emit && (currentTool !== lastEmittedTool || selectedHex !== lastEmittedColor)) {
       lastEmittedTool = currentTool
       lastEmittedColor = selectedHex
-      onToolChange?.({ tool: currentTool, color: selectedHex })
+      onToolChange({ tool: currentTool, color: selectedHex })
     }
   }
 
@@ -555,7 +449,7 @@ export function createPlaygroundCanvas({
       widthPickerEl.append(btn)
     })
 
-    syncBrushControls()
+    syncBrushControls(false)
   }
 
   function getFieldPoint(event) {
@@ -568,13 +462,29 @@ export function createPlaygroundCanvas({
     ]
   }
 
+  function flushCursor() {
+    cursorFrame = undefined
+    clearTimeout(cursorTimer)
+    cursorTimer = undefined
+    if (!getSelfId() || !pendingPoint) return
+    const now = performance.now()
+    const elapsed = now - lastSentAt
+    if (elapsed >= minPointerSendIntervalMs) {
+      const [x, y] = pendingPoint
+      pendingPoint = null
+      lastSentAt = now
+      onMoveCursor({ x, y })
+    } else {
+      cursorTimer = setTimeout(flushCursor, Math.ceil(minPointerSendIntervalMs - elapsed))
+    }
+  }
+
   initBrushControls()
 
   eraserBtn.onclick = () => {
     eraserMode = !eraserMode
     syncBrushControls()
   }
-
   undoBtn.onclick = undo
   redoBtn.onclick = redo
   savePngBtn.onclick = savePng
@@ -590,15 +500,6 @@ export function createPlaygroundCanvas({
     }
   }
 
-  function cancelActiveStroke() {
-    fieldEl.classList.remove('is-drawing')
-    discardPendingSegments()
-    drawing = false
-    activePointerId = null
-    lastDrawPoint = null
-    strokeStartPoint = null
-  }
-
   expandBtn.onclick = () => {
     expanded = !expanded
     workspaceEl.classList.toggle('canvas-expanded', expanded)
@@ -611,15 +512,14 @@ export function createPlaygroundCanvas({
     const selfId = getSelfId()
     if (!selfId) return
     cancelActiveStroke()
-    localRedoStack.length = 0
-    if (!peerStrokes.delete(selfId)) return
+    if (!doc.clearMineLocal(selfId)) return
     redraw()
     updateButtons()
-    onSendDraw(new Uint8Array([drawOp.clearMine]))
+    onSendDraw({ kind: 'clearMine' })
   }
 
   clearAllBtn.onclick = () => {
-    if (!getSelfId() || peerStrokes.size === 0) return
+    if (!getSelfId() || !doc.getCounts(getSelfId()).hasAny) return
     if (!clearAllArmed) {
       clearAllArmed = true
       clearAllBtn.textContent = 'Confirm clear?'
@@ -630,19 +530,16 @@ export function createPlaygroundCanvas({
     }
     disarmClearAll()
     cancelActiveStroke()
-    localRedoStack.length = 0
-    peerStrokes.clear()
-    lastRendered = null
-    redraw()
+    if (!doc.clearAllLocal(getPeerIds())) return
+    redraw([])
     updateButtons()
-    onSendDraw(new Uint8Array([drawOp.clearAll]))
+    onSendDraw({ kind: 'clearAll' })
   }
 
-  window.addEventListener('keydown', (e) => {
+  const handleKeyDown = (e) => {
     if (!getSelfId()) return
     if (e.isComposing || e.altKey) return
-    if (isEditableTarget(e.target)) return
-    if (document.getElementById('lightbox')?.open) return
+    if (isEditableTarget(e.target) || isShortcutBlocked()) return
 
     const mod = e.ctrlKey || e.metaKey
     if (mod) {
@@ -667,12 +564,13 @@ export function createPlaygroundCanvas({
       eraserMode = false
       syncBrushControls()
     }
-  })
+  }
+  window.addEventListener('keydown', handleKeyDown)
 
   fieldEl.onpointermove = (event) => {
     const selfId = getSelfId()
     if (!selfId || !event.isPrimary) return
-    if (drawing && event.pointerType === 'mouse' && (event.buttons & 1) === 0) {
+    if (activeStroke && event.pointerType === 'mouse' && (event.buttons & 1) === 0) {
       stopDrawing(event.pointerType)
     }
     const point = getFieldPoint(event)
@@ -680,47 +578,30 @@ export function createPlaygroundCanvas({
 
     if (event.pointerType !== 'touch') {
       lastLocalHover = point
-      syncBrushRingStyle()
       positionBrushRing(point[0], point[1])
       brushRingEl.hidden = false
     }
 
-    if (drawing && event.pointerId === activePointerId && lastDrawPoint) {
+    if (activeStroke && event.pointerId === activePointerId && lastDrawPoint) {
       const dx = (point[0] - lastDrawPoint[0]) * fieldEl.clientWidth
       const dy = (point[1] - lastDrawPoint[1]) * fieldEl.clientHeight
       if (Math.hypot(dx, dy) >= minDrawStepPx) {
         const seg = [lastDrawPoint[0], lastDrawPoint[1], point[0], point[1]]
         lastDrawPoint = point
         strokeHasSegments = true
-        localRedoStack.length = 0
-        appendStrokeChunk(
-          selfId,
-          activeStrokeId,
-          activeStrokeOrder,
-          activeStrokeMode,
-          activeStrokeWidthIdx,
-          activeStrokeHex,
-          [seg]
-        )
+        renderPlan(doc.applyLocalSegments(selfId, activeStroke, [seg]))
         pendingSegments.push(seg)
-        drawFrame ??= requestAnimationFrame(flushPendingSegments)
+        drawFrame ??= requestAnimationFrame(() => flushPendingSegments())
       }
     }
     pendingPoint = point
-    frame ??= requestAnimationFrame(() => {
-      frame = undefined
-      if (!getSelfId()) return
-      const [x, y] = pendingPoint
-      const now = performance.now()
-      if (now - lastSentAt >= minPointerSendIntervalMs) {
-        lastSentAt = now
-        onMoveCursor({ x, y })
-      }
-    })
+    if (!cursorFrame && !cursorTimer) {
+      cursorFrame = requestAnimationFrame(flushCursor)
+    }
   }
 
   fieldEl.onpointerleave = () => {
-    if (!drawing) brushRingEl.hidden = true
+    if (!activeStroke) brushRingEl.hidden = true
   }
 
   fieldEl.onpointerdown = (event) => {
@@ -735,21 +616,19 @@ export function createPlaygroundCanvas({
     const point = getFieldPoint(event)
     if (!point) return
     const [x, y] = point
-    drawing = true
+    activeStroke = doc.beginStroke(selfId, {
+      mode: eraserMode ? strokeMode.eraser : strokeMode.brush,
+      widthIdx: selectedWidthIdx,
+      hex: selectedHex
+    })
     fieldEl.classList.add('is-drawing')
     activePointerId = event.pointerId
-    activeStrokeId = nextStrokeId++ >>> 0
-    activeStrokeOrder = nextLocalOrder()
-    activeStrokeMode = eraserMode ? strokeMode.eraser : strokeMode.brush
-    activeStrokeWidthIdx = selectedWidthIdx
-    activeStrokeHex = selectedHex
     strokeStartPoint = point
     strokeHasSegments = false
     lastDrawPoint = point
 
     if (event.pointerType !== 'touch') {
       lastLocalHover = point
-      syncBrushRingStyle()
       positionBrushRing(x, y)
       brushRingEl.hidden = false
     } else {
@@ -757,22 +636,29 @@ export function createPlaygroundCanvas({
     }
 
     drawRipple(x, y, eraserMode ? 'var(--muted)' : selectedHex)
+    lastSentAt = performance.now()
+    pendingPoint = null
+    clearTimeout(cursorTimer)
+    cursorTimer = undefined
     onMoveCursor({ x, y })
-    onSendRipple(encodeRipple(x, y))
+    onSendRipple({ x, y })
   }
 
   const endFieldPointer = (event) => {
     if (event.pointerId === activePointerId) stopDrawing(event.pointerType)
   }
+  const handleWindowBlur = () => stopDrawing()
   fieldEl.onpointerup = endFieldPointer
   fieldEl.onpointercancel = endFieldPointer
   fieldEl.onlostpointercapture = endFieldPointer
-  addEventListener('pointerup', endFieldPointer)
-  addEventListener('pointercancel', endFieldPointer)
-  addEventListener('blur', () => stopDrawing())
+  window.addEventListener('pointerup', endFieldPointer)
+  window.addEventListener('pointercancel', endFieldPointer)
+  window.addEventListener('blur', handleWindowBlur)
 
+  let resizeObserver = null
   if (typeof ResizeObserver === 'function') {
-    new ResizeObserver(repositionOverlays).observe(fieldEl)
+    resizeObserver = new ResizeObserver(repositionOverlays)
+    resizeObserver.observe(fieldEl)
   }
 
   return {
@@ -782,9 +668,11 @@ export function createPlaygroundCanvas({
       return { tool: eraserMode ? 'eraser' : 'brush', color: selectedHex }
     },
     getMySnapshot() {
-      const selfId = getSelfId()
-      const mine = selfId ? peerStrokes.get(selfId) : undefined
-      return mine && mine.length > 0 ? encodeStrokeSnapshot(mine) : null
+      const mine = doc.exportSnapshot(getSelfId())
+      return mine ? encodeStrokeSnapshot(mine) : null
+    },
+    markPeerJoin(peerId) {
+      doc.markPeerActive(peerId)
     },
     updatePeerLabel(peerId) {
       const dot = pointers.get(peerId)
@@ -797,86 +685,47 @@ export function createPlaygroundCanvas({
       }
       drawRemotePointer(peerId, cursor.x, cursor.y)
     },
-    handleRemoteRipple(peerId, bytes) {
-      const point = decodeRipple(bytes)
-      if (point) drawRipple(point.x, point.y, peerColor(peerId))
+    handleRemoteRipple(peerId, point) {
+      if (!point) return
+      const now = performance.now()
+      const prev = lastRemoteRippleAt.get(peerId) ?? -Infinity
+      if (now - prev < minRemoteRippleIntervalMs) return
+      lastRemoteRippleAt.set(peerId, now)
+      drawRipple(point.x, point.y, peerColor(peerId))
     },
-    handleRemoteDraw(peerId, bytes) {
-      if (bytes.length === 0) return
-      const op = bytes[0]
-      if (op === drawOp.strokeChunk) {
-        const chunk = decodeStrokeChunk(bytes)
-        if (chunk) {
-          appendStrokeChunk(
-            peerId,
-            chunk.id,
-            chunk.order,
-            chunk.mode,
-            chunk.widthIdx,
-            chunk.hex,
-            chunk.segments
-          )
-        }
-      } else if (op === drawOp.undoStroke) {
-        const strokeId = decodeUndoStroke(bytes)
-        if (strokeId === null) return
-        const strokes = peerStrokes.get(peerId)
-        if (!strokes) return
-        const idx = strokes.findIndex((s) => s.id === strokeId)
-        if (idx === -1) return
-        strokes.splice(idx, 1)
-        if (strokes.length === 0) peerStrokes.delete(peerId)
-        redraw()
-        updateButtons()
-      } else if (op === drawOp.snapshot) {
-        this.applyRemoteSnapshot(peerId, bytes)
-      } else if (op === drawOp.clearMine && bytes.length === 1) {
-        peerStrokes.delete(peerId)
-        redraw()
-        updateButtons()
-      } else if (op === drawOp.clearAll && bytes.length === 1) {
-        peerStrokes.clear()
-        localRedoStack.length = 0
-        lastRendered = null
-        redraw()
-        updateButtons()
-      }
+    handleRemoteDraw(peerId, op) {
+      if (op.kind === 'clearAll') cancelActiveStroke()
+      const plan = doc.applyRemoteOp(peerId, op, getPeerIds())
+      renderPlan(plan)
     },
     applyRemoteSnapshot(peerId, bytes) {
       const incoming = decodeStrokeSnapshot(bytes)
       if (!incoming) return
-      if (incoming.length === 0) {
-        peerStrokes.delete(peerId)
-      } else {
-        for (const s of incoming) {
-          s.peerId = peerId
-          advanceLamport(s.order)
-        }
-        enforcePeerCaps(incoming)
-        peerStrokes.set(peerId, incoming)
-      }
-      redraw()
-      updateButtons()
+      renderPlan(doc.applyRemoteSnapshot(peerId, incoming))
     },
     removePeer(peerId) {
+      doc.markPeerInactive(peerId)
       pointers.get(peerId)?.remove()
       pointers.delete(peerId)
       pointerCoords.delete(peerId)
+      lastRemoteRippleAt.delete(peerId)
     },
     reset() {
       disarmClearAll()
       cancelActiveStroke()
-      cancelAnimationFrame(frame)
-      frame = undefined
-      strokeHasSegments = false
+      cancelAnimationFrame(cursorFrame)
+      cursorFrame = undefined
+      clearTimeout(cursorTimer)
+      cursorTimer = undefined
+      pendingPoint = null
       lastLocalHover = null
-      nextStrokeId = 1
-      lamportOrder = 0
-      lastRendered = null
-      localRedoStack.length = 0
-      peerStrokes.clear()
+      doc.reset()
       pointers.clear()
       pointerCoords.clear()
+      lastRemoteRippleAt.clear()
+      for (const timer of rippleTimers) clearTimeout(timer)
+      rippleTimers.clear()
+      activeRipples = 0
       if (expanded) {
         expanded = false
         workspaceEl.classList.remove('canvas-expanded')
@@ -885,8 +734,23 @@ export function createPlaygroundCanvas({
       }
       brushRingEl.hidden = true
       fieldEl.replaceChildren(canvasEl, brushRingEl)
-      redraw()
+      if (ctx) {
+        ctx.save()
+        ctx.setTransform(1, 0, 0, 1, 0, 0)
+        ctx.clearRect(0, 0, canvasEl.width, canvasEl.height)
+        ctx.restore()
+      }
+      redraw([])
       updateButtons()
+    },
+    dispose() {
+      this.reset()
+      window.removeEventListener('keydown', handleKeyDown)
+      window.removeEventListener('pointerup', endFieldPointer)
+      window.removeEventListener('pointercancel', endFieldPointer)
+      window.removeEventListener('blur', handleWindowBlur)
+      resizeObserver?.disconnect()
+      resizeObserver = null
     }
   }
 }

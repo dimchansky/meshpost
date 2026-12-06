@@ -112,16 +112,19 @@ const canvas = createPlaygroundCanvas({
   clearMineBtn: el('clearMine'),
   clearAllBtn: el('clearAll'),
   getSelfId: () => mesh?.id ?? null,
+  getPeerIds: () => mesh?.peers ?? [],
+  getMaxDrawPayloadBytes: () => mesh?.maxDrawPayloadBytes ?? 16_300,
   getRoomName: () => el('roomTitle').textContent || 'meshpost',
+  isShortcutBlocked: () => Boolean(el('lightbox')?.open),
   peerLabel,
   peerColor,
   onMoveCursor: (pos) => mesh?.cursors.set(pos),
-  onSendRipple: (bytes) => mesh?.sendRipple(bytes),
+  onSendRipple: (point) => mesh?.sendRipple(point),
   onToolChange: () => {
     syncMyPresence()
     if (mesh) peers.renderPeers()
   },
-  onSendDraw: (bytes) => mesh?.sendDraw(bytes)
+  onSendDraw: (op) => mesh?.sendDraw(op)
 })
 
 const peers = createPeersController({
@@ -283,6 +286,7 @@ async function connectRoom(name) {
         onTransportChange: peers.recordTransport,
         onError: (err) => handleRoomError(err, Boolean(turnConfig)),
         onPeerJoin(peerId) {
+          canvas.markPeerJoin(peerId)
           if (mesh?.manual) el('manualHint').textContent = ''
           const elapsedMs = Math.max(0, Math.round(performance.now() - roomJoinedAt))
           if (!mesh?.manual && elapsedMs < 30_000) peers.recordPeerConnect(peerId, elapsedMs)
@@ -328,8 +332,8 @@ async function connectRoom(name) {
           peers.renderPeers()
         },
         onCursorChange: (peerId, next) => canvas.handleRemoteCursor(peerId, next),
-        onRipple: (peerId, bytes) => canvas.handleRemoteRipple(peerId, bytes),
-        onDraw: (peerId, bytes) => canvas.handleRemoteDraw(peerId, bytes),
+        onRipple: (peerId, point) => canvas.handleRemoteRipple(peerId, point),
+        onDraw: (peerId, op) => canvas.handleRemoteDraw(peerId, op),
         onSnapshot: (peerId, bytes) => canvas.applyRemoteSnapshot(peerId, bytes),
         onFileProgress: chat.handleFileProgress,
         onFile: chat.handleIncomingFile,

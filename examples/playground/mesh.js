@@ -12,7 +12,7 @@
 // =============================================================================
 
 import { createBlobChannel } from '@dimchansky/meshpost/blob'
-import { createChannel, createCodecChannel, jsonCodec } from '@dimchansky/meshpost/channel'
+import { createCodecChannel, jsonCodec } from '@dimchansky/meshpost/channel'
 import { createIdentityStore } from '@dimchansky/meshpost/identity'
 import { joinRoom } from '@dimchansky/meshpost/room'
 import { createRpc } from '@dimchansky/meshpost/rpc'
@@ -21,10 +21,12 @@ import { fetchTurnCredentials } from '@dimchansky/meshpost/turn'
 import { createVoice, listAudioInputs, onAudioInputsChange } from '@dimchansky/meshpost/voice'
 import {
   cursorCodec,
+  drawCodec,
   isChatPayload,
   isPingRequest,
   isPingResponse,
-  isPresencePayload
+  isPresencePayload,
+  maxSnapshotBytes
 } from './codec.js'
 import { pickSignaling } from './relay.js'
 import { loadSavedMicDevice } from './session.js'
@@ -97,10 +99,10 @@ export function connectMesh(config, handlers) {
     coalesce: true,
     codec: cursorCodec
   })
-  const rippleChannel = createChannel(room, 'ripple', { delivery: 'unreliable' })
-  const drawChannel = createChannel(room, 'draw', { delivery: 'reliable' })
+  const rippleChannel = createCodecChannel(room, 'ripple', cursorCodec, { delivery: 'unreliable' })
+  const drawChannel = createCodecChannel(room, 'draw', drawCodec, { delivery: 'reliable' })
   const snapshotChannel = createBlobChannel(room, 'draw-snap', {
-    maxReceiveBytes: 2 * 1024 * 1024
+    maxReceiveBytes: maxSnapshotBytes
   })
   const fileChannel = createBlobChannel(room, 'file', {
     maxReceiveBytes: maxFileBytes + 4096
@@ -125,8 +127,8 @@ export function connectMesh(config, handlers) {
   // 4. Bind every module listener to the same AbortController for one-line teardown.
   presenceState.onChange(handlers.onPresenceChange, listen)
   cursorState.onChange(handlers.onCursorChange, listen)
-  rippleChannel.onPacket(handlers.onRipple, listen)
-  drawChannel.onPacket(handlers.onDraw, listen)
+  rippleChannel.onMessage(handlers.onRipple, listen)
+  drawChannel.onMessage(handlers.onDraw, listen)
   snapshotChannel.onBlob(handlers.onSnapshot, listen)
   fileChannel.onProgress(handlers.onFileProgress, listen)
   fileChannel.onBlob(handlers.onFile, listen)
@@ -155,8 +157,9 @@ export function connectMesh(config, handlers) {
     privateTopic: effectivePrivateTopic,
     getStats: (peerId) => room.getStats(peerId),
     pingPeer: (peerId, options) => pingRpc.call(peerId, { sentAt: Date.now() }, options),
-    sendRipple: (bytes) => rippleChannel.send(bytes),
-    sendDraw: (bytes) => drawChannel.send(bytes),
+    maxDrawPayloadBytes: drawChannel.maxPayloadBytes,
+    sendRipple: (point) => rippleChannel.send(point),
+    sendDraw: (op) => drawChannel.send(op),
     sendSnapshot: (bytes, to) => snapshotChannel.send(bytes, { to, signal: abort.signal }),
     sendFile: (bytes, { to, onProgress } = {}) =>
       fileChannel.send(bytes, {
