@@ -6,6 +6,11 @@ const reclaimTtlMs = 60_000
 const maxSupersededPeers = 128
 
 /** @internal */
+export function computeReclaimCommit(id: string, secret: string): Promise<string | null> {
+  return sha256Base64Url(`meshpost/1/reclaim:${id}:${secret}`)
+}
+
+/** @internal */
 export interface SessionReclaim {
   readonly localCommitPromise: Promise<string | null>
   getPendingReclaim(): { readonly id: string; readonly secret: string } | null
@@ -56,7 +61,7 @@ export function createSessionReclaim(params: {
     ? toBase64Url(crypto.getRandomValues(new Uint8Array(16)))
     : null
   const localCommitPromise = localSecret
-    ? sha256Base64Url(`meshpost/1/reclaim:${self}:${localSecret}`)
+    ? computeReclaimCommit(self, localSecret)
     : Promise.resolve(null)
 
   const hasWindowEvents =

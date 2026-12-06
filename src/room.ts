@@ -1,16 +1,13 @@
 import { isValidPeerIdentity, type PeerIdentity } from './identity.js'
 import { createListeners, reportAsyncError } from './listeners.js'
-import { buildHelloFrame, helloPrefix, parseHelloFrame, verifyHelloFrame } from './room-hello.js'
-import { maxTrickleCandidates, setAndPublishLocalDescription } from './room-ice.js'
 import {
-  createRoomMedia,
-  maxRemoteStreamsPerPeer,
-  maxRtcControlBytes,
-  rtcControlPrefix,
-  type MediaLink
-} from './room-media.js'
+  createPeerLink,
+  maxTrickleCandidates,
+  streamTagPattern,
+  type PeerLink,
+  type PeerLinkDropEvent
+} from './peer-link.js'
 import { createSessionReclaim } from './room-reclaim.js'
-import { parsePeerStats } from './room-stats.js'
 import {
   isSignal,
   randomUuid,
@@ -237,39 +234,13 @@ export interface Room {
   leave(): void
 }
 
-const maxPacket = 16 * 1024
-const bufferLimit = { unreliable: 64 * 1024, reliable: 256 * 1024 }
 const establishTimeout = 35_000
 const gatherTimeoutDefault = 2_500
 const maxPeersDefault = 32
-const disconnectGrace = 8_000
-const leaveNotice = 'meshpost/1/leave'
 type Timer = ReturnType<typeof setTimeout>
-interface Link extends MediaLink {
-  attempt: number
-  channels: Record<Delivery, RTCDataChannel>
-  channelsOpen: boolean
-  helloSent: boolean
-  helloReceived: boolean
-  helloVerified: boolean
-  ready: boolean
-  accepted: boolean
-  published: boolean
-  answerApplied: boolean
-  remoteDescApplied: boolean
-  userId: string | null
-  verifiedUserId: string | null
-  reclaimCommit: string | null
-  remoteReclaimCommit: string | null
-  pendingReclaimMatch: { id: string; commit: string } | null
-  pendingCandidates: IceCandidatePayload[]
-  deadline?: Timer
-  gather?: Timer
-  iceFlush?: Timer
-  grace?: Timer
-}
-type Peer = {
-  id: string
+
+interface Peer {
+  readonly id: string
   advertised: boolean
   previous: number | null
   failures: number
@@ -277,7 +248,29 @@ type Peer = {
   authFailedReported?: boolean
   earlyIce?: { attempt: number; candidates: IceCandidatePayload[] }
   retry?: Timer
-  link?: Link
+  link?: PeerLink
+}
+
+function parseStreamTarget(
+  toOrOptions: string | AddStreamOptions | RemoveStreamOptions | undefined,
+  allowTag: boolean
+): { readonly to?: string; readonly tag?: string } {
+  if (typeof toOrOptions === 'string') return { to: toOrOptions }
+  if (toOrOptions === undefined) return {}
+  if (!toOrOptions || typeof toOrOptions !== 'object' || Array.isArray(toOrOptions)) {
+    throw new TypeError(allowTag ? 'Invalid addStream options' : 'Invalid removeStream options')
+  }
+  if (toOrOptions.to !== undefined && typeof toOrOptions.to !== 'string') {
+    throw new TypeError('Invalid target peer ID')
+  }
+  const tag = allowTag ? (toOrOptions as AddStreamOptions).tag : undefined
+  if (tag !== undefined && (typeof tag !== 'string' || !streamTagPattern.test(tag))) {
+    throw new TypeError('Invalid stream tag')
+  }
+  return {
+    ...(toOrOptions.to !== undefined ? { to: toOrOptions.to } : {}),
+    ...(tag !== undefined ? { tag } : {})
+  }
 }
 
 /** Start discovery immediately. Membership becomes observable as peer links open. */
@@ -353,25 +346,37 @@ export function joinRoom(name: string, options: RoomOptions): Room {
     isStopped: () => stopped,
     sendUnloadLeaveNotices() {
       for (const peer of peers.values()) {
-        const reliable = peer.link?.channels.reliable
-        if (reliable?.readyState === 'open') {
-          try {
-            reliable.send(leaveNotice)
-          } catch {
-            // Best-effort unload departure hint.
-          }
-        }
+        peer.link?.sendUnloadLeave()
       }
     }
   })
 
-  const media = createRoomMedia<Link>({
-    self,
-    isStopped: () => stopped,
-    peers,
-    onError: (err) => errors.fire(err),
-    onStreamEnd: (peerId, stream, meta) => peerStreamEndListeners.fire(peerId, stream, meta)
-  })
+  // Room-level desired local streams & tags (link-level SDP/senders live inside PeerLink).
+  const broadcastStreams = new Set<MediaStream>()
+  const peerStreams = new Map<string, Set<MediaStream>>()
+  const localStreamTags = new Map<MediaStream, string>()
+
+  const desiredStreamsFor = (peerId: string): Set<MediaStream> => {
+    const set = new Set<MediaStream>(broadcastStreams)
+    const targeted = peerStreams.get(peerId)
+    if (targeted) {
+      for (const s of targeted) set.add(s)
+    }
+    return set
+  }
+
+  const isStreamRegistered = (stream: MediaStream): boolean => {
+    if (broadcastStreams.has(stream)) return true
+    for (const set of peerStreams.values()) {
+      if (set.has(stream)) return true
+    }
+    return false
+  }
+
+  const extendedGather =
+    options.iceGatheringTimeoutMs === undefined
+      ? Math.min(10_000, Math.floor(timeout / 2))
+      : gatherTimeout
 
   const prepareRemoteSdp = (signal: Extract<Signal, { kind: 'offer' | 'answer' }>) =>
     rtcConfig.iceTransportPolicy === 'relay' ? signal.sdp : withLoopbackFallback(signal).sdp
@@ -380,17 +385,6 @@ export function joinRoom(name: string, options: RoomOptions): Room {
     rtcConfig.iceTransportPolicy === 'relay'
       ? signal.candidates
       : withLoopbackFallback(signal).candidates
-
-  const applyRemoteCandidates = (
-    peer: Peer,
-    link: Link,
-    candidates: readonly IceCandidatePayload[]
-  ) => {
-    for (const item of candidates) {
-      if (stopped || peer.link !== link) return
-      void link.pc.addIceCandidate(item).catch(() => {})
-    }
-  }
 
   const canReachPeer = (id: string): boolean => {
     if (!signaling) return false
@@ -407,359 +401,129 @@ export function joinRoom(name: string, options: RoomOptions): Room {
     }, delay)
   }
 
-  function drop(peer: Peer, link: Link, flushLeave = false, shouldRetry = true) {
+  function finishDrop(
+    peer: Peer,
+    link: PeerLink,
+    endedStreams: ReadonlyArray<readonly [MediaStream, PeerStreamMeta]>,
+    wasReady: boolean,
+    shouldRetry: boolean,
+    error?: PeerLinkDropEvent['error']
+  ) {
+    if (!peer.advertised) peers.delete(peer.id)
+    for (const [stream, meta] of endedStreams) {
+      peerStreamEndListeners.fire(peer.id, stream, meta)
+    }
+    if (wasReady) leaves.fire(peer.id)
+    if (shouldRetry) retry(peer)
+    if (!stopped && !wasReady && error) {
+      const flag = error.code === 'ice-failed' ? 'iceFailedReported' : 'authFailedReported'
+      if (!peer[flag]) {
+        peer[flag] = true
+        errors.fire({ code: error.code, peerId: peer.id, message: error.message })
+      }
+    }
+    void link
+  }
+
+  function drop(peer: Peer, link: PeerLink, flushLeave = false, shouldRetry = true) {
     if (peer.link !== link) return
     delete peer.link
+    const wasReady = link.ready
     if (link.accepted) peer.previous = link.attempt
     if (peer.earlyIce?.attempt === link.attempt) delete peer.earlyIce
-    clearTimeout(link.deadline)
-    clearTimeout(link.gather)
-    clearTimeout(link.iceFlush)
-    clearTimeout(link.grace)
-    const reliable = link.channels.reliable
-    if (flushLeave && reliable.readyState === 'open') {
-      // Give SCTP a bounded opportunity to deliver the departure before closing DTLS.
-      const closeTimer = setTimeout(() => link.pc.close(), 750)
-      reliable.addEventListener(
-        'close',
-        () => {
-          clearTimeout(closeTimer)
-          link.pc.close()
-        },
-        { once: true }
-      )
-      try {
-        reliable.send(leaveNotice)
-        reliable.close()
-      } catch {
-        clearTimeout(closeTimer)
-        link.pc.close()
-      }
-    } else link.pc.close()
-    if (!peer.advertised) peers.delete(peer.id)
-    if (link.ready) {
-      for (const stream of [...link.remoteStreams.values()]) {
-        peerStreamEndListeners.fire(peer.id, stream, media.remoteMetaFor(link, stream.id))
-      }
-    }
-    media.clearLinkMedia(link)
-    if (link.ready) leaves.fire(peer.id)
-    if (shouldRetry) retry(peer)
+    const endedStreams = link.close({ flushLeave })
+    finishDrop(peer, link, endedStreams, wasReady, shouldRetry)
   }
 
-  function createLink(peer: Peer, attempt: number): Link {
+  function negotiate(peer: Peer, attempt: number, remoteOffer?: string) {
+    if (stopped || !peer.advertised || !signaling) return
     clearTimeout(peer.retry)
     delete peer.retry
-    const pc = new PeerConnection!(rtcConfig)
-    // Fixed stream IDs let both endpoints create identical channels without glare.
-    let channels: Link['channels']
+    let link: PeerLink | undefined
     try {
-      channels = {
-        unreliable: pc.createDataChannel('meshpost/1/unreliable', {
-          negotiated: true,
-          id: 0,
-          ordered: false,
-          maxRetransmits: 0,
-          protocol: appId
-        }),
-        reliable: pc.createDataChannel('meshpost/1/reliable', {
-          negotiated: true,
-          id: 1,
-          ordered: true,
-          protocol: appId
-        })
-      }
-    } catch (error) {
-      pc.close()
-      throw error
-    }
-    const link: Link = {
-      pc,
-      channels,
-      attempt,
-      channelsOpen: false,
-      helloSent: false,
-      helloReceived: false,
-      helloVerified: false,
-      ready: false,
-      accepted: false,
-      published: false,
-      answerApplied: false,
-      remoteDescApplied: false,
-      userId: null,
-      verifiedUserId: null,
-      reclaimCommit: null,
-      remoteReclaimCommit: null,
-      pendingReclaimMatch: null,
-      pendingCandidates: [],
-      rtcQueue: Promise.resolve(),
-      rtcPending: 0,
-      renegotiateQueued: false,
-      pendingStreamEnds: new Set(),
-      senders: new Map(),
-      remoteStreams: new Map(),
-      remoteStreamTags: new Map()
-    }
-    // Attach active local streams before initial createOffer() on the offerer for 0-RTT media setup.
-    if (self < peer.id) {
-      for (const stream of media.desiredStreamsFor(peer.id)) {
-        media.attachStreamToLink(link, stream)
-      }
-    }
-    const earlyStreams: MediaStream[] = []
-    pc.ontrack = (event) => {
-      if (stopped || peer.link !== link) return
-      const stream =
-        event.streams[0] ??
-        (typeof MediaStream === 'function' ? new MediaStream([event.track]) : undefined)
-      if (!stream) return
-      if (link.remoteStreams.has(stream.id) || link.remoteStreams.size >= maxRemoteStreamsPerPeer)
-        return
-      link.remoteStreams.set(stream.id, stream)
-      if (link.ready)
-        peerStreamListeners.fire(peer.id, stream, media.remoteMetaFor(link, stream.id))
-      else earlyStreams.push(stream)
-    }
-    const failHandshake = (
-      code: 'ice-failed' | 'auth-failed',
-      flag: 'iceFailedReported' | 'authFailedReported',
-      message: string
-    ) => {
-      const wasReady = link.ready
-      drop(peer, link)
-      if (!stopped && !wasReady && !peer[flag]) {
-        peer[flag] = true
-        errors.fire({ code, peerId: peer.id, message })
-      }
-    }
-    const reportIceFailed = (message: string) =>
-      failHandshake('ice-failed', 'iceFailedReported', message)
-    const reportAuthFailed = (message: string) =>
-      failHandshake('auth-failed', 'authFailedReported', message)
-    peer.link = link
-    link.deadline = setTimeout(() => reportIceFailed('Connection handshake timed out'), timeout)
-    pc.onconnectionstatechange = () => {
-      if (peer.link !== link) return
-      if (pc.connectionState === 'failed') reportIceFailed('Peer connection failed')
-      else if (pc.connectionState === 'closed') drop(peer, link)
-      else if (pc.connectionState === 'disconnected') {
-        link.grace ??= setTimeout(() => drop(peer, link), disconnectGrace)
-      } else {
-        clearTimeout(link.grace)
-        delete link.grace
-      }
-    }
-    const early: [Uint8Array, Delivery][] = []
-    const earlyRtc: string[] = []
-    let earlyBytes = 0
-    const tryPromoteReady = () => {
-      if (
-        stopped ||
-        peer.link !== link ||
-        link.ready ||
-        !link.channelsOpen ||
-        !link.helloSent ||
-        !link.helloVerified
-      ) {
-        return
-      }
-      const reclaimMatch = link.pendingReclaimMatch
-      link.pendingReclaimMatch = null
-      if (reclaimMatch) {
-        const oldPeer = peers.get(reclaimMatch.id)
-        const oldLink = oldPeer?.link
-        if (oldPeer && oldLink?.reclaimCommit && oldLink.reclaimCommit === reclaimMatch.commit) {
-          reclaim.markSuperseded(oldPeer.id)
-          oldPeer.advertised = false
-          clearTimeout(oldPeer.retry)
-          delete oldPeer.retry
-          drop(oldPeer, oldLink, false, false)
-          if (stopped || peer.link !== link) return
-        }
-      }
-      clearTimeout(link.deadline)
-      clearTimeout(link.iceFlush)
-      delete link.iceFlush
-      link.reclaimCommit = link.remoteReclaimCommit
-      link.userId = link.verifiedUserId
-      link.ready = true
-      peer.failures = 0
-      peer.iceFailedReported = false
-      peer.authFailedReported = false
-      joins.fire(peer.id)
-      for (const stream of earlyStreams) {
-        if (peer.link !== link || stopped) break
-        peerStreamListeners.fire(peer.id, stream, media.remoteMetaFor(link, stream.id))
-      }
-      earlyStreams.length = 0
-      for (const raw of earlyRtc) {
-        if (peer.link !== link || stopped) break
-        media.handleRtcControl(peer, link, raw)
-      }
-      earlyRtc.length = 0
-      for (const [bytes, mode] of early) {
-        if (peer.link !== link || stopped) break
-        packets.fire(peer.id, bytes, mode)
-      }
-      early.length = 0
-      // Reconcile local streams (attach newly desired ones, detach any removed mid-handshake).
-      if (!stopped && peer.link === link) {
-        media.reconcileLinkStreams(peer, link)
-      }
-    }
-    for (const delivery of ['unreliable', 'reliable'] as const) {
-      const channel = channels[delivery]
-      channel.binaryType = 'arraybuffer'
-      channel.bufferedAmountLowThreshold = Math.floor(bufferLimit[delivery] / 2)
-      channel.onbufferedamountlow = () => {
-        if (!stopped && peer.link === link && link.ready) drains.fire(peer.id, delivery)
-      }
-      channel.onclose = () => drop(peer, link)
-      channel.onerror = () => drop(peer, link)
-      channel.onopen = () => {
-        if (stopped || peer.link !== link || link.channelsOpen) return
-        if (!Object.values(channels).every((c) => c.readyState === 'open')) return
-        link.channelsOpen = true
-        void (async () => {
-          try {
-            const frame = await buildHelloFrame({
-              localReclaimCommitPromise: reclaim.localCommitPromise,
-              initialTags: media.collectLinkStreamTags(link),
-              pendingReclaim: reclaim.getPendingReclaim(),
-              identity,
-              appId,
-              roomName: name,
-              self,
-              peerId: peer.id,
-              pc
-            })
-            if (stopped || peer.link !== link) return
-            if (channels.reliable.readyState !== 'open') {
-              drop(peer, link)
-              return
-            }
-            channels.reliable.send(frame)
-            link.helloSent = true
-            tryPromoteReady()
-          } catch {
-            if (!stopped && peer.link === link) drop(peer, link)
-          }
-        })()
-      }
-      channel.onmessage = ({ data }) => {
-        if (stopped || peer.link !== link) return
-        if (data === leaveNotice && delivery === 'reliable') {
-          peer.advertised = false
-          drop(peer, link)
-          return
-        }
-        if (typeof data === 'string' && delivery === 'reliable' && data.startsWith(helloPrefix)) {
-          if (link.helloReceived) {
-            drop(peer, link)
-            return
-          }
-          link.helloReceived = true
-          const parsedRes = parseHelloFrame(data, self, peer.id)
-          if (!parsedRes.ok) {
-            reportAuthFailed(parsedRes.error)
-            return
-          }
-          const { parsed } = parsedRes
-          void verifyHelloFrame(parsed, { appId, roomName: name, self, peerId: peer.id, pc }).then(
-            (verified) => {
-              if (stopped || peer.link !== link) return
-              if (!verified.ok) {
-                reportAuthFailed(verified.error)
-                return
-              }
-              if (parsed.initialStreamTags)
-                media.mergeRemoteStreamTags(link, parsed.initialStreamTags)
-              link.verifiedUserId = verified.verifiedUserId
-              link.remoteReclaimCommit = parsed.rc
-              link.pendingReclaimMatch = verified.reclaimMatch
-              link.helloVerified = true
-              tryPromoteReady()
-            }
-          )
-          return
-        }
-        if (
-          typeof data === 'string' &&
-          delivery === 'reliable' &&
-          data.startsWith(rtcControlPrefix)
-        ) {
-          if (link.ready) media.handleRtcControl(peer, link, data)
-          else if (earlyRtc.length < 16 && data.length <= maxRtcControlBytes) earlyRtc.push(data)
-          return
-        }
-        if (!(data instanceof ArrayBuffer)) return
-        if (data.byteLength > maxPacket) {
-          if (delivery === 'reliable') drop(peer, link)
-          return
-        }
-        const bytes = new Uint8Array(data)
-        if (link.ready) packets.fire(peer.id, bytes, delivery)
-        else if (early.length >= 64 || earlyBytes + bytes.byteLength > 256 * 1024) {
-          if (delivery === 'reliable') drop(peer, link)
-        } else {
-          early.push([bytes, delivery])
-          earlyBytes += bytes.byteLength
-        }
-      }
-    }
-    return link
-  }
-
-  async function negotiate(peer: Peer, attempt: number, remoteOffer?: string) {
-    if (stopped || !peer.advertised || !signaling) return
-    let link: Link | undefined
-    try {
-      link = createLink(peer, attempt)
-      const { pc } = link
-      if (remoteOffer !== undefined) {
-        await pc.setRemoteDescription({ type: 'offer', sdp: remoteOffer })
-        if (peer.link !== link) return
-        link.remoteDescApplied = true
-        if (peer.earlyIce?.attempt === attempt) {
-          const earlyCandidates = peer.earlyIce.candidates
-          delete peer.earlyIce
-          applyRemoteCandidates(peer, link, earlyCandidates)
-        }
-        if (link.pendingCandidates.length > 0) {
-          const queued = link.pendingCandidates.splice(0)
-          applyRemoteCandidates(peer, link, queued)
-        }
-      }
-      link.accepted = true
-      const description =
-        remoteOffer === undefined ? await pc.createOffer() : await pc.createAnswer()
-      if (peer.link !== link) return
-      const current = link
-      const extendedGather =
-        options.iceGatheringTimeoutMs === undefined
-          ? Math.min(10_000, Math.floor(timeout / 2))
-          : gatherTimeout
-      await setAndPublishLocalDescription({
-        link: current,
-        description,
+      link = createPeerLink({
+        appId,
+        roomName: name,
+        self,
+        peerId: peer.id,
+        attempt,
+        PeerConnection: PeerConnection!,
+        rtcConfig,
         useTrickle,
         needsRelay,
         hasTurn,
-        gatherTimeout,
-        extendedGather,
-        isCurrent: () => peer.link === current,
-        isStopped: () => stopped,
+        timeoutMs: timeout,
+        gatherTimeoutMs: gatherTimeout,
+        extendedGatherMs: extendedGather,
+        identity,
+        localReclaimCommitPromise: reclaim.localCommitPromise,
+        getPendingReclaim: reclaim.getPendingReclaim,
+        getDesiredStreams: () => desiredStreamsFor(peer.id),
+        getStreamTag: (stream) => localStreamTags.get(stream),
         onPublishSdp(kind, sdp) {
-          if (!signaling?.send(peer.id, { kind, attempt, sdp })) drop(peer, current)
+          return Boolean(signaling?.send(peer.id, { kind, attempt, sdp }))
         },
         onSendIce(candidates) {
           signaling?.send(peer.id, { kind: 'ice', attempt, candidates })
+        },
+        onReclaim(reclaimMatch) {
+          if (stopped || peer.link !== link) return false
+          const oldPeer = peers.get(reclaimMatch.id)
+          const oldLink = oldPeer?.link
+          if (oldPeer && oldLink?.reclaimCommit && oldLink.reclaimCommit === reclaimMatch.commit) {
+            reclaim.markSuperseded(oldPeer.id)
+            oldPeer.advertised = false
+            clearTimeout(oldPeer.retry)
+            delete oldPeer.retry
+            drop(oldPeer, oldLink, false, false)
+          }
+          return !stopped && peer.link === link
+        },
+        onReady() {
+          if (stopped || peer.link !== link) return
+          peer.failures = 0
+          peer.iceFailedReported = false
+          peer.authFailedReported = false
+          joins.fire(peer.id)
+        },
+        onDrop(event) {
+          if (peer.link !== link) return
+          delete peer.link
+          const wasReady = link!.ready
+          if (link!.accepted) peer.previous = link!.attempt
+          if (peer.earlyIce?.attempt === link!.attempt) delete peer.earlyIce
+          if (event.remoteLeave) peer.advertised = false
+          finishDrop(peer, link!, event.endedStreams, wasReady, event.shouldRetry, event.error)
+        },
+        onPacket(bytes, delivery) {
+          if (!stopped && peer.link === link) packets.fire(peer.id, bytes, delivery)
+        },
+        onDrain(delivery) {
+          if (!stopped && peer.link === link) drains.fire(peer.id, delivery)
+        },
+        onStream(stream, meta) {
+          if (!stopped && peer.link === link) peerStreamListeners.fire(peer.id, stream, meta)
+        },
+        onStreamEnd(stream, meta) {
+          if (!stopped && peer.link === link) peerStreamEndListeners.fire(peer.id, stream, meta)
+        },
+        onMediaError(message) {
+          if (!stopped && peer.link === link) {
+            errors.fire({ code: 'media-error', peerId: peer.id, message })
+          }
         }
       })
     } catch {
-      if (link) drop(peer, link)
-      else retry(peer)
+      retry(peer)
+      return
     }
+    peer.link = link
+    let earlyCandidates: readonly IceCandidatePayload[] | undefined
+    if (remoteOffer !== undefined && peer.earlyIce?.attempt === attempt) {
+      earlyCandidates = peer.earlyIce.candidates
+      delete peer.earlyIce
+    }
+    void link.start(remoteOffer, earlyCandidates)
   }
 
   function discover(peer: Peer) {
@@ -772,7 +536,7 @@ export function joinRoom(name: string, options: RoomOptions): Room {
       peer.retry
     )
       return
-    if (self < peer.id) void negotiate(peer, ++nextAttempt)
+    if (self < peer.id) negotiate(peer, ++nextAttempt)
     else {
       signaling.send(peer.id, { kind: 'need', previous: peer.previous })
       retry(peer)
@@ -790,21 +554,8 @@ export function joinRoom(name: string, options: RoomOptions): Room {
         if (signal.previous === link.attempt) {
           drop(peer, link, false, false)
           discover(peer)
-        } else if (
-          !link.ready &&
-          !link.answerApplied &&
-          link.published &&
-          link.pc.signalingState === 'have-local-offer' &&
-          link.pc.localDescription?.type === 'offer'
-        ) {
-          if (
-            !signaling?.send(peer.id, {
-              kind: 'offer',
-              attempt: link.attempt,
-              sdp: link.pc.localDescription.sdp
-            })
-          )
-            drop(peer, link)
+        } else {
+          link.resendOfferIfPending()
         }
       } else {
         clearTimeout(peer.retry)
@@ -817,18 +568,10 @@ export function joinRoom(name: string, options: RoomOptions): Room {
       // Reject extreme attempt jumps once a baseline exists to prevent attempt-space exhaustion DoS.
       if (baseline > 0 && signal.attempt - baseline > 1024) return
       if (link) drop(peer, link, false, false)
-      void negotiate(peer, signal.attempt, prepareRemoteSdp(signal))
+      negotiate(peer, signal.attempt, prepareRemoteSdp(signal))
     } else if (signal.kind === 'ice') {
       if (link && signal.attempt === link.attempt) {
-        const candidates = prepareRemoteCandidates(signal)
-        if (link.remoteDescApplied) {
-          applyRemoteCandidates(peer, link, candidates)
-        } else {
-          for (const item of candidates) {
-            if (link.pendingCandidates.length >= maxTrickleCandidates) break
-            link.pendingCandidates.push(item)
-          }
-        }
+        link.addRemoteCandidates(prepareRemoteCandidates(signal))
       } else {
         const baseline = link?.attempt ?? peer.previous ?? 0
         if (
@@ -847,26 +590,8 @@ export function joinRoom(name: string, options: RoomOptions): Room {
           }
         }
       }
-    } else if (
-      signal.kind === 'answer' &&
-      self < id &&
-      link &&
-      !link.answerApplied &&
-      link.attempt === signal.attempt &&
-      link.pc.signalingState === 'have-local-offer'
-    ) {
-      link.answerApplied = true
-      void link.pc
-        .setRemoteDescription({ type: 'answer', sdp: prepareRemoteSdp(signal) })
-        .then(() => {
-          if (stopped || peer.link !== link) return
-          link.remoteDescApplied = true
-          if (link.pendingCandidates.length > 0) {
-            const queued = link.pendingCandidates.splice(0)
-            applyRemoteCandidates(peer, link, queued)
-          }
-        })
-        .catch(() => drop(peer, link))
+    } else if (signal.kind === 'answer' && self < id && link && link.attempt === signal.attempt) {
+      link.applyAnswer(prepareRemoteSdp(signal))
     }
   }
 
@@ -986,25 +711,80 @@ export function joinRoom(name: string, options: RoomOptions): Room {
     onError: errors.add,
     onPeerStream: peerStreamListeners.add,
     onPeerStreamEnd: peerStreamEndListeners.add,
-    addStream: media.addStream,
-    removeStream: media.removeStream,
-    replaceStreamTrack: media.replaceStreamTrack,
+    addStream(stream, toOrOptions) {
+      if (stopped) throw new Error('Room is closed')
+      if (!stream || typeof stream.getTracks !== 'function')
+        throw new TypeError('Expected a MediaStream')
+      const { to, tag } = parseStreamTarget(toOrOptions, true)
+      if (tag !== undefined) localStreamTags.set(stream, tag)
+      if (to === undefined) {
+        broadcastStreams.add(stream)
+        for (const peer of peers.values()) {
+          if (peer.link?.ready) peer.link.attachStream(stream, true)
+        }
+        return
+      }
+      if (to === self) {
+        if (!isStreamRegistered(stream)) localStreamTags.delete(stream)
+        return
+      }
+      let set = peerStreams.get(to)
+      if (!set) {
+        set = new Set()
+        peerStreams.set(to, set)
+      }
+      set.add(stream)
+      const link = peers.get(to)?.link
+      if (link?.ready) link.attachStream(stream, true)
+    },
+    removeStream(stream, toOrOptions) {
+      const { to } = parseStreamTarget(toOrOptions, false)
+      if (stopped || !stream) return
+      if (to === undefined) {
+        if (!broadcastStreams.delete(stream)) return
+        if (!isStreamRegistered(stream)) localStreamTags.delete(stream)
+        for (const peer of peers.values()) {
+          if (peerStreams.get(peer.id)?.has(stream)) continue
+          if (peer.link?.ready) peer.link.detachStream(stream, true)
+        }
+        return
+      }
+      const set = peerStreams.get(to)
+      if (!set?.delete(stream)) return
+      if (set.size === 0) peerStreams.delete(to)
+      if (!isStreamRegistered(stream)) localStreamTags.delete(stream)
+      if (broadcastStreams.has(stream)) return
+      const link = peers.get(to)?.link
+      if (link?.ready) link.detachStream(stream, true)
+    },
+    async replaceStreamTrack(stream, oldTrack, newTrack) {
+      if (stopped) throw new Error('Room is closed')
+      if (!stream || typeof stream.getTracks !== 'function')
+        throw new TypeError('Expected a MediaStream')
+      if (
+        !oldTrack ||
+        typeof oldTrack.kind !== 'string' ||
+        !newTrack ||
+        typeof newTrack.kind !== 'string' ||
+        oldTrack.kind !== newTrack.kind
+      ) {
+        throw new TypeError('Expected matching-kind MediaStreamTrack instances')
+      }
+      if (!isStreamRegistered(stream)) {
+        throw new Error('Stream is not attached to this room')
+      }
+      if (oldTrack === newTrack) return
+      if (stream.getTracks().includes(oldTrack)) stream.removeTrack(oldTrack)
+      if (!stream.getTracks().includes(newTrack)) stream.addTrack(newTrack)
+      const ops: Promise<void>[] = []
+      for (const peer of peers.values()) {
+        if (peer.link) ops.push(peer.link.replaceTrack(stream, oldTrack, newTrack))
+      }
+      if (ops.length > 0) await Promise.all(ops)
+    },
     async getStats(peerId) {
       if (stopped || peerId === self) return null
-      const peer = peers.get(peerId)
-      const link = peer?.link
-      if (!peer || !link?.ready) return null
-      try {
-        const report = await link.pc.getStats()
-        if (stopped || peer.link !== link || !link.ready) return null
-        return parsePeerStats(
-          report,
-          link.channels.unreliable.bufferedAmount,
-          link.channels.reliable.bufferedAmount
-        )
-      } catch {
-        return null
-      }
+      return (await peers.get(peerId)?.link?.getStats()) ?? null
     },
     send(bytes, { to, delivery = 'unreliable' } = {}) {
       if (stopped) throw new Error('Room is closed')
@@ -1015,29 +795,7 @@ export function joinRoom(name: string, options: RoomOptions): Room {
       const targets = to === undefined ? connected() : [to]
       for (const id of targets) {
         const link = peers.get(id)?.link
-        const channel = link?.channels[delivery]
-        if (!link?.ready || channel?.readyState !== 'open') result.set(id, 'unavailable')
-        else if (bytes.byteLength > Math.min(maxPacket, link.pc.sctp?.maxMessageSize || Infinity))
-          result.set(id, 'too-large')
-        else if (channel.bufferedAmount + bytes.byteLength > bufferLimit[delivery])
-          result.set(id, 'busy')
-        else {
-          try {
-            // Copy shared memory views to a browser-supported non-shared buffer.
-            channel.send(
-              bytes.buffer instanceof ArrayBuffer
-                ? new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-                : Uint8Array.from(bytes)
-            )
-            result.set(id, 'accepted')
-          } catch (error) {
-            const isOpError =
-              ((typeof DOMException === 'function' && error instanceof DOMException) ||
-                error instanceof Error) &&
-              error.name === 'OperationError'
-            result.set(id, isOpError ? 'busy' : 'unavailable')
-          }
-        }
+        result.set(id, link ? link.send(bytes, delivery) : 'unavailable')
       }
       return result
     },
@@ -1064,7 +822,9 @@ export function joinRoom(name: string, options: RoomOptions): Room {
       }
       peers.clear()
       rejectedFull.clear()
-      media.clearAll()
+      broadcastStreams.clear()
+      peerStreams.clear()
+      localStreamTags.clear()
       if (!wasClosed) status.fire('closed')
       for (const group of [
         joins,
@@ -1092,7 +852,18 @@ export function joinRoom(name: string, options: RoomOptions): Room {
         closeHooks.delete(fn)
       }
     },
-    getRemoteStreams: media.getRemoteStreams
+    getRemoteStreams() {
+      const out: Array<[string, MediaStream, PeerStreamMeta]> = []
+      if (stopped) return out
+      for (const peer of peers.values()) {
+        const link = peer.link
+        if (!link?.ready) continue
+        for (const [stream, meta] of link.getRemoteStreams()) {
+          out.push([peer.id, stream, meta])
+        }
+      }
+      return out
+    }
   })
 
   return room
