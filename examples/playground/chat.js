@@ -336,7 +336,9 @@ export function createChatController({
           (sent ? ' · ' + formatBytes(data.byteLength) : ' (not delivered)')
         : results.size === 0
           ? 'no peers yet · ' + formatBytes(data.byteLength)
-          : sent + '/' + results.size + ' sent · ' + formatBytes(data.byteLength)
+          : (sent === results.size ? 'Sent' : sent + '/' + results.size + ' sent') +
+            ' · ' +
+            formatBytes(data.byteLength)
       appendFileMessage({
         author: peerLabel(activeMesh.id),
         meta,
@@ -370,7 +372,11 @@ export function createChatController({
       ? 'private to ' + peerLabel(directTarget) + (accepted ? '' : ' (not delivered)')
       : results.size === 0
         ? 'no peers yet'
-        : accepted + '/' + results.size + ' accepted'
+        : accepted === results.size
+          ? 'Delivered'
+          : accepted > 0
+            ? 'Delivered to ' + accepted + '/' + results.size
+            : 'Not delivered'
     appendMessage({
       author: peerLabel(mesh.id),
       meta,

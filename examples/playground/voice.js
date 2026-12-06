@@ -56,7 +56,14 @@ export function createVoiceController({
     const hasMic = live || softMuted
 
     voiceBtn.disabled = status === 'requesting'
-    voiceBtn.textContent = live ? 'Mic: ON' : softMuted ? 'Mic: Muted' : 'Mic: OFF'
+    voiceBtn.textContent =
+      status === 'requesting'
+        ? 'Requesting mic…'
+        : live
+          ? 'Mic: ON'
+          : softMuted
+            ? 'Mic: Muted'
+            : 'Mic: OFF'
     voiceBtn.classList.toggle('voice-active', live)
     voiceBtn.classList.toggle('voice-muted', softMuted)
 

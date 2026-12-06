@@ -25,11 +25,16 @@ export function createPlaygroundCanvas({
   fieldEl,
   canvasEl,
   workspaceEl,
+  colorMenuBtn,
+  activeColorDotEl,
+  colorPopoverEl,
   colorPickerEl,
   eraserBtn,
   widthPickerEl,
   undoBtn,
   redoBtn,
+  canvasMoreBtn,
+  canvasMoreMenuEl,
   savePngBtn,
   expandBtn,
   clearMineBtn,
@@ -348,6 +353,32 @@ export function createPlaygroundCanvas({
   let customSwatchLabel = null
   let customSwatchDot = null
 
+  function setColorPopoverOpen(open) {
+    if (!colorPopoverEl || !colorMenuBtn) return
+    colorPopoverEl.hidden = !open
+    colorMenuBtn.setAttribute('aria-expanded', String(open))
+    if (open) setMoreMenuOpen(false)
+  }
+
+  function setMoreMenuOpen(open) {
+    if (!canvasMoreMenuEl || !canvasMoreBtn) return
+    canvasMoreMenuEl.hidden = !open
+    canvasMoreBtn.setAttribute('aria-expanded', String(open))
+    if (open) {
+      if (colorPopoverEl && colorMenuBtn) {
+        colorPopoverEl.hidden = true
+        colorMenuBtn.setAttribute('aria-expanded', 'false')
+      }
+    } else {
+      disarmClearAll()
+    }
+  }
+
+  function closeToolPopovers() {
+    setColorPopoverOpen(false)
+    setMoreMenuOpen(false)
+  }
+
   function syncBrushControls(emit = true) {
     colorButtons.forEach((btn, idx) => {
       const active = !eraserMode && !usingCustomColor && idx === selectedPresetIdx
@@ -359,6 +390,14 @@ export function createPlaygroundCanvas({
       const customActive = !eraserMode && usingCustomColor
       customSwatchLabel.classList.toggle('active', customActive)
       customSwatchDot.style.background = customHex
+    }
+
+    if (activeColorDotEl) {
+      activeColorDotEl.style.background = selectedHex
+      activeColorDotEl.classList.toggle('white-swatch', selectedHex.toLowerCase() === '#ffffff')
+    }
+    if (colorMenuBtn) {
+      colorMenuBtn.classList.toggle('active', !eraserMode)
     }
 
     eraserBtn.classList.toggle('active', eraserMode)
@@ -402,6 +441,7 @@ export function createPlaygroundCanvas({
         selectedHex = hex
         eraserMode = false
         syncBrushControls()
+        setColorPopoverOpen(false)
       }
       colorButtons.push(btn)
       colorPickerEl.append(btn)
@@ -481,13 +521,50 @@ export function createPlaygroundCanvas({
 
   initBrushControls()
 
+  if (colorMenuBtn && colorPopoverEl) {
+    colorMenuBtn.onclick = () => {
+      setColorPopoverOpen(colorPopoverEl.hidden)
+    }
+  }
+  if (canvasMoreBtn && canvasMoreMenuEl) {
+    canvasMoreBtn.onclick = () => {
+      setMoreMenuOpen(canvasMoreMenuEl.hidden)
+    }
+  }
+
+  const handleDocumentPointerDown = (event) => {
+    const target = event.target
+    if (!(target instanceof Node)) return
+    if (
+      colorPopoverEl &&
+      !colorPopoverEl.hidden &&
+      !colorPopoverEl.contains(target) &&
+      !colorMenuBtn?.contains(target)
+    ) {
+      setColorPopoverOpen(false)
+    }
+    if (
+      canvasMoreMenuEl &&
+      !canvasMoreMenuEl.hidden &&
+      !canvasMoreMenuEl.contains(target) &&
+      !canvasMoreBtn?.contains(target)
+    ) {
+      setMoreMenuOpen(false)
+    }
+  }
+  document.addEventListener('pointerdown', handleDocumentPointerDown)
+
   eraserBtn.onclick = () => {
     eraserMode = !eraserMode
     syncBrushControls()
+    closeToolPopovers()
   }
   undoBtn.onclick = undo
   redoBtn.onclick = redo
-  savePngBtn.onclick = savePng
+  savePngBtn.onclick = () => {
+    savePng()
+    setMoreMenuOpen(false)
+  }
 
   function repositionOverlays() {
     resize()
@@ -516,6 +593,7 @@ export function createPlaygroundCanvas({
     redraw()
     updateButtons()
     onSendDraw({ kind: 'clearMine' })
+    setMoreMenuOpen(false)
   }
 
   clearAllBtn.onclick = () => {
@@ -534,9 +612,20 @@ export function createPlaygroundCanvas({
     redraw([])
     updateButtons()
     onSendDraw({ kind: 'clearAll' })
+    setMoreMenuOpen(false)
   }
 
   const handleKeyDown = (e) => {
+    if (e.code === 'Escape') {
+      const hadOpen =
+        (colorPopoverEl && !colorPopoverEl.hidden) || (canvasMoreMenuEl && !canvasMoreMenuEl.hidden)
+      if (hadOpen) {
+        const focusTarget = colorPopoverEl && !colorPopoverEl.hidden ? colorMenuBtn : canvasMoreBtn
+        closeToolPopovers()
+        focusTarget?.focus()
+        return
+      }
+    }
     if (!getSelfId()) return
     if (e.isComposing || e.altKey) return
     if (isEditableTarget(e.target) || isShortcutBlocked()) return
@@ -712,6 +801,7 @@ export function createPlaygroundCanvas({
     },
     reset() {
       disarmClearAll()
+      closeToolPopovers()
       cancelActiveStroke()
       cancelAnimationFrame(cursorFrame)
       cursorFrame = undefined
@@ -752,6 +842,7 @@ export function createPlaygroundCanvas({
     },
     dispose() {
       this.reset()
+      document.removeEventListener('pointerdown', handleDocumentPointerDown)
       window.removeEventListener('keydown', handleKeyDown)
       window.removeEventListener('pointerup', endFieldPointer)
       window.removeEventListener('pointercancel', endFieldPointer)

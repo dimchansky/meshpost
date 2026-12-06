@@ -120,25 +120,19 @@ export function createPeersController({
     return { mesh, peerId: inspectedPeer }
   }
 
-  function formatPeerMeta(voice, stats, peerId) {
-    const parts = []
-    if (voice && peerId) {
-      if (voice.isPeerMuted(peerId)) parts.push('🔇')
-      else if (voice.remotePeers.includes(peerId)) parts.push('🔊')
-    }
-    if (stats) {
-      if (stats.rttMs !== null) parts.push(stats.rttMs + ' ms')
-      if (stats.route === 'relay') parts.push('relay')
-    }
-    return parts.length ? ' · ' + parts.join(' · ') : ''
+  function getPeerAudioState(voice, peerId) {
+    if (!voice || !peerId) return 'idle'
+    if (voice.isPeerMuted(peerId)) return 'muted'
+    if (voice.remotePeers.includes(peerId)) return 'live'
+    return 'idle'
   }
 
-  function formatPeerTitle(stats, peerId) {
+  function formatPeerStatsChips(stats, peerId) {
     const connectMs = peerId ? peerConnectMs.get(peerId) : undefined
     if (!stats) {
-      return connectMs !== undefined
-        ? 'Connected in ' + connectMs + ' ms'
-        : 'Measuring connection...'
+      return [
+        connectMs !== undefined ? 'Connected in ' + connectMs + ' ms' : 'Measuring connection…'
+      ]
     }
     const route =
       stats.route === 'direct'
@@ -146,18 +140,51 @@ export function createPeersController({
         : stats.route === 'relay'
           ? 'Relayed (TURN)'
           : 'Connected'
-    const parts = [route]
-    if (stats.rttMs !== null) parts.push(stats.rttMs + ' ms')
-    if (connectMs !== undefined) parts.push('Joined in ' + connectMs + ' ms')
-    parts.push('Sent ' + formatBytes(stats.bytesSent))
-    parts.push('Received ' + formatBytes(stats.bytesReceived))
-    return parts.join(' · ')
+    const chips = [route]
+    if (stats.rttMs !== null) chips.push(stats.rttMs + ' ms')
+    if (connectMs !== undefined) chips.push('Joined in ' + connectMs + ' ms')
+    chips.push('Sent ' + formatBytes(stats.bytesSent))
+    chips.push('Received ' + formatBytes(stats.bytesReceived))
+    return chips
+  }
+
+  function formatPeerTitle(stats, peerId) {
+    return formatPeerStatsChips(stats, peerId).join(' · ')
   }
 
   function applyPeerStats(pill, voice, stats, peerId) {
+    const audioState = getPeerAudioState(voice, peerId)
+    pill.dataset.audioState = audioState
+    const led = pill.querySelector('.voice-led')
+    if (led) led.hidden = audioState === 'idle'
+
     const meta = pill.querySelector('.peer-meta')
-    const nextMeta = formatPeerMeta(voice, stats, peerId)
-    if (meta && meta.textContent !== nextMeta) meta.textContent = nextMeta
+    if (meta) {
+      const rttPart = stats && stats.rttMs !== null ? stats.rttMs + ' ms' : ''
+      const relayPart = stats && stats.route === 'relay' ? 'relay' : ''
+      const textParts = [rttPart, relayPart].filter(Boolean)
+      const sig = `${audioState}|${textParts.join('|')}`
+      if (meta.dataset.sig !== sig) {
+        meta.dataset.sig = sig
+        meta.replaceChildren()
+        if (audioState === 'muted' || audioState === 'live') {
+          const audioBadge = document.createElement('span')
+          audioBadge.className = 'peer-audio-icon' + (audioState === 'muted' ? ' is-muted' : '')
+          audioBadge.setAttribute(
+            'aria-label',
+            audioState === 'muted' ? 'Peer muted' : 'Peer audio active'
+          )
+          audioBadge.append(createIcon(audioState === 'muted' ? 'volumeOff' : 'volume', 13))
+          meta.append(audioBadge)
+        }
+        if (textParts.length) {
+          const statsSpan = document.createElement('span')
+          statsSpan.textContent = textParts.join(' · ')
+          meta.append(statsSpan)
+        }
+      }
+      meta.hidden = audioState === 'idle' && textParts.length === 0
+    }
     const nextTitle = formatPeerTitle(stats, peerId)
     if (pill.title !== nextTitle) pill.title = nextTitle
     pill.classList.toggle('speaking', Boolean(peerId && isPeerSpeaking(voice, peerId)))
@@ -170,45 +197,52 @@ export function createPeersController({
     const current = getInspected()
     if (!current) {
       details.hidden = true
-      if (textEl.textContent) textEl.textContent = ''
+      if (textEl.childNodes.length) textEl.replaceChildren()
+      textEl.dataset.sig = ''
       pingBtn.disabled = false
       pingBtn.textContent = 'Ping (RPC)'
       return
     }
     const { mesh, peerId } = current
     const voice = mesh.voice
+    const chips = [peerLabel(peerId)]
+    const uid = mesh.peerUserId(peerId)
+    if (uid) chips.push('Verified ID: ' + uid.slice(0, 8))
+    chips.push(...formatPeerStatsChips(peerStats.get(peerId), peerId))
+    const presence = mesh.presence.get(peerId)
+    if (presence) {
+      chips.push(
+        presence.tool === 'eraser' ? 'Tool: Eraser' : 'Tool: Brush ' + presence.color.toUpperCase()
+      )
+    }
     const rpc = peerRpcInfo.get(peerId)
-    let rpcSuffix = ''
     if (rpc) {
       if (rpc.error) {
-        rpcSuffix = ' · RPC: ' + rpc.error
+        chips.push('RPC: ' + rpc.error)
       } else {
         const sign = rpc.clockOffsetMs >= 0 ? '+' : ''
-        rpcSuffix = ` · RPC ping ${rpc.rttMs} ms (clock Δ ${sign}${rpc.clockOffsetMs} ms)`
+        chips.push(`RPC ping ${rpc.rttMs} ms (clock Δ ${sign}${rpc.clockOffsetMs} ms)`)
       }
     }
-    const uid = mesh.peerUserId(peerId)
-    const idSuffix = uid ? ' · Verified ID: ' + uid.slice(0, 8) : ''
-    const presence = mesh.presence.get(peerId)
-    const toolSuffix = presence
-      ? presence.tool === 'eraser'
-        ? ' · Tool: Eraser'
-        : ' · Tool: Brush ' + presence.color.toUpperCase()
-      : ''
-    const next =
-      peerLabel(peerId) +
-      idSuffix +
-      ' · ' +
-      formatPeerTitle(peerStats.get(peerId), peerId) +
-      toolSuffix +
-      rpcSuffix
-    if (textEl.textContent !== next) textEl.textContent = next
+    const sig = chips.join('\u0000')
+    if (textEl.dataset.sig !== sig) {
+      textEl.dataset.sig = sig
+      textEl.replaceChildren(
+        ...chips.map((label, idx) => {
+          const chip = document.createElement('span')
+          chip.className = idx === 0 ? 'metric-chip metric-chip-name' : 'metric-chip'
+          chip.textContent = label
+          return chip
+        })
+      )
+    }
     if (uid) textEl.title = 'Verified WebCrypto P-256 userId: ' + uid
     else textEl.removeAttribute('title')
     const busy = pingingPeers.has(peerId)
     pingBtn.disabled = busy
     pingBtn.textContent = busy ? 'Pinging…' : 'Ping (RPC)'
     const muted = voice.isPeerMuted(peerId)
+    const hasAudio = voice.remotePeers.includes(peerId)
     const muteBtn = el('mutePeerBtn')
     muteBtn.setAttribute('aria-pressed', String(muted))
     muteBtn.setAttribute('aria-label', muted ? 'Unmute peer' : 'Mute peer')
@@ -219,6 +253,13 @@ export function createPeersController({
       volInput.value = String(pct)
     }
     el('peerVolumeValue').textContent = pct + '%'
+    const volControl = volInput.closest('.peer-volume-control')
+    if (volControl) {
+      volControl.classList.toggle('audio-idle', !hasAudio)
+      volControl.title = hasAudio
+        ? 'Local playback volume for this peer'
+        : 'No live audio from this peer yet (pre-set playback volume)'
+    }
     details.hidden = false
   }
 
@@ -227,7 +268,11 @@ export function createPeersController({
     if (!mesh) return
     const voice = mesh.voice
     const selfPill = el('peerList').querySelector('.peer-pill.self')
-    if (selfPill) selfPill.classList.toggle('speaking', voice.selfSpeaking)
+    if (selfPill) {
+      selfPill.classList.toggle('speaking', voice.selfSpeaking)
+      const selfLed = selfPill.querySelector('.voice-led')
+      if (selfLed) selfLed.hidden = voice.micStatus !== 'live' && voice.micStatus !== 'muted'
+    }
     for (const pill of el('peerList').querySelectorAll('button[data-peer-id]')) {
       const id = pill.dataset.peerId
       if (id) applyPeerStats(pill, voice, peerStats.get(id), id)
@@ -282,16 +327,17 @@ export function createPeersController({
     const selfLed = document.createElement('span')
     selfLed.className = 'voice-led'
     selfLed.setAttribute('aria-hidden', 'true')
+    selfLed.hidden = voice.micStatus !== 'live' && voice.micStatus !== 'muted'
     const selfVerified = createVerifiedBadge(mesh.userId)
     const selfSwatch = createToolSwatch(getToolState())
     const editHint = document.createElement('span')
     editHint.className = 'edit-hint'
     editHint.setAttribute('aria-hidden', 'true')
     editHint.append(createIcon('edit', 12))
-    selfPill.append(selfLed, ' ', peerLabel(mesh.id))
-    if (selfVerified) selfPill.append(' ', selfVerified)
+    selfPill.append(selfLed, peerLabel(mesh.id))
+    if (selfVerified) selfPill.append(selfVerified)
     if (selfSwatch) selfPill.append(selfSwatch)
-    selfPill.append(' ', editHint)
+    selfPill.append(editHint)
     selfPill.onclick = () => {
       const form = el('renameForm')
       const opening = form.hidden
@@ -311,6 +357,7 @@ export function createPeersController({
       pill.dataset.peerId = peerId
       const inspected = inspectedPeer === peerId
       pill.className = 'peer-pill' + (inspected ? ' selected' : '')
+      pill.setAttribute('aria-expanded', String(inspected))
       pill.setAttribute('aria-pressed', String(inspected))
       const led = document.createElement('span')
       led.className = 'voice-led'
@@ -319,10 +366,14 @@ export function createPeersController({
       const swatch = createToolSwatch(mesh.presence.get(peerId))
       const meta = document.createElement('span')
       meta.className = 'peer-meta'
-      pill.append(led, ' ', peerLabel(peerId))
-      if (verified) pill.append(' ', verified)
+      const caret = document.createElement('span')
+      caret.className = 'peer-caret'
+      caret.setAttribute('aria-hidden', 'true')
+      caret.append(createIcon('chevronDown', 13))
+      pill.append(led, peerLabel(peerId))
+      if (verified) pill.append(verified)
       if (swatch) pill.append(swatch)
-      pill.append(meta)
+      pill.append(meta, caret)
       applyPeerStats(pill, voice, peerStats.get(peerId), peerId)
       pill.onclick = () => {
         inspectedPeer = inspectedPeer === peerId ? null : peerId

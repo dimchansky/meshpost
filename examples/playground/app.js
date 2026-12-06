@@ -48,6 +48,7 @@ let unreadCount = 0
 let joining = false
 let connectAbort = null
 let roomJoinedAt = 0
+let inspectorOpen = false
 
 const identityStore = createIdentityStore({ key: 'meshpost-identity' })
 const transportStates = new Map()
@@ -151,11 +152,16 @@ const canvas = createPlaygroundCanvas({
   fieldEl: el('field'),
   canvasEl: el('canvas'),
   workspaceEl: el('workspace'),
+  colorMenuBtn: el('colorMenuBtn'),
+  activeColorDotEl: el('activeColorDot'),
+  colorPopoverEl: el('colorPopover'),
   colorPickerEl: el('colorPicker'),
   eraserBtn: el('eraserToggle'),
   widthPickerEl: el('widthPicker'),
   undoBtn: el('undoStroke'),
   redoBtn: el('redoStroke'),
+  canvasMoreBtn: el('canvasMoreBtn'),
+  canvasMoreMenuEl: el('canvasMoreMenu'),
   savePngBtn: el('savePng'),
   expandBtn: el('expandCanvas'),
   clearMineBtn: el('clearMine'),
@@ -201,22 +207,51 @@ const setup = createSetupController({
   onLeave: leaveRoom
 })
 
+function renderMyId() {
+  const myIdEl = el('myId')
+  if (!mesh) {
+    myIdEl.textContent = ''
+    myIdEl.removeAttribute('title')
+    return
+  }
+  const shortUid = mesh.userId ? mesh.userId.slice(0, 8) : ''
+  if (inspectorOpen) {
+    myIdEl.textContent = shortUid
+      ? 'Session ' + mesh.id + ' · ✓ ID ' + shortUid
+      : 'Session ' + mesh.id
+  } else {
+    myIdEl.textContent = shortUid ? '✓ ID ' + shortUid : 'Session ' + mesh.id.slice(0, 8)
+  }
+  myIdEl.title = mesh.userId
+    ? `Verified WebCrypto P-256 userId: ${mesh.userId} · Session: ${mesh.id}`
+    : `Session ID: ${mesh.id}`
+}
+
+function setInspectorOpen(open) {
+  inspectorOpen = Boolean(open)
+  el('session').classList.toggle('inspector-open', inspectorOpen)
+  const btn = el('inspectorToggle')
+  if (btn) btn.setAttribute('aria-pressed', String(inspectorOpen))
+  renderMyId()
+}
+
 function renderStatus() {
   if (!mesh) return
   const count = mesh.peers.length
   const state = mesh.signalingState
-  el('statusDot').className = 'dot ' + (count > 0 ? 'connected' : state)
+  const dotState = count > 0 ? 'connected' : state === 'offline' ? 'offline' : 'waiting'
+  el('statusDot').className = 'dot ' + dotState
 
   if (count > 0) {
     el('status').textContent = `Connected peers: ${count}`
   } else if (mesh.manual) {
     el('status').textContent = 'Waiting for offline code exchange'
   } else if (state === 'online') {
-    el('status').textContent = 'Connected peers: 0 · waiting for someone to join'
+    el('status').textContent = 'Waiting for others to join'
   } else if (state === 'offline') {
-    el('status').textContent = 'Discovery offline · reconnecting...'
+    el('status').textContent = 'Discovery offline · reconnecting…'
   } else {
-    el('status').textContent = 'Connecting to discovery...'
+    el('status').textContent = 'Connecting to discovery…'
   }
 
   renderTransportBadge()
@@ -420,14 +455,7 @@ async function connectRoom(nameOverride) {
     el('turnBadge').hidden = !turnConfig
     setup.bindManual(mesh.manual)
     el('roomTitle').textContent = activeConfig.room
-    const myIdEl = el('myId')
-    if (mesh.userId) {
-      myIdEl.textContent = 'Your peer ID: ' + mesh.id + ' · ✓ ID ' + mesh.userId.slice(0, 8)
-      myIdEl.title = 'Verified WebCrypto P-256 userId: ' + mesh.userId
-    } else {
-      myIdEl.textContent = 'Your peer ID: ' + mesh.id
-      myIdEl.removeAttribute('title')
-    }
+    renderMyId()
     el('setupCard').hidden = true
     el('session').hidden = false
     el('message').focus()
@@ -475,6 +503,10 @@ function leaveRoom() {
   el('setupCard').hidden = false
   el('session').hidden = true
   el('joinBtn').focus()
+}
+
+el('inspectorToggle').onclick = () => {
+  setInspectorOpen(!inspectorOpen)
 }
 
 el('themeToggle').onclick = () => {

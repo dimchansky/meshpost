@@ -261,7 +261,7 @@
         <div class="card session-bar">
           <div class="session-meta">
             <div class="room-heading">
-              <h2 id="roomTitle"></h2>
+              <h2 id="roomTitle" tabindex="-1"></h2>
               <span id="lockBadge" class="badge" hidden>Protected</span>
               <span id="turnBadge" class="badge" hidden>TURN</span>
               <span id="transportBadge" class="badge badge-transport" hidden></span>
@@ -273,25 +273,62 @@
             <p id="myId" class="muted small"></p>
           </div>
           <div class="session-actions">
-            <button type="button" id="voiceToggle" class="secondary" title="Toggle microphone (M)">
-              Mic: OFF
-            </button>
-            <button type="button" id="stopMic" class="ghost" hidden title="Release microphone">
-              Stop mic
-            </button>
-            <select
-              id="micSelect"
-              class="mic-select"
-              aria-label="Microphone device"
-              title="Switch microphone device without WebRTC renegotiation"
-              hidden
-            ></select>
-            <button type="button" id="shareInvite" class="secondary" hidden>Share</button>
-            <button type="button" id="copyInvite" class="secondary">Copy invite link</button>
-            <a id="invite" class="button-link" target="_blank" rel="noopener">
-              Open another participant
-            </a>
-            <button type="button" id="leave" class="ghost danger">Leave room</button>
+            <div class="action-group action-invite">
+              <button type="button" id="copyInvite" class="primary">Copy invite link</button>
+              <button type="button" id="shareInvite" class="secondary" hidden>Share</button>
+              <a id="invite" class="ghost button-link" target="_blank" rel="noopener"> New tab </a>
+            </div>
+            <div class="action-group action-voice">
+              <button
+                type="button"
+                id="voiceToggle"
+                class="secondary"
+                title="Toggle microphone (M)"
+              >
+                Mic: OFF
+              </button>
+              <button
+                type="button"
+                id="stopMic"
+                class="ghost"
+                hidden
+                title="Release microphone hardware"
+              >
+                Release mic
+              </button>
+              <select
+                id="micSelect"
+                class="mic-select"
+                aria-label="Microphone device"
+                title="Switch microphone device without WebRTC renegotiation"
+                hidden
+              ></select>
+            </div>
+            <div class="action-group action-room">
+              <button
+                type="button"
+                id="inspectorToggle"
+                class="ghost inspector-toggle"
+                aria-pressed="false"
+                title="Show WebRTC protocol tags &amp; full session telemetry"
+              >
+                <svg
+                  width="15"
+                  height="15"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
+                >
+                  <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
+                </svg>
+                <span>Inspector</span>
+              </button>
+              <button type="button" id="leave" class="ghost danger">Leave room</button>
+            </div>
           </div>
         </div>
 
@@ -413,19 +450,47 @@
           <section class="card panel">
             <div class="section-head">
               <h3>Live canvas</h3>
-              <span class="pill-tag">Unreliable cursors · Reliable ink · Chunked snapshots</span>
+              <span class="pill-tag dev-only">
+                Unreliable cursors · Reliable ink · Chunked snapshots
+              </span>
             </div>
-            <p class="muted small">
-              Move to share your cursor. Click for a dot or drag to sketch together.
-            </p>
             <div class="canvas-toolbar">
               <div class="brush-controls">
-                <div
-                  id="colorPicker"
-                  class="color-picker"
-                  role="group"
-                  aria-label="Brush color"
-                ></div>
+                <div class="popover-anchor">
+                  <button
+                    type="button"
+                    id="colorMenuBtn"
+                    class="ghost small-btn color-menu-btn"
+                    aria-haspopup="true"
+                    aria-expanded="false"
+                    aria-controls="colorPopover"
+                    title="Brush color (B)"
+                  >
+                    <span id="activeColorDot" class="active-color-dot" aria-hidden="true"></span>
+                    <span>Color</span>
+                    <svg
+                      width="13"
+                      height="13"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="2"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                      aria-hidden="true"
+                    >
+                      <path d="m6 9 6 6 6-6" />
+                    </svg>
+                  </button>
+                  <div id="colorPopover" class="toolbar-popover color-popover" hidden>
+                    <div
+                      id="colorPicker"
+                      class="color-picker"
+                      role="group"
+                      aria-label="Brush color"
+                    ></div>
+                  </div>
+                </div>
                 <button
                   type="button"
                   id="eraserToggle"
@@ -433,7 +498,24 @@
                   aria-pressed="false"
                   title="Eraser (E) · Brush (B)"
                 >
-                  Eraser
+                  <svg
+                    width="14"
+                    height="14"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    aria-hidden="true"
+                  >
+                    <path
+                      d="m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21"
+                    />
+                    <path d="M22 21H7" />
+                    <path d="m5 11 9 9" />
+                  </svg>
+                  <span>Eraser</span>
                 </button>
                 <div
                   id="widthPicker"
@@ -461,9 +543,6 @@
                 >
                   Redo
                 </button>
-                <button type="button" id="savePng" class="ghost small-btn" disabled>
-                  Save PNG
-                </button>
                 <button
                   type="button"
                   id="expandCanvas"
@@ -472,12 +551,50 @@
                 >
                   Expand
                 </button>
-                <button type="button" id="clearMine" class="ghost small-btn" disabled>
-                  Clear mine
-                </button>
-                <button type="button" id="clearAll" class="ghost danger small-btn" disabled>
-                  Clear all
-                </button>
+                <div class="popover-anchor popover-align-end">
+                  <button
+                    type="button"
+                    id="canvasMoreBtn"
+                    class="ghost small-btn icon-btn"
+                    aria-haspopup="true"
+                    aria-expanded="false"
+                    aria-controls="canvasMoreMenu"
+                    aria-label="More canvas actions"
+                    title="Export &amp; clear options"
+                  >
+                    <svg
+                      width="16"
+                      height="16"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="2"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                      aria-hidden="true"
+                    >
+                      <circle cx="12" cy="12" r="1.25" fill="currentColor" />
+                      <circle cx="19" cy="12" r="1.25" fill="currentColor" />
+                      <circle cx="5" cy="12" r="1.25" fill="currentColor" />
+                    </svg>
+                  </button>
+                  <div id="canvasMoreMenu" class="toolbar-popover menu-popover" hidden>
+                    <button type="button" id="savePng" class="ghost small-btn menu-item" disabled>
+                      Save PNG
+                    </button>
+                    <button type="button" id="clearMine" class="ghost small-btn menu-item" disabled>
+                      Clear mine
+                    </button>
+                    <button
+                      type="button"
+                      id="clearAll"
+                      class="ghost danger small-btn menu-item"
+                      disabled
+                    >
+                      Clear all
+                    </button>
+                  </div>
+                </div>
               </div>
             </div>
             <div id="field" role="region" aria-label="Shared pointer and drawing canvas">
@@ -488,7 +605,7 @@
           <section id="chatPanel" class="card panel chat-panel">
             <div class="section-head">
               <h3>Messages</h3>
-              <span class="pill-tag">Reliable chat · Chunked files (8 MiB)</span>
+              <span class="pill-tag dev-only">Reliable chat · Chunked files (8 MiB)</span>
             </div>
             <div id="chatTargetBar" class="chat-target-bar">
               <label for="chatTargetSelect" class="chat-target-label">To:</label>
