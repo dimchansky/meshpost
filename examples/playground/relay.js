@@ -23,28 +23,47 @@ function watchAdapter(adapter, transport, onTransportChange, url) {
   })
 }
 
-/**
- * Automatic discovery for localhost / LAN pages:
- * combines `tabSignaling()` with opportunistic `optionalWsSignaling('./ws')` so
- * plain static localhost servers fall back silently to same-browser tabs.
- */
-export function autoSignaling({ encrypt = true, privateTopic = false, onTransportChange } = {}) {
-  const wsUrl = new URL('./ws', location.href)
+function makeTabsObserver(onTransportChange) {
+  if (!onTransportChange) return undefined
+  return {
+    onTabsState(state, reason) {
+      onTransportChange({
+        transport: 'tabs',
+        state,
+        ...(reason !== undefined ? { reason } : {})
+      })
+    }
+  }
+}
+
+function canUseBroadcastChannel(protocol, origin) {
+  if (typeof BroadcastChannel !== 'function') return false
+  if (protocol === 'file:' || origin === 'null') return false
+  try {
+    const probe = new BroadcastChannel('meshpost/probe')
+    probe.close()
+    return true
+  } catch {
+    return false
+  }
+}
+
+function autoSignaling({ encrypt = true, privateTopic = false, onTransportChange, env } = {}) {
+  const wsUrl = new URL('./ws', env.href)
   wsUrl.protocol = wsUrl.protocol === 'https:' ? 'wss:' : 'ws:'
   const normalizedWsUrl = wsUrl.toString()
-  return combineSignaling(
-    watchAdapter(tabSignaling(), 'tabs', onTransportChange),
-    watchAdapter(
-      optionalWsSignaling(normalizedWsUrl, {
-        handshakeTimeoutMs: 2500,
-        encrypt,
-        privateTopic
-      }),
-      'ws',
-      onTransportChange,
-      normalizedWsUrl
-    )
+  const ws = watchAdapter(
+    optionalWsSignaling(normalizedWsUrl, {
+      handshakeTimeoutMs: 2500,
+      encrypt,
+      privateTopic
+    }),
+    'ws',
+    onTransportChange,
+    normalizedWsUrl
   )
+  if (!canUseBroadcastChannel(env.protocol, env.origin)) return ws
+  return combineSignaling(watchAdapter(tabSignaling(), 'tabs', onTransportChange), ws)
 }
 
 export function pickSignaling({
@@ -55,14 +74,22 @@ export function pickSignaling({
   privateTopic,
   publicTransport,
   onManualOutgoing,
-  onTransportChange
+  onTransportChange,
+  env
 }) {
   if (useManual) {
     const manual = manualSignaling(onManualOutgoing)
     return { signaling: manual.signaling, manual, effectivePrivateTopic: false }
   }
 
-  const canEncrypt = canEncryptSignaling()
+  const runtime = env ?? {
+    origin: location.origin,
+    protocol: location.protocol,
+    hostname: location.hostname,
+    href: location.href,
+    canEncrypt: canEncryptSignaling()
+  }
+  const canEncrypt = Boolean(runtime.canEncrypt)
   const effectivePrivateTopic = Boolean(privateTopic && password && canEncrypt)
 
   if (wsUrl) {
@@ -73,7 +100,10 @@ export function pickSignaling({
       onTransportChange,
       validatedWs
     )
-    return { signaling: withLocalTabs(ws), manual: undefined, effectivePrivateTopic }
+    return {
+      signaling: withLocalTabs(ws, makeTabsObserver(onTransportChange)),
+      effectivePrivateTopic
+    }
   }
 
   if (relayUrl) {
@@ -84,32 +114,30 @@ export function pickSignaling({
         privateTopic: effectivePrivateTopic,
         mqtt: publicTransport === 'nostr' ? false : [validated],
         nostr: publicTransport === 'nostr' ? [validated] : false,
-        ...(onTransportChange ? { onTransportChange } : {})
+        onTransportChange
       }),
-      manual: undefined,
       effectivePrivateTopic
     }
   }
 
   const usePublicPool =
-    location.protocol === 'file:' ||
-    !isLocalHost(location.hostname) ||
+    runtime.protocol === 'file:' ||
+    !isLocalHost(runtime.hostname) ||
     publicTransport === 'nostr' ||
     publicTransport === 'mqtt'
 
   if (usePublicPool) {
-    const isHosted = location.origin === hostedOrigin
+    const isHosted = runtime.origin === hostedOrigin
     return {
       signaling: publicSignaling({
         wsUrls: isHosted && publicTransport === 'auto' ? hostedWsRelays : [],
         wsEncrypt: canEncrypt,
-        localTabs: location.protocol !== 'file:',
+        localTabs: runtime.protocol !== 'file:',
         privateTopic: effectivePrivateTopic,
         mqtt: publicTransport !== 'nostr',
         nostr: publicTransport !== 'mqtt',
-        ...(onTransportChange ? { onTransportChange } : {})
+        onTransportChange
       }),
-      manual: undefined,
       effectivePrivateTopic
     }
   }
@@ -118,9 +146,9 @@ export function pickSignaling({
     signaling: autoSignaling({
       encrypt: canEncrypt,
       privateTopic: effectivePrivateTopic,
-      onTransportChange
+      onTransportChange,
+      env: runtime
     }),
-    manual: undefined,
     effectivePrivateTopic
   }
 }

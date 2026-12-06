@@ -13,6 +13,14 @@ import {
   strokeMode
 } from '../../examples/playground/codec.js'
 import { createCanvasDocument } from '../../examples/playground/canvas-model.js'
+import {
+  decodeInvite,
+  encodeInvite,
+  normalizeRoomConfig,
+  validateRelayUrl,
+  validateRoomName
+} from '../../examples/playground/session.js'
+import { pickSignaling } from '../../examples/playground/relay.js'
 
 describe('playground/codec: binary codecs, snapshot bounds, and sanitization', () => {
   it('round-trips drawCodec ops, clamps out-of-range coordinates, and rejects malformed frames', () => {
@@ -204,5 +212,134 @@ describe('playground/canvas-model: Lamport ordering, caps, undo/redo, and snapsh
     })
     const remainingPeers = doc.getOrderedStrokes().map((s) => s.peerId)
     assert.deepEqual(remainingPeers, ['active-peer', 'new-peer'])
+  })
+})
+
+describe('playground/session & relay: RoomConfig invariants, invites, and transport routing', () => {
+  it('normalizes RoomConfig, enforces strict room/URL bounds, and round-trips #c= & legacy invites', () => {
+    assert.throws(() => validateRoomName('bad room!'), Error)
+    assert.equal(validateRoomName('alpha_1-ok'), 'alpha_1-ok')
+    assert.equal(normalizeRoomConfig({ room: 'bad space' }), null)
+    assert.equal(normalizeRoomConfig({ room: 'ok', relay: 'x'.repeat(257) }), null)
+
+    // Manual mode strips privateTopic, publicTransport, wsUrl, turnUrl, turnKey
+    const manualCfg = normalizeRoomConfig({
+      room: 'offline-1',
+      pass: 'secret',
+      privateTopic: true,
+      publicTransport: 'nostr',
+      mode: 'manual',
+      wsUrl: 'wss://relay.example/ws',
+      turnUrl: 'https://turn.example',
+      turnKey: 'k'
+    })
+    assert.equal(manualCfg.mode, 'manual')
+    assert.equal(manualCfg.privateTopic, false)
+    assert.equal(manualCfg.publicTransport, 'auto')
+    assert.equal(manualCfg.wsUrl, '')
+    assert.equal(manualCfg.turnUrl, '')
+    assert.equal(manualCfg.turnKey, '')
+
+    // Round-trip compact #c= invite
+    const hash = encodeInvite({
+      room: 'room-42',
+      pass: 'pw123',
+      privateTopic: true,
+      publicTransport: 'nostr',
+      wsUrl: 'wss://ws.example/ws',
+      turnUrl: 'https://turn.example/cred',
+      turnKey: 'tok'
+    })
+    const decoded = decodeInvite(new URLSearchParams(hash))
+    assert.equal(decoded.room, 'room-42')
+    assert.equal(decoded.hasRoom, true)
+    assert.equal(decoded.hasPass, true)
+    assert.equal(decoded.privateTopic, true)
+    assert.equal(decoded.publicTransport, 'nostr')
+    assert.equal(decoded.wsUrl, 'wss://ws.example/ws')
+    assert.equal(decoded.hasTurn, true)
+    assert.equal(decoded.turnKey, 'tok')
+
+    // Legacy #relay= rejects >256 chars cleanly instead of keeping oversized string
+    const legacyLong = decodeInvite(
+      new URLSearchParams({ room: 'r1', relay: 'wss://a.example/' + 'x'.repeat(300) })
+    )
+    assert.equal(legacyLong.relay, undefined)
+
+    // Malformed #c= returns null cleanly
+    assert.equal(decodeInvite(new URLSearchParams('c=!!!bad!!!')), null)
+
+    // validateRelayUrl allows wss:// and ws://localhost only, rejects credentials/fragments
+    assert.equal(validateRelayUrl('wss://relay.example/ws'), 'wss://relay.example/ws')
+    assert.equal(validateRelayUrl('ws://localhost:8080/ws'), 'ws://localhost:8080/ws')
+    assert.throws(() => validateRelayUrl('ws://evil.example/ws'), Error)
+    assert.throws(() => validateRelayUrl('wss://u:p@relay.example/ws'), Error)
+    assert.throws(() => validateRelayUrl('wss://relay.example/ws#frag'), Error)
+  })
+
+  it('pickSignaling routes manual, custom wsUrl (observing tabs), relayUrl, and localhost fallback safely', () => {
+    const manualRes = pickSignaling({
+      useManual: true,
+      onManualOutgoing() {}
+    })
+    assert.ok(manualRes.manual)
+    assert.equal(manualRes.effectivePrivateTopic, false)
+
+    // Custom wsUrl validates protocol and attaches tabs observer cleanly
+    assert.throws(
+      () =>
+        pickSignaling({
+          useManual: false,
+          wsUrl: 'ws://remote.example/ws',
+          env: {
+            origin: 'https://app.example',
+            protocol: 'https:',
+            hostname: 'app.example',
+            href: 'https://app.example/',
+            canEncrypt: true
+          }
+        }),
+      Error
+    )
+    const wsRes = pickSignaling({
+      useManual: false,
+      wsUrl: 'wss://relay.example/ws',
+      password: 'pw',
+      privateTopic: true,
+      onTransportChange() {},
+      env: {
+        origin: 'https://app.example',
+        protocol: 'https:',
+        hostname: 'app.example',
+        href: 'https://app.example/',
+        canEncrypt: true
+      }
+    })
+    assert.equal(wsRes.effectivePrivateTopic, true)
+    assert.equal(typeof wsRes.signaling, 'function')
+
+    // Localhost autoSignaling degrades safely when BroadcastChannel throws SecurityError
+    const prevBC = globalThis.BroadcastChannel
+    globalThis.BroadcastChannel = class {
+      constructor() {
+        throw new Error('SecurityError')
+      }
+    }
+    try {
+      const localRes = pickSignaling({
+        useManual: false,
+        publicTransport: 'auto',
+        env: {
+          origin: 'http://localhost:8080',
+          protocol: 'http:',
+          hostname: 'localhost',
+          href: 'http://localhost:8080/',
+          canEncrypt: true
+        }
+      })
+      assert.equal(typeof localRes.signaling, 'function')
+    } finally {
+      globalThis.BroadcastChannel = prevBC
+    }
   })
 })

@@ -1,8 +1,8 @@
 // Setup form, saved session / invite hydration, identity preview, manual exchange UI, & clipboard.
 
+import { sanitizeName } from './codec.js'
 import {
   canEncryptSignaling,
-  canUseIdentity,
   clearSavedTurn,
   clearSession,
   decodeInvite,
@@ -10,7 +10,9 @@ import {
   loadSavedName,
   loadSavedTurn,
   loadSession,
-  randomRoomSuffix
+  normalizeRoomConfig,
+  randomRoomSuffix,
+  validateRoomName
 } from './session.js'
 
 export function createSetupController({
@@ -29,7 +31,7 @@ export function createSetupController({
 
   function renderIdentityPreview() {
     const group = el('identityGroup')
-    if (!canUseIdentity()) {
+    if (!canEncryptSignaling()) {
       group.hidden = true
       return
     }
@@ -46,7 +48,7 @@ export function createSetupController({
   }
 
   async function ensureIdentity(forceNew = false) {
-    if (!canUseIdentity()) {
+    if (!canEncryptSignaling()) {
       renderIdentityPreview()
       return undefined
     }
@@ -56,17 +58,22 @@ export function createSetupController({
   }
 
   function updateAdvancedSummary() {
+    const hasRelay = Boolean(activeRelay)
     const configured =
+      hasRelay ||
       el('privateTopic').checked ||
       el('publicTransport').value !== 'auto' ||
       el('turnUrl').value.trim().length > 0 ||
       el('wsUrl').value.trim().length > 0
-    el('advancedSummary').textContent = configured
+    const summary = el('advancedSummary')
+    summary.textContent = configured
       ? 'Advanced (Privacy, TURN & WebSocket · configured)'
       : 'Advanced (Privacy, TURN & WebSocket)'
+    if (hasRelay) summary.title = 'Custom relay override: ' + activeRelay
+    else summary.removeAttribute('title')
   }
 
-  function syncPrivateTopicAvailability() {
+  function syncPrivateTopicAvailability(updateSummary = true) {
     const checkbox = el('privateTopic')
     const allowed =
       !activeMode &&
@@ -75,7 +82,7 @@ export function createSetupController({
       el('password').value.trim().length > 0
     checkbox.disabled = !allowed
     if (!allowed && checkbox.checked) checkbox.checked = false
-    updateAdvancedSummary()
+    if (updateSummary) updateAdvancedSummary()
   }
 
   function updateModeToggleHref() {
@@ -94,7 +101,7 @@ export function createSetupController({
     el('advanced').hidden = activeMode
   }
 
-  function applyPasswordAvailability() {
+  function applyPasswordAvailability(updateSummary = true) {
     const passwordSupported = activeMode || canEncryptSignaling()
     el('password').disabled = !passwordSupported
     el('togglePassword').disabled = !passwordSupported
@@ -107,37 +114,96 @@ export function createSetupController({
     } else {
       el('passwordNote').hidden = true
     }
-    syncPrivateTopicAvailability()
+    syncPrivateTopicAvailability(updateSummary)
     return passwordSupported
   }
 
-  function applySavedSessionToForm(saved) {
-    activeMode = saved.mode === 'manual'
-    activeRelay = saved.relay || null
-    el('name').value = saved.room
-    const passwordSupported = applyPasswordAvailability()
-    el('password').value = passwordSupported ? saved.pass : ''
-    el('privateTopic').checked = Boolean(saved.privateTopic && passwordSupported && saved.pass)
+  function applyConfigToForm(
+    config,
+    { generateDefaultPassword = false, allowSavedTurnFallback = false } = {}
+  ) {
+    activeMode = config?.mode === 'manual'
+    activeRelay = config?.relay || null
+    el('name').value = config?.room || 'room-' + randomRoomSuffix()
+
+    const passwordSupported = applyPasswordAvailability(false)
+    if (passwordSupported) {
+      if (config?.hasPass ?? (config && typeof config.pass === 'string')) {
+        el('password').value = config.pass
+      } else if (generateDefaultPassword && !activeMode && canEncryptSignaling()) {
+        el('password').value = generatePassword()
+      } else {
+        el('password').value = ''
+      }
+    }
+
+    el('privateTopic').checked = Boolean(
+      config?.privateTopic && !activeMode && el('password').value.trim().length > 0
+    )
     el('publicTransport').value =
-      saved.publicTransport === 'nostr' || saved.publicTransport === 'mqtt'
-        ? saved.publicTransport
+      !activeMode && (config?.publicTransport === 'nostr' || config?.publicTransport === 'mqtt')
+        ? config.publicTransport
         : 'auto'
-    syncPrivateTopicAvailability()
-    el('wsUrl').value = saved.wsUrl || ''
-    if (saved.turnUrl) {
-      el('turnUrl').value = saved.turnUrl
-      el('turnKey').value = saved.turnKey || ''
-      const remembered = loadSavedTurn()
+    syncPrivateTopicAvailability(false)
+    el('wsUrl').value = config?.wsUrl || ''
+
+    // Atomic (turnUrl, turnKey) handling: invite tu/tk never mixes with localStorage key.
+    if (config?.turnUrl) {
+      el('turnUrl').value = config.turnUrl
+      el('turnKey').value = config.turnKey || ''
+      const remembered = allowSavedTurnFallback ? null : loadSavedTurn()
       el('rememberTurn').checked = Boolean(
-        remembered && remembered.url === saved.turnUrl && remembered.key === (saved.turnKey || '')
+        remembered && remembered.url === config.turnUrl && remembered.key === (config.turnKey || '')
       )
+    } else if (allowSavedTurnFallback) {
+      const remembered = loadSavedTurn()
+      if (remembered) {
+        el('turnUrl').value = remembered.url
+        el('turnKey').value = remembered.key
+        el('rememberTurn').checked = true
+      } else {
+        el('turnUrl').value = ''
+        el('turnKey').value = ''
+        el('rememberTurn').checked = false
+      }
     } else {
       el('turnUrl').value = ''
       el('turnKey').value = ''
       el('rememberTurn').checked = false
     }
+
     updateAdvancedSummary()
     updateModeToggleHref()
+  }
+
+  function readJoinRequest(roomOverride) {
+    const room = validateRoomName((roomOverride ?? el('name').value).trim())
+    const pass = el('password').disabled ? '' : el('password').value.trim()
+    const rawTransport = el('publicTransport').value
+    const config = normalizeRoomConfig({
+      room,
+      pass,
+      privateTopic: Boolean(
+        !activeMode && pass && !el('privateTopic').disabled && el('privateTopic').checked
+      ),
+      publicTransport:
+        !activeMode && (rawTransport === 'nostr' || rawTransport === 'mqtt')
+          ? rawTransport
+          : 'auto',
+      mode: activeMode ? 'manual' : undefined,
+      relay: activeRelay || undefined,
+      wsUrl: activeMode ? '' : el('wsUrl').value.trim(),
+      turnUrl: activeMode ? '' : el('turnUrl').value.trim(),
+      turnKey: activeMode ? '' : el('turnKey').value.trim()
+    })
+    if (!config) {
+      throw new Error('Invalid room configuration (check field lengths)')
+    }
+    return {
+      config,
+      displayName: sanitizeName(el('displayName').value),
+      rememberTurn: !activeMode && el('rememberTurn').checked
+    }
   }
 
   function fallbackCopyText(text) {
@@ -182,6 +248,15 @@ export function createSetupController({
         button.textContent = button.dataset.label
       }, 1500)
     )
+  }
+
+  function clearCopyTimers() {
+    for (const [buttonId, timer] of copyTimers) {
+      clearTimeout(timer)
+      const btn = el(buttonId)
+      if (btn?.dataset.label) btn.textContent = btn.dataset.label
+    }
+    copyTimers.clear()
   }
 
   function renderRecipients() {
@@ -236,11 +311,17 @@ export function createSetupController({
       })
   }
 
+  // Toggle automatic <-> offline manual mode in-place without reloading the page or stripping the password.
   el('modeToggle').onclick = (event) => {
     event.preventDefault()
     clearSession()
-    location.hash = el('modeToggle').getAttribute('href').slice(1)
-    location.reload()
+    activeMode = !activeMode
+    applyPasswordAvailability(false)
+    if (!activeMode && !el('password').disabled && el('password').value.trim().length === 0) {
+      el('password').value = generatePassword()
+    }
+    syncPrivateTopicAvailability(true)
+    updateModeToggleHref()
   }
 
   el('recipient').onchange = syncOutgoingField
@@ -287,20 +368,31 @@ export function createSetupController({
   }
 
   return {
-    getMode: () => activeMode,
-    getRelay: () => activeRelay,
+    readJoinRequest,
     setInviteUrl(url) {
       inviteUrl = url
     },
+    bindManual(manual) {
+      el('contact').value = manual ? manual.contact() : ''
+      el('manual').hidden = !manual
+    },
+    clearManualHint() {
+      el('manualHint').textContent = ''
+    },
     renderIdentityPreview,
     ensureIdentity,
-    applySavedSessionToForm,
+    applySavedSessionToForm(saved) {
+      applyConfigToForm(saved, {
+        generateDefaultPassword: false,
+        allowSavedTurnFallback: false
+      })
+    },
     handleManualOutgoing,
     renderRecipients,
     initForm(onAutoRejoin) {
       el('displayName').value = loadSavedName()
       el('name').addEventListener('input', updateModeToggleHref)
-      el('password').addEventListener('input', syncPrivateTopicAvailability)
+      el('password').addEventListener('input', () => syncPrivateTopicAvailability())
       el('privateTopic').addEventListener('change', updateAdvancedSummary)
       el('publicTransport').addEventListener('change', updateAdvancedSummary)
       el('turnUrl').addEventListener('input', updateAdvancedSummary)
@@ -310,14 +402,7 @@ export function createSetupController({
       })
 
       const invite = decodeInvite(query)
-      const hasRawUrlParams =
-        query.has('c') ||
-        query.has('room') ||
-        query.has('mode') ||
-        query.has('relay') ||
-        query.has('pass')
-
-      if (!hasRawUrlParams) {
+      if (!invite && !query.has('c')) {
         const saved = loadSession()
         if (saved) {
           void onAutoRejoin(saved)
@@ -325,58 +410,23 @@ export function createSetupController({
         }
       }
 
-      activeMode = invite?.mode === 'manual'
-      activeRelay = invite?.relay || null
-      const hasRoomInUrl = Boolean(invite && (invite.hasRoom ?? Boolean(invite.room)))
-      el('name').value = invite?.room || 'room-' + randomRoomSuffix()
-
-      const passwordSupported = applyPasswordAvailability()
-      if (passwordSupported) {
-        if (invite?.hasPass) {
-          el('password').value = invite.pass
-        } else if (!hasRoomInUrl && !activeMode && canEncryptSignaling()) {
-          el('password').value = generatePassword()
-        } else {
-          el('password').value = ''
-        }
-      }
-      el('privateTopic').checked = Boolean(
-        invite?.privateTopic && !activeMode && el('password').value.trim().length > 0
-      )
-      el('publicTransport').value =
-        !activeMode && (invite?.publicTransport === 'nostr' || invite?.publicTransport === 'mqtt')
-          ? invite.publicTransport
-          : 'auto'
-      syncPrivateTopicAvailability()
-      el('wsUrl').value = invite?.wsUrl || ''
-
-      // Atomic (turnUrl, turnKey) handling: invite tu/tk never mixes with localStorage key.
-      if (invite?.hasTurn) {
-        el('turnUrl').value = invite.turnUrl
-        el('turnKey').value = invite.turnKey
-        el('rememberTurn').checked = false
-      } else {
-        const remembered = loadSavedTurn()
-        if (remembered) {
-          el('turnUrl').value = remembered.url
-          el('turnKey').value = remembered.key
-          el('rememberTurn').checked = true
-        } else {
-          el('turnUrl').value = ''
-          el('turnKey').value = ''
-          el('rememberTurn').checked = false
-        }
-      }
-
-      updateAdvancedSummary()
-      updateModeToggleHref()
+      applyConfigToForm(invite, {
+        generateDefaultPassword: !invite?.hasRoom,
+        allowSavedTurnFallback: !invite?.hasTurn
+      })
     },
     resetSessionUi() {
+      clearCopyTimers()
+      activeRelay = null
+      inviteUrl = ''
       replies.clear()
       el('recipient').replaceChildren()
       for (const id of ['outgoing', 'incoming', 'contact']) el(id).value = ''
+      el('manual').hidden = true
       el('manualHint').textContent = ''
       el('error').textContent = ''
+      updateAdvancedSummary()
+      updateModeToggleHref()
     }
   }
 }

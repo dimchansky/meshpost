@@ -8,9 +8,9 @@ import { connectMesh, createIdentityStore, fetchTurnCredentials, maxFileBytes } 
 import { createPeersController } from './peers.js'
 import {
   canEncryptSignaling,
-  canUseIdentity,
   clearSession,
   encodeInvite,
+  loadSavedMicDevice,
   loadSession,
   safeLocal,
   saveName,
@@ -212,7 +212,7 @@ async function tryAutoRejoin(saved) {
   }
 }
 
-async function connectRoom(name) {
+async function connectRoom(nameOverride) {
   if (joining || mesh) return
   joining = true
   const joinBtn = el('joinBtn')
@@ -222,31 +222,19 @@ async function connectRoom(name) {
 
   const controller = new AbortController()
   connectAbort = controller
+  let nextMesh = null
 
   try {
-    if (!/^[a-zA-Z0-9_-]{1,64}$/.test(name)) {
-      throw new Error('Room name must be 1 to 64 letters, digits, hyphens, or underscores')
-    }
-    const useManual = setup.getMode()
-    const relayUrl = setup.getRelay()
-    const wsUrl = useManual ? '' : el('wsUrl').value.trim()
-    const pass = el('password').disabled ? '' : el('password').value.trim()
-    const privateTopic = Boolean(
-      !useManual && pass && !el('privateTopic').disabled && el('privateTopic').checked
-    )
-    const rawTransport = el('publicTransport').value
-    const publicTransport =
-      !useManual && (rawTransport === 'nostr' || rawTransport === 'mqtt') ? rawTransport : 'auto'
-    const turnUrl = useManual ? '' : el('turnUrl').value.trim()
-    const turnKey = useManual || !turnUrl ? '' : el('turnKey').value.trim()
-    myName = sanitizeName(el('displayName').value)
+    const { config, displayName, rememberTurn } = setup.readJoinRequest(nameOverride)
+    const useManual = config.mode === 'manual'
+    myName = displayName
     saveName(myName)
 
     let turnConfig
-    if (turnUrl) {
+    if (config.turnUrl) {
       try {
-        turnConfig = await fetchTurnCredentials(turnUrl, {
-          ...(turnKey ? { accessKey: turnKey } : {}),
+        turnConfig = await fetchTurnCredentials(config.turnUrl, {
+          ...(config.turnKey ? { accessKey: config.turnKey } : {}),
           signal: controller.signal
         })
       } catch (error) {
@@ -256,28 +244,27 @@ async function connectRoom(name) {
       if (controller.signal.aborted) return
     }
 
-    if (!useManual && el('rememberTurn').checked) {
-      saveTurnSettings(turnUrl, turnKey)
+    if (rememberTurn) {
+      saveTurnSettings(config.turnUrl, config.turnKey)
     }
 
-    const identity = canUseIdentity()
-      ? await setup.ensureIdentity().catch(() => undefined)
-      : undefined
+    const identity = await setup.ensureIdentity().catch(() => undefined)
     if (controller.signal.aborted) return
 
     peers.clearTransports()
     roomJoinedAt = performance.now()
-    mesh = connectMesh(
+    nextMesh = connectMesh(
       {
-        roomName: name,
-        password: pass,
-        privateTopic,
-        publicTransport,
+        roomName: config.room,
+        password: config.pass,
+        privateTopic: config.privateTopic,
+        publicTransport: config.publicTransport,
         useManual,
-        relayUrl,
-        wsUrl,
+        relayUrl: config.relay,
+        wsUrl: config.wsUrl,
         turnConfig,
         identity,
+        micDeviceId: loadSavedMicDevice(),
         initialPresence: { name: myName, ...canvas.getToolState() }
       },
       {
@@ -287,7 +274,7 @@ async function connectRoom(name) {
         onError: (err) => handleRoomError(err, Boolean(turnConfig)),
         onPeerJoin(peerId) {
           canvas.markPeerJoin(peerId)
-          if (mesh?.manual) el('manualHint').textContent = ''
+          if (mesh?.manual) setup.clearManualHint()
           const elapsedMs = Math.max(0, Math.round(performance.now() - roomJoinedAt))
           if (!mesh?.manual && elapsedMs < 30_000) peers.recordPeerConnect(peerId, elapsedMs)
           const snapshot = canvas.getMySnapshot()
@@ -360,33 +347,12 @@ async function connectRoom(name) {
       }
     )
 
+    mesh = nextMesh
     voice.attach(mesh.voice)
-    const effectivePrivateTopic = Boolean(mesh.privateTopic)
-    saveSession({
-      room: name,
-      pass,
-      ...(effectivePrivateTopic ? { privateTopic: true } : {}),
-      ...(publicTransport !== 'auto' ? { publicTransport } : {}),
-      ...(useManual ? { mode: 'manual' } : {}),
-      ...(relayUrl ? { relay: relayUrl } : {}),
-      ...(wsUrl ? { wsUrl } : {}),
-      ...(turnUrl ? { turnUrl, turnKey } : {})
-    })
+    const activeConfig = { ...config, privateTopic: Boolean(mesh.privateTopic) }
+    saveSession(activeConfig)
 
-    const nextInviteUrl =
-      location.href.split('#')[0] +
-      '#' +
-      encodeInvite({
-        room: name,
-        pass,
-        privateTopic: effectivePrivateTopic,
-        publicTransport,
-        mode: useManual ? 'manual' : undefined,
-        relay: relayUrl,
-        wsUrl,
-        turnUrl,
-        turnKey
-      })
+    const nextInviteUrl = location.href.split('#')[0] + '#' + encodeInvite(activeConfig)
     setup.setInviteUrl(nextInviteUrl)
     try {
       history.replaceState(null, '', location.pathname + location.search)
@@ -394,16 +360,23 @@ async function connectRoom(name) {
       // Ignore history restrictions on opaque origins.
     }
 
-    el('invite').href = nextInviteUrl
-    el('invite').target = '_blank'
-    el('invite').rel = 'noopener'
-    el('invite').hidden = useManual
+    const inviteEl = el('invite')
+    inviteEl.href = nextInviteUrl
+    inviteEl.target = '_blank'
+    inviteEl.rel = 'noopener'
+    inviteEl.hidden = useManual
+    inviteEl.title = activeConfig.turnKey
+      ? activeConfig.pass
+        ? 'Invite link (includes room password and TURN access key)'
+        : 'Invite link (includes TURN access key)'
+      : 'Invite link for this room'
     el('copyInvite').hidden = useManual
+    el('copyInvite').title = inviteEl.title
     el('shareInvite').hidden = useManual || typeof navigator.share !== 'function'
     const lockBadge = el('lockBadge')
-    lockBadge.hidden = !pass
-    if (pass) {
-      if (effectivePrivateTopic) {
+    lockBadge.hidden = !activeConfig.pass
+    if (activeConfig.pass) {
+      if (activeConfig.privateTopic) {
         lockBadge.textContent = 'E2E · Private'
         lockBadge.title = 'Signaling is E2E encrypted and room topic is cryptographically hidden'
       } else if (!useManual && canEncryptSignaling()) {
@@ -415,8 +388,8 @@ async function connectRoom(name) {
       }
     }
     el('turnBadge').hidden = !turnConfig
-    el('contact').value = mesh.manual?.contact() ?? ''
-    el('roomTitle').textContent = name
+    setup.bindManual(mesh.manual)
+    el('roomTitle').textContent = activeConfig.room
     const myIdEl = el('myId')
     if (mesh.userId) {
       myIdEl.textContent = 'Your peer ID: ' + mesh.id + ' · ✓ ID ' + mesh.userId.slice(0, 8)
@@ -425,7 +398,6 @@ async function connectRoom(name) {
       myIdEl.textContent = 'Your peer ID: ' + mesh.id
       myIdEl.removeAttribute('title')
     }
-    el('manual').hidden = !mesh.manual
     el('setupCard').hidden = true
     el('session').hidden = false
     el('message').focus()
@@ -433,6 +405,17 @@ async function connectRoom(name) {
     canvas.updateButtons()
     peers.startStatsPolling()
     renderStatus()
+  } catch (error) {
+    if (nextMesh) {
+      voice.reset()
+      nextMesh.leave()
+      if (mesh === nextMesh) mesh = null
+      el('turnBadge').hidden = true
+      setup.resetSessionUi()
+      el('setupCard').hidden = false
+      el('session').hidden = true
+    }
+    throw error
   } finally {
     if (connectAbort === controller) connectAbort = null
     joining = false

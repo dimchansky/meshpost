@@ -7046,7 +7046,7 @@ test('v0.5.0 Step 6: publicSignaling onTransportChange, wsSignaling timeout/clos
     await pg.locator('#wsUrl').fill(`${wsUrl}?token=super-secret-query`)
     await pg.locator('#joinBtn').click()
     await expect(pg.locator('#transportBadge')).toBeVisible()
-    await expect(pg.locator('#transportBadge')).toHaveText('WS')
+    await expect(pg.locator('#transportBadge')).toHaveText('WS · Tabs')
     const sanitizedTitle = await pg.locator('#transportBadge').getAttribute('title')
     expect(sanitizedTitle).toContain('/ws): online')
     expect(sanitizedTitle).not.toContain('super-secret-query')

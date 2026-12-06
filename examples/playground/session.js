@@ -1,10 +1,20 @@
-// Session persistence, compact #c= invite URLs, safe storage helpers, and relay URL validation.
+// Session persistence, canonical RoomConfig normalization, compact #c= invite URLs,
+// safe storage helpers, and relay URL validation.
 
 import { decoder, encoder, sanitizeName } from './codec.js'
 
 const sessionStorageKey = 'meshpost-session'
 const turnStorageKey = 'meshpost-turn'
 const micDeviceStorageKey = 'meshpost-mic-device'
+
+export const roomNamePattern = /^[a-zA-Z0-9_-]{1,64}$/
+
+export function validateRoomName(name) {
+  if (typeof name !== 'string' || !roomNamePattern.test(name)) {
+    throw new Error('Room name must be 1 to 64 letters, digits, hyphens, or underscores')
+  }
+  return name
+}
 
 function safeStorage(getStore) {
   return {
@@ -52,14 +62,23 @@ export function canEncryptSignaling() {
   return Boolean(globalThis.crypto?.subtle)
 }
 
-export const canUseIdentity = canEncryptSignaling
+function bytesToBase64Url(bytes) {
+  let binary = ''
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i])
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+}
+
+function fromBase64Url(encoded) {
+  const base64 = encoded.replace(/-/g, '+').replace(/_/g, '/')
+  const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4)
+  const binary = atob(padded)
+  const bytes = new Uint8Array(binary.length)
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
+  return decoder.decode(bytes)
+}
 
 export function generatePassword() {
-  const bytes = crypto.getRandomValues(new Uint8Array(12))
-  return btoa(String.fromCharCode(...bytes))
-    .replace(/\+/g, '-')
-    .replace(/\//g, '_')
-    .replace(/=+$/, '')
+  return bytesToBase64Url(crypto.getRandomValues(new Uint8Array(12)))
 }
 
 export function isLocalHost(host) {
@@ -95,47 +114,114 @@ export function saveName(name) {
   else safeLocal.remove('meshpost-name')
 }
 
-function toBase64Url(text) {
-  const bytes = encoder.encode(text)
-  let binary = ''
-  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i])
-  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+/**
+ * Validate and normalize the canonical 9-field Playground RoomConfig.
+ * Returns `null` if any required/present field violates its type or length invariant.
+ */
+export function normalizeRoomConfig(raw, { requireRoom = true } = {}) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const room = raw.room ?? ''
+  if (typeof room !== 'string') return null
+  if (requireRoom) {
+    if (!roomNamePattern.test(room)) return null
+  } else if (room.length > 0 && !roomNamePattern.test(room)) {
+    return null
+  }
+
+  const pass = raw.pass ?? ''
+  if (typeof pass !== 'string' || pass.length > 64) return null
+
+  const rawMode = raw.mode
+  if (rawMode !== undefined && rawMode !== null && rawMode !== '' && rawMode !== 'manual') {
+    return null
+  }
+  const isManual = rawMode === 'manual'
+
+  const rawPrivateTopic = raw.privateTopic
+  if (rawPrivateTopic !== undefined && typeof rawPrivateTopic !== 'boolean') return null
+
+  const rawTransport = raw.publicTransport
+  if (
+    rawTransport !== undefined &&
+    rawTransport !== 'auto' &&
+    rawTransport !== 'nostr' &&
+    rawTransport !== 'mqtt'
+  ) {
+    return null
+  }
+
+  const rawRelay = raw.relay
+  if (
+    rawRelay !== undefined &&
+    rawRelay !== null &&
+    (typeof rawRelay !== 'string' || rawRelay.length > 256)
+  ) {
+    return null
+  }
+  const relay = typeof rawRelay === 'string' && rawRelay.length > 0 ? rawRelay : undefined
+
+  const rawWsUrl = raw.wsUrl
+  if (
+    rawWsUrl !== undefined &&
+    rawWsUrl !== null &&
+    (typeof rawWsUrl !== 'string' || rawWsUrl.length > 256)
+  ) {
+    return null
+  }
+  const wsUrl = !isManual && typeof rawWsUrl === 'string' ? rawWsUrl : ''
+
+  const rawTurnUrl = raw.turnUrl
+  if (
+    rawTurnUrl !== undefined &&
+    rawTurnUrl !== null &&
+    (typeof rawTurnUrl !== 'string' || rawTurnUrl.length > 256)
+  ) {
+    return null
+  }
+  const rawTurnKey = raw.turnKey
+  if (
+    rawTurnKey !== undefined &&
+    rawTurnKey !== null &&
+    (typeof rawTurnKey !== 'string' || rawTurnKey.length > 128)
+  ) {
+    return null
+  }
+  const turnUrl = !isManual && typeof rawTurnUrl === 'string' ? rawTurnUrl : ''
+  const turnKey = turnUrl && typeof rawTurnKey === 'string' ? rawTurnKey : ''
+
+  return {
+    room,
+    pass,
+    privateTopic: Boolean(rawPrivateTopic && pass && !isManual),
+    publicTransport:
+      !isManual && (rawTransport === 'nostr' || rawTransport === 'mqtt') ? rawTransport : 'auto',
+    ...(isManual ? { mode: 'manual' } : {}),
+    ...(relay ? { relay } : {}),
+    wsUrl,
+    turnUrl,
+    turnKey
+  }
 }
 
-function fromBase64Url(encoded) {
-  const base64 = encoded.replace(/-/g, '+').replace(/_/g, '/')
-  const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4)
-  const binary = atob(padded)
-  const bytes = new Uint8Array(binary.length)
-  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
-  return decoder.decode(bytes)
-}
-
-export function encodeInvite({
-  room: roomName,
-  pass,
-  privateTopic,
-  publicTransport,
-  mode,
-  relay,
-  wsUrl,
-  turnUrl,
-  turnKey
-}) {
-  const payload = { r: roomName }
-  if (pass) {
-    payload.p = pass
-    if (privateTopic && mode !== 'manual') payload.pt = 1
+export function encodeInvite(rawConfig) {
+  const cfg = normalizeRoomConfig(rawConfig)
+  if (!cfg) throw new Error('Invalid room configuration')
+  const payload = { r: cfg.room }
+  if (cfg.pass) {
+    payload.p = cfg.pass
+    if (cfg.privateTopic) payload.pt = 1
   }
-  if (mode === 'manual') payload.m = 'manual'
-  else if (publicTransport === 'nostr' || publicTransport === 'mqtt') payload.tr = publicTransport
-  if (relay) payload.rl = relay
-  if (wsUrl && mode !== 'manual') payload.ws = wsUrl
-  if (turnUrl && mode !== 'manual') {
-    payload.tu = turnUrl
-    if (turnKey) payload.tk = turnKey
+  if (cfg.mode === 'manual') payload.m = 'manual'
+  else if (cfg.publicTransport === 'nostr' || cfg.publicTransport === 'mqtt') {
+    payload.tr = cfg.publicTransport
   }
-  return 'c=' + toBase64Url(JSON.stringify(payload))
+  if (cfg.relay) payload.rl = cfg.relay
+  if (cfg.wsUrl) payload.ws = cfg.wsUrl
+  if (cfg.turnUrl) {
+    payload.tu = cfg.turnUrl
+    if (cfg.turnKey) payload.tk = cfg.turnKey
+  }
+  return 'c=' + bytesToBase64Url(encoder.encode(JSON.stringify(payload)))
 }
 
 export function decodeInvite(params) {
@@ -145,35 +231,24 @@ export function decodeInvite(params) {
     try {
       const parsed = JSON.parse(fromBase64Url(raw))
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
-      if (typeof parsed.r !== 'string' || parsed.r.length === 0 || parsed.r.length > 64) return null
-      if (parsed.p !== undefined && (typeof parsed.p !== 'string' || parsed.p.length > 64))
-        return null
       if (parsed.pt !== undefined && parsed.pt !== 1) return null
-      if (parsed.m !== undefined && parsed.m !== 'manual') return null
-      if (parsed.tr !== undefined && parsed.tr !== 'nostr' && parsed.tr !== 'mqtt') return null
-      if (parsed.rl !== undefined && (typeof parsed.rl !== 'string' || parsed.rl.length > 256))
-        return null
-      if (parsed.ws !== undefined && (typeof parsed.ws !== 'string' || parsed.ws.length > 256))
-        return null
-      if (parsed.tu !== undefined && (typeof parsed.tu !== 'string' || parsed.tu.length > 256))
-        return null
-      if (parsed.tk !== undefined && (typeof parsed.tk !== 'string' || parsed.tk.length > 128))
-        return null
-      return {
+      const normalized = normalizeRoomConfig({
         room: parsed.r,
-        pass: parsed.p ?? '',
+        pass: parsed.p,
+        privateTopic: parsed.pt === 1,
+        publicTransport: parsed.tr,
+        mode: parsed.m,
+        relay: parsed.rl,
+        wsUrl: parsed.ws,
+        turnUrl: parsed.tu,
+        turnKey: parsed.tk
+      })
+      if (!normalized) return null
+      return {
+        ...normalized,
+        hasRoom: true,
         hasPass: parsed.p !== undefined,
-        privateTopic: Boolean(parsed.pt === 1 && parsed.p && parsed.m !== 'manual'),
-        publicTransport:
-          parsed.m !== 'manual' && (parsed.tr === 'nostr' || parsed.tr === 'mqtt')
-            ? parsed.tr
-            : 'auto',
-        mode: parsed.m === 'manual' ? 'manual' : undefined,
-        relay: parsed.rl || undefined,
-        wsUrl: parsed.ws || '',
-        hasTurn: typeof parsed.tu === 'string' && parsed.tu.length > 0,
-        turnUrl: parsed.tu || '',
-        turnKey: parsed.tu ? parsed.tk || '' : ''
+        hasTurn: normalized.turnUrl.length > 0
       }
     } catch {
       return null
@@ -182,19 +257,22 @@ export function decodeInvite(params) {
   const hasLegacy =
     params.has('room') || params.has('mode') || params.has('relay') || params.has('pass')
   if (!hasLegacy) return null
+  const rawRelay = params.get('relay') || undefined
+  const normalized = normalizeRoomConfig(
+    {
+      room: params.get('room') || '',
+      pass: params.get('pass') || '',
+      mode: params.get('mode') === 'manual' ? 'manual' : undefined,
+      relay: rawRelay && rawRelay.length <= 256 ? rawRelay : undefined
+    },
+    { requireRoom: false }
+  )
+  if (!normalized) return null
   return {
-    room: params.get('room') || '',
-    hasRoom: params.has('room'),
-    pass: params.get('pass') || '',
+    ...normalized,
+    hasRoom: normalized.room.length > 0,
     hasPass: params.has('pass'),
-    privateTopic: false,
-    publicTransport: 'auto',
-    mode: params.get('mode') === 'manual' ? 'manual' : undefined,
-    relay: params.get('relay') || undefined,
-    wsUrl: '',
-    hasTurn: false,
-    turnUrl: '',
-    turnKey: ''
+    hasTurn: false
   }
 }
 
@@ -253,8 +331,22 @@ export function clearSession() {
   safeSession.remove(sessionStorageKey)
 }
 
-export function saveSession(session) {
-  safeSession.set(sessionStorageKey, JSON.stringify(session))
+export function saveSession(rawConfig) {
+  const cfg = normalizeRoomConfig(rawConfig)
+  if (!cfg) return
+  safeSession.set(
+    sessionStorageKey,
+    JSON.stringify({
+      room: cfg.room,
+      pass: cfg.pass,
+      ...(cfg.privateTopic ? { privateTopic: true } : {}),
+      ...(cfg.publicTransport !== 'auto' ? { publicTransport: cfg.publicTransport } : {}),
+      ...(cfg.mode === 'manual' ? { mode: 'manual' } : {}),
+      ...(cfg.relay ? { relay: cfg.relay } : {}),
+      ...(cfg.wsUrl ? { wsUrl: cfg.wsUrl } : {}),
+      ...(cfg.turnUrl ? { turnUrl: cfg.turnUrl, turnKey: cfg.turnKey } : {})
+    })
+  )
 }
 
 export function loadSession() {
@@ -262,46 +354,12 @@ export function loadSession() {
   if (!raw) return null
   try {
     const parsed = JSON.parse(raw)
-    if (
-      !parsed ||
-      typeof parsed !== 'object' ||
-      typeof parsed.room !== 'string' ||
-      parsed.room.length === 0 ||
-      parsed.room.length > 64 ||
-      typeof parsed.pass !== 'string' ||
-      parsed.pass.length > 64 ||
-      (parsed.privateTopic !== undefined && typeof parsed.privateTopic !== 'boolean') ||
-      (parsed.publicTransport !== undefined &&
-        parsed.publicTransport !== 'auto' &&
-        parsed.publicTransport !== 'nostr' &&
-        parsed.publicTransport !== 'mqtt') ||
-      (parsed.mode !== undefined && parsed.mode !== 'manual') ||
-      (parsed.relay !== undefined && typeof parsed.relay !== 'string') ||
-      (parsed.wsUrl !== undefined &&
-        (typeof parsed.wsUrl !== 'string' || parsed.wsUrl.length > 256)) ||
-      (parsed.turnUrl !== undefined &&
-        (typeof parsed.turnUrl !== 'string' || parsed.turnUrl.length > 256)) ||
-      (parsed.turnKey !== undefined &&
-        (typeof parsed.turnKey !== 'string' || parsed.turnKey.length > 128))
-    ) {
+    const normalized = normalizeRoomConfig(parsed)
+    if (!normalized) {
       clearSession()
       return null
     }
-    return {
-      room: parsed.room,
-      pass: parsed.pass,
-      ...(parsed.privateTopic && parsed.pass && parsed.mode !== 'manual'
-        ? { privateTopic: true }
-        : {}),
-      ...(parsed.mode !== 'manual' &&
-      (parsed.publicTransport === 'nostr' || parsed.publicTransport === 'mqtt')
-        ? { publicTransport: parsed.publicTransport }
-        : {}),
-      ...(parsed.mode === 'manual' ? { mode: 'manual' } : {}),
-      ...(parsed.relay ? { relay: parsed.relay } : {}),
-      ...(parsed.wsUrl ? { wsUrl: parsed.wsUrl } : {}),
-      ...(parsed.turnUrl ? { turnUrl: parsed.turnUrl, turnKey: parsed.turnKey || '' } : {})
-    }
+    return normalized
   } catch {
     clearSession()
     return null
