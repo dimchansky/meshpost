@@ -1,12 +1,13 @@
 import { combineSignaling, withLocalTabsInternal } from './combine.js'
 import { mqttSignaling } from './mqtt.js'
 import { nostrSignaling } from './nostr.js'
-import type {
-  Discovery,
-  Signaling,
-  SignalingSession,
-  SignalingState,
-  WebSocketConstructor
+import {
+  observeSignaling,
+  type Discovery,
+  type Signaling,
+  type SignalingSession,
+  type SignalingState,
+  type WebSocketConstructor
 } from './signaling.js'
 import { optionalWsSignaling } from './ws.js'
 
@@ -87,72 +88,22 @@ function validateTimeoutMs(value: number, label: string): void {
   }
 }
 
-function notifyTransport(
-  callback: (event: PublicTransportEvent) => void,
-  event: PublicTransportEvent
-): void {
-  try {
-    callback(event)
-  } catch (error) {
-    if (typeof globalThis.reportError === 'function') {
-      globalThis.reportError(error)
-    } else {
-      queueMicrotask(() => {
-        throw error
-      })
-    }
-  }
-}
-
 function observeTransport(
   adapter: Signaling,
   transport: PublicTransportKind,
   onTransportChange: (event: PublicTransportEvent) => void,
   url?: string
 ): Signaling {
-  return (discovery: Discovery): SignalingSession => {
-    let lastState: SignalingState | undefined
-    let closed = false
-
-    const emit = (state: SignalingState, reason?: string) => {
-      if (state === lastState) return
-      lastState = state
-      notifyTransport(
-        onTransportChange,
-        Object.freeze({
-          transport,
-          ...(url !== undefined ? { url } : {}),
-          state,
-          ...(reason !== undefined ? { reason } : {})
-        })
-      )
-    }
-
-    const session = adapter({
-      ...discovery,
-      status(state, reason) {
-        if (closed) return
-        emit(state, reason)
-        discovery.status(state, reason)
-      }
-    })
-
-    if (!closed && lastState === undefined) {
-      emit('connecting')
-    }
-
-    return {
-      ...(session.trickle !== undefined ? { trickle: session.trickle } : {}),
-      ...(session.canReach ? { canReach: (peerId: string) => session.canReach!(peerId) } : {}),
-      send: (to, signal) => session.send(to, signal),
-      close() {
-        if (closed) return
-        closed = true
-        session.close()
-        emit('closed')
-      }
-    }
-  }
+  return observeSignaling(adapter, (state, reason) => {
+    onTransportChange(
+      Object.freeze({
+        transport,
+        ...(url !== undefined ? { url } : {}),
+        state,
+        ...(reason !== undefined ? { reason } : {})
+      })
+    )
+  })
 }
 
 function normalizeWsUrls(raw: string | readonly string[] | undefined): string[] {

@@ -201,3 +201,71 @@ export function withLoopbackFallback<T extends Signal>(signal: T): T {
   }
   return index ? { ...signal, sdp: lines.join(eol) } : signal
 }
+
+function reportObserverError(error: unknown): void {
+  if (typeof globalThis.reportError === 'function') {
+    globalThis.reportError(error)
+  } else {
+    queueMicrotask(() => {
+      throw error
+    })
+  }
+}
+
+/**
+ * Decorate any `Signaling` adapter to observe per-session `SignalingState` transitions
+ * (`'connecting'`, `'online'`, `'offline'`, `'closed'`) without altering `Room` or `Discovery`.
+ *
+ * - Deduplicates repeated consecutive states and isolates callback errors via `reportError`.
+ * - Preserves `trickle` and `canReach` on the underlying `SignalingSession`.
+ */
+export function observeSignaling(
+  adapter: Signaling,
+  onChange: (state: SignalingState, reason?: string) => void
+): Signaling {
+  if (typeof adapter !== 'function') {
+    throw new TypeError('Expected a signaling adapter function')
+  }
+  if (typeof onChange !== 'function') {
+    throw new TypeError('Expected an onChange callback function')
+  }
+  return (discovery: Discovery): SignalingSession => {
+    let lastState: SignalingState | undefined
+    let closed = false
+
+    const emit = (state: SignalingState, reason?: string) => {
+      if (state === lastState) return
+      lastState = state
+      try {
+        onChange(state, reason)
+      } catch (error) {
+        reportObserverError(error)
+      }
+    }
+
+    const session = adapter({
+      ...discovery,
+      status(state, reason) {
+        if (closed) return
+        emit(state, reason)
+        discovery.status(state, reason)
+      }
+    })
+
+    if (!closed && lastState === undefined) {
+      emit('connecting')
+    }
+
+    return {
+      ...(session.trickle !== undefined ? { trickle: session.trickle } : {}),
+      ...(session.canReach ? { canReach: (peerId: string) => session.canReach!(peerId) } : {}),
+      send: (to, signal) => session.send(to, signal),
+      close() {
+        if (closed) return
+        closed = true
+        session.close()
+        emit('closed')
+      }
+    }
+  }
+}

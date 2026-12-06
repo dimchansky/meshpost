@@ -1,6 +1,6 @@
 import { createChannel } from './channel.js'
 import { bindAbort, createListeners } from './listeners.js'
-import type { ListenOptions, Room } from './room.js'
+import { isRoomClosed, onRoomClose, type ListenOptions, type Room } from './room.js'
 
 export interface BlobChannelOptions {
   /** Maximum total bytes accepted for a single incoming blob. @default 4194304 (4 MiB) */
@@ -117,8 +117,8 @@ export function createBlobChannel(
   const closeWaiters = new Set<() => void>()
   const internalAbort = new AbortController()
   let nextTransferId = (crypto.getRandomValues(new Uint32Array(1))[0]! & 0x7fff_ffff) + 1
-  const isRoomClosed = () => room.signalingState === 'closed'
-  let closed = isRoomClosed()
+  let closed = isRoomClosed(room)
+  let offRoomClose: (() => void) | undefined
 
   const dropTransfer = (peerId: string, transferId: number) => {
     const byPeer = incoming.get(peerId)
@@ -139,6 +139,8 @@ export function createBlobChannel(
   const shutdown = () => {
     if (closed) return
     closed = true
+    offRoomClose?.()
+    offRoomClose = undefined
     internalAbort.abort()
     for (const byPeer of incoming.values()) {
       for (const entry of byPeer.values()) clearTimeout(entry.timer)
@@ -151,7 +153,7 @@ export function createBlobChannel(
   }
 
   const sendAbort = (peerId: string, transferId: number) => {
-    if (isRoomClosed()) return
+    if (isRoomClosed(room)) return
     const frame = new Uint8Array(abortFrameBytes)
     const view = new DataView(frame.buffer)
     frame[0] = opAbort
@@ -172,7 +174,7 @@ export function createBlobChannel(
         resolve('abort')
         return
       }
-      if (isRoomClosed()) {
+      if (isRoomClosed(room)) {
         resolve('unavailable')
         return
       }
@@ -212,7 +214,7 @@ export function createBlobChannel(
   ): Promise<BlobSendStatus> => {
     const { onProgress, signal } = options
     if (closed || signal?.aborted) return 'aborted'
-    if (isRoomClosed()) return 'unavailable'
+    if (isRoomClosed(room)) return 'unavailable'
     if (bytes.byteLength > maxUint32) return 'too-large'
 
     const transferId = ++nextTransferId >>> 0
@@ -225,7 +227,7 @@ export function createBlobChannel(
         if (started) sendAbort(peerId, transferId)
         return 'aborted'
       }
-      if (isRoomClosed()) return 'unavailable'
+      if (isRoomClosed(room)) return 'unavailable'
 
       const isStart = !started
       const sliceEnd = Math.min(totalBytes, offset + chunkSize)
@@ -272,10 +274,8 @@ export function createBlobChannel(
 
   if (!closed) {
     const internalListen = { signal: internalAbort.signal }
+    offRoomClose = onRoomClose(room, shutdown)
     room.onPeerLeave((peerId) => dropPeerTransfers(peerId), internalListen)
-    room.onSignalingChange((state) => {
-      if (state === 'closed') shutdown()
-    }, internalListen)
 
     channel.onPacket((from, bytes) => {
       if (closed || bytes.byteLength < abortFrameBytes) return
@@ -371,7 +371,7 @@ export function createBlobChannel(
   return {
     name,
     async send(bytes, sendOptions = {}) {
-      if (closed || isRoomClosed()) throw new Error('BlobChannel is closed')
+      if (closed || isRoomClosed(room)) throw new Error('BlobChannel is closed')
       if (!(bytes instanceof Uint8Array)) throw new TypeError('Expected a Uint8Array')
       const targets = sendOptions.to === undefined ? [...room.peers] : [sendOptions.to]
       const results = new Map<string, BlobSendStatus>()

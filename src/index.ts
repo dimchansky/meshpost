@@ -47,6 +47,7 @@ export type {
 export { createVoice, listAudioInputs, onAudioInputsChange } from './voice.js'
 export type {
   AudioInputDevice,
+  AudioInputsChangeOptions,
   MicError,
   MicErrorCode,
   MicStatus,
@@ -68,7 +69,7 @@ export type { OptionalWsSignalingOptions, WsSignalingOptions } from './ws.js'
 export { publicSignaling } from './public.js'
 export type { PublicSignalingOptions, PublicTransportEvent, PublicTransportKind } from './public.js'
 export { combineSignaling, withLocalTabs } from './combine.js'
-export { isSignal, isUuid, withLoopbackFallback } from './signaling.js'
+export { isSignal, isUuid, observeSignaling, withLoopbackFallback } from './signaling.js'
 export type {
   Discovery,
   IceCandidatePayload,

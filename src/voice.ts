@@ -274,25 +274,38 @@ export async function listAudioInputs(): Promise<readonly AudioInputDevice[]> {
   return Object.freeze(result)
 }
 
+/** Options for `onAudioInputsChange()`. */
+export interface AudioInputsChangeOptions extends ListenOptions {
+  /**
+   * Immediately run `listAudioInputs()` and invoke the listener using the same internal epoch
+   * guard as `'devicechange'` events (preventing out-of-order initial vs hot-plug races).
+   * @default false
+   */
+  immediate?: boolean
+}
+
 /**
  * Subscribe to `navigator.mediaDevices` `'devicechange'` events and receive the updated
  * `listAudioInputs()` array (guarded against out-of-order async enumerations and supporting `ListenOptions`).
+ * Pass `{ immediate: true }` to also deliver the initial device list through the same race guard.
  * Returns an idempotent unsubscribe function.
  */
 export function onAudioInputsChange(
   fn: (devices: readonly AudioInputDevice[]) => void,
-  options?: ListenOptions
+  options?: AudioInputsChangeOptions
 ): () => void {
   if (typeof fn !== 'function') throw new TypeError('Expected a listener function')
+  if (options?.immediate !== undefined && typeof options.immediate !== 'boolean') {
+    throw new TypeError('Expected immediate option to be a boolean')
+  }
   const signal = options?.signal
   if (signal?.aborted) return () => {}
-  if (
-    typeof navigator === 'undefined' ||
-    typeof navigator.mediaDevices?.addEventListener !== 'function'
-  ) {
+  const immediate = options?.immediate ?? false
+  const mediaDevices = typeof navigator !== 'undefined' ? navigator.mediaDevices : undefined
+  const canListen = typeof mediaDevices?.addEventListener === 'function'
+  if (!canListen && !immediate) {
     return () => {}
   }
-  const mediaDevices = navigator.mediaDevices
   const once = Boolean(options?.once)
   let active = true
   let epoch = 0
@@ -303,10 +316,12 @@ export function onAudioInputsChange(
     active = false
     epoch++
     unbindAbort?.()
-    try {
-      mediaDevices.removeEventListener('devicechange', handleChange)
-    } catch {
-      // Ignore cleanup errors on restricted runtimes.
+    if (canListen) {
+      try {
+        mediaDevices!.removeEventListener('devicechange', handleChange)
+      } catch {
+        // Ignore cleanup errors on restricted runtimes.
+      }
     }
   }
 
@@ -315,7 +330,7 @@ export function onAudioInputsChange(
     const myEpoch = ++epoch
     void listAudioInputs().then((devices) => {
       if (!active || myEpoch !== epoch) return
-      if (once) off()
+      if (once || !canListen) off()
       try {
         fn(devices)
       } catch (error) {
@@ -324,8 +339,11 @@ export function onAudioInputsChange(
     })
   }
 
-  mediaDevices.addEventListener('devicechange', handleChange)
+  if (canListen) {
+    mediaDevices!.addEventListener('devicechange', handleChange)
+  }
   unbindAbort = bindAbort(signal, off)
+  if (immediate) handleChange()
   return off
 }
 

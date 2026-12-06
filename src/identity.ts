@@ -72,6 +72,8 @@ export interface IdentityStoreOptions {
  * with IndexedDB directly.
  */
 export interface IdentityStore {
+  /** Most recently loaded or rotated identity cached in memory, or `null` before `load()` or after `clear()`. */
+  readonly current: PeerIdentity | null
   /** Load the stored identity or generate and persist a fresh one (coalesces concurrent calls; self-heals corrupt storage). */
   load(): Promise<PeerIdentity>
   /** Generate a fresh identity, persist it, and supersede any in-flight `load()` or earlier `rotate()`. */
@@ -479,6 +481,10 @@ export function createIdentityStore(options: IdentityStoreOptions): IdentityStor
   }
 
   return {
+    get current() {
+      return cached
+    },
+
     load(): Promise<PeerIdentity> {
       if (cached) return Promise.resolve(cached)
       if (inFlightRotate) return inFlightRotate

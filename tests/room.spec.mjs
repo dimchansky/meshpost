@@ -7061,3 +7061,273 @@ test('v0.5.0 Step 6: publicSignaling onTransportChange, wsSignaling timeout/clos
     await Promise.all([mqttBroker.close(), nostrRelay.close()])
   }
 })
+
+test('v0.6.0 A.1: observeSignaling, IdentityStore.current, onAudioInputsChange({ immediate }), and BlobChannel onRoomClose fix', async ({
+  context
+}) => {
+  const [pA, pB] = await Promise.all([context.newPage(), context.newPage()])
+  await Promise.all([pA.goto(origin), pB.goto(origin)])
+  await Promise.all([pA.addScriptTag({ content: library }), pB.addScriptTag({ content: library })])
+
+  // 1. observeSignaling + IdentityStore.current + onAudioInputsChange({ immediate })
+  const unitRes = await pA.evaluate(async () => {
+    // 1a. observeSignaling validation, trickle/canReach preservation, dedupe, throw isolation
+    let badAdapter = false
+    let badCb = false
+    try {
+      Meshpost.observeSignaling('nope', () => {})
+    } catch (e) {
+      badAdapter = e instanceof TypeError
+    }
+    try {
+      Meshpost.observeSignaling(() => ({ send: () => false, close() {} }), null)
+    } catch (e) {
+      badCb = e instanceof TypeError
+    }
+
+    const states = []
+    let innerClosed = false
+    let triggerStatus
+    const inner = (d) => {
+      triggerStatus = d.status
+      return {
+        trickle: true,
+        canReach: (id) => id === 'peer-ok',
+        send: () => true,
+        close() {
+          innerClosed = true
+        }
+      }
+    }
+    let threw = false
+    window.addEventListener(
+      'error',
+      (e) => {
+        if (e.message?.includes('obs-throw')) e.preventDefault()
+      },
+      { once: true }
+    )
+    const observed = Meshpost.observeSignaling(inner, (state, reason) => {
+      states.push([state, reason ?? null])
+      if (!threw) {
+        threw = true
+        throw new Error('obs-throw')
+      }
+    })
+    const sess = observed({
+      appId: 'a',
+      room: 'r',
+      self: '00000000-0000-4000-8000-000000000001',
+      roster() {},
+      receive() {},
+      status() {}
+    })
+    triggerStatus('online')
+    triggerStatus('online') // deduped
+    triggerStatus('offline', 'net-drop')
+    const trickleOk = sess.trickle === true
+    const canReachOk = sess.canReach('peer-ok') === true && sess.canReach('peer-no') === false
+    sess.close()
+    sess.close() // deduped
+
+    // 1b. IdentityStore.current lifecycle
+    const store = Meshpost.createIdentityStore({ key: 'a1-current', storage: null })
+    const beforeLoad = store.current
+    const loaded = await store.load()
+    const afterLoadSame = store.current === loaded
+    const rotPromise = store.rotate()
+    const duringRotate = store.current
+    const rotated = await rotPromise
+    const afterRotateSame = store.current === rotated && rotated.userId !== loaded.userId
+    store.clear()
+    const afterClear = store.current
+
+    // 1c. onAudioInputsChange({ immediate: true }) + race safety + once + no-addEventListener fallback
+    let badImmediate = false
+    try {
+      Meshpost.onAudioInputsChange(() => {}, { immediate: 'yes' })
+    } catch (e) {
+      badImmediate = e instanceof TypeError
+    }
+
+    const listeners = new Set()
+    let callIdx = 0
+    let resolveFirst
+    const firstPromise = new Promise((r) => {
+      resolveFirst = r
+    })
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: {
+        addEventListener: (t, fn) => {
+          if (t === 'devicechange') listeners.add(fn)
+        },
+        removeEventListener: (t, fn) => {
+          if (t === 'devicechange') listeners.delete(fn)
+        },
+        enumerateDevices: () => {
+          callIdx++
+          if (callIdx === 1) return firstPromise
+          return Promise.resolve([{ kind: 'audioinput', deviceId: 'mic-new', label: 'New Mic' }])
+        }
+      }
+    })
+
+    const received = []
+    const offRace = Meshpost.onAudioInputsChange(
+      (devs) => received.push(devs.map((d) => d.deviceId)),
+      { immediate: true }
+    )
+    // Trigger hot-plug BEFORE initial slow enumerateDevices resolves -> stale initial MUST be dropped!
+    for (const fn of [...listeners]) fn()
+    await new Promise((r) => setTimeout(r, 20))
+    resolveFirst([{ kind: 'audioinput', deviceId: 'mic-stale', label: 'Stale Mic' }])
+    await new Promise((r) => setTimeout(r, 20))
+    offRace()
+
+    // once: true + immediate: true detaches listener after first emission
+    const onceReceived = []
+    Meshpost.onAudioInputsChange((devs) => onceReceived.push(devs.map((d) => d.deviceId)), {
+      immediate: true,
+      once: true
+    })
+    await new Promise((r) => setTimeout(r, 20))
+    const listenersAfterOnce = listeners.size
+
+    // Runtime without addEventListener still delivers immediate list
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: {
+        enumerateDevices: async () => [{ kind: 'audioinput', deviceId: 'mic-ro', label: 'RO Mic' }]
+      }
+    })
+    const roReceived = []
+    Meshpost.onAudioInputsChange((devs) => roReceived.push(devs.map((d) => d.deviceId)), {
+      immediate: true
+    })
+    await new Promise((r) => setTimeout(r, 20))
+
+    // 1d. Duck-typed mock Room closes BlobChannel cleanly on signaling 'closed'
+    const sigCbs = []
+    const mockRoom = {
+      id: 'mock-self',
+      peers: [],
+      signalingState: 'online',
+      maxPacketBytes: 16384,
+      send: () => new Map(),
+      onPacket: () => () => {},
+      onDrain: () => () => {},
+      onPeerJoin: () => () => {},
+      onPeerLeave: () => () => {},
+      onSignalingChange: (cb) => {
+        sigCbs.push(cb)
+        return () => {}
+      },
+      onError: () => () => {},
+      leave() {}
+    }
+    const mockBlob = Meshpost.createBlobChannel(mockRoom, 'mock-blob')
+    for (const cb of [...sigCbs]) cb('closed')
+    let mockBlobClosed = false
+    try {
+      await mockBlob.send(new Uint8Array([1, 2, 3]))
+    } catch (e) {
+      mockBlobClosed = e instanceof Error && e.message.includes('closed')
+    }
+
+    return {
+      badAdapter,
+      badCb,
+      states,
+      innerClosed,
+      trickleOk,
+      canReachOk,
+      beforeLoad,
+      afterLoadSame,
+      duringRotate,
+      afterRotateSame,
+      afterClear,
+      badImmediate,
+      received,
+      onceReceived,
+      listenersAfterOnce,
+      roReceived,
+      mockBlobClosed
+    }
+  })
+
+  expect(unitRes).toEqual({
+    badAdapter: true,
+    badCb: true,
+    states: [
+      ['connecting', null],
+      ['online', null],
+      ['offline', 'net-drop'],
+      ['closed', null]
+    ],
+    innerClosed: true,
+    trickleOk: true,
+    canReachOk: true,
+    beforeLoad: null,
+    afterLoadSame: true,
+    duringRotate: null,
+    afterRotateSame: true,
+    afterClear: null,
+    badImmediate: true,
+    received: [['mic-new']],
+    onceReceived: [['mic-new']],
+    listenersAfterOnce: 0,
+    roReceived: [['mic-ro']],
+    mockBlobClosed: true
+  })
+
+  // 2. Real WebRTC room: signaling adapter emitting 'closed' MUST NOT prematurely destroy BlobChannel!
+  await pA.evaluate(() => {
+    window.receivedBlobs = []
+    const base = Meshpost.tabSignaling()
+    window.__closeSigA = null
+    const closableTabs = (d) => {
+      window.__closeSigA = () => d.status('closed')
+      return base(d)
+    }
+    window.room = Meshpost.joinRoom('blob-sig-close', {
+      rtcConfig: { iceServers: [] },
+      signaling: closableTabs
+    })
+    window.blobs = Meshpost.createBlobChannel(window.room, 'files')
+    window.blobs.onBlob((from, bytes) => window.receivedBlobs.push([from, bytes.byteLength]))
+  })
+  await pB.evaluate(() => {
+    window.receivedBlobs = []
+    window.room = Meshpost.joinRoom('blob-sig-close', {
+      rtcConfig: { iceServers: [] },
+      signaling: Meshpost.tabSignaling()
+    })
+    window.blobs = Meshpost.createBlobChannel(window.room, 'files')
+    window.blobs.onBlob((from, bytes) => window.receivedBlobs.push([from, bytes.byteLength]))
+  })
+
+  await Promise.all([
+    expect.poll(() => pA.evaluate(() => window.room.peers.length)).toBe(1),
+    expect.poll(() => pB.evaluate(() => window.room.peers.length)).toBe(1)
+  ])
+
+  // Signaling adapter on pA emits 'closed' while WebRTC link stays alive -> BlobChannel MUST still send!
+  const blobSendStatus = await pA.evaluate(async () => {
+    window.__closeSigA()
+    const payload = new Uint8Array(24 * 1024)
+    payload.fill(7)
+    const res = await window.blobs.send(payload)
+    return [...res.values()]
+  })
+  expect(blobSendStatus).toEqual(['sent'])
+  await expect
+    .poll(() => pB.evaluate(() => window.receivedBlobs.map((x) => x[1])))
+    .toEqual([24 * 1024])
+
+  await Promise.all([
+    pA.evaluate(() => window.room.leave()),
+    pB.evaluate(() => window.room.leave())
+  ])
+  await Promise.all([pA.close(), pB.close()])
+})
