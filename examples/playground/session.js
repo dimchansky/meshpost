@@ -1,10 +1,47 @@
-// Session persistence, compact #c= invite URLs, localStorage helpers, and relay URL validation.
+// Session persistence, compact #c= invite URLs, safe storage helpers, and relay URL validation.
 
 import { decoder, encoder, sanitizeName } from './codec.js'
 
 const sessionStorageKey = 'meshpost-session'
 const turnStorageKey = 'meshpost-turn'
 const micDeviceStorageKey = 'meshpost-mic-device'
+
+function safeStorage(getStore) {
+  return {
+    get(key) {
+      try {
+        return getStore().getItem(key)
+      } catch {
+        return null
+      }
+    },
+    set(key, value) {
+      try {
+        getStore().setItem(key, value)
+      } catch {
+        // Ignore storage errors on restricted origins.
+      }
+    },
+    remove(key) {
+      try {
+        getStore().removeItem(key)
+      } catch {
+        // Ignore storage errors on restricted origins.
+      }
+    }
+  }
+}
+
+export const safeLocal = safeStorage(() => localStorage)
+const safeSession = safeStorage(() => sessionStorage)
+
+export function isEditableTarget(target) {
+  return (
+    target instanceof HTMLElement &&
+    (target.isContentEditable ||
+      Boolean(target.closest('input, textarea, select, [contenteditable]')))
+  )
+}
 
 export function randomRoomSuffix() {
   const bytes = crypto.getRandomValues(new Uint8Array(4))
@@ -15,7 +52,6 @@ export function canEncryptSignaling() {
   return Boolean(globalThis.crypto?.subtle)
 }
 
-export const canEncryptOverMqtt = canEncryptSignaling
 export const canUseIdentity = canEncryptSignaling
 
 export function generatePassword() {
@@ -38,41 +74,25 @@ export function isLocalHost(host) {
 }
 
 export function loadSavedMicDevice() {
-  try {
-    const raw = localStorage.getItem(micDeviceStorageKey)
-    return typeof raw === 'string' && raw.trim().length > 0 && raw.length <= 256 ? raw : null
-  } catch {
-    return null
-  }
+  const raw = safeLocal.get(micDeviceStorageKey)
+  return typeof raw === 'string' && raw.trim().length > 0 && raw.length <= 256 ? raw : null
 }
 
 export function saveMicDevice(deviceId) {
-  try {
-    if (typeof deviceId === 'string' && deviceId.trim().length > 0 && deviceId.length <= 256) {
-      localStorage.setItem(micDeviceStorageKey, deviceId)
-    } else {
-      localStorage.removeItem(micDeviceStorageKey)
-    }
-  } catch {
-    // Ignore storage errors on restricted origins.
+  if (typeof deviceId === 'string' && deviceId.trim().length > 0 && deviceId.length <= 256) {
+    safeLocal.set(micDeviceStorageKey, deviceId)
+  } else {
+    safeLocal.remove(micDeviceStorageKey)
   }
 }
 
 export function loadSavedName() {
-  try {
-    return sanitizeName(localStorage.getItem('meshpost-name') || '')
-  } catch {
-    return ''
-  }
+  return sanitizeName(safeLocal.get('meshpost-name') || '')
 }
 
 export function saveName(name) {
-  try {
-    if (name) localStorage.setItem('meshpost-name', name)
-    else localStorage.removeItem('meshpost-name')
-  } catch {
-    // Ignore storage errors on restricted origins.
-  }
+  if (name) safeLocal.set('meshpost-name', name)
+  else safeLocal.remove('meshpost-name')
 }
 
 function toBase64Url(text) {
@@ -179,26 +199,18 @@ export function decodeInvite(params) {
 }
 
 export function clearSavedTurn() {
-  try {
-    localStorage.removeItem(turnStorageKey)
-  } catch {
-    // Ignore storage errors on restricted origins.
-  }
+  safeLocal.remove(turnStorageKey)
 }
 
 export function saveTurnSettings(url, key) {
-  try {
-    if (url) localStorage.setItem(turnStorageKey, JSON.stringify({ url, key }))
-    else localStorage.removeItem(turnStorageKey)
-  } catch {
-    // Ignore storage errors on restricted origins.
-  }
+  if (url) safeLocal.set(turnStorageKey, JSON.stringify({ url, key }))
+  else clearSavedTurn()
 }
 
 export function loadSavedTurn() {
+  const raw = safeLocal.get(turnStorageKey)
+  if (!raw) return null
   try {
-    const raw = localStorage.getItem(turnStorageKey)
-    if (!raw) return null
     const parsed = JSON.parse(raw)
     if (
       !parsed ||
@@ -226,6 +238,9 @@ export function validateRelayUrl(raw) {
   } catch {
     throw new Error('Relay URL must be a valid wss:// URL')
   }
+  if (parsed.username || parsed.password || parsed.hash) {
+    throw new Error('Relay URL must not contain credentials or URL fragments')
+  }
   const isLocalWs =
     parsed.protocol === 'ws:' && ['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname)
   if (parsed.protocol !== 'wss:' && !isLocalWs) {
@@ -235,25 +250,17 @@ export function validateRelayUrl(raw) {
 }
 
 export function clearSession() {
-  try {
-    sessionStorage.removeItem(sessionStorageKey)
-  } catch {
-    // Ignore storage errors on restricted origins.
-  }
+  safeSession.remove(sessionStorageKey)
 }
 
 export function saveSession(session) {
-  try {
-    sessionStorage.setItem(sessionStorageKey, JSON.stringify(session))
-  } catch {
-    // Ignore storage errors on restricted origins.
-  }
+  safeSession.set(sessionStorageKey, JSON.stringify(session))
 }
 
 export function loadSession() {
+  const raw = safeSession.get(sessionStorageKey)
+  if (!raw) return null
   try {
-    const raw = sessionStorage.getItem(sessionStorageKey)
-    if (!raw) return null
     const parsed = JSON.parse(raw)
     if (
       !parsed ||

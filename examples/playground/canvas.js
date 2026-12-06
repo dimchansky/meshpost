@@ -18,6 +18,7 @@ import {
   sanitizeFileName,
   strokeMode
 } from './codec.js'
+import { isEditableTarget } from './session.js'
 
 const minPointerSendIntervalMs = 20
 const maxSegmentsPerPeer = 10_000
@@ -26,14 +27,6 @@ const maxRedoStrokes = 100
 const maxChunkSegments = 1500
 const maxLamportSafe = 0xffff_fffe
 const minDrawStepPx = 2.5
-
-function isEditableTarget(target) {
-  return (
-    target instanceof HTMLElement &&
-    (target.isContentEditable ||
-      Boolean(target.closest('input, textarea, select, [contenteditable]')))
-  )
-}
 
 function compareStrokeOrder(a, b) {
   if (a.order !== b.order) return a.order - b.order
@@ -586,11 +579,7 @@ export function createPlaygroundCanvas({
   redoBtn.onclick = redo
   savePngBtn.onclick = savePng
 
-  expandBtn.onclick = () => {
-    expanded = !expanded
-    workspaceEl.classList.toggle('canvas-expanded', expanded)
-    expandBtn.textContent = expanded ? 'Collapse' : 'Expand'
-    expandBtn.setAttribute('aria-pressed', String(expanded))
+  function repositionOverlays() {
     resize()
     if (lastLocalHover && !brushRingEl.hidden) {
       positionBrushRing(lastLocalHover[0], lastLocalHover[1])
@@ -601,15 +590,27 @@ export function createPlaygroundCanvas({
     }
   }
 
-  clearMineBtn.onclick = () => {
-    const selfId = getSelfId()
-    if (!selfId) return
+  function cancelActiveStroke() {
     fieldEl.classList.remove('is-drawing')
     discardPendingSegments()
     drawing = false
     activePointerId = null
     lastDrawPoint = null
     strokeStartPoint = null
+  }
+
+  expandBtn.onclick = () => {
+    expanded = !expanded
+    workspaceEl.classList.toggle('canvas-expanded', expanded)
+    expandBtn.textContent = expanded ? 'Collapse' : 'Expand'
+    expandBtn.setAttribute('aria-pressed', String(expanded))
+    repositionOverlays()
+  }
+
+  clearMineBtn.onclick = () => {
+    const selfId = getSelfId()
+    if (!selfId) return
+    cancelActiveStroke()
     localRedoStack.length = 0
     if (!peerStrokes.delete(selfId)) return
     redraw()
@@ -628,12 +629,7 @@ export function createPlaygroundCanvas({
       return
     }
     disarmClearAll()
-    fieldEl.classList.remove('is-drawing')
-    discardPendingSegments()
-    drawing = false
-    activePointerId = null
-    lastDrawPoint = null
-    strokeStartPoint = null
+    cancelActiveStroke()
     localRedoStack.length = 0
     peerStrokes.clear()
     lastRendered = null
@@ -776,16 +772,7 @@ export function createPlaygroundCanvas({
   addEventListener('blur', () => stopDrawing())
 
   if (typeof ResizeObserver === 'function') {
-    new ResizeObserver(() => {
-      resize()
-      if (lastLocalHover && !brushRingEl.hidden) {
-        positionBrushRing(lastLocalHover[0], lastLocalHover[1])
-      }
-      for (const [id, [x, y]] of pointerCoords) {
-        const dot = pointers.get(id)
-        if (dot) positionRemotePointer(dot, x, y)
-      }
-    }).observe(fieldEl)
+    new ResizeObserver(repositionOverlays).observe(fieldEl)
   }
 
   return {
@@ -878,14 +865,9 @@ export function createPlaygroundCanvas({
     },
     reset() {
       disarmClearAll()
-      fieldEl.classList.remove('is-drawing')
+      cancelActiveStroke()
       cancelAnimationFrame(frame)
       frame = undefined
-      discardPendingSegments()
-      drawing = false
-      activePointerId = null
-      lastDrawPoint = null
-      strokeStartPoint = null
       strokeHasSegments = false
       lastLocalHover = null
       nextStrokeId = 1

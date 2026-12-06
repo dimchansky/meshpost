@@ -2,15 +2,7 @@
 // per-peer audio controls, autoplay banner, and the `KeyM` shortcut to `createVoice()`.
 
 import { listAudioInputs, onAudioInputsChange } from './mesh.js'
-import { loadSavedMicDevice, saveMicDevice } from './session.js'
-
-function isEditableTarget(target) {
-  return (
-    target instanceof HTMLElement &&
-    (target.isContentEditable ||
-      Boolean(target.closest('input, textarea, select, [contenteditable]')))
-  )
-}
+import { isEditableTarget, loadSavedMicDevice, saveMicDevice } from './session.js'
 
 export function createVoiceController({
   voiceBtn,
@@ -27,7 +19,6 @@ export function createVoiceController({
   let unsubscribeDevices = null
   let prevMicActive = false
   let stoppingManually = false
-  let enumerateEpoch = 0
 
   function hideMicSelect() {
     if (!micSelect) return
@@ -50,29 +41,11 @@ export function createVoiceController({
     micSelect.replaceChildren()
     micSelect.add(new Option('System default', ''))
     selectable.forEach((dev, idx) => {
-      const label = dev.label || `Microphone ${idx + 1}`
-      micSelect.add(new Option(label, dev.deviceId))
+      micSelect.add(new Option(dev.label || `Microphone ${idx + 1}`, dev.deviceId))
     })
-    const savedId = loadSavedMicDevice()
-    const currentId = activeVoice.deviceId ?? savedId
-    if (currentId && selectable.some((d) => d.deviceId === currentId)) {
-      micSelect.value = currentId
-    } else {
-      micSelect.value = ''
-    }
+    const currentId = activeVoice.deviceId ?? loadSavedMicDevice()
+    micSelect.value = currentId && selectable.some((d) => d.deviceId === currentId) ? currentId : ''
     micSelect.hidden = false
-  }
-
-  async function refreshMicDevices() {
-    if (!micSelect || !activeVoice) {
-      hideMicSelect()
-      return
-    }
-    const voice = activeVoice
-    const myEpoch = ++enumerateEpoch
-    const devices = await listAudioInputs()
-    if (myEpoch !== enumerateEpoch || activeVoice !== voice) return
-    renderMicOptions(devices)
   }
 
   function syncUi(snapshot) {
@@ -91,7 +64,6 @@ export function createVoiceController({
     audioUnlockBtn.hidden = !snapshot?.autoplayBlocked
 
     if (!activeVoice) {
-      enumerateEpoch++
       hideMicSelect()
     } else if (micSelect && !micSelect.hidden && document.activeElement !== micSelect) {
       const target = snapshot?.deviceId ?? loadSavedMicDevice() ?? ''
@@ -114,7 +86,9 @@ export function createVoiceController({
       } else {
         onStatusMessage('Microphone on')
       }
-      void refreshMicDevices()
+      // Re-enumerate once mic permission is granted so hardware labels populate.
+      const devices = await listAudioInputs()
+      if (activeVoice === voice) renderMicOptions(devices)
     } else if (next === 'error') {
       onStatusMessage(
         voice.micError?.code === 'insecure-context'
@@ -174,8 +148,7 @@ export function createVoiceController({
   window.addEventListener('keydown', (e) => {
     if (!activeVoice && !getMesh()) return
     if (e.repeat || e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return
-    if (e.code !== 'KeyM') return
-    if (isEditableTarget(e.target)) return
+    if (e.code !== 'KeyM' || isEditableTarget(e.target)) return
     void handleToggleMic()
   })
 
@@ -186,13 +159,13 @@ export function createVoiceController({
       activeVoice = voice
       lastSnapshot = voice.getSnapshot()
       prevMicActive = lastSnapshot.micStatus === 'live' || lastSnapshot.micStatus === 'muted'
-      unsubscribeDevices = onAudioInputsChange((devices) => {
-        if (activeVoice !== voice) return
-        enumerateEpoch++
-        renderMicOptions(devices)
-      })
+      unsubscribeDevices = onAudioInputsChange(
+        (devices) => {
+          if (activeVoice === voice) renderMicOptions(devices)
+        },
+        { immediate: true }
+      )
       syncUi(lastSnapshot)
-      void refreshMicDevices()
       unsubscribe = voice.onChange((snapshot) => {
         lastSnapshot = snapshot
         const nowActive = snapshot.micStatus === 'live' || snapshot.micStatus === 'muted'
@@ -226,7 +199,6 @@ export function createVoiceController({
       lastSnapshot = null
       prevMicActive = false
       stoppingManually = false
-      enumerateEpoch++
       syncUi(null)
     }
   }

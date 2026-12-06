@@ -100,21 +100,16 @@ export const cursorCodec = Object.freeze({
   }
 })
 
-// Ephemeral 4-byte click ripple packet: [uint16 x, uint16 y].
+// Ephemeral 4-byte click ripple packet shares the exact [uint16 x, uint16 y] layout with cursorCodec.
 export function encodeRipple(x, y) {
-  const packet = new Uint8Array(4)
-  const view = new DataView(packet.buffer)
-  view.setUint16(0, Math.round(clampUnit(x) * 65535))
-  view.setUint16(2, Math.round(clampUnit(y) * 65535))
-  return packet
+  return cursorCodec.encode({ x, y })
 }
 
 export function decodeRipple(bytes) {
-  if (bytes.length !== 4) return null
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
-  return {
-    x: view.getUint16(0) / 65535,
-    y: view.getUint16(2) / 65535
+  try {
+    return cursorCodec.decode(bytes)
+  } catch {
+    return null
   }
 }
 
