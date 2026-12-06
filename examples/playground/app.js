@@ -435,6 +435,8 @@ async function connectRoom(nameOverride) {
       // Ignore history restrictions on opaque origins.
     }
 
+    const inviteGroup = el('inviteGroup')
+    if (inviteGroup) inviteGroup.hidden = useManual
     const inviteEl = el('invite')
     inviteEl.href = nextInviteUrl
     inviteEl.hidden = useManual
@@ -453,7 +455,7 @@ async function connectRoom(nameOverride) {
         lockBadge.textContent = 'E2E · Private'
         lockBadge.title = 'Signaling is E2E encrypted and room topic is cryptographically hidden'
       } else if (!useManual && canEncryptSignaling()) {
-        lockBadge.textContent = 'E2E Encrypted'
+        lockBadge.textContent = 'E2E encrypted'
         lockBadge.title = 'Signaling payloads are end-to-end encrypted with AES-256-GCM'
       } else {
         lockBadge.textContent = 'Protected'

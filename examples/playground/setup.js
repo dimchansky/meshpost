@@ -101,6 +101,12 @@ export function createSetupController({
     }
     toggle.href = '#' + params.toString()
     el('advanced').hidden = activeMode
+    const passHelp = el('passwordHelp')
+    if (passHelp) {
+      passHelp.textContent = activeMode
+        ? 'Optional shared password for offline room isolation.'
+        : 'Auto-generated for E2E encryption and included in invite links. Clear for an open room.'
+    }
   }
 
   function applyPasswordAvailability(updateSummary = true) {

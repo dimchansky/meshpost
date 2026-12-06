@@ -572,7 +572,7 @@ test('standalone HTML connects isolated profiles using only pasted text and no c
     }
     async function apply(page, text) {
       await page.locator('#incoming').fill(text)
-      await page.getByRole('button', { name: 'Apply connection text' }).click()
+      await page.getByRole('button', { name: 'Apply code' }).click()
     }
     const contact = await a.locator('#contact').inputValue()
     await apply(b, contact.replace('manual-test', 'different-room'))

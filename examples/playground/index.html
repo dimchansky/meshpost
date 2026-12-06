@@ -297,7 +297,7 @@
             <p id="myId" class="muted small"></p>
           </div>
           <div class="session-actions">
-            <div class="action-group action-invite">
+            <div id="inviteGroup" class="action-group action-invite">
               <button type="button" id="copyInvite" class="primary">Copy invite link</button>
               <button type="button" id="shareInvite" class="secondary" hidden>Share</button>
               <a id="invite" class="ghost button-link" target="_blank" rel="noopener"> New tab </a>
@@ -439,10 +439,28 @@
         <section id="manual" class="card" hidden>
           <details id="manualDetails" class="manual-details" open>
             <summary class="manual-summary">
+              <span class="manual-chevron" aria-hidden="true">
+                <svg
+                  width="15"
+                  height="15"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                >
+                  <path d="m6 9 6 6 6-6" />
+                </svg>
+              </span>
               <span>Offline connection</span>
               <span id="manualBadge" class="muted small"></span>
             </summary>
             <div class="manual-body">
+              <p class="muted small manual-intro">
+                Connect without any relay server: swap codes once with a friend to establish a
+                direct P2P link.
+              </p>
               <div class="manual-step">
                 <div class="field-row">
                   <label>
@@ -455,10 +473,14 @@
               <form id="exchange" class="manual-step">
                 <label>
                   2. Paste friend’s code or reply
-                  <textarea id="incoming" required></textarea>
+                  <textarea
+                    id="incoming"
+                    placeholder="Paste the code your friend sent you…"
+                    required
+                  ></textarea>
                 </label>
                 <p id="manualError" class="manual-error" role="alert"></p>
-                <button class="primary">Apply connection text</button>
+                <button class="primary">Apply code</button>
               </form>
               <p id="manualHint" class="hint" role="status"></p>
               <div id="manualStep3" class="manual-step" hidden>
@@ -704,7 +726,7 @@
                 </div>
               </div>
             </div>
-            <span id="canvasStatus" class="sr-only" role="status" aria-live="assertive"></span>
+            <span id="canvasStatus" class="sr-only" role="status"></span>
             <div id="field" role="region" aria-label="Shared pointer and drawing canvas">
               <canvas id="canvas" aria-hidden="true"></canvas>
             </div>

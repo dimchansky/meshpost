@@ -6,13 +6,16 @@
   --input-focus-bg: #ffffff;
   --border: #dce5e1;
   --text: #162a2c;
-  --muted: #5a7174;
+  --muted: #52676a;
   --accent: #0f6b64;
   --accent-hover: #0b5650;
   --on-accent: #ffffff;
   --accent-soft: #e4f2ef;
   --accent-soft-hover: #d2eae5;
+  --focus-ring: rgba(15, 107, 100, 0.16);
   --danger: #b42318;
+  --danger-hover: #912018;
+  --on-danger: #ffffff;
   --danger-soft: #fef2f2;
   --danger-border: #f3d0ce;
   --warn-bg: #fef3c7;
@@ -44,7 +47,10 @@
   --on-accent: #062825;
   --accent-soft: rgba(45, 212, 191, 0.14);
   --accent-soft-hover: rgba(45, 212, 191, 0.22);
+  --focus-ring: rgba(45, 212, 191, 0.28);
   --danger: #f87171;
+  --danger-hover: #fca5a5;
+  --on-danger: #2b0707;
   --danger-soft: rgba(248, 113, 113, 0.14);
   --danger-border: rgba(248, 113, 113, 0.35);
   --warn-bg: rgba(245, 158, 11, 0.16);
@@ -347,8 +353,14 @@ select:focus,
 textarea:focus {
   outline: 2px solid transparent;
   border-color: var(--accent);
-  box-shadow: 0 0 0 3px rgba(15, 107, 100, 0.14);
+  box-shadow: 0 0 0 3px var(--focus-ring);
   background: var(--input-focus-bg);
+}
+
+input[type='checkbox']:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  box-shadow: none;
 }
 
 button:focus-visible,
@@ -452,8 +464,14 @@ button.small-btn {
 
 button.danger.confirming {
   background: var(--danger);
-  color: #fff;
+  color: var(--on-danger);
   border-color: var(--danger);
+}
+
+button.danger.confirming:hover:not(:disabled) {
+  background: var(--danger-hover);
+  color: var(--on-danger);
+  border-color: var(--danger-hover);
 }
 
 .input-row,
@@ -887,6 +905,10 @@ kbd {
   vertical-align: middle;
 }
 
+:root[data-theme='dark'] .peer-tool-swatch:not(.eraser) {
+  border-color: rgba(255, 255, 255, 0.32);
+}
+
 .peer-tool-swatch.eraser {
   width: auto;
   height: auto;
@@ -1020,11 +1042,6 @@ kbd {
   font-size: 0.78rem;
   font-weight: 600;
   color: var(--muted);
-  transition: opacity 0.15s ease;
-}
-
-.peer-volume-control.audio-idle {
-  opacity: 0.58;
 }
 
 input.peer-volume-slider {
@@ -1103,15 +1120,20 @@ input.peer-volume-slider:focus-visible {
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 0.5rem;
+  gap: 0.35rem;
   margin-top: 0.65rem;
+}
+
+.canvas-toolbar button.small-btn {
+  padding: 0.3rem 0.5rem;
+  font-size: 0.78rem;
 }
 
 .brush-controls {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 0.4rem;
+  gap: 0.3rem;
 }
 
 .popover-anchor {
@@ -1207,6 +1229,10 @@ input.peer-volume-slider:focus-visible {
   cursor: pointer;
 }
 
+:root[data-theme='dark'] .color-swatch:not(.white-swatch):not(.custom-swatch) {
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.28);
+}
+
 .color-swatch.white-swatch {
   box-shadow: inset 0 0 0 1.5px #94a3b8;
 }
@@ -1259,10 +1285,10 @@ input.peer-volume-slider:focus-visible {
 }
 
 .width-btn {
-  min-width: 1.85rem;
-  min-height: 1.85rem;
-  padding: 0.2rem 0.45rem;
-  font-size: 0.75rem;
+  min-width: 1.7rem;
+  min-height: 1.75rem;
+  padding: 0.18rem 0.35rem;
+  font-size: 0.74rem;
   background: var(--surface-soft);
   color: var(--text);
   border-color: var(--border);
@@ -1279,7 +1305,7 @@ input.peer-volume-slider:focus-visible {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 0.35rem;
+  gap: 0.25rem;
 }
 
 #field {
@@ -1505,6 +1531,8 @@ input.peer-volume-slider:focus-visible {
   flex: 1;
   max-height: 19rem;
   overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border) transparent;
   display: flex;
   flex-direction: column;
   gap: 0.5rem;
@@ -1678,6 +1706,26 @@ input.peer-volume-slider:focus-visible {
   font-weight: 700;
   cursor: pointer;
   user-select: none;
+  list-style: none;
+}
+
+.manual-summary::-webkit-details-marker {
+  display: none;
+}
+
+.manual-chevron {
+  display: inline-flex;
+  align-items: center;
+  color: var(--muted);
+  transition: transform 0.15s ease;
+}
+
+.manual-details[open] .manual-chevron {
+  transform: rotate(180deg);
+}
+
+.manual-intro {
+  margin: 0;
 }
 
 .manual-summary:focus-visible {
@@ -1719,11 +1767,16 @@ input.peer-volume-slider:focus-visible {
     font-size: 16px;
   }
 
+  input:not([type='checkbox']):not([type='range']) {
+    min-height: 2.75rem;
+  }
+
   button,
   select,
   .button-link,
   .github-link,
   .advanced-box summary,
+  .manual-summary,
   .checkbox-label {
     min-height: 2.75rem;
   }
@@ -1781,6 +1834,10 @@ input.peer-volume-slider:focus-visible {
     margin-bottom: 1rem;
   }
 
+  .subtitle {
+    font-size: 0.82rem;
+  }
+
   .card {
     padding: 1rem;
     border-radius: 0.85rem;
@@ -1797,11 +1854,11 @@ input.peer-volume-slider:focus-visible {
 
   .session-actions {
     width: 100%;
-    gap: 0.5rem;
+    gap: 0.45rem;
   }
 
   .action-group {
-    width: 100%;
+    display: contents;
   }
 
   .action-group + .action-group {
@@ -1811,6 +1868,22 @@ input.peer-volume-slider:focus-visible {
 
   .action-group > * {
     flex: 1 1 auto;
+  }
+
+  .action-room > .popover-anchor {
+    flex: 0 0 auto;
+  }
+
+  .popover-align-end .shortcuts-popover,
+  .shortcuts-popover {
+    position: fixed;
+    left: 0.75rem;
+    right: 0.75rem;
+    top: auto;
+    bottom: max(1rem, env(safe-area-inset-bottom));
+    width: auto;
+    max-width: none;
+    z-index: 40;
   }
 
   .canvas-toolbar {
@@ -1836,39 +1909,6 @@ input.peer-volume-slider:focus-visible {
 
   .chat-panel {
     min-height: 20rem;
-  }
-
-  .offline-dm-bar {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    justify-content: space-between;
-    gap: 0.5rem;
-    margin-top: 0.45rem;
-    padding: 0.45rem 0.65rem;
-    border-radius: 0.6rem;
-    background: var(--warn-bg);
-    color: var(--warn-text);
-    font-size: 0.82rem;
-  }
-
-  .chat-empty {
-    margin: auto 0;
-    padding: 1.25rem 0.75rem;
-    text-align: center;
-  }
-
-  .chat-empty-title {
-    margin: 0 0 0.3rem;
-    font-size: 0.92rem;
-    font-weight: 600;
-    color: var(--text);
-  }
-
-  .chat-empty .small {
-    margin: 0 auto;
-    max-width: 22rem;
-    line-height: 1.45;
   }
 
   #messages {

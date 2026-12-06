@@ -324,6 +324,8 @@ export function createPeersController({
     selfPill.type = 'button'
     selfPill.className = 'peer-pill self' + (voice.selfSpeaking ? ' speaking' : '')
     selfPill.title = 'Click to change your display name'
+    selfPill.setAttribute('aria-expanded', String(!el('renameForm').hidden))
+    selfPill.setAttribute('aria-controls', 'renameForm')
     const selfLed = document.createElement('span')
     selfLed.className = 'voice-led'
     selfLed.setAttribute('aria-hidden', 'true')
@@ -342,6 +344,7 @@ export function createPeersController({
       const form = el('renameForm')
       const opening = form.hidden
       form.hidden = !opening
+      selfPill.setAttribute('aria-expanded', String(opening))
       if (opening) {
         el('renameInput').value = getMyName()
         el('renameInput').focus()
@@ -358,7 +361,7 @@ export function createPeersController({
       const inspected = inspectedPeer === peerId
       pill.className = 'peer-pill' + (inspected ? ' selected' : '')
       pill.setAttribute('aria-expanded', String(inspected))
-      pill.setAttribute('aria-pressed', String(inspected))
+      pill.setAttribute('aria-controls', 'peerDetails')
       const led = document.createElement('span')
       led.className = 'voice-led'
       led.setAttribute('aria-hidden', 'true')
@@ -433,20 +436,27 @@ export function createPeersController({
     onSelectDirectTarget(current.peerId)
   }
 
+  function closeRenameForm(returnFocus = true) {
+    el('renameForm').hidden = true
+    const selfPill = el('peerList').querySelector('.peer-pill.self')
+    if (selfPill) {
+      selfPill.setAttribute('aria-expanded', 'false')
+      if (returnFocus) selfPill.focus()
+    }
+  }
+
   el('renameForm').onsubmit = (event) => {
     event.preventDefault()
     if (!getMesh()) return
     const nextName = sanitizeName(el('renameInput').value)
-    el('renameForm').hidden = true
+    closeRenameForm(false)
     onRename(nextName)
   }
 
-  el('renameCancel').onclick = () => {
-    el('renameForm').hidden = true
-  }
+  el('renameCancel').onclick = () => closeRenameForm(true)
 
   el('renameInput').addEventListener('keydown', (event) => {
-    if (event.key === 'Escape') el('renameForm').hidden = true
+    if (event.key === 'Escape') closeRenameForm(true)
   })
 
   return {
