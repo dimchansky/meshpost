@@ -3,8 +3,8 @@
 //
 // This is the SINGLE file in the playground that uses @dimchansky/meshpost.
 // Read this file (plus ./relay.js) to see every library API in one place:
-//   - Signaling adapters & composition (publicSignaling, withLocalTabs, MQTT, Nostr :443, WS, Manual)
-//   - createIdentity() / exportIdentity() / importIdentity() for WebCrypto P-256 peer identity
+//   - Signaling adapters & composition (publicSignaling + onTransportChange, withLocalTabs, WS, Manual)
+//   - createIdentityStore() for persistent WebCrypto P-256 peer identity
 //   - fetchTurnCredentials() with built-in timeout & validation
 //   - joinRoom() with password encryption, verified peerUserId(), F5 session reclaim, & Trickle ICE
 //   - createPeerState() for auto-hydrated peer presence & coalesced unreliable cursors
@@ -12,7 +12,7 @@
 //   - createCodecChannel() + jsonCodec() for typed chat & direct messages
 //   - createRpc() for reliable request-response P2P ping & clock-offset diagnostics
 //   - createBlobChannel() for >16 KiB canvas snapshots & P2P file/image transfers
-//   - createVoice() for tagged P2P voice, zero-renegotiation mic switch, & per-peer volume/mute
+//   - createVoice() + listAudioInputs() / onAudioInputsChange() for tagged P2P voice, persistent mic switcher, & per-peer volume/mute
 //   - ListenOptions ({ signal }) for one-line teardown of all subscriptions
 //   - room.onError() structured diagnostics & room.getStats() link metrics
 // =============================================================================
