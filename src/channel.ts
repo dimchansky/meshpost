@@ -1,4 +1,5 @@
 import { createListeners } from './listeners.js'
+import { maxPacketBytes } from './peer-link.js'
 import {
   isRoomClosed,
   onRoomClose,
@@ -24,6 +25,8 @@ export interface Channel {
   readonly name: string
   /** Delivery mode configured for this channel. */
   readonly delivery: Delivery
+  /** Maximum usable payload bytes per packet on this channel (`16384 - 1 - utf8(name).length`). */
+  readonly maxPayloadBytes: number
   /** Send a binary packet on this named channel synchronously. Returns a per-recipient result map. */
   send(bytes: Uint8Array, options?: ChannelSendOptions): ReadonlyMap<string, SendResult>
   /** Subscribe to packets sent to this channel name. Returns an unsubscribe function. */
@@ -44,6 +47,8 @@ export interface CodecChannel<T> {
   readonly name: string
   /** Delivery mode configured for this channel. */
   readonly delivery: Delivery
+  /** Maximum usable encoded payload bytes per packet on this channel (`16384 - 1 - utf8(name).length`). */
+  readonly maxPayloadBytes: number
   /** Encode and send a typed value synchronously. Returns a per-recipient result map. */
   send(value: T, options?: ChannelSendOptions): ReadonlyMap<string, SendResult>
   /** Subscribe to decoded, validated values on this channel. Malformed incoming frames are ignored. */
@@ -262,11 +267,13 @@ export function createChannel(room: Room, name: string, options: ChannelOptions 
   const prefix = new Uint8Array(1 + nameBytes.length)
   prefix[0] = nameBytes.length
   prefix.set(nameBytes, 1)
+  const maxPayloadBytes = maxPacketBytes - prefix.length
   const router = getRouter(room)
 
   return {
     name,
     delivery,
+    maxPayloadBytes,
     send(bytes, sendOptions = {}) {
       if (!(bytes instanceof Uint8Array)) throw new TypeError('Expected a Uint8Array')
       const framed = new Uint8Array(prefix.length + bytes.byteLength)
@@ -300,6 +307,7 @@ export function createCodecChannel<T>(
   return {
     name: channel.name,
     delivery: channel.delivery,
+    maxPayloadBytes: channel.maxPayloadBytes,
     send(value, sendOptions = {}) {
       const bytes = codec.encode(value)
       if (!(bytes instanceof Uint8Array)) {

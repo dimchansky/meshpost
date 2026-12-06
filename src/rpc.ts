@@ -1,6 +1,6 @@
 import { createChannel, isValidCodec, jsonCodec, type Codec } from './channel.js'
 import { bindAbort } from './listeners.js'
-import { isRoomClosed, onRoomClose, type ListenOptions, type Room } from './room.js'
+import { bindRoomLifecycle, isRoomClosed, type ListenOptions, type Room } from './room.js'
 
 /** Structured failure reason on an `RpcError` rejected by `rpc.call()`. */
 export type RpcErrorCode =
@@ -206,8 +206,6 @@ export function createRpc<Req = unknown, Res = unknown>(
   const inFlightByPeer = new Map<string, number>()
   let activeHandler: ActiveHandler<Req, Res> | undefined
   let nextReqId = (Math.random() * 0xffff_ffff) >>> 0
-  let closed = isRoomClosed(room)
-  const internalAbort = new AbortController()
 
   const allocateReqId = (): number => {
     for (let i = 0; i <= maxPendingCalls; i++) {
@@ -218,15 +216,6 @@ export function createRpc<Req = unknown, Res = unknown>(
     return 1
   }
 
-  const sendErrorBestEffort = (to: string, reqId: number, errKind: number, message: string) => {
-    if (closed || isRoomClosed(room)) return
-    try {
-      channel.send(buildErrorFrame(reqId, errKind, message), { to })
-    } catch {
-      // Room closed concurrently; ignore.
-    }
-  }
-
   const settlePending = (reqId: number, fn: (entry: PendingCall<Res>) => void) => {
     const entry = pending.get(reqId)
     if (!entry) return
@@ -235,11 +224,7 @@ export function createRpc<Req = unknown, Res = unknown>(
     fn(entry)
   }
 
-  const shutdown = () => {
-    if (closed) return
-    closed = true
-    internalAbort.abort()
-    offRoomClose()
+  const lifecycle = bindRoomLifecycle(room, () => {
     if (activeHandler) {
       const h = activeHandler
       activeHandler = undefined
@@ -250,14 +235,25 @@ export function createRpc<Req = unknown, Res = unknown>(
         entry.reject(new RpcError('closed', entry.peerId, 'RPC endpoint is closed'))
       })
     }
+  })
+
+  const sendErrorBestEffort = (to: string, reqId: number, errKind: number, message: string) => {
+    if (lifecycle.isClosed() || isRoomClosed(room)) return
+    try {
+      channel.send(buildErrorFrame(reqId, errKind, message), { to })
+    } catch {
+      // Room closed concurrently; ignore.
+    }
   }
 
-  const offRoomClose = closed ? () => {} : onRoomClose(room, shutdown)
-
-  if (!closed) {
-    const internalListen: ListenOptions = { signal: internalAbort.signal }
+  if (!lifecycle.isClosed()) {
+    const internalListen: ListenOptions = { signal: lifecycle.signal }
 
     room.onPeerLeave((peerId) => {
+      if (isRoomClosed(room)) {
+        lifecycle.close()
+        return
+      }
       for (const [reqId, entry] of [...pending]) {
         if (entry.peerId === peerId) {
           settlePending(reqId, (item) => {
@@ -270,7 +266,7 @@ export function createRpc<Req = unknown, Res = unknown>(
     }, internalListen)
 
     channel.onPacket((from, bytes) => {
-      if (closed || bytes.byteLength < headerBytes) return
+      if (lifecycle.isClosed() || bytes.byteLength < headerBytes) return
       const opcode = bytes[0]!
       const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
       const reqId = view.getUint32(1)
@@ -300,7 +296,7 @@ export function createRpc<Req = unknown, Res = unknown>(
         void (async () => {
           try {
             const result = await handler.fn(from, decodedReq)
-            if (closed || isRoomClosed(room) || !room.peers.includes(from)) return
+            if (lifecycle.isClosed() || isRoomClosed(room) || !room.peers.includes(from)) return
             let encodedRes: Uint8Array
             try {
               encodedRes = responseCodec.encode(result)
@@ -323,7 +319,7 @@ export function createRpc<Req = unknown, Res = unknown>(
               )
             }
           } catch (error) {
-            if (closed || isRoomClosed(room) || !room.peers.includes(from)) return
+            if (lifecycle.isClosed() || isRoomClosed(room) || !room.peers.includes(from)) return
             const rawMsg =
               error instanceof Error && error.message ? error.message : 'Remote RPC handler failed'
             sendErrorBestEffort(from, reqId, errRemote, rawMsg)
@@ -367,7 +363,8 @@ export function createRpc<Req = unknown, Res = unknown>(
       if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > maxTimeoutMs) {
         return Promise.reject(new RangeError('Invalid RPC timeoutMs'))
       }
-      if (closed || isRoomClosed(room)) {
+      if (lifecycle.isClosed() || isRoomClosed(room)) {
+        lifecycle.close()
         return Promise.reject(new RpcError('closed', peerId, 'RPC endpoint is closed'))
       }
       const signal = callOptions.signal
@@ -445,7 +442,7 @@ export function createRpc<Req = unknown, Res = unknown>(
     handle(fn, listenOptions) {
       if (typeof fn !== 'function') throw new TypeError('Expected an RPC handler function')
       const signal = listenOptions?.signal
-      if (closed || isRoomClosed(room) || signal?.aborted) return () => {}
+      if (lifecycle.isClosed() || isRoomClosed(room) || signal?.aborted) return () => {}
       if (activeHandler) {
         throw new Error(`RPC handler already registered for channel "${channel.name}"`)
       }
@@ -465,6 +462,6 @@ export function createRpc<Req = unknown, Res = unknown>(
       unbindAbort = bindAbort(signal, entry.off)
       return entry.off
     },
-    close: shutdown
+    close: lifecycle.close
   }
 }

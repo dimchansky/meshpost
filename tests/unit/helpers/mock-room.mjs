@@ -93,10 +93,10 @@ export function createMockMesh() {
       leave() {
         if (closed) return
         closed = true
+        signalingState = 'closed'
         for (const peerId of [...connected]) {
           disconnect(id, peerId)
         }
-        signalingState = 'closed'
         signalingListeners.fire('closed')
         nodes.delete(id)
       }

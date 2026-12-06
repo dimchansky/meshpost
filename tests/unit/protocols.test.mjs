@@ -67,6 +67,23 @@ describe('channel & codecs: multiplexing, validation, and once-preservation', ()
     assert.equal(binaryCodec.encode(raw), raw)
     assert.equal(binaryCodec.decode(raw), raw)
   })
+
+  it('exposes exact maxPayloadBytes accounting for ASCII and multi-byte UTF-8 channel names', () => {
+    const mesh = createMockMesh()
+    const a = mesh.makePeer('11111111-0000-4000-8000-000000000011')
+
+    const ascii = createChannel(a.room, 'chat')
+    assert.equal(ascii.maxPayloadBytes, 16 * 1024 - 1 - 4)
+
+    // 'привет' is 12 UTF-8 bytes (6 Cyrillic chars * 2 bytes each)
+    const utf8 = createCodecChannel(a.room, 'привет', textCodec)
+    assert.equal(utf8.maxPayloadBytes, 16 * 1024 - 1 - 12)
+
+    // 64-byte max channel name leaves 16384 - 65 = 16319 usable bytes
+    const maxName = 'a'.repeat(64)
+    const maxCh = createChannel(a.room, maxName)
+    assert.equal(maxCh.maxPayloadBytes, 16 * 1024 - 65)
+  })
 })
 
 describe('createPeerState: hydration, u32 ordering, coalesce, and reason', () => {
@@ -254,5 +271,83 @@ describe('createBlobChannel: chunking, drain pacing, abort, and bounds', () => {
     const status = await aborted
     assert.equal(status.get(b.room.id), 'aborted')
     assert.equal(received.length, 0)
+  })
+
+  it('validates room capabilities upfront and respects channel.maxPayloadBytes for chunkSize', () => {
+    const mesh = createMockMesh()
+    const a = mesh.makePeer('44444444-0000-4000-8000-000000000005')
+
+    assert.throws(() => createBlobChannel(null, 'files'), TypeError)
+    assert.throws(
+      () => createBlobChannel({ send: () => new Map(), onPacket: () => () => {} }, 'files'),
+      TypeError
+    )
+
+    const ch = createChannel(a.room, 'привет', { delivery: 'reliable' })
+    const maxAllowedChunk = ch.maxPayloadBytes - 9 // startHeaderBytes
+    assert.doesNotThrow(() => createBlobChannel(a.room, 'привет', { chunkSize: maxAllowedChunk }))
+    assert.throws(
+      () => createBlobChannel(a.room, 'привет', { chunkSize: maxAllowedChunk + 1 }),
+      RangeError
+    )
+  })
+})
+
+describe('bindRoomLifecycle: automatic close on room.leave() and already-closed rooms', () => {
+  it('closes PeerState, RpcEndpoint, and BlobChannel when a mock room leaves (and handles already-closed rooms)', async () => {
+    const mesh = createMockMesh()
+    const a = mesh.makePeer('55555555-0000-4000-8000-000000000001')
+    const b = mesh.makePeer('55555555-0000-4000-8000-000000000002')
+    mesh.connect(a.room.id, b.room.id)
+
+    const stateA = createPeerState(a.room, 'pos', { initial: { x: 1 } })
+    const rpcA = createRpc(a.room, 'ping', { timeoutMs: 5_000 })
+    const rpcB = createRpc(b.room, 'ping')
+    rpcB.handle(() => new Promise(() => {})) // never resolves
+    const blobA = createBlobChannel(a.room, 'bin', { chunkSize: 512 })
+
+    const pendingRpc = rpcA.call(b.room.id, { hello: true })
+    a.setBusy(b.room.id, 'reliable', true)
+    const pendingBlob = blobA.send(new Uint8Array(1024))
+    await Promise.resolve()
+
+    // Leaving room triggers bindRoomLifecycle teardown across all three protocols
+    a.room.leave()
+
+    await assert.rejects(
+      () => pendingRpc,
+      (err) => err instanceof RpcError && err.code === 'closed'
+    )
+    const blobRes = await pendingBlob
+    assert.equal(blobRes.get(b.room.id), 'aborted')
+
+    assert.throws(() => stateA.set({ x: 2 }), /closed/)
+    assert.throws(() => stateA.clear(), /closed/)
+    await assert.rejects(
+      () => rpcA.call(b.room.id, { hello: true }),
+      (err) => err instanceof RpcError && err.code === 'closed'
+    )
+    await assert.rejects(() => blobA.send(new Uint8Array(4)), /closed/)
+
+    // Idempotent close() after room.leave()
+    assert.doesNotThrow(() => {
+      stateA.close()
+      rpcA.close()
+      blobA.close()
+    })
+
+    // Constructing helpers on an already-closed room starts closed immediately
+    const lateState = createPeerState(a.room, 'late', { initial: { x: 9 } })
+    assert.deepEqual(lateState.getSelf(), { x: 9 })
+    assert.throws(() => lateState.set({ x: 10 }), /closed/)
+
+    const lateRpc = createRpc(a.room, 'late-rpc')
+    await assert.rejects(
+      () => lateRpc.call(b.room.id, {}),
+      (err) => err instanceof RpcError && err.code === 'closed'
+    )
+
+    const lateBlob = createBlobChannel(a.room, 'late-blob')
+    await assert.rejects(() => lateBlob.send(new Uint8Array(1)), /closed/)
   })
 })

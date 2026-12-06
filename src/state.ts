@@ -1,8 +1,8 @@
 import { createChannel, isValidCodec, jsonCodec, type Codec } from './channel.js'
 import { createListeners } from './listeners.js'
 import {
+  bindRoomLifecycle,
   isRoomClosed,
-  onRoomClose,
   type Delivery,
   type ListenOptions,
   type Room,
@@ -74,8 +74,6 @@ export interface PeerState<T> {
 const opSet = 0x01
 const opClear = 0x02
 const headerBytes = 5
-const maxPacketBytes = 16 * 1024
-const encoder = new TextEncoder()
 
 function isNewerSeq(incoming: number, prev: number | undefined): boolean {
   if (prev === undefined) return true
@@ -135,8 +133,7 @@ export function createPeerState<T = unknown>(
       ? createChannel(room, name, { delivery: 'unreliable' })
       : reliableChannel
 
-  const nameBytesLen = encoder.encode(name).length
-  const maxPayloadBytes = maxPacketBytes - (1 + nameBytesLen) - headerBytes
+  const maxPayloadBytes = reliableChannel.maxPayloadBytes - headerBytes
 
   const encodeValidated = (value: T): Uint8Array => {
     if (value === undefined) {
@@ -173,9 +170,14 @@ export function createPeerState<T = unknown>(
     createListeners<
       [peerId: string, next: T | undefined, prev: T | undefined, reason: PeerStateChangeReason]
     >()
-  let closed = isRoomClosed(room)
-  if (closed) changes.clear()
-  const internalAbort = new AbortController()
+  const lifecycle = bindRoomLifecycle(room, () => {
+    changes.clear()
+    peersState.clear()
+    lastSeqByPeer.clear()
+    dirtyLive.clear()
+    dirtyReliable.clear()
+    currentFrame = undefined
+  })
 
   const nextSeq = (): number => {
     localSeq = (localSeq + 1) >>> 0
@@ -206,7 +208,7 @@ export function createPeerState<T = unknown>(
   }
 
   const handleFrame = (from: string, bytes: Uint8Array) => {
-    if (closed || bytes.byteLength < headerBytes || !room.peers.includes(from)) return
+    if (lifecycle.isClosed() || bytes.byteLength < headerBytes || !room.peers.includes(from)) return
     const op = bytes[0]!
     const seq = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(1)
     if (!isNewerSeq(seq, lastSeqByPeer.get(from))) return
@@ -234,23 +236,8 @@ export function createPeerState<T = unknown>(
     }
   }
 
-  const shutdown = () => {
-    if (closed) return
-    closed = true
-    internalAbort.abort()
-    offRoomClose()
-    changes.clear()
-    peersState.clear()
-    lastSeqByPeer.clear()
-    dirtyLive.clear()
-    dirtyReliable.clear()
-    currentFrame = undefined
-  }
-
-  const offRoomClose = closed ? () => {} : onRoomClose(room, shutdown)
-
-  if (!closed) {
-    const internalListen: ListenOptions = { signal: internalAbort.signal }
+  if (!lifecycle.isClosed()) {
+    const internalListen: ListenOptions = { signal: lifecycle.signal }
 
     reliableChannel.onPacket(handleFrame, internalListen)
     if (liveChannel !== reliableChannel) {
@@ -265,6 +252,10 @@ export function createPeerState<T = unknown>(
     }, internalListen)
 
     room.onPeerLeave((peerId) => {
+      if (isRoomClosed(room)) {
+        lifecycle.close()
+        return
+      }
       lastSeqByPeer.delete(peerId)
       dirtyLive.delete(peerId)
       dirtyReliable.delete(peerId)
@@ -277,7 +268,7 @@ export function createPeerState<T = unknown>(
 
     if (coalesce) {
       room.onDrain((peerId, mode) => {
-        if (closed || !currentFrame || !room.peers.includes(peerId)) {
+        if (lifecycle.isClosed() || !currentFrame || !room.peers.includes(peerId)) {
           dirtyLive.delete(peerId)
           dirtyReliable.delete(peerId)
           return
@@ -313,8 +304,8 @@ export function createPeerState<T = unknown>(
       return new Map(peersState)
     },
     set(value) {
-      if (closed || isRoomClosed(room)) {
-        shutdown()
+      if (lifecycle.isClosed() || isRoomClosed(room)) {
+        lifecycle.close()
         throw new Error('PeerState is closed')
       }
       const encoded = encodeValidated(value)
@@ -328,8 +319,8 @@ export function createPeerState<T = unknown>(
       return results
     },
     clear() {
-      if (closed || isRoomClosed(room)) {
-        shutdown()
+      if (lifecycle.isClosed() || isRoomClosed(room)) {
+        lifecycle.close()
         throw new Error('PeerState is closed')
       }
       const seq = nextSeq()
@@ -342,6 +333,6 @@ export function createPeerState<T = unknown>(
       return results
     },
     onChange: changes.add,
-    close: shutdown
+    close: lifecycle.close
   }
 }

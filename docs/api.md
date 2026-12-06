@@ -68,10 +68,10 @@
 - `createChannel(room: Room, name: string, options?: ChannelOptions): Channel`
   - Multiplexes a named channel (`1..64` UTF-8 bytes) over the room's existing data channels in `O(1)` dispatch time.
   - `ChannelOptions = { delivery?: Delivery }` (default `'unreliable'`).
-  - `Channel`: `name`, `delivery`, `send(bytes, options?: { to?: string }): ReadonlyMap<string, SendResult>`, `onPacket(fn, options?)`.
+  - `Channel`: `name`, `delivery`, `maxPayloadBytes` (`16384 - 1 - utf8(name).length`), `send(bytes, options?: { to?: string }): ReadonlyMap<string, SendResult>`, `onPacket(fn, options?)`.
 - `createCodecChannel<T>(room: Room, name: string, codec: Codec<T>, options?: ChannelOptions): CodecChannel<T>`
   - `Codec<T> = { encode(value: T): Uint8Array, decode(bytes: Uint8Array): T }`.
-  - `CodecChannel<T>`: `name`, `delivery`, `send(value, options?: { to?: string }): ReadonlyMap<string, SendResult>`, `onMessage(fn, options?)`. Malformed frames are dropped without consuming `{ once: true }`.
+  - `CodecChannel<T>`: `name`, `delivery`, `maxPayloadBytes`, `send(value, options?: { to?: string }): ReadonlyMap<string, SendResult>`, `onMessage(fn, options?)`. Malformed frames are dropped without consuming `{ once: true }`.
 - Built-in codecs:
   - `binaryCodec: Codec<Uint8Array>` (zero-copy identity)
   - `textCodec: Codec<string>` (strict UTF-8)

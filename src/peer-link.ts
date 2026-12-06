@@ -16,7 +16,9 @@ import { computeReclaimCommit } from './room-reclaim.js'
 import { parsePeerStats } from './room-stats.js'
 import { isUuid, type IceCandidatePayload } from './signaling.js'
 
-const maxPacket = 16 * 1024
+/** @internal */
+export const maxPacketBytes = 16 * 1024
+
 const bufferLimit = { unreliable: 64 * 1024, reliable: 256 * 1024 }
 const disconnectGrace = 8_000
 const trickleBatchMs = 50
@@ -797,7 +799,7 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
         return
       }
       if (!(data instanceof ArrayBuffer)) return
-      if (data.byteLength > maxPacket) {
+      if (data.byteLength > maxPacketBytes) {
         if (delivery === 'reliable') dropInternal({ shouldRetry: true })
         return
       }
@@ -991,7 +993,7 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
     send(bytes, delivery) {
       const channel = channels[delivery]
       if (closed || !ready || channel.readyState !== 'open') return 'unavailable'
-      if (bytes.byteLength > Math.min(maxPacket, pc.sctp?.maxMessageSize || Infinity)) {
+      if (bytes.byteLength > Math.min(maxPacketBytes, pc.sctp?.maxMessageSize || Infinity)) {
         return 'too-large'
       }
       if (channel.bufferedAmount + bytes.byteLength > bufferLimit[delivery]) return 'busy'

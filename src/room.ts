@@ -67,6 +67,40 @@ export function getRoomRemoteStreams(room: Room): Array<[string, MediaStream, Pe
   return roomInternals.get(room)?.getRemoteStreams() ?? []
 }
 
+/** @internal */
+export function bindRoomLifecycle(
+  room: Room,
+  onShutdown: () => void
+): { readonly signal: AbortSignal; readonly isClosed: () => boolean; close(): void } {
+  const controller = new AbortController()
+  let closed = isRoomClosed(room)
+  let offClose: (() => void) | undefined
+
+  const close = () => {
+    if (closed) return
+    closed = true
+    offClose?.()
+    offClose = undefined
+    controller.abort()
+    onShutdown()
+  }
+
+  if (closed) {
+    controller.abort()
+    onShutdown()
+  } else {
+    const stop = onRoomClose(room, close)
+    if (closed) stop()
+    else offClose = stop
+  }
+
+  return {
+    signal: controller.signal,
+    isClosed: () => closed,
+    close
+  }
+}
+
 /** Built-in Cloudflare and Google public STUN servers used by default. */
 export const defaultIceServers: readonly RTCIceServer[] = Object.freeze([
   Object.freeze({ urls: 'stun:stun.cloudflare.com:3478' }),
