@@ -180,7 +180,7 @@ describe('manualSignaling & combineSignaling', () => {
     combined.close()
   })
 
-  it('withLocalTabs delegates cleanly when BroadcastChannel is absent & publicSignaling validates options', () => {
+  it('withLocalTabs delegates cleanly when BroadcastChannel is absent & publicSignaling validates options', async () => {
     const primary = (d) => {
       d.status('online')
       return { send: () => true, close() {} }
@@ -194,6 +194,49 @@ describe('manualSignaling & combineSignaling', () => {
       status() {}
     })
     session.close()
+
+    assert.throws(() => withLocalTabs(primary, null), TypeError)
+    assert.throws(() => withLocalTabs(primary, []), TypeError)
+    assert.throws(() => withLocalTabs(primary, { onTabsState: 'nope' }), TypeError)
+
+    // With BroadcastChannel available, onTabsState observes local tabs independently of primary
+    const prevBC = globalThis.BroadcastChannel
+    class FakeBroadcastChannel {
+      constructor(name) {
+        this.name = name
+      }
+      postMessage() {}
+      close() {}
+    }
+    globalThis.BroadcastChannel = FakeBroadcastChannel
+    let s
+    try {
+      const primaryStates = []
+      const tabStates = []
+      const offlinePrimary = (d) => {
+        d.status('offline', 'net down')
+        return { send: () => false, close() {} }
+      }
+      s = withLocalTabs(offlinePrimary, {
+        onTabsState: (st) => tabStates.push(st)
+      })({
+        appId: 'app',
+        room: 'r',
+        self: idA,
+        roster() {},
+        receive() {},
+        status: (st) => primaryStates.push(st)
+      })
+      await Promise.resolve()
+      assert.deepEqual(primaryStates, ['offline'])
+      assert.deepEqual(tabStates, ['connecting', 'online'])
+      s.close()
+      s = undefined
+      assert.deepEqual(tabStates, ['connecting', 'online', 'closed'])
+    } finally {
+      s?.close()
+      globalThis.BroadcastChannel = prevBC
+    }
 
     assert.throws(() => publicSignaling({ mqtt: false, nostr: false }), RangeError)
     assert.throws(() => publicSignaling({ wsUrls: 'http://bad.example' }), TypeError)

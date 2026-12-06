@@ -12,6 +12,13 @@ import { createRemoteAudio } from './voice-remote.js'
 /** Current state of the local microphone managed by `createVoice()`. */
 export type MicStatus = 'off' | 'requesting' | 'live' | 'muted' | 'error'
 
+/**
+ * Why the local microphone transitioned to `'off'`:
+ * - `'stopped'`: stopped locally via `stopMic()` or `close()`
+ * - `'ended'`: hardware microphone track ended unexpectedly (unplugged device or OS/browser permission revoked)
+ */
+export type MicStopReason = 'stopped' | 'ended'
+
 /** Structured error codes describing why local microphone capture failed. */
 export type MicErrorCode =
   | 'permission-denied'
@@ -31,6 +38,8 @@ export interface MicError {
 export interface VoiceSnapshot {
   readonly micStatus: MicStatus
   readonly micError: MicError | null
+  /** Why the local microphone transitioned to `'off'` (`'stopped'`, `'ended'`, or `null` if never stopped or currently active/errored). */
+  readonly micStopReason: MicStopReason | null
   readonly deviceId: string | null
   readonly autoplayBlocked: boolean
   readonly deafened: boolean
@@ -376,6 +385,7 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
     return Object.freeze({
       micStatus: mic.status,
       micError: mic.error,
+      micStopReason: mic.stopReason,
       deviceId: mic.deviceId,
       autoplayBlocked: remote.autoplayBlocked,
       deafened: remote.deafened,
@@ -449,6 +459,9 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
     },
     get micError() {
       return mic.error
+    },
+    get micStopReason() {
+      return mic.stopReason
     },
     get deviceId() {
       return mic.deviceId

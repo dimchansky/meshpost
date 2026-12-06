@@ -1,12 +1,13 @@
 import { createErrorThrottle } from './presence.js'
-import type {
-  Discovery,
-  IceCandidatePayload,
-  Signal,
-  Signaling,
-  SignalingErrorCode,
-  SignalingSession,
-  SignalingState
+import {
+  observeSignaling,
+  type Discovery,
+  type IceCandidatePayload,
+  type Signal,
+  type Signaling,
+  type SignalingErrorCode,
+  type SignalingSession,
+  type SignalingState
 } from './signaling.js'
 import { tabSignaling } from './tabs.js'
 
@@ -304,11 +305,38 @@ function canUseLocalTabs(): boolean {
   return true
 }
 
-/** @internal */
-export function withLocalTabsInternal(
-  primary: Signaling,
-  wrapTabs?: (tabs: Signaling) => Signaling
-): Signaling {
+export interface WithLocalTabsOptions {
+  /**
+   * Optional observer invoked whenever the internal same-browser `tabSignaling()` adapter
+   * changes `SignalingState` (skipped when `BroadcastChannel` is unavailable or blocked).
+   */
+  onTabsState?: (state: SignalingState, reason?: string) => void
+}
+
+/**
+ * Decorate a network signaling adapter (`mqttSignaling()`, `wsSignaling()`, etc.) with instant
+ * same-browser `BroadcastChannel` discovery (`tabSignaling()`).
+ *
+ * - Exposes `primary`'s `SignalingState` and errors for `room.signalingState` / `room.onSignalingChange`
+ *   (avoiding a permanently `'online'` indicator when network connectivity is lost).
+ * - Still connects same-browser tabs locally even while `primary` is `'connecting'` or `'offline'`.
+ * - Safely falls back to `primary` alone when `BroadcastChannel` is unavailable, on `file:` / opaque
+ *   origins, or if `new BroadcastChannel(...)` throws `SecurityError`.
+ */
+export function withLocalTabs(primary: Signaling, options?: WithLocalTabsOptions): Signaling {
+  if (typeof primary !== 'function') {
+    throw new TypeError('Expected a signaling adapter function')
+  }
+  if (
+    options !== undefined &&
+    (!options || typeof options !== 'object' || Array.isArray(options))
+  ) {
+    throw new TypeError('Invalid withLocalTabs options')
+  }
+  const onTabsState = options?.onTabsState
+  if (onTabsState !== undefined && typeof onTabsState !== 'function') {
+    throw new TypeError('Expected onTabsState to be a function')
+  }
   return (discovery: Discovery) => {
     if (!canUseLocalTabs()) return primary(discovery)
 
@@ -322,24 +350,7 @@ export function withLocalTabsInternal(
     }
 
     const baseTabs = tabSignaling()
-    const tabs = wrapTabs ? wrapTabs(baseTabs) : baseTabs
+    const tabs = onTabsState ? observeSignaling(baseTabs, onTabsState) : baseTabs
     return createCompositeSession(discovery, [tabs, primary], 1)
   }
-}
-
-/**
- * Decorate a network signaling adapter (`mqttSignaling()`, `wsSignaling()`, etc.) with instant
- * same-browser `BroadcastChannel` discovery (`tabSignaling()`).
- *
- * - Exposes `primary`'s `SignalingState` and errors for `room.signalingState` / `room.onSignalingChange`
- *   (avoiding a permanently `'online'` indicator when network connectivity is lost).
- * - Still connects same-browser tabs locally even while `primary` is `'connecting'` or `'offline'`.
- * - Safely falls back to `primary` alone when `BroadcastChannel` is unavailable, on `file:` / opaque
- *   origins, or if `new BroadcastChannel(...)` throws `SecurityError`.
- */
-export function withLocalTabs(primary: Signaling): Signaling {
-  if (typeof primary !== 'function') {
-    throw new TypeError('Expected a signaling adapter function')
-  }
-  return withLocalTabsInternal(primary)
 }

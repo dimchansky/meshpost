@@ -1,5 +1,5 @@
 import { isRoomClosed, type Room } from './room.js'
-import type { MicError, MicStatus } from './voice.js'
+import type { MicError, MicStatus, MicStopReason } from './voice.js'
 
 /** @internal */
 export interface AudioSessionLike {
@@ -127,6 +127,7 @@ export interface LocalMicConfig {
 export interface LocalMic {
   readonly status: MicStatus
   readonly error: MicError | null
+  readonly stopReason: MicStopReason | null
   readonly deviceId: string | null
   toggleMic(): Promise<MicStatus>
   startMic(): Promise<MicStatus>
@@ -153,6 +154,7 @@ export function createLocalMic(config: LocalMicConfig): LocalMic {
   let selectedDeviceExact = config.initialDeviceExact
   let micStatus: MicStatus = 'off'
   let micError: MicError | null = null
+  let micStopReason: MicStopReason | null = null
   let closed = false
 
   let localStream: MediaStream | null = null
@@ -199,7 +201,11 @@ export function createLocalMic(config: LocalMicConfig): LocalMic {
     }
   }
 
-  function teardownLocalStream(detachFromRoom: boolean): boolean {
+  function teardownLocalStream(
+    detachFromRoom: boolean,
+    reason: MicStopReason | null = null
+  ): boolean {
+    const hadActiveOrPending = Boolean(localStream) || micStatus !== 'off'
     let changed = false
     for (const cleanup of localTrackCleanups) cleanup()
     localTrackCleanups = []
@@ -225,6 +231,10 @@ export function createLocalMic(config: LocalMicConfig): LocalMic {
       micError = null
       changed = true
     }
+    if (reason !== null && hadActiveOrPending && micStopReason !== reason) {
+      micStopReason = reason
+      changed = true
+    }
     onLocalStream(null, { isLive: false })
     restoreAudioSession()
     return changed
@@ -235,7 +245,7 @@ export function createLocalMic(config: LocalMicConfig): LocalMic {
     localTrackCleanups = []
     const onTrackEnded = () => {
       if (closed || localStream !== stream) return
-      const changed = teardownLocalStream(true)
+      const changed = teardownLocalStream(true, 'ended')
       if (changed) onChange()
     }
     for (const track of stream.getAudioTracks()) {
@@ -248,6 +258,7 @@ export function createLocalMic(config: LocalMicConfig): LocalMic {
     restoreAudioSession()
     micStatus = 'error'
     micError = error
+    micStopReason = null
     onChange()
     return 'error'
   }
@@ -287,6 +298,7 @@ export function createLocalMic(config: LocalMicConfig): LocalMic {
     const requestedDeviceExact = selectedDeviceExact
     micStatus = 'requesting'
     micError = null
+    micStopReason = null
     onChange()
     if (closed || epoch !== micEpoch) return Promise.resolve('off')
 
@@ -370,6 +382,9 @@ export function createLocalMic(config: LocalMicConfig): LocalMic {
     get error() {
       return micError
     },
+    get stopReason() {
+      return micStopReason
+    },
     get deviceId() {
       return selectedDeviceId
     },
@@ -398,7 +413,7 @@ export function createLocalMic(config: LocalMicConfig): LocalMic {
       micEpoch++
       switchEpoch++
       inFlightMic = null
-      const changed = teardownLocalStream(true)
+      const changed = teardownLocalStream(true, 'stopped')
       if (changed || wasRequesting) onChange()
     },
     async switchDevice(deviceId?: string | null) {
@@ -414,6 +429,7 @@ export function createLocalMic(config: LocalMicConfig): LocalMic {
       }
       if (!localStream || (micStatus !== 'live' && micStatus !== 'muted')) {
         const hadError = micStatus === 'error' || micError !== null
+        const hadStopReason = micStopReason !== null
         const deviceChanged = selectedDeviceId !== nextDeviceId
         selectedDeviceId = nextDeviceId
         selectedDeviceExact = nextDeviceId !== null
@@ -421,7 +437,8 @@ export function createLocalMic(config: LocalMicConfig): LocalMic {
           micStatus = 'off'
           micError = null
         }
-        if (hadError || deviceChanged) onChange()
+        if (hadStopReason) micStopReason = null
+        if (hadError || hadStopReason || deviceChanged) onChange()
         return micStatus
       }
       const getUserMedia = audio.getUserMedia
@@ -492,7 +509,7 @@ export function createLocalMic(config: LocalMicConfig): LocalMic {
           newTrack.stop()
           if (!closed && epoch === micEpoch && localStream === targetStream) {
             if (!targetStream.getAudioTracks().length) {
-              teardownLocalStream(true)
+              teardownLocalStream(true, 'ended')
             } else {
               bindLocalTrackEnded(targetStream)
             }
@@ -540,7 +557,7 @@ export function createLocalMic(config: LocalMicConfig): LocalMic {
       micEpoch++
       switchEpoch++
       inFlightMic = null
-      teardownLocalStream(!roomClosing)
+      teardownLocalStream(!roomClosing, 'stopped')
     }
   }
 }

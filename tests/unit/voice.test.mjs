@@ -213,6 +213,60 @@ describe('LocalMic: fallback, coalescing, iOS audioSession, and switchDevice rac
     assert.equal(mic.deviceId, 'mic-fast')
     mic.close(false)
   })
+
+  it('distinguishes hardware track ended from manual stopMic() via stopReason', async () => {
+    const { room } = makeRoomWithMedia()
+    let seq = 0
+    const tracks = []
+    let changes = 0
+
+    const mic = createLocalMic({
+      room,
+      baseConstraints: defaultAudioConstraints,
+      initialDeviceId: null,
+      initialDeviceExact: false,
+      fallbackToDefaultOnNotFound: false,
+      targetPeer: undefined,
+      streamTag: 'voice',
+      audio: {
+        async getUserMedia() {
+          const t = makeFakeTrack(`t-${++seq}`, 'mic-hw')
+          tracks.push(t)
+          return makeFakeStream(`s-${seq}`, t)
+        },
+        getAudioSession: () => null
+      },
+      onLocalStream() {},
+      onChange() {
+        changes++
+      }
+    })
+
+    // Initial state: never stopped -> stopReason is null, stopMic() is a silent no-op
+    assert.equal(mic.stopReason, null)
+    mic.stopMic()
+    assert.equal(mic.stopReason, null)
+    assert.equal(changes, 0)
+
+    // Acquire -> hardware unplug (_emitEnded) -> stopReason === 'ended'
+    assert.equal(await mic.startMic(), 'live')
+    assert.equal(mic.stopReason, null)
+    tracks[0]._emitEnded()
+    assert.equal(mic.status, 'off')
+    assert.equal(mic.stopReason, 'ended')
+
+    // Re-acquiring resets stopReason to null; manual stopMic sets 'stopped'
+    assert.equal(await mic.startMic(), 'live')
+    assert.equal(mic.stopReason, null)
+    mic.stopMic()
+    assert.equal(mic.status, 'off')
+    assert.equal(mic.stopReason, 'stopped')
+
+    // Pre-join switchDevice clears previous stopReason
+    await mic.switchDevice('mic-other')
+    assert.equal(mic.stopReason, null)
+    mic.close(false)
+  })
 })
 
 describe('RemoteAudio: tag filtering, autoplay unlock, per-peer mixer, and speaking meter', () => {

@@ -1,4 +1,4 @@
-import { combineSignaling, withLocalTabsInternal } from './combine.js'
+import { combineSignaling, withLocalTabs } from './combine.js'
 import { mqttSignaling } from './mqtt.js'
 import { nostrSignaling } from './nostr.js'
 import { normalizeWsRelayUrl, validatePositiveTimeout } from './relay-core.js'
@@ -252,9 +252,21 @@ export function publicSignaling(options: PublicSignalingOptions = {}): Signaling
     })
   }
   return localTabs
-    ? withLocalTabsInternal(
+    ? withLocalTabs(
         pooledNetwork,
-        onTransportChange ? (tabs) => observeTransport(tabs, 'tabs', onTransportChange) : undefined
+        onTransportChange
+          ? {
+              onTabsState(state, reason) {
+                onTransportChange(
+                  Object.freeze({
+                    transport: 'tabs',
+                    state,
+                    ...(reason !== undefined ? { reason } : {})
+                  })
+                )
+              }
+            }
+          : undefined
       )
     : pooledNetwork
 }
