@@ -167,28 +167,12 @@ function createCompositeSession(
     status(next, reason) {
       if (closed || next === child.state) return
       child.state = next
-      if (next === 'closed') {
-        if (child.peers.size > 0) {
-          child.peers.clear()
-          syncRoster()
+      if (next === 'closed' || next === 'offline') {
+        for (const id of [...child.peers]) {
+          if (next === 'closed' || !childCanReach(child, id)) child.peers.delete(id)
         }
-      } else if (next === 'offline') {
-        if (typeof child.session?.canReach === 'function') {
-          let removed = false
-          for (const id of [...child.peers]) {
-            if (!child.session.canReach(id)) {
-              child.peers.delete(id)
-              removed = true
-            }
-          }
-          if (removed) syncRoster()
-        } else if (child.peers.size > 0) {
-          child.peers.clear()
-          syncRoster()
-        }
-      } else if (next === 'online' && child.peers.size > 0) {
-        syncRoster()
       }
+      syncRoster()
       if (primaryIndex === null || index === primaryIndex) {
         syncState(reason)
       }

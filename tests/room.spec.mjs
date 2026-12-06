@@ -4284,8 +4284,8 @@ test('Step 3: createPeerState u32 wrap-around & decode safety, reliable late-joi
 test('Step 4: BIP-340 Schnorr vectors, nostrSignaling (E2E crypto, clock-skew, privateTopic, bye), ws-worker Durable Object Hibernation, and playground Nostr :443 mode', async ({
   context
 }) => {
-  // 1. Official BIP-340 test vector 0 + odd-Y secret key + tamper rejection against pure-TS src/nostr.ts
-  const { schnorrPublicKey, schnorrSign, verifySchnorr } = await import('../dist/nostr.js')
+  // 1. Official BIP-340 test vector 0 + odd-Y secret key + tamper rejection against pure-TS src/bip340.ts
+  const { schnorrPublicKey, schnorrSign, verifySchnorr } = await import('../dist/bip340.js')
   const fromHex = (h) => Uint8Array.from(Buffer.from(h, 'hex'))
   const toHex = (b) => Buffer.from(b).toString('hex')
 

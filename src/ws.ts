@@ -1,12 +1,17 @@
 import {
   createReplayGuard,
   deriveSignalingKeys,
-  errorCooldownMs,
   fromBase64Url,
   openEnvelope,
   sealEnvelope,
   toBase64Url
 } from './crypto.js'
+import {
+  createErrorThrottle,
+  normalizeWsRelayUrl,
+  safeCloseSocket,
+  validatePositiveTimeout
+} from './relay-core.js'
 import {
   isSignal,
   isUuid,
@@ -14,7 +19,6 @@ import {
   type Discovery,
   type Signal,
   type Signaling,
-  type SignalingSession,
   type WebSocketConstructor
 } from './signaling.js'
 
@@ -75,38 +79,19 @@ const defaultPingIntervalMs = 25_000
 const insecureWsMessage =
   'Password encryption requires a secure context (crypto.subtle); pass encrypt: false for plaintext LAN testing'
 
-/**
- * Connect peers through a WebSocket signaling server (`ws://` or `wss://`).
- * When a room `password` is set, SDP and ICE payloads are end-to-end encrypted with AES-256-GCM by default.
- */
-export function wsSignaling(url: string, options: WsSignalingOptions = {}): Signaling {
-  let parsed: URL
-  try {
-    parsed = new URL(url)
-  } catch {
-    throw new TypeError('Invalid WebSocket signaling URL')
-  }
-  if (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') {
-    throw new TypeError('WebSocket signaling URL must use ws: or wss:')
-  }
-  const normalizedUrl = parsed.toString()
-  const shouldReconnect = options.reconnect ?? true
-  const handshakeTimeoutMs = options.handshakeTimeoutMs ?? defaultHandshakeTimeoutMs
-  if (
-    !Number.isSafeInteger(handshakeTimeoutMs) ||
-    handshakeTimeoutMs <= 0 ||
-    handshakeTimeoutMs > 2_147_483_647
-  ) {
-    throw new RangeError('Invalid WebSocket handshake timeout')
-  }
+function createWsSignaling(url: string, options: WsSignalingOptions, optional: boolean): Signaling {
+  const normalizedUrl = normalizeWsRelayUrl(
+    url,
+    'Invalid WebSocket signaling URL',
+    'WebSocket signaling URL must use ws: or wss:'
+  )
+  const shouldReconnect = optional ? false : (options.reconnect ?? true)
+  const handshakeTimeoutMs =
+    options.handshakeTimeoutMs ??
+    (optional ? defaultOptionalHandshakeTimeoutMs : defaultHandshakeTimeoutMs)
+  validatePositiveTimeout(handshakeTimeoutMs, 'Invalid WebSocket handshake timeout')
   const pingIntervalMs = options.pingIntervalMs ?? defaultPingIntervalMs
-  if (
-    !Number.isSafeInteger(pingIntervalMs) ||
-    pingIntervalMs <= 0 ||
-    pingIntervalMs > 2_147_483_647
-  ) {
-    throw new RangeError('Invalid WebSocket ping interval')
-  }
+  validatePositiveTimeout(pingIntervalMs, 'Invalid WebSocket ping interval')
   if (options.encrypt !== undefined && typeof options.encrypt !== 'boolean') {
     throw new TypeError('Invalid encrypt option')
   }
@@ -148,6 +133,7 @@ export function wsSignaling(url: string, options: WsSignalingOptions = {}): Sign
 
     const knownPeers = new Set<string>()
     const replayGuard = createReplayGuard()
+    const emitError = createErrorThrottle(discovery)
     let ws: WebSocket | undefined
     let closed = false
     let reportedOnline = false
@@ -160,8 +146,6 @@ export function wsSignaling(url: string, options: WsSignalingOptions = {}): Sign
     let pendingTotalRecvCount = 0
     let sendChain: Promise<void> = Promise.resolve()
     let recvChain: Promise<void> = Promise.resolve()
-    let lastDecryptErrorAt = -Infinity
-    let lastClockSkewErrorAt = -Infinity
     let resolvedKey: CryptoKey | undefined
     const keysPromise = useEncryption
       ? deriveSignalingKeys(password, baseScope, insecureWsMessage)
@@ -178,24 +162,12 @@ export function wsSignaling(url: string, options: WsSignalingOptions = {}): Sign
       pingTimer = undefined
     }
 
-    const emitDecryptFailed = (message: string) => {
-      const now = Date.now()
-      if (now - lastDecryptErrorAt >= errorCooldownMs) {
-        lastDecryptErrorAt = now
-        discovery.error?.('decrypt-failed', message)
-      }
-    }
-
-    const emitClockSkew = () => {
-      const now = Date.now()
-      if (now - lastClockSkewErrorAt >= errorCooldownMs) {
-        lastClockSkewErrorAt = now
-        discovery.error?.(
-          'clock-skew',
-          'WebSocket signaling message rejected due to system clock skew (>60s)'
-        )
-      }
-    }
+    const emitDecryptFailed = (message: string) => emitError('decrypt-failed', message)
+    const emitClockSkew = () =>
+      emitError(
+        'clock-skew',
+        'WebSocket signaling message rejected due to system clock skew (>60s)'
+      )
 
     const applyRoster = (peers: readonly unknown[]) => {
       knownPeers.clear()
@@ -232,6 +204,17 @@ export function wsSignaling(url: string, options: WsSignalingOptions = {}): Sign
 
     const reportOffline = (reason: string) => {
       if (closed) return
+      if (optional) {
+        closed = true
+        clearTimers()
+        clearTimeout(reconnectTimer)
+        reconnectTimer = undefined
+        const current = ws
+        ws = undefined
+        safeCloseSocket(current)
+        discovery.status('closed', reason)
+        return
+      }
       if (reportedOnline || !reportedOffline) {
         reportedOnline = false
         reportedOffline = true
@@ -273,20 +256,12 @@ export function wsSignaling(url: string, options: WsSignalingOptions = {}): Sign
       handshakeTimer = setTimeout(() => {
         if (closed || ws !== socket || settled) return
         timedOut = true
-        try {
-          socket.close()
-        } catch {
-          // Ignore close errors.
-        }
+        safeCloseSocket(socket)
       }, handshakeTimeoutMs)
 
       socket.onopen = () => {
         if (closed || ws !== socket) {
-          try {
-            socket.close()
-          } catch {
-            // Ignore close errors.
-          }
+          safeCloseSocket(socket)
           return
         }
         settled = true
@@ -295,11 +270,7 @@ export function wsSignaling(url: string, options: WsSignalingOptions = {}): Sign
         attempt = 0
         awaitingPong = false
         if (!sendJson({ type: 'join', room: roomKey, id: discovery.self })) {
-          try {
-            socket.close()
-          } catch {
-            // Ignore close errors.
-          }
+          safeCloseSocket(socket)
           return
         }
         if (!reportedOnline) {
@@ -311,20 +282,12 @@ export function wsSignaling(url: string, options: WsSignalingOptions = {}): Sign
           if (closed || ws !== socket) return
           if (useEncryption) replayGuard.prune()
           if (awaitingPong) {
-            try {
-              socket.close()
-            } catch {
-              // Ignore close errors.
-            }
+            safeCloseSocket(socket)
             return
           }
           awaitingPong = true
           if (!sendJson({ type: 'ping' })) {
-            try {
-              socket.close()
-            } catch {
-              // Ignore close errors.
-            }
+            safeCloseSocket(socket)
           }
         }, pingIntervalMs)
       }
@@ -433,11 +396,7 @@ export function wsSignaling(url: string, options: WsSignalingOptions = {}): Sign
 
       socket.onerror = () => {
         if (ws !== socket) return
-        try {
-          socket.close()
-        } catch {
-          // Ignore close errors.
-        }
+        safeCloseSocket(socket)
       }
 
       socket.onclose = (event) => {
@@ -490,11 +449,7 @@ export function wsSignaling(url: string, options: WsSignalingOptions = {}): Sign
           .catch(() => {
             if (closed) return
             reportOffline('WebSocket signaling key derivation failed')
-            try {
-              ws?.close()
-            } catch {
-              // Ignore close errors.
-            }
+            safeCloseSocket(ws)
           })
       }
       // Defer initial connect so synchronous errors never fire before callers attach listeners.
@@ -553,15 +508,19 @@ export function wsSignaling(url: string, options: WsSignalingOptions = {}): Sign
               // Ignore send errors during close.
             }
           }
-          try {
-            current.close()
-          } catch {
-            // Ignore close errors.
-          }
+          safeCloseSocket(current)
         }
       }
     }
   }
+}
+
+/**
+ * Connect peers through a WebSocket signaling server (`ws://` or `wss://`).
+ * When a room `password` is set, SDP and ICE payloads are end-to-end encrypted with AES-256-GCM by default.
+ */
+export function wsSignaling(url: string, options: WsSignalingOptions = {}): Signaling {
+  return createWsSignaling(url, options, false)
 }
 
 /**
@@ -575,50 +534,5 @@ export function optionalWsSignaling(
   url: string,
   options: OptionalWsSignalingOptions = {}
 ): Signaling {
-  const baseWs = wsSignaling(url, {
-    handshakeTimeoutMs: options.handshakeTimeoutMs ?? defaultOptionalHandshakeTimeoutMs,
-    ...(options.pingIntervalMs !== undefined ? { pingIntervalMs: options.pingIntervalMs } : {}),
-    ...(options.encrypt !== undefined ? { encrypt: options.encrypt } : {}),
-    ...(options.privateTopic !== undefined ? { privateTopic: options.privateTopic } : {}),
-    ...(options.WebSocket !== undefined ? { WebSocket: options.WebSocket } : {}),
-    reconnect: false
-  })
-
-  return (discovery: Discovery): SignalingSession => {
-    let abandoned = false
-    let session: SignalingSession | undefined
-    session = baseWs({
-      ...discovery,
-      status(state, reason) {
-        if (abandoned) return
-        if (state === 'online') {
-          discovery.status('online', reason)
-        } else {
-          abandoned = true
-          session?.close()
-          discovery.status('closed', reason)
-        }
-      },
-      error(code, message) {
-        if (abandoned) return
-        if (code === 'decrypt-failed' || code === 'clock-skew') {
-          discovery.error?.(code, message)
-        }
-      }
-    })
-    if (abandoned) {
-      session.close()
-    }
-    return {
-      ...(session.trickle !== undefined ? { trickle: session.trickle } : {}),
-      send(to, signal) {
-        if (abandoned) return false
-        return session.send(to, signal)
-      },
-      close() {
-        abandoned = true
-        session.close()
-      }
-    }
-  }
+  return createWsSignaling(url, options, true)
 }

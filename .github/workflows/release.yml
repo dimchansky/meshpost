@@ -86,8 +86,10 @@ jobs:
           const required = [
             ...new Set([
               ...exportFiles,
+              'dist/bip340.js',
               'dist/crypto.js',
               'dist/listeners.js',
+              'dist/relay-core.js',
               'docs/behavior.md',
               'README.md',
               'LICENSE'
