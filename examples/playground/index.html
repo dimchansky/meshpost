@@ -18,71 +18,69 @@
     <script type="module" src="./app.js"></script>
   </head>
   <body>
+    <header class="brand">
+      <div class="brand-mark" aria-hidden="true">M</div>
+      <div class="brand-copy">
+        <h1>Meshpost</h1>
+        <p class="subtitle">Direct browser-to-browser rooms</p>
+      </div>
+      <div class="header-actions">
+        <button
+          type="button"
+          id="themeToggle"
+          class="ghost icon-btn"
+          aria-label="Switch to dark theme"
+          title="Switch to dark theme"
+        >
+          <svg
+            id="iconMoon"
+            width="18"
+            height="18"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+          </svg>
+          <svg
+            id="iconSun"
+            width="18"
+            height="18"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+            hidden
+          >
+            <circle cx="12" cy="12" r="4" />
+            <path d="M12 2v2" />
+            <path d="M12 20v2" />
+            <path d="m4.93 4.93 1.41 1.41" />
+            <path d="m17.66 17.66 1.41 1.41" />
+            <path d="M2 12h2" />
+            <path d="M20 12h2" />
+            <path d="m6.34 17.66-1.41 1.41" />
+            <path d="m19.07 4.93-1.41 1.41" />
+          </svg>
+        </button>
+        <a
+          class="github-link"
+          href="https://github.com/dimchansky/meshpost"
+          target="_blank"
+          rel="noopener"
+        >
+          GitHub<span class="sr-only"> repository (opens in new tab)</span>
+        </a>
+      </div>
+    </header>
     <main>
-      <header class="brand">
-        <div class="brand-mark" aria-hidden="true">M</div>
-        <div class="brand-copy">
-          <h1>Meshpost</h1>
-          <p class="subtitle">Direct browser-to-browser rooms</p>
-        </div>
-        <div class="header-actions">
-          <button
-            type="button"
-            id="themeToggle"
-            class="ghost icon-btn"
-            aria-label="Toggle dark mode"
-            title="Toggle light or dark theme"
-          >
-            <svg
-              id="iconMoon"
-              width="18"
-              height="18"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-              aria-hidden="true"
-            >
-              <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
-            </svg>
-            <svg
-              id="iconSun"
-              width="18"
-              height="18"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-              aria-hidden="true"
-              hidden
-            >
-              <circle cx="12" cy="12" r="4" />
-              <path d="M12 2v2" />
-              <path d="M12 20v2" />
-              <path d="m4.93 4.93 1.41 1.41" />
-              <path d="m17.66 17.66 1.41 1.41" />
-              <path d="M2 12h2" />
-              <path d="M20 12h2" />
-              <path d="m6.34 17.66-1.41 1.41" />
-              <path d="m19.07 4.93-1.41 1.41" />
-            </svg>
-          </button>
-          <a
-            class="github-link"
-            href="https://github.com/dimchansky/meshpost"
-            target="_blank"
-            rel="noopener"
-            aria-label="View Meshpost on GitHub"
-          >
-            GitHub
-          </a>
-        </div>
-      </header>
-
       <section id="setupCard" class="card setup-card">
         <p id="setupLead" class="setup-lead">
           Shared canvas, chat, 8 MiB files, and voice — direct P2P with zero backend.
@@ -90,7 +88,9 @@
         <form id="setup">
           <div id="inviteBanner" class="invite-banner" hidden>
             <div class="invite-banner-main">
-              <span>You’re invited to <strong id="inviteRoomName"></strong></span>
+              <span
+                >You’re invited to <strong><bdi id="inviteRoomName"></bdi></strong
+              ></span>
               <span id="inviteRoomBadge" class="badge"></span>
             </div>
             <button
@@ -107,6 +107,7 @@
             <span class="label-text">Your name <span class="muted">(optional)</span></span>
             <input
               id="displayName"
+              name="displayName"
               maxlength="24"
               placeholder="e.g. Alice"
               autocomplete="nickname"
@@ -117,6 +118,7 @@
               Room
               <input
                 id="name"
+                name="room"
                 required
                 pattern="[A-Za-z0-9_\-]{1,64}"
                 maxlength="64"
@@ -130,10 +132,12 @@
               <div class="input-row password-row">
                 <input
                   id="password"
+                  name="password"
                   type="password"
                   maxlength="64"
                   spellcheck="false"
                   autocomplete="off"
+                  aria-describedby="passwordHelp passwordNote"
                   placeholder="No password"
                 />
                 <button
@@ -205,22 +209,38 @@
                     Device identity:
                     <code id="identityPreview" class="identity-code">…</code>
                   </span>
-                  <button
-                    type="button"
-                    id="regenIdentity"
-                    class="ghost small-btn"
-                    title="Generate a fresh WebCrypto ECDSA P-256 identity"
-                  >
-                    New ID
-                  </button>
+                  <div class="identity-actions">
+                    <button
+                      type="button"
+                      id="regenIdentity"
+                      class="ghost danger small-btn"
+                      title="Replace your saved device identity with a new key"
+                    >
+                      Reset ID
+                    </button>
+                    <button type="button" id="cancelRegenIdentity" class="ghost small-btn" hidden>
+                      Cancel
+                    </button>
+                  </div>
+                  <span id="identityStatusLive" class="sr-only" role="status"></span>
                 </div>
                 <label class="checkbox-label">
-                  <input id="privateTopic" type="checkbox" />
-                  <span>Hide room activity on relays (private topic)</span>
+                  <input
+                    id="privateTopic"
+                    name="privateTopic"
+                    type="checkbox"
+                    aria-describedby="privateTopicHint"
+                  />
+                  <span>
+                    Hide room activity on relays (private topic)
+                    <span id="privateTopicHint" class="field-hint-inline" hidden>
+                      — requires a room password
+                    </span>
+                  </span>
                 </label>
                 <label>
                   Public relays
-                  <select id="publicTransport">
+                  <select id="publicTransport" name="publicTransport">
                     <option value="auto">Auto (WS + MQTT + Nostr port 443)</option>
                     <option value="nostr">Nostr relays only (port 443)</option>
                     <option value="mqtt">MQTT brokers only</option>
@@ -230,6 +250,7 @@
                   Signaling WebSocket URL
                   <input
                     id="wsUrl"
+                    name="wsUrl"
                     type="text"
                     inputmode="url"
                     maxlength="256"
@@ -238,7 +259,7 @@
                     placeholder="wss://your-relay.example/ws"
                   />
                 </label>
-                <p class="muted small advanced-hint">
+                <p id="turnHint" class="muted small advanced-hint">
                   TURN broker: HTTPS endpoint (<code>POST</code> → <code>{ iceServers }</code>), not
                   a raw <code>turn:</code> URL.
                 </p>
@@ -246,11 +267,13 @@
                   TURN broker URL
                   <input
                     id="turnUrl"
+                    name="turnUrl"
                     type="text"
                     inputmode="url"
                     maxlength="256"
                     spellcheck="false"
                     autocomplete="off"
+                    aria-describedby="turnHint"
                     placeholder="https://your-turn.workers.dev"
                   />
                 </label>
@@ -258,6 +281,7 @@
                   Access key
                   <input
                     id="turnKey"
+                    name="turnKey"
                     type="password"
                     maxlength="128"
                     spellcheck="false"
@@ -266,7 +290,7 @@
                   />
                 </label>
                 <label class="checkbox-label">
-                  <input id="rememberTurn" type="checkbox" />
+                  <input id="rememberTurn" name="rememberTurn" type="checkbox" />
                   <span>Remember TURN settings on this device</span>
                 </label>
               </div>
@@ -300,7 +324,15 @@
             <div id="inviteGroup" class="action-group action-invite">
               <button type="button" id="copyInvite" class="primary">Copy invite link</button>
               <button type="button" id="shareInvite" class="secondary" hidden>Share</button>
-              <a id="invite" class="ghost button-link" target="_blank" rel="noopener"> New tab </a>
+              <a
+                id="invite"
+                class="ghost button-link"
+                target="_blank"
+                rel="noopener"
+                aria-label="Open room invite in new tab"
+              >
+                New tab
+              </a>
             </div>
             <div class="action-group action-voice">
               <button
@@ -322,9 +354,10 @@
               </button>
               <select
                 id="micSelect"
+                name="micDevice"
                 class="mic-select"
                 aria-label="Microphone device"
-                title="Switch microphone device without WebRTC renegotiation"
+                title="Switch microphone device"
                 hidden
               ></select>
             </div>
@@ -433,7 +466,7 @@
             <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
             <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
           </svg>
-          <span>Click anywhere to enable voice audio</span>
+          <span>Tap or click anywhere to enable voice audio</span>
         </button>
 
         <section id="manual" class="card" hidden>
@@ -475,7 +508,9 @@
                   2. Paste friend’s code or reply
                   <textarea
                     id="incoming"
-                    placeholder="Paste the code your friend sent you…"
+                    name="incomingCode"
+                    aria-describedby="manualError"
+                    placeholder='e.g. {"room":"…","from":"…"}'
                     required
                   ></textarea>
                 </label>
@@ -486,7 +521,7 @@
               <div id="manualStep3" class="manual-step" hidden>
                 <label>
                   Outgoing recipient
-                  <select id="recipient"></select>
+                  <select id="recipient" name="recipient"></select>
                 </label>
                 <div class="field-row">
                   <label>
@@ -506,9 +541,10 @@
           <form id="renameForm" class="rename-row" hidden>
             <input
               id="renameInput"
+              name="rename"
               aria-label="Your display name"
               maxlength="24"
-              placeholder="Your name (optional)"
+              placeholder="e.g. Alice"
             />
             <button type="submit" class="secondary small-btn">Save</button>
             <button type="button" id="renameCancel" class="ghost small-btn">Cancel</button>
@@ -518,8 +554,8 @@
             <div class="peer-details-actions">
               <label class="peer-volume-control" title="Local playback volume for this peer">
                 <svg
-                  width="15"
-                  height="15"
+                  width="16"
+                  height="16"
                   viewBox="0 0 24 24"
                   fill="none"
                   stroke="currentColor"
@@ -530,6 +566,7 @@
                 >
                   <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
                   <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
+                  <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
                 </svg>
                 <input
                   id="peerVolume"
@@ -556,7 +593,7 @@
                 type="button"
                 id="pingPeerBtn"
                 class="ghost small-btn"
-                title="Measure reliable P2P round-trip latency and clock offset via createRpc()"
+                title="Measure round-trip latency and clock offset"
               >
                 Ping (RPC)
               </button>
@@ -738,13 +775,17 @@
               <span class="pill-tag dev-only">Reliable chat · Chunked files (8 MiB)</span>
             </div>
             <div id="chatTargetBar" class="chat-target-bar">
-              <label for="chatTargetSelect" class="chat-target-label">To:</label>
-              <select id="chatTargetSelect" class="chat-target-select" aria-label="Send message to">
+              <label id="chatTargetLabel" for="chatTargetSelect" class="chat-target-label">
+                To:
+              </label>
+              <select id="chatTargetSelect" name="chatTarget" class="chat-target-select">
                 <option value="">Everyone</option>
               </select>
             </div>
             <div id="offlineDmBar" class="offline-dm-bar" hidden>
-              <span><strong id="offlineDmName"></strong> left the room.</span>
+              <span
+                ><strong><bdi id="offlineDmName"></bdi></strong> left the room.</span
+              >
               <button type="button" id="switchToEveryone" class="ghost small-btn">
                 Switch to Everyone
               </button>
@@ -798,14 +839,16 @@
               </button>
               <input
                 id="message"
+                name="message"
                 aria-label="Message"
                 enterkeyhint="send"
                 maxlength="400"
-                placeholder="Write a message..."
+                placeholder="Write a message…"
                 required
               />
               <button class="primary" aria-label="Send to peers">Send</button>
             </form>
+            <p class="chat-hint">Drop or paste images &amp; files up to 8 MiB.</p>
           </section>
         </div>
       </section>

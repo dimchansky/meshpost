@@ -55,7 +55,8 @@ export function createVoiceController({
     const softMuted = status === 'muted'
     const hasMic = live || softMuted
 
-    voiceBtn.disabled = status === 'requesting'
+    if (status === 'requesting') voiceBtn.setAttribute('aria-disabled', 'true')
+    else voiceBtn.removeAttribute('aria-disabled')
     voiceBtn.textContent =
       status === 'requesting'
         ? 'Requesting mic…'
@@ -134,7 +135,11 @@ export function createVoiceController({
       }
     } catch (err) {
       if (activeVoice === voice) {
-        onStatusMessage(err?.message || 'Could not switch microphone', true)
+        onStatusMessage(
+          err?.message ||
+            'Could not switch microphone. Check that the device is connected and try again.',
+          true
+        )
       }
     } finally {
       switchingDevice = false
@@ -171,7 +176,10 @@ export function createVoiceController({
       syncUi(initial)
       unsubscribe = voice.onChange((snapshot) => {
         if (prevStopReason !== 'ended' && snapshot.micStopReason === 'ended') {
-          onStatusMessage('Microphone disconnected', true)
+          onStatusMessage(
+            'Microphone disconnected. Reconnect it or choose another microphone.',
+            true
+          )
         }
         prevStopReason = snapshot.micStopReason
         syncUi(snapshot)

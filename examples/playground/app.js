@@ -32,13 +32,13 @@ const peerPaletteLight = [
   '#15803d'
 ]
 const peerPaletteDark = [
-  '#60a5fa',
-  '#a78bfa',
-  '#f472b6',
-  '#fb923c',
-  '#22d3ee',
-  '#818cf8',
-  '#4ade80'
+  '#7cc0ff',
+  '#c4b5fd',
+  '#f9a8d4',
+  '#fdba74',
+  '#5eead4',
+  '#a5b4fc',
+  '#86efac'
 ]
 const baseTitle = document.title || 'Meshpost playground'
 
@@ -99,24 +99,45 @@ function syncMyPresence() {
   mesh.presence.set({ name: myName, ...canvas.getToolState() })
 }
 
+let activeRoomTitle = ''
+
+function pageTitleBase() {
+  return activeRoomTitle ? `${activeRoomTitle} · ${baseTitle}` : baseTitle
+}
+
 function markUnread() {
   if (document.visibilityState === 'visible') return
   unreadCount++
-  document.title = `(${unreadCount}) ${baseTitle}`
+  document.title = `(${unreadCount}) ${pageTitleBase()}`
 }
 
 function clearUnread() {
-  if (unreadCount === 0) return
   unreadCount = 0
-  document.title = baseTitle
+  document.title = pageTitleBase()
+}
+
+function withoutTransitions(fn) {
+  const style = document.createElement('style')
+  style.textContent = '*,*::before,*::after{transition:none!important}'
+  document.head.append(style)
+  try {
+    fn()
+    void document.body?.offsetHeight
+  } finally {
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => style.remove())
+    })
+  }
 }
 
 function applyTheme(dark) {
   document.documentElement.dataset.theme = dark ? 'dark' : 'light'
+  const themeMeta = document.querySelector('meta[name="theme-color"]')
+  if (themeMeta) themeMeta.setAttribute('content', dark ? '#0e1416' : '#0f6b64')
   const btn = el('themeToggle')
   el('iconMoon').toggleAttribute('hidden', dark)
   el('iconSun').toggleAttribute('hidden', !dark)
-  btn.setAttribute('aria-label', dark ? 'Switch to light mode' : 'Switch to dark mode')
+  btn.setAttribute('aria-label', dark ? 'Switch to light theme' : 'Switch to dark theme')
   btn.title = dark ? 'Switch to light theme' : 'Switch to dark theme'
   chat?.refreshThemeColors()
   canvas?.refreshThemeColors()
@@ -221,14 +242,14 @@ function renderMyId() {
   }
   const shortUid = mesh.userId ? mesh.userId.slice(0, 8) : ''
   if (inspectorOpen) {
-    myIdEl.textContent = shortUid
-      ? 'Session ' + mesh.id + ' · ✓ ID ' + shortUid
+    myIdEl.textContent = mesh.userId
+      ? 'Session ' + mesh.id + ' · Verified ID: ' + mesh.userId + ' · ✓ ID ' + shortUid
       : 'Session ' + mesh.id
   } else {
     myIdEl.textContent = shortUid ? '✓ ID ' + shortUid : 'Session ' + mesh.id.slice(0, 8)
   }
   myIdEl.title = mesh.userId
-    ? `Verified WebCrypto P-256 userId: ${mesh.userId} · Session: ${mesh.id}`
+    ? `Verified device ID: ${mesh.userId} · Session: ${mesh.id}`
     : `Session ID: ${mesh.id}`
 }
 
@@ -266,20 +287,26 @@ function renderStatus() {
 
 function handleRoomError(err, hasTurn) {
   if (err.code === 'room-full') {
-    chat.appendSystemMessage('Room is full (max peers reached)', true)
+    chat.appendSystemMessage(
+      'Room is full (max peers reached). Wait for someone to leave or join a different room.',
+      true
+    )
   } else if (err.code === 'decrypt-failed') {
-    chat.appendSystemMessage('Could not decrypt signaling messages — check the room password', true)
+    chat.appendSystemMessage(
+      'Could not decrypt signaling messages — check the room password and rejoin.',
+      true
+    )
   } else if (err.code === 'clock-skew') {
     chat.appendSystemMessage(
-      'Signaling rejected due to clock skew (>60s) — check system time on both devices',
+      'Signaling rejected due to clock skew (>60s) — sync system time on both devices and rejoin.',
       true
     )
   } else if (err.code === 'ice-failed') {
     const who = err.peerId ? peerLabel(err.peerId) : 'a peer'
     chat.appendSystemMessage(
       hasTurn
-        ? 'Connection to ' + who + ' failed'
-        : 'Direct connection to ' + who + ' failed — try configuring TURN in Advanced settings',
+        ? 'Could not connect to ' + who + '. Check your network or TURN settings and try again.'
+        : 'Direct connection to ' + who + ' failed — try configuring TURN in Advanced settings.',
       true
     )
   } else if (
@@ -306,8 +333,8 @@ async function connectRoom(nameOverride) {
   joining = true
   const joinBtn = el('joinBtn')
   const prevLabel = joinBtn.textContent
-  joinBtn.disabled = true
-  joinBtn.textContent = 'Joining...'
+  joinBtn.setAttribute('aria-disabled', 'true')
+  joinBtn.textContent = 'Joining…'
 
   const controller = new AbortController()
   connectAbort = controller
@@ -410,7 +437,7 @@ async function connectRoom(nameOverride) {
         onDirect(peerId, payload) {
           chat.appendMessage({
             author: peerLabel(peerId),
-            meta: 'private',
+            meta: 'Private',
             color: peerColor(peerId),
             peerId,
             text: payload.text,
@@ -464,6 +491,8 @@ async function connectRoom(nameOverride) {
     }
     el('turnBadge').hidden = !turnConfig
     setup.bindManual(mesh.manual)
+    activeRoomTitle = activeConfig.room
+    document.title = pageTitleBase()
     el('roomTitle').textContent = activeConfig.room
     renderMyId()
     el('setupCard').hidden = true
@@ -489,7 +518,7 @@ async function connectRoom(nameOverride) {
   } finally {
     if (connectAbort === controller) connectAbort = null
     joining = false
-    joinBtn.disabled = false
+    joinBtn.removeAttribute('aria-disabled')
     joinBtn.textContent = prevLabel
   }
 }
@@ -498,8 +527,20 @@ function setShortcutsOpen(open) {
   const pop = el('shortcutsPopover')
   const btn = el('shortcutsBtn')
   if (!pop || !btn) return
+  pop.classList.remove('popover-flip', 'popover-sheet')
   pop.hidden = !open
   btn.setAttribute('aria-expanded', String(open))
+  if (open) {
+    const rect = pop.getBoundingClientRect()
+    if (rect.left < 8 || rect.right > window.innerWidth - 8) {
+      pop.classList.add('popover-flip')
+      const flipped = pop.getBoundingClientRect()
+      if (flipped.left < 8 || flipped.right > window.innerWidth - 8) {
+        pop.classList.remove('popover-flip')
+        pop.classList.add('popover-sheet')
+      }
+    }
+  }
 }
 
 function leaveRoom() {
@@ -513,6 +554,7 @@ function leaveRoom() {
   voice.reset()
   mesh.leave()
   mesh = null
+  activeRoomTitle = ''
   clearUnread()
   clearTransports()
   peers.reset()
@@ -533,6 +575,15 @@ el('shortcutsBtn')?.addEventListener('click', () => {
   if (pop) setShortcutsOpen(pop.hidden)
 })
 
+const shortcutsAnchor = el('shortcutsBtn')?.closest('.popover-anchor')
+if (shortcutsAnchor) {
+  shortcutsAnchor.addEventListener('focusout', (event) => {
+    const next = event.relatedTarget
+    if (next instanceof Node && shortcutsAnchor.contains(next)) return
+    setShortcutsOpen(false)
+  })
+}
+
 document.addEventListener('pointerdown', (event) => {
   const pop = el('shortcutsPopover')
   const btn = el('shortcutsBtn')
@@ -550,7 +601,7 @@ window.addEventListener('keydown', (e) => {
 
 el('themeToggle').onclick = () => {
   const nextDark = document.documentElement.dataset.theme !== 'dark'
-  applyTheme(nextDark)
+  withoutTransitions(() => applyTheme(nextDark))
   safeLocal.set('meshpost-theme', nextDark ? 'dark' : 'light')
 }
 

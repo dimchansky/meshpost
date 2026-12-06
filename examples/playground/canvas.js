@@ -132,6 +132,7 @@ export function createPlaygroundCanvas({
       const color = peerColor(id)
       dot = document.createElement('span')
       dot.className = 'pointer'
+      dot.setAttribute('aria-hidden', 'true')
       dot.style.setProperty('--peer-color', color)
       dot.style.background = color
       dot.textContent = peerLabel(id)
@@ -147,6 +148,7 @@ export function createPlaygroundCanvas({
     activeRipples++
     const ring = document.createElement('span')
     ring.className = 'ripple'
+    ring.setAttribute('aria-hidden', 'true')
     ring.style.left = x * 100 + '%'
     ring.style.top = y * 100 + '%'
     ring.style.borderColor = color
@@ -448,6 +450,7 @@ export function createPlaygroundCanvas({
         eraserMode = false
         syncBrushControls()
         setColorPopoverOpen(false)
+        colorMenuBtn?.focus()
       }
       colorButtons.push(btn)
       colorPickerEl.append(btn)
@@ -560,6 +563,23 @@ export function createPlaygroundCanvas({
   }
   document.addEventListener('pointerdown', handleDocumentPointerDown)
 
+  const handlePopoverFocusOut = (anchor, closeFn) => (event) => {
+    const next = event.relatedTarget
+    if (next instanceof Node && anchor.contains(next)) return
+    closeFn(false)
+  }
+  const colorAnchor = colorMenuBtn?.closest('.popover-anchor')
+  if (colorAnchor) {
+    colorAnchor.addEventListener(
+      'focusout',
+      handlePopoverFocusOut(colorAnchor, setColorPopoverOpen)
+    )
+  }
+  const moreAnchor = canvasMoreBtn?.closest('.popover-anchor')
+  if (moreAnchor) {
+    moreAnchor.addEventListener('focusout', handlePopoverFocusOut(moreAnchor, setMoreMenuOpen))
+  }
+
   eraserBtn.onclick = () => {
     eraserMode = !eraserMode
     syncBrushControls()
@@ -570,6 +590,7 @@ export function createPlaygroundCanvas({
   savePngBtn.onclick = () => {
     savePng()
     setMoreMenuOpen(false)
+    canvasMoreBtn?.focus()
   }
 
   function repositionOverlays() {
@@ -600,8 +621,9 @@ export function createPlaygroundCanvas({
     updateButtons()
     onSendDraw({ kind: 'clearMine' })
     setMoreMenuOpen(false)
-    announceCanvas('Cleared your strokes. Click Redo to restore.')
-    onStatusMessage?.('Cleared your strokes — click Redo to restore')
+    canvasMoreBtn?.focus()
+    announceCanvas('Cleared your strokes. Select Redo to restore.')
+    onStatusMessage?.('Cleared your strokes — select Redo to restore')
   }
 
   if (cancelClearAllBtn) {
@@ -619,7 +641,7 @@ export function createPlaygroundCanvas({
       clearAllBtn.textContent = 'Confirm clear?'
       clearAllBtn.classList.add('confirming')
       if (cancelClearAllBtn) cancelClearAllBtn.hidden = false
-      announceCanvas('Press Confirm clear again to erase everyone’s drawings, or Cancel.')
+      announceCanvas('Select Confirm clear again to erase everyone’s drawings, or Cancel.')
       return
     }
     disarmClearAll()
@@ -629,6 +651,7 @@ export function createPlaygroundCanvas({
     updateButtons()
     onSendDraw({ kind: 'clearAll' })
     setMoreMenuOpen(false)
+    canvasMoreBtn?.focus()
     announceCanvas('Canvas cleared for everyone.')
   }
 

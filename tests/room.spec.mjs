@@ -471,7 +471,7 @@ test('playground auto-generates password, shares display names via profile chann
 
     await expect(bob.locator('#messages')).toContainText('Secret for Bob')
     await expect(bob.locator('#messages')).toContainText('Alice (')
-    await expect(bob.locator('#messages .msg.direct')).toContainText('private')
+    await expect(bob.locator('#messages .msg.direct')).toContainText('Private')
     expect(await carol.locator('#messages').innerText()).not.toContain('Secret for Bob')
 
     // Peer pills show live connection stats (Direct P2P + Sent/Received bytes) via room.getStats().
@@ -6836,6 +6836,15 @@ test('v0.5.0 Step 5: createIdentityStore persistence, self-healing, race safety,
     await expect(pg.locator('#identityPreview')).toContainText('✓ ID ')
     const idBefore = (await pg.locator('#identityPreview').textContent()).trim()
 
+    // Two-step Reset ID confirmation protects against accidental rotation
+    await pg.locator('#regenIdentity').click()
+    await expect(pg.locator('#regenIdentity')).toHaveText('Confirm reset ID')
+    await expect(pg.locator('#cancelRegenIdentity')).toBeVisible()
+    await pg.locator('#cancelRegenIdentity').click()
+    await expect(pg.locator('#regenIdentity')).toHaveText('Reset ID')
+    await expect(pg.locator('#identityPreview')).toHaveText(idBefore)
+
+    await pg.locator('#regenIdentity').click()
     await pg.locator('#regenIdentity').click()
     await expect
       .poll(async () => (await pg.locator('#identityPreview').textContent()).trim())
@@ -7445,7 +7454,26 @@ test('playground studio UX: invite guest card, Mesh Inspector, shortcuts popover
 
     await expect(a.locator('#status')).toContainText('Connected peers: 1')
     await expect(a.locator('#statusDot')).toHaveClass(/connected/)
+    expect(await a.title()).toContain('studio-ux-')
+
+    // Empty state stays visible through join system notice and hides on first real chat message
+    await expect(a.locator('#chatEmpty')).toBeVisible()
+    await a.locator('#message').fill('Hello Guest!')
+    await a.locator('#chat button.primary').click()
     await expect(a.locator('#chatEmpty')).toBeHidden()
+
+    // Private DM mode changes visible label text (not color alone)
+    const guestId = await a.locator('#peerList button[data-peer-id]').getAttribute('data-peer-id')
+    await a.locator('#chatTargetSelect').selectOption(guestId)
+    await expect(a.locator('#chatTargetLabel')).toHaveText('Private to:')
+    await a.locator('#chatTargetSelect').selectOption('')
+    await expect(a.locator('#chatTargetLabel')).toHaveText('To:')
+
+    // Keyboard color pick returns focus to #colorMenuBtn instead of dropping to body
+    await a.locator('#colorMenuBtn').focus()
+    await a.locator('#colorMenuBtn').click()
+    await a.getByRole('button', { name: 'Brush color Red' }).click()
+    expect(await a.evaluate(() => document.activeElement?.id)).toBe('colorMenuBtn')
 
     // Draw, Clear mine via More menu, then restore via Redo!
     const box = await a.locator('#field').boundingBox()

@@ -66,7 +66,7 @@ export function createChatController({
     if (activeTransfers.size === 0) {
       statusEl.hidden = true
       el('transferLabel').textContent = ''
-      el('transferFill').style.width = '0%'
+      el('transferFill').style.transform = 'scaleX(0)'
       el('transferBar').setAttribute('aria-valuenow', '0')
       return
     }
@@ -76,7 +76,7 @@ export function createChatController({
     const clamped = Math.max(0, Math.min(100, latest.pct))
     const suffix = activeTransfers.size > 1 ? ` (+${activeTransfers.size - 1} more)` : ''
     el('transferLabel').textContent = latest.label + suffix
-    el('transferFill').style.width = clamped + '%'
+    el('transferFill').style.transform = `scaleX(${clamped / 100})`
     el('transferBar').setAttribute('aria-valuenow', String(clamped))
     statusEl.hidden = false
   }
@@ -143,7 +143,7 @@ export function createChatController({
 
   function syncEmptyState() {
     const emptyEl = el('chatEmpty')
-    if (emptyEl) emptyEl.hidden = el('messages').children.length > 0
+    if (emptyEl) emptyEl.hidden = Boolean(el('messages').querySelector('.msg'))
   }
 
   function appendItem(item, forceScroll = false) {
@@ -277,6 +277,8 @@ export function createChatController({
     const nextValue = directTarget ?? ''
     if (select.value !== nextValue) select.value = nextValue
     bar.classList.toggle('private-mode', Boolean(directTarget))
+    const labelEl = el('chatTargetLabel')
+    if (labelEl) labelEl.textContent = directTarget ? 'Private to:' : 'To:'
     const offlineBar = el('offlineDmBar')
     if (offlineBar) {
       const showOffline = Boolean(directTarget && directTargetOffline)
@@ -301,7 +303,10 @@ export function createChatController({
     if (!file || !activeMesh) return
     if (guardOfflineDirectTarget()) return
     if (file.size > maxFileBytes) {
-      appendSystemMessage('File is too large (max ' + formatBytes(maxFileBytes) + ')', true)
+      appendSystemMessage(
+        'File is too large (max ' + formatBytes(maxFileBytes) + '). Choose a smaller file.',
+        true
+      )
       return
     }
     const cleanName = sanitizeFileName(file.name)
@@ -313,7 +318,10 @@ export function createChatController({
       data = new Uint8Array(await file.arrayBuffer())
       envelope = encodeFileEnvelope({ name: cleanName, type: mime, direct: Boolean(target) }, data)
     } catch {
-      appendSystemMessage('Could not read file "' + cleanName + '"', true)
+      appendSystemMessage(
+        'Could not read “' + cleanName + '”. Check file permissions or choose another file.',
+        true
+      )
       return
     }
     if (getMesh() !== activeMesh) return
@@ -345,11 +353,11 @@ export function createChatController({
       if (getMesh() !== activeMesh) return
       const sent = [...results.values()].filter((s) => s === 'sent').length
       const meta = target
-        ? 'private to ' +
+        ? 'Private to ' +
           peerLabel(target) +
           (sent ? ' · ' + formatBytes(data.byteLength) : ' (not delivered)')
         : results.size === 0
-          ? 'no peers yet · ' + formatBytes(data.byteLength)
+          ? 'No peers yet · ' + formatBytes(data.byteLength)
           : (sent === results.size ? 'Sent' : sent + '/' + results.size + ' sent') +
             ' · ' +
             formatBytes(data.byteLength)
@@ -364,8 +372,9 @@ export function createChatController({
       })
     } catch (error) {
       if (getMesh() === activeMesh) {
+        const detail = error?.message ? ' (' + error.message + ')' : ''
         appendSystemMessage(
-          'Could not send "' + cleanName + '": ' + (error?.message || 'transfer failed'),
+          'Could not send “' + cleanName + '”' + detail + '. Check your connection and try again.',
           true
         )
       }
@@ -383,9 +392,9 @@ export function createChatController({
     const results = directTarget ? mesh.sendDirect(text, directTarget) : mesh.sendChat(text)
     const accepted = [...results.values()].filter((status) => status === 'accepted').length
     const meta = directTarget
-      ? 'private to ' + peerLabel(directTarget) + (accepted ? '' : ' (not delivered)')
+      ? 'Private to ' + peerLabel(directTarget) + (accepted ? '' : ' (not delivered)')
       : results.size === 0
-        ? 'no peers yet'
+        ? 'No peers yet'
         : accepted === results.size
           ? 'Delivered'
           : accepted > 0
@@ -539,7 +548,7 @@ export function createChatController({
       appendFileMessage({
         author: peerLabel(peerId),
         meta: decoded.direct
-          ? 'private · ' + formatBytes(decoded.data.byteLength)
+          ? 'Private · ' + formatBytes(decoded.data.byteLength)
           : formatBytes(decoded.data.byteLength),
         color: peerColor(peerId),
         peerId,

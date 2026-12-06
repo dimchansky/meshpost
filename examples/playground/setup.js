@@ -28,6 +28,8 @@ export function createSetupController({
   let activeRelay = null
   let inviteUrl = ''
   let leaveArmed = false
+  let regenIdArmed = false
+  let regenIdBusy = false
   const replies = new Map()
   const copyTimers = new Map()
 
@@ -42,7 +44,7 @@ export function createSetupController({
     const current = identityStore.current
     if (current) {
       preview.textContent = '✓ ID ' + current.userId.slice(0, 8)
-      preview.title = 'Verified WebCrypto P-256 userId: ' + current.userId
+      preview.title = 'Verified device ID: ' + current.userId
     } else {
       preview.textContent = '…'
       preview.removeAttribute('title')
@@ -84,6 +86,8 @@ export function createSetupController({
       el('password').value.trim().length > 0
     checkbox.disabled = !allowed
     if (!allowed && checkbox.checked) checkbox.checked = false
+    const hint = el('privateTopicHint')
+    if (hint) hint.hidden = allowed
     if (updateSummary) updateAdvancedSummary()
   }
 
@@ -247,13 +251,17 @@ export function createSetupController({
       if (!copied && fallbackFieldId) el(fallbackFieldId).select()
     }
     clearTimeout(copyTimers.get(buttonId))
-    button.textContent = copied ? 'Copied!' : 'Copy failed'
+    button.textContent = copied
+      ? 'Copied!'
+      : fallbackFieldId
+        ? 'Press Ctrl+C to copy'
+        : 'Copy from New tab'
     copyTimers.set(
       buttonId,
       setTimeout(() => {
         copyTimers.delete(buttonId)
         button.textContent = button.dataset.label
-      }, 1500)
+      }, 2000)
     )
   }
 
@@ -348,13 +356,62 @@ export function createSetupController({
     syncPrivateTopicAvailability()
   }
 
-  el('regenIdentity').onclick = () => {
+  function disarmRegenIdentity() {
+    if (!regenIdArmed) return
+    regenIdArmed = false
     const btn = el('regenIdentity')
-    btn.disabled = true
+    btn.textContent = 'Reset ID'
+    btn.classList.remove('confirming')
+    const cancelBtn = el('cancelRegenIdentity')
+    if (cancelBtn) cancelBtn.hidden = true
+  }
+
+  function formatManualAcceptError(error) {
+    const raw = error?.message || ''
+    if (/wrong room|wrong password|decrypt/i.test(raw)) {
+      return raw + ' Check that both sides use the same room and password.'
+    }
+    if (/json|unexpected token|syntax|parse|expected/i.test(raw) || !raw) {
+      return 'Could not read that code. Ask your friend to copy the full code again and paste it here.'
+    }
+    return raw + ' Ask your friend to copy their code again and retry.'
+  }
+
+  el('cancelRegenIdentity')?.addEventListener('click', () => {
+    disarmRegenIdentity()
+    el('regenIdentity').focus()
+    const live = el('identityStatusLive')
+    if (live) live.textContent = 'Identity reset cancelled.'
+  })
+
+  el('regenIdentity').onclick = () => {
+    if (regenIdBusy) return
+    const btn = el('regenIdentity')
+    if (!regenIdArmed) {
+      regenIdArmed = true
+      btn.textContent = 'Confirm reset ID'
+      btn.classList.add('confirming')
+      const cancelBtn = el('cancelRegenIdentity')
+      if (cancelBtn) cancelBtn.hidden = false
+      const live = el('identityStatusLive')
+      if (live) {
+        live.textContent =
+          'Replacing your device ID cannot be undone. Peers will see a new verified ID. Select Confirm reset ID again or Cancel.'
+      }
+      return
+    }
+    disarmRegenIdentity()
+    regenIdBusy = true
+    btn.setAttribute('aria-disabled', 'true')
     void ensureIdentity(true)
+      .then(() => {
+        const live = el('identityStatusLive')
+        if (live) live.textContent = 'Device identity updated.'
+      })
       .catch(() => undefined)
       .finally(() => {
-        btn.disabled = false
+        regenIdBusy = false
+        btn.removeAttribute('aria-disabled')
       })
   }
 
@@ -409,6 +466,12 @@ export function createSetupController({
     btn.setAttribute('aria-expanded', String(opening))
   })
 
+  el('incoming').addEventListener('input', () => {
+    el('incoming').removeAttribute('aria-invalid')
+    const manualErr = el('manualError')
+    if (manualErr && manualErr.textContent) manualErr.textContent = ''
+  })
+
   el('exchange').onsubmit = (event) => {
     event.preventDefault()
     el('error').textContent = ''
@@ -417,9 +480,13 @@ export function createSetupController({
     try {
       getMesh()?.manual?.accept(el('incoming').value)
       el('incoming').value = ''
+      el('incoming').removeAttribute('aria-invalid')
     } catch (error) {
-      if (manualErr) manualErr.textContent = error.message
-      else el('error').textContent = error.message
+      const msg = formatManualAcceptError(error)
+      if (manualErr) manualErr.textContent = msg
+      else el('error').textContent = msg
+      el('incoming').setAttribute('aria-invalid', 'true')
+      el('incoming').focus()
     }
   }
 
@@ -431,9 +498,14 @@ export function createSetupController({
   })
 
   window.addEventListener('keydown', (e) => {
-    if (e.code === 'Escape' && leaveArmed) {
-      disarmLeave()
-      el('leave').focus()
+    if (e.code === 'Escape') {
+      if (leaveArmed) {
+        disarmLeave()
+        el('leave').focus()
+      } else if (regenIdArmed) {
+        disarmRegenIdentity()
+        el('regenIdentity').focus()
+      }
     }
   })
 
@@ -446,7 +518,10 @@ export function createSetupController({
       const cancelBtn = el('cancelLeave')
       if (cancelBtn) cancelBtn.hidden = false
       const live = el('leaveConfirmLive')
-      if (live) live.textContent = 'Press Confirm leave again to exit the room, or Cancel.'
+      if (live) {
+        live.textContent =
+          'Select Confirm leave again to disconnect and clear local chat, or Cancel.'
+      }
       return
     }
     disarmLeave()

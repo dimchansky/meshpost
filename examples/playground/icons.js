@@ -25,13 +25,7 @@ const iconPaths = {
     ['polygon', { points: '11 5 6 9 2 9 2 15 6 15 11 19 11 5' }],
     ['line', { x1: '22', y1: '9', x2: '16', y2: '15' }],
     ['line', { x1: '16', y1: '9', x2: '22', y2: '15' }]
-  ],
-  moreHorizontal: [
-    ['circle', { cx: '12', cy: '12', r: '1.25', fill: 'currentColor' }],
-    ['circle', { cx: '19', cy: '12', r: '1.25', fill: 'currentColor' }],
-    ['circle', { cx: '5', cy: '12', r: '1.25', fill: 'currentColor' }]
-  ],
-  activity: [['polyline', { points: '22 12 18 12 15 21 9 3 6 12 2 12' }]]
+  ]
 }
 
 export function createIcon(name, size = 14) {

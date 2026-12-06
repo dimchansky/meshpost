@@ -83,9 +83,14 @@ function createVerifiedBadge(userId) {
   if (!userId) return null
   const badge = document.createElement('span')
   badge.className = 'verified-id-badge'
-  badge.textContent = '✓'
-  badge.title = 'Verified WebCrypto P-256 userId: ' + userId
-  badge.setAttribute('aria-label', 'Verified identity')
+  badge.title = 'Verified device ID: ' + userId
+  const glyph = document.createElement('span')
+  glyph.setAttribute('aria-hidden', 'true')
+  glyph.textContent = '✓'
+  const sr = document.createElement('span')
+  sr.className = 'sr-only'
+  sr.textContent = 'Verified identity'
+  badge.append(glyph, sr)
   return badge
 }
 
@@ -170,11 +175,13 @@ export function createPeersController({
         if (audioState === 'muted' || audioState === 'live') {
           const audioBadge = document.createElement('span')
           audioBadge.className = 'peer-audio-icon' + (audioState === 'muted' ? ' is-muted' : '')
-          audioBadge.setAttribute(
-            'aria-label',
-            audioState === 'muted' ? 'Peer muted' : 'Peer audio active'
+          const audioSr = document.createElement('span')
+          audioSr.className = 'sr-only'
+          audioSr.textContent = audioState === 'muted' ? 'Peer muted' : 'Peer audio active'
+          audioBadge.append(
+            createIcon(audioState === 'muted' ? 'volumeOff' : 'volume', 14),
+            audioSr
           )
-          audioBadge.append(createIcon(audioState === 'muted' ? 'volumeOff' : 'volume', 13))
           meta.append(audioBadge)
         }
         if (textParts.length) {
@@ -187,7 +194,10 @@ export function createPeersController({
     }
     const nextTitle = formatPeerTitle(stats, peerId)
     if (pill.title !== nextTitle) pill.title = nextTitle
-    pill.classList.toggle('speaking', Boolean(peerId && isPeerSpeaking(voice, peerId)))
+    const speaking = Boolean(peerId && isPeerSpeaking(voice, peerId))
+    pill.classList.toggle('speaking', speaking)
+    const speakText = pill.querySelector('.speaking-sr')
+    if (speakText) speakText.textContent = speaking ? ' (speaking)' : ''
   }
 
   function renderPeerDetails() {
@@ -199,7 +209,7 @@ export function createPeersController({
       details.hidden = true
       if (textEl.childNodes.length) textEl.replaceChildren()
       textEl.dataset.sig = ''
-      pingBtn.disabled = false
+      pingBtn.removeAttribute('aria-disabled')
       pingBtn.textContent = 'Ping (RPC)'
       return
     }
@@ -218,7 +228,7 @@ export function createPeersController({
     const rpc = peerRpcInfo.get(peerId)
     if (rpc) {
       if (rpc.error) {
-        chips.push('RPC: ' + rpc.error)
+        chips.push('Ping failed — check connection and retry')
       } else {
         const sign = rpc.clockOffsetMs >= 0 ? '+' : ''
         chips.push(`RPC ping ${rpc.rttMs} ms (clock Δ ${sign}${rpc.clockOffsetMs} ms)`)
@@ -236,10 +246,11 @@ export function createPeersController({
         })
       )
     }
-    if (uid) textEl.title = 'Verified WebCrypto P-256 userId: ' + uid
+    if (uid) textEl.title = 'Verified device ID: ' + uid
     else textEl.removeAttribute('title')
     const busy = pingingPeers.has(peerId)
-    pingBtn.disabled = busy
+    if (busy) pingBtn.setAttribute('aria-disabled', 'true')
+    else pingBtn.removeAttribute('aria-disabled')
     pingBtn.textContent = busy ? 'Pinging…' : 'Ping (RPC)'
     const muted = voice.isPeerMuted(peerId)
     const hasAudio = voice.remotePeers.includes(peerId)
@@ -263,16 +274,23 @@ export function createPeersController({
     details.hidden = false
   }
 
+  function syncSelfVoiceIndicators(selfPill, voice) {
+    const speaking = Boolean(voice.selfSpeaking)
+    selfPill.classList.toggle('speaking', speaking)
+    const selfLed = selfPill.querySelector('.voice-led')
+    if (selfLed) selfLed.hidden = voice.micStatus !== 'live'
+    const selfMuted = selfPill.querySelector('.self-muted-icon')
+    if (selfMuted) selfMuted.hidden = voice.micStatus !== 'muted'
+    const speakText = selfPill.querySelector('.speaking-sr')
+    if (speakText) speakText.textContent = speaking ? ' (speaking)' : ''
+  }
+
   function updateSpeakingIndicators() {
     const mesh = getMesh()
     if (!mesh) return
     const voice = mesh.voice
     const selfPill = el('peerList').querySelector('.peer-pill.self')
-    if (selfPill) {
-      selfPill.classList.toggle('speaking', voice.selfSpeaking)
-      const selfLed = selfPill.querySelector('.voice-led')
-      if (selfLed) selfLed.hidden = voice.micStatus !== 'live' && voice.micStatus !== 'muted'
-    }
+    if (selfPill) syncSelfVoiceIndicators(selfPill, voice)
     for (const pill of el('peerList').querySelectorAll('button[data-peer-id]')) {
       const id = pill.dataset.peerId
       if (id) applyPeerStats(pill, voice, peerStats.get(id), id)
@@ -323,23 +341,32 @@ export function createPeersController({
     const selfPill = document.createElement('button')
     selfPill.type = 'button'
     selfPill.className = 'peer-pill self' + (voice.selfSpeaking ? ' speaking' : '')
-    selfPill.title = 'Click to change your display name'
+    selfPill.title = 'Change your display name'
     selfPill.setAttribute('aria-expanded', String(!el('renameForm').hidden))
     selfPill.setAttribute('aria-controls', 'renameForm')
     const selfLed = document.createElement('span')
     selfLed.className = 'voice-led'
     selfLed.setAttribute('aria-hidden', 'true')
-    selfLed.hidden = voice.micStatus !== 'live' && voice.micStatus !== 'muted'
+    const selfMutedIcon = document.createElement('span')
+    selfMutedIcon.className = 'peer-audio-icon is-muted self-muted-icon'
+    selfMutedIcon.append(createIcon('volumeOff', 14))
+    const selfMutedSr = document.createElement('span')
+    selfMutedSr.className = 'sr-only'
+    selfMutedSr.textContent = 'Microphone muted'
+    selfMutedIcon.append(selfMutedSr)
+    const selfSpeakSr = document.createElement('span')
+    selfSpeakSr.className = 'sr-only speaking-sr'
     const selfVerified = createVerifiedBadge(mesh.userId)
     const selfSwatch = createToolSwatch(getToolState())
     const editHint = document.createElement('span')
     editHint.className = 'edit-hint'
     editHint.setAttribute('aria-hidden', 'true')
-    editHint.append(createIcon('edit', 12))
-    selfPill.append(selfLed, peerLabel(mesh.id))
+    editHint.append(createIcon('edit', 14))
+    selfPill.append(selfLed, selfMutedIcon, peerLabel(mesh.id), selfSpeakSr)
     if (selfVerified) selfPill.append(selfVerified)
     if (selfSwatch) selfPill.append(selfSwatch)
     selfPill.append(editHint)
+    syncSelfVoiceIndicators(selfPill, voice)
     selfPill.onclick = () => {
       const form = el('renameForm')
       const opening = form.hidden
@@ -365,6 +392,8 @@ export function createPeersController({
       const led = document.createElement('span')
       led.className = 'voice-led'
       led.setAttribute('aria-hidden', 'true')
+      const speakSr = document.createElement('span')
+      speakSr.className = 'sr-only speaking-sr'
       const verified = createVerifiedBadge(mesh.peerUserId(peerId))
       const swatch = createToolSwatch(mesh.presence.get(peerId))
       const meta = document.createElement('span')
@@ -372,8 +401,8 @@ export function createPeersController({
       const caret = document.createElement('span')
       caret.className = 'peer-caret'
       caret.setAttribute('aria-hidden', 'true')
-      caret.append(createIcon('chevronDown', 13))
-      pill.append(led, peerLabel(peerId))
+      caret.append(createIcon('chevronDown', 14))
+      pill.append(led, peerLabel(peerId), speakSr)
       if (verified) pill.append(verified)
       if (swatch) pill.append(swatch)
       pill.append(meta, caret)
@@ -451,11 +480,12 @@ export function createPeersController({
     const nextName = sanitizeName(el('renameInput').value)
     closeRenameForm(false)
     onRename(nextName)
+    el('peerList').querySelector('.peer-pill.self')?.focus()
   }
 
   el('renameCancel').onclick = () => closeRenameForm(true)
 
-  el('renameInput').addEventListener('keydown', (event) => {
+  el('renameForm').addEventListener('keydown', (event) => {
     if (event.key === 'Escape') closeRenameForm(true)
   })
 
