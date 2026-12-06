@@ -4,6 +4,7 @@ const port = process.env.MESHPOST_TEST_PORT ?? '4174'
 
 export default defineConfig({
   testDir: './tests',
+  testMatch: /.*\.spec\.mjs$/,
   timeout: 60_000,
   forbidOnly: Boolean(process.env.CI),
   retries: process.env.CI ? 1 : 0,

@@ -525,10 +525,11 @@ test('maxPeers caps simultaneous peer links for a room', async ({ context }) => 
   expect(await ids(limited)).toHaveLength(1)
 })
 
-test('playground falls back to BroadcastChannel when hosted statically without /events', async ({
+test('playground falls back to BroadcastChannel when hosted statically without /ws or /events', async ({
   context
 }) => {
   await context.route('**/events*', (route) => route.fulfill({ status: 404 }))
+  await context.routeWebSocket(/\/ws(?:\?|$)/, (ws) => ws.close({ code: 1006, reason: 'no-ws' }))
   const a = await context.newPage()
   const b = await context.newPage()
   for (const page of [a, b]) {

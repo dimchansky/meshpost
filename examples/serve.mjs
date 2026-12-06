@@ -14,6 +14,8 @@ const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const boxPattern = /^[A-Za-z0-9_-]+$/
 const maxBodyBytes = 128 * 1024
 const maxBoxChars = 96 * 1024
+const maxSdpChars = 64 * 1024
+const maxAttemptNumber = 0x7fffffff
 const maxRooms = 256
 const maxMembersPerRoom = 64
 
@@ -27,21 +29,23 @@ function isValidBox(box) {
   )
 }
 
+function isValidAttempt(value) {
+  return (
+    typeof value === 'number' &&
+    Number.isSafeInteger(value) &&
+    value > 0 &&
+    value <= maxAttemptNumber
+  )
+}
+
 function isValidSignal(signal) {
   if (!signal || typeof signal !== 'object') return false
   if (signal.kind === 'need') {
-    return (
-      signal.previous === null ||
-      (typeof signal.previous === 'number' &&
-        Number.isSafeInteger(signal.previous) &&
-        signal.previous > 0)
-    )
+    return signal.previous === null || isValidAttempt(signal.previous)
   }
   if (signal.kind === 'ice') {
     return (
-      typeof signal.attempt === 'number' &&
-      Number.isSafeInteger(signal.attempt) &&
-      signal.attempt > 0 &&
+      isValidAttempt(signal.attempt) &&
       Array.isArray(signal.candidates) &&
       signal.candidates.length > 0 &&
       signal.candidates.length <= 32 &&
@@ -50,16 +54,25 @@ function isValidSignal(signal) {
           c &&
           typeof c === 'object' &&
           typeof c.candidate === 'string' &&
-          c.candidate.length <= 1024
+          c.candidate.length <= 1024 &&
+          (c.sdpMid === undefined ||
+            c.sdpMid === null ||
+            (typeof c.sdpMid === 'string' && c.sdpMid.length <= 64)) &&
+          (c.sdpMLineIndex === undefined ||
+            c.sdpMLineIndex === null ||
+            (typeof c.sdpMLineIndex === 'number' &&
+              Number.isSafeInteger(c.sdpMLineIndex) &&
+              c.sdpMLineIndex >= 0 &&
+              c.sdpMLineIndex <= 65535))
       )
     )
   }
   return (
     (signal.kind === 'offer' || signal.kind === 'answer') &&
-    typeof signal.attempt === 'number' &&
-    Number.isSafeInteger(signal.attempt) &&
-    signal.attempt > 0 &&
-    typeof signal.sdp === 'string'
+    isValidAttempt(signal.attempt) &&
+    typeof signal.sdp === 'string' &&
+    signal.sdp.length > 0 &&
+    signal.sdp.length <= maxSdpChars
   )
 }
 
