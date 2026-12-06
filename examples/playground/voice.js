@@ -59,7 +59,7 @@ export function createVoiceController({
     else voiceBtn.removeAttribute('aria-disabled')
     voiceBtn.textContent =
       status === 'requesting'
-        ? 'Requesting mic…'
+        ? 'Starting…'
         : live
           ? 'Mic: ON'
           : softMuted

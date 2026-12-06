@@ -157,7 +157,7 @@ export function createPlaygroundCanvas({
       rippleTimers.delete(timer)
       ring.remove()
       activeRipples = Math.max(0, activeRipples - 1)
-    }, 600)
+    }, 400)
     rippleTimers.add(timer)
   }
 

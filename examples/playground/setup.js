@@ -238,10 +238,24 @@ export function createSetupController({
     return copied
   }
 
+  function setCopyButtonState(button, feedbackText) {
+    const defaultSpan = button.querySelector('.copy-label-default')
+    const feedbackSpan = button.querySelector('.copy-label-feedback')
+    if (defaultSpan && feedbackSpan) {
+      const showingFeedback = Boolean(feedbackText)
+      if (showingFeedback) feedbackSpan.textContent = feedbackText
+      button.classList.toggle('is-copied', showingFeedback)
+      defaultSpan.setAttribute('aria-hidden', String(showingFeedback))
+      feedbackSpan.setAttribute('aria-hidden', String(!showingFeedback))
+      return
+    }
+    button.dataset.label ??= button.textContent
+    button.textContent = feedbackText || button.dataset.label
+  }
+
   async function copyText(text, buttonId, fallbackFieldId) {
     if (!text) return
     const button = el(buttonId)
-    button.dataset.label ??= button.textContent
     let copied = false
     try {
       await navigator.clipboard.writeText(text)
@@ -251,16 +265,17 @@ export function createSetupController({
       if (!copied && fallbackFieldId) el(fallbackFieldId).select()
     }
     clearTimeout(copyTimers.get(buttonId))
-    button.textContent = copied
+    const feedbackText = copied
       ? 'Copied!'
       : fallbackFieldId
         ? 'Press Ctrl+C to copy'
         : 'Copy from New tab'
+    setCopyButtonState(button, feedbackText)
     copyTimers.set(
       buttonId,
       setTimeout(() => {
         copyTimers.delete(buttonId)
-        button.textContent = button.dataset.label
+        setCopyButtonState(button, null)
       }, 2000)
     )
   }
@@ -269,7 +284,7 @@ export function createSetupController({
     for (const [buttonId, timer] of copyTimers) {
       clearTimeout(timer)
       const btn = el(buttonId)
-      if (btn?.dataset.label) btn.textContent = btn.dataset.label
+      if (btn) setCopyButtonState(btn, null)
     }
     copyTimers.clear()
   }
@@ -347,8 +362,6 @@ export function createSetupController({
     input.type = show ? 'text' : 'password'
     el('togglePassword').setAttribute('aria-pressed', String(show))
     el('togglePassword').setAttribute('aria-label', show ? 'Hide password' : 'Show password')
-    el('eyeOpen').toggleAttribute('hidden', show)
-    el('eyeClosed').toggleAttribute('hidden', !show)
   }
 
   el('regenPassword').onclick = () => {

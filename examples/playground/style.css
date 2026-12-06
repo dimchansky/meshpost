@@ -39,6 +39,9 @@
   --scrim: rgba(0, 0, 0, 0.78);
   --shadow: 0 0 0 1px rgba(22, 42, 44, 0.06), 0 8px 24px rgba(22, 42, 44, 0.08);
   --shadow-modal: 0 0 0 1px rgba(22, 42, 44, 0.08), 0 20px 50px rgba(0, 0, 0, 0.35);
+  --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+  --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
   font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
   line-height: 1.5;
   color: var(--text);
@@ -105,6 +108,10 @@ a {
   text-underline-offset: 0.2em;
 }
 
+html {
+  scrollbar-gutter: stable;
+}
+
 body {
   margin: 0;
   min-height: 100vh;
@@ -166,12 +173,12 @@ main {
   font-weight: 600;
   text-decoration: none;
   transition:
-    color 0.15s ease-out,
-    border-color 0.15s ease-out,
-    background-color 0.15s ease-out;
+    color 150ms ease,
+    border-color 150ms ease,
+    background-color 150ms ease;
 }
 
-@media (hover: hover) {
+@media (hover: hover) and (pointer: fine) {
   .github-link:hover {
     color: var(--accent);
     border-color: var(--accent);
@@ -267,8 +274,8 @@ textarea {
   font-weight: 400;
   caret-color: var(--accent);
   transition:
-    border-color 0.15s ease-out,
-    box-shadow 0.15s ease-out;
+    border-color 150ms ease,
+    box-shadow 150ms ease;
 }
 
 input::placeholder,
@@ -317,7 +324,7 @@ input[type='checkbox'] {
   user-select: none;
 }
 
-@media (hover: hover) {
+@media (hover: hover) and (pointer: fine) {
   .advanced-box summary:hover {
     color: var(--accent);
   }
@@ -453,14 +460,15 @@ button,
   text-decoration: none;
   -webkit-tap-highlight-color: transparent;
   transition:
-    background-color 0.15s ease-out,
-    border-color 0.15s ease-out,
-    transform 0.08s ease-out;
+    background-color 150ms ease,
+    border-color 150ms ease,
+    color 150ms ease,
+    transform 160ms var(--ease-out);
 }
 
 button:active,
 .button-link:active {
-  transform: translateY(1px);
+  transform: scale(0.97);
 }
 
 button.primary {
@@ -503,7 +511,7 @@ button.danger.confirming {
   border-color: var(--danger);
 }
 
-@media (hover: hover) {
+@media (hover: hover) and (pointer: fine) {
   button.primary:hover {
     background: var(--accent-hover);
   }
@@ -546,6 +554,90 @@ button.danger.confirming {
   min-width: 2.55rem;
 }
 
+.stable-width {
+  display: inline-grid;
+  grid-template-columns: max-content;
+  justify-items: center;
+  align-items: center;
+  row-gap: 0;
+}
+
+.stable-width-start {
+  justify-items: start;
+}
+
+.stable-width::after {
+  content: attr(data-sizer);
+  height: 0;
+  overflow: hidden;
+  visibility: hidden;
+  pointer-events: none;
+  user-select: none;
+  white-space: nowrap;
+}
+
+.copy-btn {
+  display: inline-grid;
+  place-items: center;
+}
+
+.copy-btn > .copy-label-default,
+.copy-btn > .copy-label-feedback {
+  grid-area: 1 / 1;
+  white-space: nowrap;
+  transition:
+    opacity 150ms var(--ease-out),
+    transform 150ms var(--ease-out),
+    filter 150ms var(--ease-out);
+}
+
+.copy-btn > .copy-label-feedback {
+  opacity: 0;
+  transform: scale(0.94);
+  filter: blur(2px);
+  pointer-events: none;
+}
+
+.copy-btn.is-copied > .copy-label-default {
+  opacity: 0;
+  transform: scale(0.94);
+  filter: blur(2px);
+}
+
+.copy-btn.is-copied > .copy-label-feedback {
+  opacity: 1;
+  transform: scale(1);
+  filter: blur(0);
+}
+
+.icon-swap-btn {
+  display: inline-grid;
+  place-items: center;
+}
+
+.icon-swap-btn > .icon-swap-default,
+.icon-swap-btn > .icon-swap-alt {
+  grid-area: 1 / 1;
+  transition:
+    opacity 150ms var(--ease-out),
+    transform 150ms var(--ease-out),
+    filter 150ms var(--ease-out);
+}
+
+.icon-swap-btn > .icon-swap-alt,
+.icon-swap-btn[aria-pressed='true'] > .icon-swap-default {
+  opacity: 0;
+  transform: scale(0.82);
+  filter: blur(2px);
+  pointer-events: none;
+}
+
+.icon-swap-btn[aria-pressed='true'] > .icon-swap-alt {
+  opacity: 1;
+  transform: scale(1);
+  filter: blur(0);
+}
+
 button.secondary.voice-active {
   background: var(--accent-soft);
   color: var(--accent);
@@ -583,7 +675,7 @@ button.secondary.voice-muted {
   font-size: 0.9rem;
 }
 
-@media (hover: hover) {
+@media (hover: hover) and (pointer: fine) {
   .audio-unlock-banner:hover {
     background: var(--accent-soft-hover);
   }
@@ -644,7 +736,7 @@ button.secondary.voice-muted {
   text-underline-offset: 0.2em;
 }
 
-@media (hover: hover) {
+@media (hover: hover) and (pointer: fine) {
   .link-btn:hover {
     color: var(--accent-hover);
   }
@@ -678,6 +770,11 @@ button.secondary.voice-muted {
 .popover-align-end .toolbar-popover.popover-flip {
   inset-inline-start: 0;
   inset-inline-end: auto;
+  transform-origin: top left;
+}
+
+:dir(rtl) .popover-align-end .toolbar-popover.popover-flip {
+  transform-origin: top right;
 }
 
 .popover-align-end .toolbar-popover.popover-sheet,
@@ -689,6 +786,18 @@ button.secondary.voice-muted {
   width: auto;
   max-width: none;
   z-index: 40;
+  transform-origin: bottom center;
+  transition:
+    opacity 200ms var(--ease-drawer),
+    transform 220ms var(--ease-drawer);
+}
+
+@starting-style {
+  .popover-align-end .toolbar-popover.popover-sheet:not([hidden]),
+  .toolbar-popover.popover-sheet:not([hidden]) {
+    opacity: 0;
+    transform: translateY(12px) scale(0.98);
+  }
 }
 
 .shortcuts-title {
@@ -752,7 +861,7 @@ kbd {
   text-decoration: underline;
 }
 
-@media (hover: hover) {
+@media (hover: hover) and (pointer: fine) {
   .mode-switch a:hover {
     color: var(--accent);
   }
@@ -832,6 +941,7 @@ kbd {
 }
 
 .dot {
+  position: relative;
   width: 0.55rem;
   height: 0.55rem;
   border-radius: 50%;
@@ -841,8 +951,18 @@ kbd {
 
 .dot.waiting {
   background: var(--accent);
-  box-shadow: 0 0 0 3px var(--accent-soft);
-  animation: dot-pulse 2s ease-in-out infinite;
+}
+
+.dot.waiting::after {
+  content: '';
+  position: absolute;
+  inset: -3px;
+  border-radius: 50%;
+  background: var(--accent);
+  opacity: 0.35;
+  transform: scale(0.85);
+  animation: dot-pulse 2s var(--ease-out) infinite;
+  pointer-events: none;
 }
 
 .dot.connected {
@@ -856,12 +976,14 @@ kbd {
 }
 
 @keyframes dot-pulse {
-  0%,
-  100% {
-    box-shadow: 0 0 0 2px var(--accent-soft);
+  0% {
+    transform: scale(0.75);
+    opacity: 0.42;
   }
-  50% {
-    box-shadow: 0 0 0 5px var(--accent-soft-hover);
+  70%,
+  100% {
+    transform: scale(2.1);
+    opacity: 0;
   }
 }
 
@@ -948,6 +1070,12 @@ kbd {
   border: 1.5px solid transparent;
   background: var(--surface-soft);
   color: var(--text);
+  transition:
+    background-color 150ms ease,
+    border-color 150ms ease,
+    color 150ms ease,
+    box-shadow 150ms ease,
+    transform 160ms var(--ease-out);
 }
 
 .peer-pill .voice-led {
@@ -958,8 +1086,8 @@ kbd {
   display: inline-block;
   background: var(--led-idle);
   transition:
-    background-color 0.15s ease-out,
-    box-shadow 0.15s ease-out;
+    background-color 150ms ease,
+    box-shadow 150ms ease;
 }
 
 .peer-pill.speaking {
@@ -980,7 +1108,7 @@ kbd {
   color: var(--muted);
 }
 
-@media (hover: hover) {
+@media (hover: hover) and (pointer: fine) {
   .peer-pill:hover .edit-hint {
     color: var(--text);
   }
@@ -1043,6 +1171,9 @@ kbd {
   display: inline-flex;
   align-items: center;
   color: var(--muted);
+  transition:
+    transform 180ms var(--ease-out),
+    color 150ms ease;
 }
 
 .peer-pill.selected .peer-caret {
@@ -1211,12 +1342,12 @@ input.peer-volume-slider:focus-visible {
   align-items: center;
   justify-content: space-between;
   row-gap: 0.65rem;
-  column-gap: 0.4rem;
+  column-gap: 0.3rem;
   margin-top: 0.65rem;
 }
 
 .canvas-toolbar button.small-btn {
-  padding: 0.3rem 0.5rem;
+  padding: 0.3rem 0.42rem;
   font-size: 0.78rem;
 }
 
@@ -1243,11 +1374,33 @@ input.peer-volume-slider:focus-visible {
   background: var(--surface);
   box-shadow: var(--shadow);
   overscroll-behavior: contain;
+  transform-origin: top left;
+  opacity: 1;
+  transform: translateY(0) scale(1);
+  transition:
+    opacity 150ms var(--ease-out),
+    transform 150ms var(--ease-out);
+}
+
+:dir(rtl) .toolbar-popover {
+  transform-origin: top right;
 }
 
 .popover-align-end .toolbar-popover {
   inset-inline-start: auto;
   inset-inline-end: 0;
+  transform-origin: top right;
+}
+
+:dir(rtl) .popover-align-end .toolbar-popover {
+  transform-origin: top left;
+}
+
+@starting-style {
+  .toolbar-popover:not([hidden]) {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.96);
+  }
 }
 
 .color-popover {
@@ -1278,7 +1431,7 @@ input.peer-volume-slider:focus-visible {
   border-color: transparent;
 }
 
-@media (hover: hover) {
+@media (hover: hover) and (pointer: fine) {
   .menu-item:hover:not(:disabled) {
     background: var(--surface-soft);
   }
@@ -1323,6 +1476,11 @@ input.peer-volume-slider:focus-visible {
   border: 2px solid transparent;
   box-shadow: inset 0 0 0 1px var(--swatch-border);
   cursor: pointer;
+  transition: transform 160ms var(--ease-out);
+}
+
+.color-swatch:active {
+  transform: scale(0.92);
 }
 
 .color-swatch.white-swatch {
@@ -1465,7 +1623,7 @@ input.peer-volume-slider:focus-visible {
   font-weight: 600;
   white-space: nowrap;
   box-shadow: 0 3px 10px rgba(0, 0, 0, 0.18);
-  transition: opacity 0.15s ease-out;
+  transition: opacity 150ms ease;
 }
 
 :root[data-theme='dark'] .pointer {
@@ -1499,7 +1657,7 @@ input.peer-volume-slider:focus-visible {
   border: 2.5px solid var(--accent);
   transform: translate(-50%, -50%) scale(0.4);
   opacity: 0.9;
-  animation: ripple-out 0.55s ease-out forwards;
+  animation: ripple-out 360ms var(--ease-out) forwards;
 }
 
 @keyframes ripple-out {
@@ -1511,9 +1669,13 @@ input.peer-volume-slider:focus-visible {
 
 .chat-panel {
   min-height: 24rem;
+  transition:
+    background-color 150ms ease,
+    outline-color 150ms ease;
 }
 
 .chat-panel.drag-over {
+  background: var(--surface-soft);
   outline: 2px dashed var(--accent);
   outline-offset: -4px;
 }
@@ -1545,7 +1707,7 @@ input.peer-volume-slider:focus-visible {
   background: var(--accent);
   transform-origin: left center;
   transform: scaleX(0);
-  transition: transform 120ms ease-out;
+  transition: transform 120ms var(--ease-out);
 }
 
 .chat-target-bar {
@@ -1557,6 +1719,9 @@ input.peer-volume-slider:focus-visible {
   border-radius: 0.6rem;
   background: var(--surface-soft);
   border: 1px solid var(--border-control);
+  transition:
+    background-color 150ms ease,
+    border-color 150ms ease;
 }
 
 .chat-target-bar.private-mode {
@@ -1565,7 +1730,6 @@ input.peer-volume-slider:focus-visible {
 }
 
 .chat-target-label {
-  display: inline;
   margin: 0;
   font-size: 0.82rem;
   font-weight: 600;
@@ -1753,6 +1917,12 @@ input.peer-volume-slider:focus-visible {
   margin: auto;
   box-shadow: var(--shadow-modal);
   overscroll-behavior: contain;
+  transform-origin: center;
+  opacity: 1;
+  transform: scale(1);
+  transition:
+    opacity 200ms var(--ease-out),
+    transform 200ms var(--ease-out);
 }
 
 .lightbox[open] {
@@ -1762,9 +1932,24 @@ input.peer-volume-slider:focus-visible {
   align-items: center;
 }
 
+@starting-style {
+  .lightbox[open] {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+}
+
 .lightbox::backdrop {
   background: var(--scrim);
   backdrop-filter: blur(4px);
+  opacity: 1;
+  transition: opacity 180ms ease;
+}
+
+@starting-style {
+  .lightbox[open]::backdrop {
+    opacity: 0;
+  }
 }
 
 .lightbox-bar {
@@ -1839,7 +2024,7 @@ input.peer-volume-slider:focus-visible {
   display: inline-flex;
   align-items: center;
   color: var(--muted);
-  transition: transform 0.15s ease-out;
+  transition: transform 180ms var(--ease-out);
 }
 
 .manual-details[open] .manual-chevron {
@@ -2016,6 +2201,18 @@ input.peer-volume-slider:focus-visible {
     width: auto;
     max-width: none;
     z-index: 40;
+    transform-origin: bottom center;
+    transition:
+      opacity 200ms var(--ease-drawer),
+      transform 220ms var(--ease-drawer);
+  }
+
+  @starting-style {
+    .popover-align-end .shortcuts-popover:not([hidden]),
+    .shortcuts-popover:not([hidden]) {
+      opacity: 0;
+      transform: translateY(12px) scale(0.98);
+    }
   }
 
   .canvas-toolbar {
@@ -2050,8 +2247,10 @@ input.peer-volume-slider:focus-visible {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .dot.waiting {
+  .dot.waiting::after {
     animation: none;
+    transform: scale(1.15);
+    opacity: 0.28;
   }
 
   .ripple {
@@ -2059,20 +2258,63 @@ input.peer-volume-slider:focus-visible {
     animation: ripple-fade 300ms ease-out forwards;
   }
 
+  .toolbar-popover,
+  .popover-align-end .toolbar-popover.popover-sheet,
+  .toolbar-popover.popover-sheet,
+  .popover-align-end .shortcuts-popover,
+  .shortcuts-popover,
+  .lightbox {
+    transition: opacity 150ms ease;
+  }
+
+  @starting-style {
+    .toolbar-popover:not([hidden]),
+    .popover-align-end .toolbar-popover.popover-sheet:not([hidden]),
+    .toolbar-popover.popover-sheet:not([hidden]),
+    .popover-align-end .shortcuts-popover:not([hidden]),
+    .shortcuts-popover:not([hidden]),
+    .lightbox[open] {
+      opacity: 0;
+      transform: none;
+    }
+  }
+
+  .copy-btn > .copy-label-default,
+  .copy-btn > .copy-label-feedback,
+  .icon-swap-btn > .icon-swap-default,
+  .icon-swap-btn > .icon-swap-alt {
+    transition: opacity 150ms ease;
+    transform: none;
+    filter: none;
+  }
+
+  .copy-btn > .copy-label-feedback,
+  .copy-btn.is-copied > .copy-label-default,
+  .icon-swap-btn > .icon-swap-alt,
+  .icon-swap-btn[aria-pressed='true'] > .icon-swap-default {
+    transform: none;
+    filter: none;
+  }
+
   .manual-chevron,
+  .peer-caret,
   .transfer-fill {
     transition: none;
   }
 
   button,
-  .button-link {
+  .button-link,
+  .peer-pill,
+  .color-swatch {
     transition:
-      background-color 0.15s ease-out,
-      border-color 0.15s ease-out;
+      background-color 150ms ease,
+      border-color 150ms ease,
+      color 150ms ease;
   }
 
   button:active,
-  .button-link:active {
+  .button-link:active,
+  .color-swatch:active {
     transform: none;
   }
 }

@@ -328,6 +328,15 @@ export function createPeersController({
     }
   }
 
+  function syncPeerSelection() {
+    for (const pill of el('peerList').querySelectorAll('button[data-peer-id]')) {
+      const inspected = pill.dataset.peerId === inspectedPeer
+      pill.classList.toggle('selected', inspected)
+      pill.setAttribute('aria-expanded', String(inspected))
+    }
+    renderPeerDetails()
+  }
+
   function renderPeers() {
     const mesh = getMesh()
     if (!mesh) return
@@ -409,7 +418,7 @@ export function createPeersController({
       applyPeerStats(pill, voice, peerStats.get(peerId), peerId)
       pill.onclick = () => {
         inspectedPeer = inspectedPeer === peerId ? null : peerId
-        renderPeers()
+        syncPeerSelection()
         if (inspectedPeer && !peerStats.has(inspectedPeer)) void refreshPeerStats()
       }
       container.append(pill)

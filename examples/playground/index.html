@@ -143,13 +143,14 @@
                 <button
                   type="button"
                   id="togglePassword"
-                  class="ghost icon-btn"
+                  class="ghost icon-btn icon-swap-btn"
                   aria-label="Show password"
                   aria-pressed="false"
                   title="Show or hide password"
                 >
                   <svg
                     id="eyeOpen"
+                    class="icon-swap-default"
                     width="18"
                     height="18"
                     viewBox="0 0 24 24"
@@ -165,6 +166,7 @@
                   </svg>
                   <svg
                     id="eyeClosed"
+                    class="icon-swap-alt"
                     width="18"
                     height="18"
                     viewBox="0 0 24 24"
@@ -174,7 +176,6 @@
                     stroke-linecap="round"
                     stroke-linejoin="round"
                     aria-hidden="true"
-                    hidden
                   >
                     <path d="M9.88 9.88a3 3 0 1 0 4.24 4.24" />
                     <path
@@ -210,6 +211,9 @@
                     <code id="identityPreview" class="identity-code">…</code>
                   </span>
                   <div class="identity-actions">
+                    <button type="button" id="cancelRegenIdentity" class="ghost small-btn" hidden>
+                      Cancel
+                    </button>
                     <button
                       type="button"
                       id="regenIdentity"
@@ -217,9 +221,6 @@
                       title="Replace your saved device identity with a new key"
                     >
                       Reset ID
-                    </button>
-                    <button type="button" id="cancelRegenIdentity" class="ghost small-btn" hidden>
-                      Cancel
                     </button>
                   </div>
                   <span id="identityStatusLive" class="sr-only" role="status"></span>
@@ -322,7 +323,10 @@
           </div>
           <div class="session-actions">
             <div id="inviteGroup" class="action-group action-invite">
-              <button type="button" id="copyInvite" class="primary">Copy invite link</button>
+              <button type="button" id="copyInvite" class="primary copy-btn">
+                <span class="copy-label-default">Copy invite link</span>
+                <span class="copy-label-feedback" aria-hidden="true">Copied!</span>
+              </button>
               <button type="button" id="shareInvite" class="secondary" hidden>Share</button>
               <a
                 id="invite"
@@ -338,7 +342,8 @@
               <button
                 type="button"
                 id="voiceToggle"
-                class="secondary"
+                class="secondary stable-width"
+                data-sizer="Mic: Muted"
                 title="Toggle microphone (M)"
               >
                 Mic: OFF
@@ -500,7 +505,10 @@
                     1. Share your contact code
                     <textarea id="contact" readonly></textarea>
                   </label>
-                  <button type="button" id="copyContact" class="secondary">Copy</button>
+                  <button type="button" id="copyContact" class="secondary copy-btn">
+                    <span class="copy-label-default">Copy</span>
+                    <span class="copy-label-feedback" aria-hidden="true">Copied!</span>
+                  </button>
                 </div>
               </div>
               <form id="exchange" class="manual-step">
@@ -528,7 +536,10 @@
                     3. Send reply back
                     <textarea id="outgoing" readonly></textarea>
                   </label>
-                  <button type="button" id="copyOutgoing" class="secondary" disabled>Copy</button>
+                  <button type="button" id="copyOutgoing" class="secondary copy-btn" disabled>
+                    <span class="copy-label-default">Copy</span>
+                    <span class="copy-label-feedback" aria-hidden="true">Copied!</span>
+                  </button>
                 </div>
               </div>
             </div>
@@ -583,7 +594,8 @@
               <button
                 type="button"
                 id="mutePeerBtn"
-                class="ghost small-btn"
+                class="ghost small-btn stable-width"
+                data-sizer="Unmute"
                 aria-label="Mute peer"
                 aria-pressed="false"
               >
@@ -704,7 +716,8 @@
                 <button
                   type="button"
                   id="expandCanvas"
-                  class="ghost small-btn"
+                  class="ghost small-btn stable-width"
+                  data-sizer="Collapse"
                   aria-pressed="false"
                 >
                   Expand
@@ -775,7 +788,12 @@
               <span class="pill-tag dev-only">Reliable chat · Chunked files (8 MiB)</span>
             </div>
             <div id="chatTargetBar" class="chat-target-bar">
-              <label id="chatTargetLabel" for="chatTargetSelect" class="chat-target-label">
+              <label
+                id="chatTargetLabel"
+                for="chatTargetSelect"
+                class="chat-target-label stable-width stable-width-start"
+                data-sizer="Private to:"
+              >
                 To:
               </label>
               <select id="chatTargetSelect" name="chatTarget" class="chat-target-select">
