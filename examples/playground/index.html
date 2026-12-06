@@ -33,7 +33,43 @@
             aria-label="Toggle dark mode"
             title="Toggle light or dark theme"
           >
-            ☾
+            <svg
+              id="iconMoon"
+              width="18"
+              height="18"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+            </svg>
+            <svg
+              id="iconSun"
+              width="18"
+              height="18"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+              hidden
+            >
+              <circle cx="12" cy="12" r="4" />
+              <path d="M12 2v2" />
+              <path d="M12 20v2" />
+              <path d="m4.93 4.93 1.41 1.41" />
+              <path d="m17.66 17.66 1.41 1.41" />
+              <path d="M2 12h2" />
+              <path d="M20 12h2" />
+              <path d="m6.34 17.66-1.41 1.41" />
+              <path d="m19.07 4.93-1.41 1.41" />
+            </svg>
           </button>
           <a
             class="github-link"
@@ -50,7 +86,7 @@
       <section id="setupCard" class="card setup-card">
         <form id="setup">
           <label>
-            Your name <span class="muted">(optional)</span>
+            <span class="label-text">Your name <span class="muted">(optional)</span></span>
             <input
               id="displayName"
               maxlength="24"
@@ -168,7 +204,7 @@
                 </select>
               </label>
               <label>
-                Signaling WebSocket URL <span class="muted">(optional)</span>
+                Signaling WebSocket URL
                 <input
                   id="wsUrl"
                   type="text"
@@ -184,7 +220,7 @@
                 raw <code>turn:</code> URL.
               </p>
               <label>
-                TURN broker URL <span class="muted">(optional)</span>
+                TURN broker URL
                 <input
                   id="turnUrl"
                   type="text"
@@ -196,7 +232,7 @@
                 />
               </label>
               <label>
-                Access key <span class="muted">(optional)</span>
+                Access key
                 <input
                   id="turnKey"
                   type="password"
@@ -260,7 +296,22 @@
         </div>
 
         <button type="button" id="audioUnlock" class="audio-unlock-banner" hidden>
-          🔊 Click anywhere to enable voice audio
+          <svg
+            width="16"
+            height="16"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+            <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
+            <path d="M19.07 4.93a10 10 0 0 1 0 14.14" />
+          </svg>
+          <span>Click anywhere to enable voice audio</span>
         </button>
 
         <section id="manual" class="card" hidden>
@@ -308,7 +359,20 @@
             <span id="peerDetailsText" class="muted small"></span>
             <div class="peer-details-actions">
               <label class="peer-volume-control" title="Local playback volume for this peer">
-                <span aria-hidden="true">🔊</span>
+                <svg
+                  width="15"
+                  height="15"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
+                >
+                  <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" />
+                  <path d="M15.54 8.46a5 5 0 0 1 0 7.07" />
+                </svg>
                 <input
                   id="peerVolume"
                   class="peer-volume-slider"
@@ -456,7 +520,21 @@
                 title="Share a file or image (up to 8 MiB)"
                 aria-label="Share a file or image"
               >
-                📎
+                <svg
+                  width="18"
+                  height="18"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  aria-hidden="true"
+                >
+                  <path
+                    d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"
+                  />
+                </svg>
               </button>
               <input
                 id="message"
@@ -484,11 +562,24 @@
             class="ghost icon-btn"
             aria-label="Close image preview"
           >
-            ✕
+            <svg
+              width="18"
+              height="18"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M18 6 6 18" />
+              <path d="m6 6 12 12" />
+            </svg>
           </button>
         </div>
       </div>
-      <img id="lightboxImg" class="lightbox-img" alt="" />
+      <div id="lightboxStage" class="lightbox-stage"></div>
     </dialog>
   </body>
 </html>

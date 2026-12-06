@@ -22,7 +22,24 @@ import { createVoiceController } from './voice.js'
 
 const el = (id) => document.getElementById(id)
 const query = new URLSearchParams(location.hash.slice(1))
-const peerPalette = ['#2563eb', '#7c3aed', '#be185d', '#c2410c', '#0e7490', '#4338ca', '#15803d']
+const peerPaletteLight = [
+  '#1d4ed8',
+  '#6d28d9',
+  '#be185d',
+  '#b45309',
+  '#0e7490',
+  '#4338ca',
+  '#15803d'
+]
+const peerPaletteDark = [
+  '#60a5fa',
+  '#a78bfa',
+  '#f472b6',
+  '#fb923c',
+  '#22d3ee',
+  '#818cf8',
+  '#4ade80'
+]
 const baseTitle = document.title || 'Meshpost playground'
 
 let mesh = null
@@ -65,7 +82,9 @@ function peerColor(peerId) {
   const key = (mesh && (peerId === mesh.id ? mesh.userId : mesh.peerUserId(peerId))) || peerId
   let hash = 0
   for (let i = 0; i < key.length; i++) hash = (hash * 31 + key.charCodeAt(i)) >>> 0
-  return peerPalette[hash % peerPalette.length]
+  const palette =
+    document.documentElement.dataset.theme === 'dark' ? peerPaletteDark : peerPaletteLight
+  return palette[hash % palette.length]
 }
 
 function peerLabel(peerId) {
@@ -94,9 +113,12 @@ function clearUnread() {
 function applyTheme(dark) {
   document.documentElement.dataset.theme = dark ? 'dark' : 'light'
   const btn = el('themeToggle')
-  btn.textContent = dark ? '☀' : '☾'
+  el('iconMoon').hidden = dark
+  el('iconSun').hidden = !dark
   btn.setAttribute('aria-label', dark ? 'Switch to light mode' : 'Switch to dark mode')
   btn.title = dark ? 'Switch to light theme' : 'Switch to dark theme'
+  chat?.refreshThemeColors()
+  canvas?.refreshThemeColors()
 }
 
 const chat = createChatController({
@@ -336,6 +358,7 @@ async function connectRoom(nameOverride) {
           chat.appendMessage({
             author: peerLabel(peerId),
             color: peerColor(peerId),
+            peerId,
             text: payload.text,
             mine: false
           })
@@ -346,6 +369,7 @@ async function connectRoom(nameOverride) {
             author: peerLabel(peerId),
             meta: 'private',
             color: peerColor(peerId),
+            peerId,
             text: payload.text,
             mine: false,
             direct: true

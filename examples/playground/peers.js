@@ -1,6 +1,7 @@
 // Peer roster pills, transport summary helper, stats polling, RPC ping, inspector, & inline rename.
 
 import { formatBytes, sanitizeName } from './codec.js'
+import { createIcon } from './icons.js'
 
 const statsPollIntervalMs = 2000
 const transportOrder = ['ws', 'nostr', 'mqtt', 'tabs']
@@ -62,10 +63,10 @@ function applyToolSwatch(swatch, toolState) {
   if (toolState.tool === 'eraser') {
     swatch.className = 'peer-tool-swatch eraser'
     swatch.style.background = ''
-    swatch.textContent = '⌫'
+    swatch.replaceChildren(createIcon('eraser', 12))
   } else {
     swatch.className = 'peer-tool-swatch'
-    swatch.textContent = ''
+    swatch.replaceChildren()
     swatch.style.background = toolState.color
   }
 }
@@ -286,7 +287,7 @@ export function createPeersController({
     const editHint = document.createElement('span')
     editHint.className = 'edit-hint'
     editHint.setAttribute('aria-hidden', 'true')
-    editHint.textContent = '✎'
+    editHint.append(createIcon('edit', 12))
     selfPill.append(selfLed, ' ', peerLabel(mesh.id))
     if (selfVerified) selfPill.append(' ', selfVerified)
     if (selfSwatch) selfPill.append(selfSwatch)

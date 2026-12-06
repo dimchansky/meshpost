@@ -743,6 +743,13 @@ export function createPlaygroundCanvas({
       redraw([])
       updateButtons()
     },
+    refreshThemeColors() {
+      for (const [id, dot] of pointers) {
+        const color = peerColor(id)
+        dot.style.setProperty('--peer-color', color)
+        dot.style.background = color
+      }
+    },
     dispose() {
       this.reset()
       window.removeEventListener('keydown', handleKeyDown)

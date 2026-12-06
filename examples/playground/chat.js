@@ -34,8 +34,7 @@ export function createChatController({
 
   function resetLightboxDom() {
     lightboxUrl = null
-    el('lightboxImg').removeAttribute('src')
-    el('lightboxImg').alt = ''
+    el('lightboxStage').replaceChildren()
     el('lightboxCaption').textContent = ''
     el('lightboxDownload').removeAttribute('href')
   }
@@ -43,8 +42,12 @@ export function createChatController({
   function openLightbox(blobUrl, name) {
     const dialog = el('lightbox')
     lightboxUrl = blobUrl
-    el('lightboxImg').src = blobUrl
-    el('lightboxImg').alt = name
+    const img = document.createElement('img')
+    img.id = 'lightboxImg'
+    img.className = 'lightbox-img'
+    img.src = blobUrl
+    img.alt = name
+    el('lightboxStage').replaceChildren(img)
     el('lightboxCaption').textContent = name
     const dl = el('lightboxDownload')
     dl.href = blobUrl
@@ -120,38 +123,46 @@ export function createChatController({
   function pruneMessages() {
     const list = el('messages')
     while (list.children.length > maxRetainedMessages) {
-      const old = list.lastChild
+      const old = list.firstChild
       if (!old) break
       revokeMessageBlob(old)
       old.remove()
     }
     // Enforce total retained Blob memory budget by evicting oldest file blobs first.
     if (retainedBlobBytes > maxRetainedBlobBytes) {
-      for (let node = list.lastChild; node && retainedBlobBytes > maxRetainedBlobBytes; ) {
-        const prev = node.previousSibling
+      for (let node = list.firstChild; node && retainedBlobBytes > maxRetainedBlobBytes; ) {
+        const next = node.nextSibling
         if (messageBlobs.has(node)) {
           revokeMessageBlob(node)
           node.remove()
         }
-        node = prev
+        node = next
       }
     }
+  }
+
+  function appendItem(item, forceScroll = false) {
+    const list = el('messages')
+    const nearBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 48
+    list.append(item)
+    pruneMessages()
+    if (forceScroll || nearBottom) list.scrollTop = list.scrollHeight
   }
 
   function appendSystemMessage(text, isError = false) {
     const item = document.createElement('li')
     item.className = 'msg-system' + (isError ? ' msg-error' : '')
     item.textContent = text
-    el('messages').prepend(item)
-    pruneMessages()
+    appendItem(item)
     return item
   }
 
-  function createMessageHead(author, meta, color) {
+  function createMessageHead(author, meta, color, peerId) {
     const head = document.createElement('div')
     head.className = 'msg-head'
     const who = document.createElement('span')
     who.textContent = author
+    if (peerId) who.dataset.peerColorId = peerId
     if (color) who.style.color = color
     head.append(who)
     if (meta) {
@@ -162,18 +173,27 @@ export function createChatController({
     return head
   }
 
-  function appendMessage({ author, meta, color, text, mine, direct = false }) {
+  function appendMessage({ author, meta, color, peerId, text, mine, direct = false }) {
     const item = document.createElement('li')
     item.className = 'msg' + (mine ? ' mine' : '') + (direct ? ' direct' : '')
     const body = document.createElement('div')
     body.className = 'msg-text'
     body.textContent = text
-    item.append(createMessageHead(author, meta, color), body)
-    el('messages').prepend(item)
-    pruneMessages()
+    item.append(createMessageHead(author, meta, color, peerId), body)
+    appendItem(item, mine)
   }
 
-  function appendFileMessage({ author, meta, color, name, type, data, mine, direct = false }) {
+  function appendFileMessage({
+    author,
+    meta,
+    color,
+    peerId,
+    name,
+    type,
+    data,
+    mine,
+    direct = false
+  }) {
     const item = document.createElement('li')
     item.className = 'msg' + (mine ? ' mine' : '') + (direct ? ' direct' : '')
     const wrap = document.createElement('div')
@@ -208,9 +228,8 @@ export function createChatController({
     link.textContent = name
     wrap.append(link)
 
-    item.append(createMessageHead(author, meta, color), wrap)
-    el('messages').prepend(item)
-    pruneMessages()
+    item.append(createMessageHead(author, meta, color, peerId), wrap)
+    appendItem(item, mine)
   }
 
   function renderTargetSelect() {
@@ -495,6 +514,7 @@ export function createChatController({
           ? 'private · ' + formatBytes(decoded.data.byteLength)
           : formatBytes(decoded.data.byteLength),
         color: peerColor(peerId),
+        peerId,
         name: decoded.name,
         type: decoded.type,
         data: decoded.data,
@@ -513,6 +533,12 @@ export function createChatController({
         directTargetOfflineLabel = label || peerId.slice(0, 8)
       }
       renderTargetSelect()
+    },
+    refreshThemeColors() {
+      for (const elNode of el('messages').querySelectorAll('[data-peer-color-id]')) {
+        const id = elNode.dataset.peerColorId
+        if (id) elNode.style.color = peerColor(id)
+      }
     },
     reset() {
       directTarget = null
