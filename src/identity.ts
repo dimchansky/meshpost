@@ -44,6 +44,42 @@ export interface SerializedIdentity {
   readonly d: string
 }
 
+/** Minimal synchronous `Storage`-compatible interface accepted by `createIdentityStore()`. */
+export interface IdentityStorage {
+  getItem(key: string): string | null
+  setItem(key: string, value: string): void
+  removeItem(key: string): void
+}
+
+/** Options passed to `createIdentityStore()`. */
+export interface IdentityStoreOptions {
+  /** Required storage key isolating identities across apps on the same origin (`1..256` chars). */
+  key: string
+  /**
+   * Storage backend (`localStorage`, `sessionStorage`, or custom `IdentityStorage`).
+   * Defaults to safely probing `globalThis.localStorage` inside `try/catch` (degrading to
+   * ephemeral in-memory caching when unavailable or throwing `SecurityError`).
+   * Pass `null` for strictly ephemeral in-memory caching without persistence.
+   */
+  storage?: IdentityStorage | null
+}
+
+/**
+ * Race-safe persistent identity manager backed by `createIdentity()` / `importIdentity()` / `exportIdentity()`.
+ *
+ * Security note: persisting serialized keys in `localStorage` stores an extractable JWK readable by
+ * same-origin scripts (XSS). For stronger key isolation, use `createIdentity({ extractable: false })`
+ * with IndexedDB directly.
+ */
+export interface IdentityStore {
+  /** Load the stored identity or generate and persist a fresh one (coalesces concurrent calls; self-heals corrupt storage). */
+  load(): Promise<PeerIdentity>
+  /** Generate a fresh identity, persist it, and supersede any in-flight `load()` or earlier `rotate()`. */
+  rotate(): Promise<PeerIdentity>
+  /** Clear the in-memory cache, remove the stored key (best-effort), and invalidate in-flight operations. */
+  clear(): void
+}
+
 interface IdentityInternals {
   readonly privateKey: CryptoKey
   readonly extractable: boolean
@@ -358,5 +394,192 @@ export async function sha256Base64Url(input: string): Promise<string | null> {
     return toBase64Url(new Uint8Array(digest))
   } catch {
     return null
+  }
+}
+
+const maxStoredIdentityChars = 1024
+
+function isValidIdentityStorage(value: unknown): value is IdentityStorage {
+  return (
+    Boolean(value) &&
+    typeof value === 'object' &&
+    typeof (value as IdentityStorage).getItem === 'function' &&
+    typeof (value as IdentityStorage).setItem === 'function' &&
+    typeof (value as IdentityStorage).removeItem === 'function'
+  )
+}
+
+/**
+ * Create a race-safe persistent `PeerIdentity` store backed by `localStorage` (by default) or a custom `IdentityStorage`.
+ *
+ * - Coalesces concurrent `load()` calls and uses a monotonic `epoch` guard so `rotate()` or `clear()`
+ *   cannot be overwritten by an earlier in-flight operation.
+ * - Caps stored JSON reads at `1,024` chars, cryptographically verifies imported keys, and silently
+ *   regenerates corrupt entries (preserving stored entries untouched if `crypto.subtle` is unavailable).
+ * - Degrades cleanly to in-memory caching when `localStorage` throws `SecurityError` or is unavailable.
+ */
+export function createIdentityStore(options: IdentityStoreOptions): IdentityStore {
+  if (!options || typeof options !== 'object' || Array.isArray(options)) {
+    throw new TypeError('Invalid identity store options')
+  }
+  const { key, storage: customStorage } = options
+  if (typeof key !== 'string' || key.length === 0 || key.length > 256) {
+    throw new TypeError('Expected identity store key to be a non-empty string (1..256 chars)')
+  }
+  if (
+    customStorage !== undefined &&
+    customStorage !== null &&
+    !isValidIdentityStorage(customStorage)
+  ) {
+    throw new TypeError('Invalid identity storage backend')
+  }
+
+  let cached: PeerIdentity | null = null
+  let inFlightLoad: Promise<PeerIdentity> | null = null
+  let inFlightRotate: Promise<PeerIdentity> | null = null
+  let epoch = 0
+
+  const resolveStorage = (): IdentityStorage | null => {
+    if (customStorage === null) return null
+    if (customStorage !== undefined) return customStorage
+    try {
+      const candidate = globalThis.localStorage
+      return isValidIdentityStorage(candidate) ? candidate : null
+    } catch {
+      return null
+    }
+  }
+
+  const safeRead = (storage: IdentityStorage | null): string | null => {
+    if (!storage) return null
+    try {
+      const raw = storage.getItem(key)
+      return typeof raw === 'string' ? raw : null
+    } catch {
+      return null
+    }
+  }
+
+  const safeWrite = (storage: IdentityStorage | null, serialized: SerializedIdentity): void => {
+    if (!storage) return
+    try {
+      storage.setItem(key, JSON.stringify(serialized))
+    } catch {
+      // Ignore quota or restricted-storage errors; keep identity cached in memory.
+    }
+  }
+
+  const safeRemove = (storage: IdentityStorage | null): void => {
+    if (!storage) return
+    try {
+      storage.removeItem(key)
+    } catch {
+      // Ignore restricted-storage errors.
+    }
+  }
+
+  return {
+    load(): Promise<PeerIdentity> {
+      if (cached) return Promise.resolve(cached)
+      if (inFlightRotate) return inFlightRotate
+      if (inFlightLoad) return inFlightLoad
+
+      const myEpoch = epoch
+      const promise = (async (): Promise<PeerIdentity> => {
+        // Verify WebCrypto availability before touching storage so non-secure contexts
+        // never misclassify a missing SubtleCrypto error as corrupt storage and delete the key.
+        requireSubtleCrypto()
+        const storage = resolveStorage()
+        const raw = safeRead(storage)
+        if (raw !== null) {
+          let loaded: PeerIdentity | null = null
+          if (raw.length > 0 && raw.length <= maxStoredIdentityChars) {
+            try {
+              const parsed: unknown = JSON.parse(raw)
+              if (isSerializedIdentity(parsed)) {
+                loaded = await importIdentity(parsed)
+              }
+            } catch {
+              loaded = null
+            }
+          }
+          if (myEpoch !== epoch) {
+            if (cached) return cached
+            if (inFlightRotate) return inFlightRotate
+            return loaded ?? createIdentity()
+          }
+          if (loaded) {
+            cached = loaded
+            return loaded
+          }
+          safeRemove(storage)
+        }
+
+        const fresh = await createIdentity()
+        if (myEpoch !== epoch) {
+          if (cached) return cached
+          if (inFlightRotate) return inFlightRotate
+          return fresh
+        }
+        if (storage) {
+          const exported = await exportIdentity(fresh)
+          if (myEpoch !== epoch) {
+            if (cached) return cached
+            if (inFlightRotate) return inFlightRotate
+            return fresh
+          }
+          safeWrite(storage, exported)
+        }
+        cached = fresh
+        return fresh
+      })().finally(() => {
+        if (inFlightLoad === promise) inFlightLoad = null
+      })
+
+      inFlightLoad = promise
+      return promise
+    },
+
+    rotate(): Promise<PeerIdentity> {
+      const myEpoch = ++epoch
+      cached = null
+      inFlightLoad = null
+
+      let promise: Promise<PeerIdentity> | null = null
+      promise = (async (): Promise<PeerIdentity> => {
+        requireSubtleCrypto()
+        const storage = resolveStorage()
+        const fresh = await createIdentity()
+        if (myEpoch !== epoch) {
+          if (cached) return cached
+          if (inFlightRotate && inFlightRotate !== promise) return inFlightRotate
+          return fresh
+        }
+        if (storage) {
+          const exported = await exportIdentity(fresh)
+          if (myEpoch !== epoch) {
+            if (cached) return cached
+            if (inFlightRotate && inFlightRotate !== promise) return inFlightRotate
+            return fresh
+          }
+          safeWrite(storage, exported)
+        }
+        cached = fresh
+        return fresh
+      })().finally(() => {
+        if (inFlightRotate === promise) inFlightRotate = null
+      })
+
+      inFlightRotate = promise
+      return promise
+    },
+
+    clear(): void {
+      epoch++
+      cached = null
+      inFlightLoad = null
+      inFlightRotate = null
+      safeRemove(resolveStorage())
+    }
   }
 }

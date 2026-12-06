@@ -189,27 +189,19 @@ All `on*` methods (on `Room`, `Channel`, `CodecChannel`, `PeerState`, `BlobChann
 
 `room.onError` emits a `RoomError` object: `{ code: RoomErrorCode, message: string, peerId?: string }`.
 
-### Verifiable peer identity (`createIdentity` / `exportIdentity` / `importIdentity`)
+### Verifiable peer identity (`createIdentityStore` / `createIdentity`)
 
 Zero-dependency persistent peer identity powered by native WebCrypto `ECDSA P-256` (`SHA-256`), with **DTLS certificate fingerprint channel binding** so signatures cannot be MitM-relayed or replayed across rooms, apps, or connections (even on unencrypted signaling relays):
 
-- `createIdentity(options?: CreateIdentityOptions): Promise<PeerIdentity>` — generates a fresh `P-256` keypair (`{ extractable?: boolean }`, default `true`) and returns a frozen `{ userId, publicKey }` handle (`userId` is a deterministic 22-char base64url 128-bit fingerprint; private key material stays inside an internal `WeakMap`).
-- `exportIdentity(identity): Promise<SerializedIdentity>` — exports `{ v: 1, crv: 'P-256', x, y, d }` for JSON storage (e.g. `localStorage`).
-- `importIdentity(data, options?: CreateIdentityOptions): Promise<PeerIdentity>` — validates shape, verifies `(x, y)` cryptographically against `d` via a challenge signature, and restores `PeerIdentity`.
-- `isSerializedIdentity(value): value is SerializedIdentity` — runtime type guard for untrusted storage payloads.
+- `createIdentityStore({ key, storage? }): IdentityStore` — race-safe persistent identity manager (`load()`, `rotate()`, `clear()`) backed by `localStorage` by default (safely degrading to ephemeral in-memory caching on `SecurityError`/non-DOM runtimes, coalescing concurrent `load()` calls, self-healing corrupt storage, and preventing `load()` vs `rotate()` races via a monotonic epoch). _(Security note: `localStorage` stores an extractable JWK readable by same-origin scripts; for stronger XSS isolation, use `createIdentity({ extractable: false })` with IndexedDB.)_
+- Low-level primitives: `createIdentity(options?: CreateIdentityOptions)`, `exportIdentity(identity)`, `importIdentity(data, options?)`, and `isSerializedIdentity(value)`.
+- Exported identity types: `PeerIdentity`, `SerializedIdentity`, `CreateIdentityOptions`, `IdentityStorage`, `IdentityStoreOptions`, `IdentityStore`.
 
 ```ts
-import {
-  createIdentity,
-  exportIdentity,
-  importIdentity,
-  isSerializedIdentity,
-  joinRoom
-} from '@dimchansky/meshpost'
+import { createIdentityStore, joinRoom } from '@dimchansky/meshpost'
 
-const raw = JSON.parse(localStorage.getItem('my-id') ?? 'null')
-const identity = isSerializedIdentity(raw) ? await importIdentity(raw) : await createIdentity()
-localStorage.setItem('my-id', JSON.stringify(await exportIdentity(identity)))
+const identityStore = createIdentityStore({ key: 'my-app:identity' })
+const identity = await identityStore.load()
 
 const room = joinRoom('lobby', { signaling, identity })
 console.log('My verified userId:', room.userId)

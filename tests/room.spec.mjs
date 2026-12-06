@@ -6597,3 +6597,230 @@ test('v0.5.0 Step 4: VoiceOptions.deviceId + fallbackToDefaultOnNotFound, listAu
   await pg.locator('#leave').click()
   await pg.close()
 })
+
+test('v0.5.0 Step 5: createIdentityStore persistence, self-healing, race safety, fallback, and Playground migration', async ({
+  context
+}) => {
+  // 1. Library unit/browser verification for createIdentityStore
+  const page = await context.newPage()
+  await page.goto(origin)
+  await page.addScriptTag({ content: library })
+
+  const storeRes = await page.evaluate(async () => {
+    const makeMemoryStorage = () => {
+      const map = new Map()
+      let sets = 0
+      let removes = 0
+      return {
+        map,
+        get sets() {
+          return sets
+        },
+        get removes() {
+          return removes
+        },
+        getItem: (k) => (map.has(k) ? map.get(k) : null),
+        setItem: (k, v) => {
+          sets++
+          map.set(k, String(v))
+        },
+        removeItem: (k) => {
+          removes++
+          map.delete(k)
+        }
+      }
+    }
+
+    // 1a. Validation
+    const validation = {
+      badOpts: false,
+      emptyKey: false,
+      longKey: false,
+      badStorage: false
+    }
+    try {
+      Meshpost.createIdentityStore(null)
+    } catch (e) {
+      validation.badOpts = e instanceof TypeError
+    }
+    try {
+      Meshpost.createIdentityStore({ key: '' })
+    } catch (e) {
+      validation.emptyKey = e instanceof TypeError
+    }
+    try {
+      Meshpost.createIdentityStore({ key: 'k'.repeat(257) })
+    } catch (e) {
+      validation.longKey = e instanceof TypeError
+    }
+    try {
+      Meshpost.createIdentityStore({ key: 'id', storage: { getItem: () => null } })
+    } catch (e) {
+      validation.badStorage = e instanceof TypeError
+    }
+
+    // 1b. Persistence across separate store instances + concurrent load() coalescing
+    const mem = makeMemoryStorage()
+    const s1 = Meshpost.createIdentityStore({ key: 'app-id', storage: mem })
+    const [a1, a2] = await Promise.all([s1.load(), s1.load()])
+    const s2 = Meshpost.createIdentityStore({ key: 'app-id', storage: mem })
+    const a3 = await s2.load()
+    const coalescedSameRef = a1 === a2
+    const persistedSameUserId = a1.userId === a3.userId && a1.publicKey === a3.publicKey
+    const storedBeforeCorrupt = mem.getItem('app-id')
+
+    // 1c. Self-healing on corrupt JSON, oversized (>1024 chars), and forged keypair (mismatched d)
+    mem.setItem('app-id', '{not-json')
+    const sCorrupt = Meshpost.createIdentityStore({ key: 'app-id', storage: mem })
+    const healedJson = await sCorrupt.load()
+
+    mem.setItem('app-id', 'x'.repeat(1025))
+    const sOversized = Meshpost.createIdentityStore({ key: 'app-id', storage: mem })
+    const healedOversized = await sOversized.load()
+
+    const validObj = JSON.parse(storedBeforeCorrupt)
+    const otherId = await Meshpost.createIdentity()
+    const otherObj = await Meshpost.exportIdentity(otherId)
+    mem.setItem('app-id', JSON.stringify({ ...validObj, d: otherObj.d }))
+    const sForged = Meshpost.createIdentityStore({ key: 'app-id', storage: mem })
+    const healedForged = await sForged.load()
+
+    // 1d. load() vs rotate() race safety + rotate() vs rotate() race safety
+    const raceMem = makeMemoryStorage()
+    raceMem.setItem('race-id', storedBeforeCorrupt)
+    const sRace = Meshpost.createIdentityStore({ key: 'race-id', storage: raceMem })
+    const pLoad = sRace.load()
+    const pRot1 = sRace.rotate()
+    const pRot2 = sRace.rotate()
+    const [rLoad, rRot1, rRot2] = await Promise.all([pLoad, pRot1, pRot2])
+    const sRaceVerify = Meshpost.createIdentityStore({ key: 'race-id', storage: raceMem })
+    const persistedAfterRace = await sRaceVerify.load()
+    const raceAllMatchLatest =
+      rLoad.userId === rRot2.userId &&
+      rRot1.userId === rRot2.userId &&
+      persistedAfterRace.userId === rRot2.userId &&
+      rRot2.userId !== a1.userId
+
+    // 1e. clear() removes storage, resets cache, and is not resurrected by an in-flight load()
+    const clearMem = makeMemoryStorage()
+    clearMem.setItem('clear-id', storedBeforeCorrupt)
+    const sClear = Meshpost.createIdentityStore({ key: 'clear-id', storage: clearMem })
+    const inflightBeforeClear = sClear.load()
+    sClear.clear()
+    await inflightBeforeClear
+    const emptyAfterClear = clearMem.getItem('clear-id') === null
+    const freshAfterClear = await sClear.load()
+    const regeneratedAfterClear =
+      freshAfterClear.userId !== a1.userId && clearMem.getItem('clear-id') !== null
+
+    // 1f. Throwing SecurityError storage degrades cleanly to in-memory caching
+    const throwingStorage = {
+      getItem() {
+        throw new DOMException('Blocked', 'SecurityError')
+      },
+      setItem() {
+        throw new DOMException('Blocked', 'SecurityError')
+      },
+      removeItem() {
+        throw new DOMException('Blocked', 'SecurityError')
+      }
+    }
+    const sThrow = Meshpost.createIdentityStore({ key: 'blocked-id', storage: throwingStorage })
+    const t1 = await sThrow.load()
+    const t2 = await sThrow.load()
+    const t3 = await sThrow.rotate()
+    sThrow.clear()
+    const throwingOk = t1 === t2 && t3.userId !== t1.userId
+
+    // 1g. storage: null ephemeral mode does not touch localStorage
+    localStorage.removeItem('ephemeral-id')
+    const sEph = Meshpost.createIdentityStore({ key: 'ephemeral-id', storage: null })
+    const e1 = await sEph.load()
+    const e2 = await sEph.load()
+    const ephemeralOk = e1 === e2 && localStorage.getItem('ephemeral-id') === null
+
+    // 1h. Missing crypto.subtle rejects WITHOUT deleting an existing valid stored identity
+    const safeMem = makeMemoryStorage()
+    safeMem.setItem('safe-id', storedBeforeCorrupt)
+    const sNoSubtle = Meshpost.createIdentityStore({ key: 'safe-id', storage: safeMem })
+    const origCrypto = globalThis.crypto
+    let subtleRejected = false
+    try {
+      Object.defineProperty(globalThis, 'crypto', {
+        configurable: true,
+        value: { getRandomValues: origCrypto.getRandomValues.bind(origCrypto) }
+      })
+      try {
+        await sNoSubtle.load()
+      } catch (err) {
+        subtleRejected = err instanceof Error && err.message.includes('crypto.subtle')
+      }
+    } finally {
+      Object.defineProperty(globalThis, 'crypto', {
+        configurable: true,
+        value: origCrypto
+      })
+    }
+    const storedPreservedWithoutSubtle = safeMem.getItem('safe-id') === storedBeforeCorrupt
+
+    return {
+      validation,
+      coalescedSameRef,
+      persistedSameUserId,
+      healedAllDistinct:
+        healedJson.userId !== a1.userId &&
+        healedOversized.userId !== healedJson.userId &&
+        healedForged.userId !== a1.userId,
+      raceAllMatchLatest,
+      emptyAfterClear,
+      regeneratedAfterClear,
+      throwingOk,
+      ephemeralOk,
+      subtleRejected,
+      storedPreservedWithoutSubtle
+    }
+  })
+
+  expect(storeRes).toEqual({
+    validation: {
+      badOpts: true,
+      emptyKey: true,
+      longKey: true,
+      badStorage: true
+    },
+    coalescedSameRef: true,
+    persistedSameUserId: true,
+    healedAllDistinct: true,
+    raceAllMatchLatest: true,
+    emptyAfterClear: true,
+    regeneratedAfterClear: true,
+    throwingOk: true,
+    ephemeralOk: true,
+    subtleRejected: true,
+    storedPreservedWithoutSubtle: true
+  })
+  await page.close()
+
+  // 2. Playground E2E: #regenIdentity rotates identity via createIdentityStore and persists across reload
+  const pgCtx = await context.browser().newContext()
+  try {
+    const pg = await pgCtx.newPage()
+    await pg.goto(origin)
+    await pg.locator('#advancedSummary').click()
+    await expect(pg.locator('#identityPreview')).toContainText('✓ ID ')
+    const idBefore = (await pg.locator('#identityPreview').textContent()).trim()
+
+    await pg.locator('#regenIdentity').click()
+    await expect
+      .poll(async () => (await pg.locator('#identityPreview').textContent()).trim())
+      .not.toBe(idBefore)
+    const idAfter = (await pg.locator('#identityPreview').textContent()).trim()
+    expect(idAfter).toContain('✓ ID ')
+
+    await pg.reload()
+    await pg.locator('#advancedSummary').click()
+    await expect(pg.locator('#identityPreview')).toHaveText(idAfter)
+  } finally {
+    await pgCtx.close()
+  }
+})

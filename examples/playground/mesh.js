@@ -21,12 +21,7 @@
 import { createBlobChannel } from '@dimchansky/meshpost/blob'
 import { createChannel, createCodecChannel, jsonCodec } from '@dimchansky/meshpost/channel'
 import { withLocalTabs } from '@dimchansky/meshpost/combine'
-import {
-  createIdentity,
-  exportIdentity,
-  importIdentity,
-  isSerializedIdentity
-} from '@dimchansky/meshpost/identity'
+import { createIdentityStore } from '@dimchansky/meshpost/identity'
 import { manualSignaling } from '@dimchansky/meshpost/manual'
 import { publicSignaling } from '@dimchansky/meshpost/public'
 import { joinRoom } from '@dimchansky/meshpost/room'
@@ -50,15 +45,7 @@ import {
   validateRelayUrl
 } from './session.js'
 
-export {
-  createIdentity,
-  exportIdentity,
-  fetchTurnCredentials,
-  importIdentity,
-  isSerializedIdentity,
-  listAudioInputs,
-  onAudioInputsChange
-}
+export { createIdentityStore, fetchTurnCredentials, listAudioInputs, onAudioInputsChange }
 export const maxFileBytes = 8 * 1024 * 1024
 const hostedOrigin = 'https://dimchansky.github.io'
 const hostedWsRelays = ['wss://meshpost-ws-relay.dimchansky.workers.dev/ws']

@@ -1,6 +1,19 @@
 export { defaultIceServers, joinRoom } from './room.js'
-export { createIdentity, exportIdentity, importIdentity, isSerializedIdentity } from './identity.js'
-export type { CreateIdentityOptions, PeerIdentity, SerializedIdentity } from './identity.js'
+export {
+  createIdentity,
+  createIdentityStore,
+  exportIdentity,
+  importIdentity,
+  isSerializedIdentity
+} from './identity.js'
+export type {
+  CreateIdentityOptions,
+  IdentityStorage,
+  IdentityStore,
+  IdentityStoreOptions,
+  PeerIdentity,
+  SerializedIdentity
+} from './identity.js'
 export type {
   AddStreamOptions,
   Delivery,

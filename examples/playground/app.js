@@ -10,30 +10,19 @@ import {
   sanitizeFileName,
   sanitizeName
 } from './codec.js'
-import {
-  connectMesh,
-  createIdentity,
-  exportIdentity,
-  fetchTurnCredentials,
-  importIdentity,
-  isSerializedIdentity,
-  maxFileBytes
-} from './mesh.js'
+import { connectMesh, createIdentityStore, fetchTurnCredentials, maxFileBytes } from './mesh.js'
 import {
   canEncryptSignaling,
   canUseIdentity,
-  clearSavedIdentity,
   clearSavedTurn,
   clearSession,
   decodeInvite,
   encodeInvite,
   generatePassword,
-  loadSavedIdentity,
   loadSavedName,
   loadSavedTurn,
   loadSession,
   randomRoomSuffix,
-  saveIdentity,
   saveName,
   saveSession,
   saveTurnSettings
@@ -64,7 +53,7 @@ let incomingTransferPeer = null
 let incomingTransferTimer
 let lightboxUrl = null
 let activeIdentity = null
-let identityPromise = null
+const identityStore = createIdentityStore({ key: 'meshpost-identity' })
 const baseTitle = document.title || 'Meshpost playground'
 
 const peerStats = new Map()
@@ -201,26 +190,10 @@ async function ensureIdentity(forceNew = false) {
     renderIdentityPreview()
     return undefined
   }
-  if (!forceNew) {
-    const saved = loadSavedIdentity()
-    if (saved && isSerializedIdentity(saved)) {
-      try {
-        const imported = await importIdentity(saved)
-        activeIdentity = imported
-        renderIdentityPreview()
-        return imported
-      } catch {
-        clearSavedIdentity()
-      }
-    } else if (saved) {
-      clearSavedIdentity()
-    }
-  }
-  const fresh = await createIdentity()
-  saveIdentity(await exportIdentity(fresh))
-  activeIdentity = fresh
+  const identity = forceNew ? await identityStore.rotate() : await identityStore.load()
+  activeIdentity = identity
   renderIdentityPreview()
-  return fresh
+  return identity
 }
 
 function updateAdvancedSummary() {
@@ -442,9 +415,7 @@ async function connectRoom(name) {
       saveTurnSettings(turnUrl, turnKey)
     }
 
-    const identity = canUseIdentity()
-      ? await (identityPromise ?? (identityPromise = ensureIdentity())).catch(() => undefined)
-      : undefined
+    const identity = canUseIdentity() ? await ensureIdentity().catch(() => undefined) : undefined
     if (controller.signal.aborted) return
 
     roomJoinedAt = performance.now()
@@ -1268,9 +1239,11 @@ el('regenPassword').onclick = () => {
 el('regenIdentity').onclick = () => {
   const btn = el('regenIdentity')
   btn.disabled = true
-  identityPromise = ensureIdentity(true).finally(() => {
-    btn.disabled = false
-  })
+  void ensureIdentity(true)
+    .catch(() => undefined)
+    .finally(() => {
+      btn.disabled = false
+    })
 }
 
 el('modeToggle').onclick = (event) => {
@@ -1531,5 +1504,5 @@ document.addEventListener('visibilitychange', () => {
 
 initTheme()
 renderIdentityPreview()
-identityPromise = ensureIdentity().catch(() => undefined)
+void ensureIdentity().catch(() => undefined)
 initSetupForm()

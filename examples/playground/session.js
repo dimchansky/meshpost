@@ -4,7 +4,6 @@ import { decoder, encoder, sanitizeName } from './codec.js'
 
 const sessionStorageKey = 'meshpost-session'
 const turnStorageKey = 'meshpost-turn'
-const identityStorageKey = 'meshpost-identity'
 const micDeviceStorageKey = 'meshpost-mic-device'
 
 export function randomRoomSuffix() {
@@ -18,38 +17,6 @@ export function canEncryptSignaling() {
 
 export const canEncryptOverMqtt = canEncryptSignaling
 export const canUseIdentity = canEncryptSignaling
-
-export function clearSavedIdentity() {
-  try {
-    localStorage.removeItem(identityStorageKey)
-  } catch {
-    // Ignore storage errors on restricted origins.
-  }
-}
-
-export function saveIdentity(serialized) {
-  try {
-    localStorage.setItem(identityStorageKey, JSON.stringify(serialized))
-  } catch {
-    // Ignore storage errors on restricted origins.
-  }
-}
-
-export function loadSavedIdentity() {
-  try {
-    const raw = localStorage.getItem(identityStorageKey)
-    if (!raw || raw.length > 1024) return null
-    const parsed = JSON.parse(raw)
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      clearSavedIdentity()
-      return null
-    }
-    return parsed
-  } catch {
-    clearSavedIdentity()
-    return null
-  }
-}
 
 export function generatePassword() {
   const bytes = crypto.getRandomValues(new Uint8Array(12))
