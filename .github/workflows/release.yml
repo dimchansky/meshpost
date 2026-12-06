@@ -90,6 +90,11 @@ jobs:
               'dist/crypto.js',
               'dist/listeners.js',
               'dist/relay-core.js',
+              'dist/room-hello.js',
+              'dist/room-ice.js',
+              'dist/room-media.js',
+              'dist/room-reclaim.js',
+              'dist/room-stats.js',
               'docs/behavior.md',
               'README.md',
               'LICENSE'
