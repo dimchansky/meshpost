@@ -1,13 +1,29 @@
-import { combineSignaling, withLocalTabs } from './combine.js'
+import { combineSignaling, withLocalTabsInternal } from './combine.js'
 import { mqttSignaling } from './mqtt.js'
 import { nostrSignaling } from './nostr.js'
-import type { Discovery, Signaling, SignalingSession, WebSocketConstructor } from './signaling.js'
+import type {
+  Discovery,
+  Signaling,
+  SignalingSession,
+  SignalingState,
+  WebSocketConstructor
+} from './signaling.js'
 import { optionalWsSignaling } from './ws.js'
 
 const maxOptionalWsUrls = 8
 const maxRawWsUrlItems = 64
 const defaultWsHandshakeTimeoutMs = 4_000
 const defaultPublicHandshakeTimeoutMs = 10_000
+
+export type PublicTransportKind = 'ws' | 'mqtt' | 'nostr' | 'tabs'
+
+export interface PublicTransportEvent {
+  readonly transport: PublicTransportKind
+  /** Normalized WebSocket relay URL when `transport === 'ws'`. */
+  readonly url?: string
+  readonly state: SignalingState
+  readonly reason?: string
+}
 
 export interface PublicSignalingOptions {
   /**
@@ -53,11 +69,89 @@ export interface PublicSignalingOptions {
   handshakeTimeoutMs?: number
   /** Optional custom `WebSocket` constructor forwarded to WS, MQTT, and Nostr transports. */
   WebSocket?: WebSocketConstructor
+  /**
+   * Optional per-transport lifecycle observer (`'ws'`, `'mqtt'`, `'nostr'`, and `'tabs'` when
+   * `localTabs: true` and `BroadcastChannel` is available). Fires on each child transport's state
+   * transitions (`'connecting'`, `'online'`, `'offline'`, `'closed'`).
+   *
+   * Note: Per the WHATWG WebSocket specification, browsers intentionally hide HTTP status codes
+   * (such as `403` origin rejections) and TLS handshake details behind opaque close code `1006`;
+   * client-side handshake timeouts and non-`1006` close codes are reported in `reason`.
+   */
+  onTransportChange?: (event: PublicTransportEvent) => void
 }
 
 function validateTimeoutMs(value: number, label: string): void {
   if (!Number.isSafeInteger(value) || value <= 0 || value > 2_147_483_647) {
     throw new RangeError(`Invalid ${label}`)
+  }
+}
+
+function notifyTransport(
+  callback: (event: PublicTransportEvent) => void,
+  event: PublicTransportEvent
+): void {
+  try {
+    callback(event)
+  } catch (error) {
+    if (typeof globalThis.reportError === 'function') {
+      globalThis.reportError(error)
+    } else {
+      queueMicrotask(() => {
+        throw error
+      })
+    }
+  }
+}
+
+function observeTransport(
+  adapter: Signaling,
+  transport: PublicTransportKind,
+  onTransportChange: (event: PublicTransportEvent) => void,
+  url?: string
+): Signaling {
+  return (discovery: Discovery): SignalingSession => {
+    let lastState: SignalingState | undefined
+    let closed = false
+
+    const emit = (state: SignalingState, reason?: string) => {
+      if (state === lastState) return
+      lastState = state
+      notifyTransport(
+        onTransportChange,
+        Object.freeze({
+          transport,
+          ...(url !== undefined ? { url } : {}),
+          state,
+          ...(reason !== undefined ? { reason } : {})
+        })
+      )
+    }
+
+    const session = adapter({
+      ...discovery,
+      status(state, reason) {
+        if (closed) return
+        emit(state, reason)
+        discovery.status(state, reason)
+      }
+    })
+
+    if (!closed && lastState === undefined) {
+      emit('connecting')
+    }
+
+    return {
+      ...(session.trickle !== undefined ? { trickle: session.trickle } : {}),
+      ...(session.canReach ? { canReach: (peerId: string) => session.canReach!(peerId) } : {}),
+      send: (to, signal) => session.send(to, signal),
+      close() {
+        if (closed) return
+        closed = true
+        session.close()
+        emit('closed')
+      }
+    }
   }
 }
 
@@ -114,7 +208,8 @@ export function publicSignaling(options: PublicSignalingOptions = {}): Signaling
     appId,
     wsHandshakeTimeoutMs = defaultWsHandshakeTimeoutMs,
     handshakeTimeoutMs = defaultPublicHandshakeTimeoutMs,
-    WebSocket: WsCtor
+    WebSocket: WsCtor,
+    onTransportChange
   } = options
 
   if (typeof localTabs !== 'boolean') throw new TypeError('Invalid localTabs option')
@@ -125,6 +220,9 @@ export function publicSignaling(options: PublicSignalingOptions = {}): Signaling
   }
   if (WsCtor !== undefined && typeof WsCtor !== 'function') {
     throw new TypeError('Invalid WebSocket constructor')
+  }
+  if (onTransportChange !== undefined && typeof onTransportChange !== 'function') {
+    throw new TypeError('Invalid onTransportChange callback')
   }
   if (mqtt !== true && mqtt !== false && !Array.isArray(mqtt)) {
     throw new TypeError('mqtt option must be a boolean or an array of broker URLs')
@@ -142,39 +240,51 @@ export function publicSignaling(options: PublicSignalingOptions = {}): Signaling
 
   const normalizedWsUrls = normalizeWsUrls(wsUrls)
   const adapters: Signaling[] = []
+  const maybeObserve = (adapter: Signaling, kind: PublicTransportKind, url?: string): Signaling =>
+    onTransportChange ? observeTransport(adapter, kind, onTransportChange, url) : adapter
 
   for (const url of normalizedWsUrls) {
     adapters.push(
-      optionalWsSignaling(url, {
-        handshakeTimeoutMs: wsHandshakeTimeoutMs,
-        encrypt: wsEncrypt,
-        privateTopic,
-        ...(WsCtor !== undefined ? { WebSocket: WsCtor } : {})
-      })
+      maybeObserve(
+        optionalWsSignaling(url, {
+          handshakeTimeoutMs: wsHandshakeTimeoutMs,
+          encrypt: wsEncrypt,
+          privateTopic,
+          ...(WsCtor !== undefined ? { WebSocket: WsCtor } : {})
+        }),
+        'ws',
+        url
+      )
     )
   }
 
   if (mqtt !== false) {
     adapters.push(
-      mqttSignaling({
-        ...(Array.isArray(mqtt) ? { urls: mqtt } : {}),
-        ...(appId !== undefined ? { appId } : {}),
-        privateTopic,
-        handshakeTimeoutMs,
-        ...(WsCtor !== undefined ? { WebSocket: WsCtor } : {})
-      })
+      maybeObserve(
+        mqttSignaling({
+          ...(Array.isArray(mqtt) ? { urls: mqtt } : {}),
+          ...(appId !== undefined ? { appId } : {}),
+          privateTopic,
+          handshakeTimeoutMs,
+          ...(WsCtor !== undefined ? { WebSocket: WsCtor } : {})
+        }),
+        'mqtt'
+      )
     )
   }
 
   if (nostr !== false) {
     adapters.push(
-      nostrSignaling({
-        ...(Array.isArray(nostr) ? { urls: nostr } : {}),
-        ...(appId !== undefined ? { appId } : {}),
-        privateTopic,
-        handshakeTimeoutMs,
-        ...(WsCtor !== undefined ? { WebSocket: WsCtor } : {})
-      })
+      maybeObserve(
+        nostrSignaling({
+          ...(Array.isArray(nostr) ? { urls: nostr } : {}),
+          ...(appId !== undefined ? { appId } : {}),
+          privateTopic,
+          handshakeTimeoutMs,
+          ...(WsCtor !== undefined ? { WebSocket: WsCtor } : {})
+        }),
+        'nostr'
+      )
     )
   }
 
@@ -201,5 +311,10 @@ export function publicSignaling(options: PublicSignalingOptions = {}): Signaling
       }
     })
   }
-  return localTabs ? withLocalTabs(pooledNetwork) : pooledNetwork
+  return localTabs
+    ? withLocalTabsInternal(
+        pooledNetwork,
+        onTransportChange ? (tabs) => observeTransport(tabs, 'tabs', onTransportChange) : undefined
+      )
+    : pooledNetwork
 }

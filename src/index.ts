@@ -66,7 +66,7 @@ export type { NostrSignalingOptions } from './nostr.js'
 export { optionalWsSignaling, wsSignaling } from './ws.js'
 export type { OptionalWsSignalingOptions, WsSignalingOptions } from './ws.js'
 export { publicSignaling } from './public.js'
-export type { PublicSignalingOptions } from './public.js'
+export type { PublicSignalingOptions, PublicTransportEvent, PublicTransportKind } from './public.js'
 export { combineSignaling, withLocalTabs } from './combine.js'
 export { isSignal, isUuid, withLoopbackFallback } from './signaling.js'
 export type {

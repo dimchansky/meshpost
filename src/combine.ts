@@ -320,6 +320,29 @@ function canUseLocalTabs(): boolean {
   return true
 }
 
+/** @internal */
+export function withLocalTabsInternal(
+  primary: Signaling,
+  wrapTabs?: (tabs: Signaling) => Signaling
+): Signaling {
+  return (discovery: Discovery) => {
+    if (!canUseLocalTabs()) return primary(discovery)
+
+    // Probe BroadcastChannel construction before starting anything so a synchronous SecurityError
+    // falls back cleanly to `primary(discovery)` without creating duplicate sessions.
+    try {
+      const probe = new BroadcastChannel('meshpost/probe')
+      probe.close()
+    } catch {
+      return primary(discovery)
+    }
+
+    const baseTabs = tabSignaling()
+    const tabs = wrapTabs ? wrapTabs(baseTabs) : baseTabs
+    return createCompositeSession(discovery, [tabs, primary], 1)
+  }
+}
+
 /**
  * Decorate a network signaling adapter (`mqttSignaling()`, `wsSignaling()`, etc.) with instant
  * same-browser `BroadcastChannel` discovery (`tabSignaling()`).
@@ -334,19 +357,5 @@ export function withLocalTabs(primary: Signaling): Signaling {
   if (typeof primary !== 'function') {
     throw new TypeError('Expected a signaling adapter function')
   }
-  return (discovery: Discovery) => {
-    if (!canUseLocalTabs()) return primary(discovery)
-
-    // Probe BroadcastChannel construction before starting anything so a synchronous SecurityError
-    // falls back cleanly to `primary(discovery)` without creating duplicate sessions.
-    try {
-      const probe = new BroadcastChannel('meshpost/probe')
-      probe.close()
-    } catch {
-      return primary(discovery)
-    }
-
-    const tabs = tabSignaling()
-    return createCompositeSession(discovery, [tabs, primary], 1)
-  }
+  return withLocalTabsInternal(primary)
 }

@@ -268,9 +268,11 @@ export function wsSignaling(url: string, options: WsSignalingOptions = {}): Sign
       ws = socket
       awaitingPong = false
       let settled = false
+      let timedOut = false
 
       handshakeTimer = setTimeout(() => {
         if (closed || ws !== socket || settled) return
+        timedOut = true
         try {
           socket.close()
         } catch {
@@ -438,14 +440,30 @@ export function wsSignaling(url: string, options: WsSignalingOptions = {}): Sign
         }
       }
 
-      socket.onclose = () => {
+      socket.onclose = (event) => {
         if (ws !== socket) return
         ws = undefined
         clearTimers()
         if (closed) return
-        const reason = settled
-          ? 'WebSocket signaling disconnected'
-          : 'WebSocket signaling connection failed'
+        const code =
+          typeof event?.code === 'number' &&
+          Number.isInteger(event.code) &&
+          event.code >= 1000 &&
+          event.code <= 4999 &&
+          event.code !== 1000 &&
+          event.code !== 1005 &&
+          event.code !== 1006
+            ? event.code
+            : undefined
+        const reason = timedOut
+          ? 'WebSocket signaling handshake timed out'
+          : settled
+            ? code !== undefined
+              ? `WebSocket signaling disconnected (${code})`
+              : 'WebSocket signaling disconnected'
+            : code !== undefined
+              ? `WebSocket signaling connection failed (${code})`
+              : 'WebSocket signaling connection failed'
         reportOffline(reason)
         scheduleReconnect()
       }
@@ -578,7 +596,7 @@ export function optionalWsSignaling(
         } else {
           abandoned = true
           session?.close()
-          discovery.status('closed')
+          discovery.status('closed', reason)
         }
       },
       error(code, message) {

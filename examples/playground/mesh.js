@@ -37,7 +37,7 @@ import {
   isPingResponse,
   isPresencePayload
 } from './codec.js'
-import { autoSignaling } from './relay.js'
+import { autoSignaling, observeLocalAdapter } from './relay.js'
 import {
   canEncryptSignaling,
   isLocalHost,
@@ -56,7 +56,8 @@ function buildPublicSignaling({
   customRelayUrl,
   localTabs = true,
   wsUrls = [],
-  wsEncrypt = true
+  wsEncrypt = true,
+  onTransportChange
 }) {
   if (customRelayUrl) {
     const validated = validateRelayUrl(customRelayUrl)
@@ -64,7 +65,8 @@ function buildPublicSignaling({
       localTabs,
       privateTopic: effectivePrivateTopic,
       mqtt: publicTransport === 'nostr' ? false : [validated],
-      nostr: publicTransport === 'nostr' ? [validated] : false
+      nostr: publicTransport === 'nostr' ? [validated] : false,
+      ...(onTransportChange ? { onTransportChange } : {})
     })
   }
   return publicSignaling({
@@ -73,7 +75,8 @@ function buildPublicSignaling({
     localTabs,
     privateTopic: effectivePrivateTopic,
     mqtt: publicTransport !== 'nostr',
-    nostr: publicTransport !== 'mqtt'
+    nostr: publicTransport !== 'mqtt',
+    ...(onTransportChange ? { onTransportChange } : {})
   })
 }
 
@@ -84,7 +87,8 @@ function pickSignaling({
   password,
   privateTopic,
   publicTransport,
-  onManualOutgoing
+  onManualOutgoing,
+  onTransportChange
 }) {
   if (useManual) {
     const manual = manualSignaling(onManualOutgoing)
@@ -93,10 +97,16 @@ function pickSignaling({
   const canEncrypt = canEncryptSignaling()
   const effectivePrivateTopic = Boolean(privateTopic && password && canEncrypt)
   if (wsUrl) {
-    const ws = wsSignaling(validateRelayUrl(wsUrl), {
-      encrypt: canEncrypt,
-      privateTopic: effectivePrivateTopic
-    })
+    const validatedWs = validateRelayUrl(wsUrl)
+    const ws = observeLocalAdapter(
+      wsSignaling(validatedWs, {
+        encrypt: canEncrypt,
+        privateTopic: effectivePrivateTopic
+      }),
+      'ws',
+      onTransportChange,
+      validatedWs
+    )
     return { signaling: withLocalTabs(ws), manual: undefined, effectivePrivateTopic }
   }
   if (relayUrl) {
@@ -105,7 +115,8 @@ function pickSignaling({
         publicTransport,
         effectivePrivateTopic,
         customRelayUrl: relayUrl,
-        localTabs: false
+        localTabs: false,
+        onTransportChange
       }),
       manual: undefined,
       effectivePrivateTopic
@@ -116,7 +127,8 @@ function pickSignaling({
       signaling: buildPublicSignaling({
         publicTransport,
         effectivePrivateTopic,
-        localTabs: false
+        localTabs: false,
+        onTransportChange
       }),
       manual: undefined,
       effectivePrivateTopic
@@ -128,7 +140,8 @@ function pickSignaling({
         publicTransport,
         effectivePrivateTopic,
         wsUrls: location.origin === hostedOrigin ? hostedWsRelays : [],
-        wsEncrypt: canEncrypt
+        wsEncrypt: canEncrypt,
+        onTransportChange
       }),
       manual: undefined,
       effectivePrivateTopic
@@ -139,14 +152,19 @@ function pickSignaling({
       signaling: buildPublicSignaling({
         publicTransport,
         effectivePrivateTopic,
-        wsEncrypt: canEncrypt
+        wsEncrypt: canEncrypt,
+        onTransportChange
       }),
       manual: undefined,
       effectivePrivateTopic
     }
   }
   return {
-    signaling: autoSignaling({ encrypt: canEncrypt, privateTopic: effectivePrivateTopic }),
+    signaling: autoSignaling({
+      encrypt: canEncrypt,
+      privateTopic: effectivePrivateTopic,
+      onTransportChange
+    }),
     manual: undefined,
     effectivePrivateTopic
   }
@@ -169,6 +187,12 @@ export function connectMesh(config, handlers) {
     identity,
     initialPresence
   } = config
+  const abort = new AbortController()
+  const onTransportChange = handlers.onTransportChange
+    ? (event) => {
+        if (!abort.signal.aborted) handlers.onTransportChange(event)
+      }
+    : undefined
   const { signaling, manual, effectivePrivateTopic } = pickSignaling({
     useManual,
     relayUrl,
@@ -176,7 +200,8 @@ export function connectMesh(config, handlers) {
     password,
     privateTopic,
     publicTransport,
-    onManualOutgoing: handlers.onManualOutgoing
+    onManualOutgoing: handlers.onManualOutgoing,
+    onTransportChange
   })
 
   // 1. Join the full-mesh WebRTC room.
@@ -225,7 +250,6 @@ export function connectMesh(config, handlers) {
   })
 
   // 3. Bind every subscription to one AbortController for clean, leak-free teardown.
-  const abort = new AbortController()
   const listen = { signal: abort.signal }
 
   room.onSignalingChange(handlers.onSignalingChange, listen)

@@ -6824,3 +6824,240 @@ test('v0.5.0 Step 5: createIdentityStore persistence, self-healing, race safety,
     await pgCtx.close()
   }
 })
+
+test('v0.5.0 Step 6: publicSignaling onTransportChange, wsSignaling timeout/close reasons, and Playground transport badge', async ({
+  context
+}) => {
+  const [mqttBroker, nostrRelay] = await Promise.all([startMqttBroker(), startNostrRelay()])
+  try {
+    const wsUrl = origin.replace(/^http/, 'ws') + '/ws'
+
+    // 1. Validation, frozen events across ws/mqtt/nostr/tabs, callback throw isolation, Trickle/canReach, and clean close
+    const [pA, pB] = await Promise.all([context.newPage(), context.newPage()])
+    await Promise.all([pA.goto(origin), pB.goto(origin)])
+    await Promise.all([
+      pA.addScriptTag({ content: library }),
+      pB.addScriptTag({ content: library })
+    ])
+
+    const initCheck = await pA.evaluate(
+      ([wsRelayUrl, mqttUrl, nostrUrl]) => {
+        let badCbType = false
+        try {
+          Meshpost.publicSignaling({ onTransportChange: 'not-a-fn' })
+        } catch (e) {
+          badCbType = e instanceof TypeError
+        }
+
+        window.__transportEvents = []
+        window.__allFrozen = true
+        window.__errors = []
+        let threwOnce = false
+
+        const signaling = Meshpost.publicSignaling({
+          wsUrls: [wsRelayUrl],
+          mqtt: [mqttUrl],
+          nostr: [nostrUrl],
+          localTabs: true,
+          onTransportChange(ev) {
+            if (!Object.isFrozen(ev)) window.__allFrozen = false
+            window.__transportEvents.push({ ...ev })
+            if (!threwOnce) {
+              threwOnce = true
+              throw new Error('Intentional diagnostic callback error')
+            }
+          }
+        })
+
+        // Suppress expected reportError console noise from the intentional throw test
+        window.addEventListener(
+          'error',
+          (e) => {
+            if (e.message?.includes('Intentional diagnostic callback error')) e.preventDefault()
+          },
+          { once: true }
+        )
+
+        window.room = Meshpost.joinRoom('step6-transport-diag', {
+          rtcConfig: { iceServers: [] },
+          signaling
+        })
+        window.room.onError((err) => window.__errors.push(err))
+        return { badCbType }
+      },
+      [wsUrl, mqttBroker.url, nostrRelay.url]
+    )
+    expect(initCheck.badCbType).toBe(true)
+
+    await pB.evaluate(
+      ([wsRelayUrl, mqttUrl, nostrUrl]) => {
+        window.room = Meshpost.joinRoom('step6-transport-diag', {
+          rtcConfig: { iceServers: [] },
+          signaling: Meshpost.publicSignaling({
+            wsUrls: [wsRelayUrl],
+            mqtt: [mqttUrl],
+            nostr: [nostrUrl],
+            localTabs: true
+          })
+        })
+      },
+      [wsUrl, mqttBroker.url, nostrRelay.url]
+    )
+
+    // Wait for all 4 transports ('ws', 'mqtt', 'nostr', 'tabs') to reach 'online' AND P2P peers to connect
+    await Promise.all([
+      expect.poll(() => pA.evaluate(() => window.room.peers.length)).toBe(1),
+      expect
+        .poll(() =>
+          pA.evaluate(() => {
+            const online = new Set(
+              window.__transportEvents.filter((e) => e.state === 'online').map((e) => e.transport)
+            )
+            return ['ws', 'mqtt', 'nostr', 'tabs'].every((k) => online.has(k))
+          })
+        )
+        .toBe(true)
+    ])
+
+    const onlineWsEvent = await pA.evaluate(() =>
+      window.__transportEvents.find((e) => e.transport === 'ws' && e.state === 'online')
+    )
+    expect(onlineWsEvent.url).toBe(wsUrl)
+    expect(await pA.evaluate(() => window.__allFrozen)).toBe(true)
+
+    // Leave room -> each transport emits 'closed' exactly once
+    await Promise.all([
+      pA.evaluate(() => window.room.leave()),
+      pB.evaluate(() => window.room.leave())
+    ])
+
+    const closedSummary = await pA.evaluate(() => {
+      const closedCounts = {}
+      for (const ev of window.__transportEvents) {
+        if (ev.state === 'closed') {
+          closedCounts[ev.transport] = (closedCounts[ev.transport] ?? 0) + 1
+        }
+      }
+      return { closedCounts, errors: window.__errors }
+    })
+    expect(closedSummary.closedCounts).toEqual({ ws: 1, mqtt: 1, nostr: 1, tabs: 1 })
+    expect(closedSummary.errors).toEqual([])
+
+    // 2. wsSignaling handshake timeout reason + non-1006 close code (1008) via optionalWsSignaling -> onTransportChange
+    //    AND BroadcastChannel unavailable omits 'tabs' events cleanly!
+    const diagReasons = await pA.evaluate(
+      async ([mqttUrl]) => {
+        const events = []
+        const roomErrors = []
+        const OrigBC = globalThis.BroadcastChannel
+        const OrigWS = globalThis.WebSocket
+
+        class MockWS {
+          constructor(url, protocols) {
+            if (url.includes('hang.invalid')) {
+              this.readyState = 0
+              this.close = () => {
+                this.readyState = 3
+                setTimeout(() => this.onclose?.({ code: 1006, reason: '' }), 0)
+              }
+              return
+            }
+            if (url.includes('reject1008.invalid')) {
+              this.readyState = 0
+              setTimeout(() => {
+                this.readyState = 3
+                this.onclose?.({ code: 1008, reason: 'untrusted-server-text' })
+              }, 15)
+              this.close = () => {}
+              return
+            }
+            return protocols !== undefined ? new OrigWS(url, protocols) : new OrigWS(url)
+          }
+        }
+
+        delete globalThis.BroadcastChannel
+        try {
+          const room = Meshpost.joinRoom('step6-reasons', {
+            rtcConfig: { iceServers: [] },
+            signaling: Meshpost.publicSignaling({
+              wsUrls: ['wss://hang.invalid/ws', 'wss://reject1008.invalid/ws'],
+              wsHandshakeTimeoutMs: 80,
+              mqtt: [mqttUrl],
+              nostr: false,
+              localTabs: true,
+              WebSocket: MockWS,
+              onTransportChange(ev) {
+                events.push({ ...ev })
+              }
+            })
+          })
+          room.onError((e) => roomErrors.push(e))
+
+          await new Promise((resolve) => {
+            const check = () => {
+              const closedWs = events.filter((e) => e.transport === 'ws' && e.state === 'closed')
+              const mqttOnline = events.some((e) => e.transport === 'mqtt' && e.state === 'online')
+              if (closedWs.length === 2 && mqttOnline) resolve()
+              else setTimeout(check, 20)
+            }
+            check()
+          })
+          room.leave()
+        } finally {
+          globalThis.BroadcastChannel = OrigBC
+        }
+
+        return {
+          hasTabsEvent: events.some((e) => e.transport === 'tabs'),
+          hangClosed: events.find((e) => e.url === 'wss://hang.invalid/ws' && e.state === 'closed'),
+          rejectClosed: events.find(
+            (e) => e.url === 'wss://reject1008.invalid/ws' && e.state === 'closed'
+          ),
+          roomErrors
+        }
+      },
+      [mqttBroker.url]
+    )
+
+    expect(diagReasons.hasTabsEvent).toBe(false)
+    expect(diagReasons.hangClosed.reason).toBe('WebSocket signaling handshake timed out')
+    expect(diagReasons.rejectClosed.reason).toBe('WebSocket signaling connection failed (1008)')
+    expect(diagReasons.rejectClosed.reason).not.toContain('untrusted-server-text')
+    expect(diagReasons.roomErrors).toEqual([])
+    await Promise.all([pA.close(), pB.close()])
+
+    // 3. Playground E2E: #transportBadge live display, sanitized URL tooltip, leave reset, and hidden in manual mode
+    const pg = await context.newPage()
+    await pg.goto(`${origin}/#room=pg-transport-badge&pass=secret123`)
+    await pg.locator('#joinBtn').click()
+    await expect(pg.locator('#transportBadge')).toBeVisible()
+    await expect(pg.locator('#transportBadge')).toHaveText('WS · Tabs')
+    const badgeTitle = await pg.locator('#transportBadge').getAttribute('title')
+    expect(badgeTitle).toContain('WS (')
+    expect(badgeTitle).toContain('Tabs: online')
+
+    await pg.locator('#leave').click()
+    await expect(pg.locator('#transportBadge')).toBeHidden()
+
+    // Explicit custom wsUrl with query token must NOT leak query string in tooltip!
+    await pg.locator('#advancedSummary').click()
+    await pg.locator('#wsUrl').fill(`${wsUrl}?token=super-secret-query`)
+    await pg.locator('#joinBtn').click()
+    await expect(pg.locator('#transportBadge')).toBeVisible()
+    await expect(pg.locator('#transportBadge')).toHaveText('WS')
+    const sanitizedTitle = await pg.locator('#transportBadge').getAttribute('title')
+    expect(sanitizedTitle).toContain('/ws): online')
+    expect(sanitizedTitle).not.toContain('super-secret-query')
+    await pg.locator('#leave').click()
+
+    // Manual offline mode keeps #transportBadge hidden
+    await pg.goto(`${origin}/#room=pg-manual-badge&mode=manual`)
+    await pg.locator('#joinBtn').click()
+    await expect(pg.locator('#manual')).toBeVisible()
+    await expect(pg.locator('#transportBadge')).toBeHidden()
+    await pg.locator('#leave').click()
+    await pg.close()
+  } finally {
+    await Promise.all([mqttBroker.close(), nostrRelay.close()])
+  }
+})

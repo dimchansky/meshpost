@@ -15,6 +15,8 @@
   --danger: #b42318;
   --danger-soft: #fef2f2;
   --danger-border: #f3d0ce;
+  --warn-bg: #fef3c7;
+  --warn-text: #92400e;
   --mine-border: #c5e3dc;
   --direct-bg: #f5f3ff;
   --direct-border: #ddd6fe;
@@ -43,6 +45,8 @@
   --danger: #f87171;
   --danger-soft: rgba(248, 113, 113, 0.14);
   --danger-border: rgba(248, 113, 113, 0.35);
+  --warn-bg: rgba(245, 158, 11, 0.16);
+  --warn-text: #fbbf24;
   --mine-border: rgba(45, 212, 191, 0.32);
   --direct-bg: rgba(139, 92, 246, 0.16);
   --direct-border: rgba(167, 139, 250, 0.35);
@@ -673,6 +677,11 @@ button.confirming {
   border-radius: 999px;
   background: var(--accent-soft);
   color: var(--accent);
+}
+
+.badge-transport.degraded {
+  background: var(--warn-bg);
+  color: var(--warn-text);
 }
 
 .status-line {

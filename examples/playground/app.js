@@ -61,6 +61,7 @@ const peerRpcInfo = new Map()
 const pingingPeers = new Set()
 const lastKnownLeaveName = new Map()
 const peerConnectMs = new Map()
+const transportStates = new Map()
 const joinNotices = new Map()
 const joinNoticeTimers = new Map()
 const replies = new Map()
@@ -418,6 +419,8 @@ async function connectRoom(name) {
     const identity = canUseIdentity() ? await ensureIdentity().catch(() => undefined) : undefined
     if (controller.signal.aborted) return
 
+    transportStates.clear()
+    renderTransportBadge()
     roomJoinedAt = performance.now()
     mesh = connectMesh(
       {
@@ -435,6 +438,10 @@ async function connectRoom(name) {
       {
         onManualOutgoing: handleManualOutgoing,
         onSignalingChange: renderStatus,
+        onTransportChange(ev) {
+          transportStates.set(ev.transport + (ev.url ? ':' + ev.url : ''), ev)
+          renderTransportBadge()
+        },
         onError(err) {
           if (err.code === 'room-full') {
             appendSystemMessage('Room is full (max peers reached)', true)
@@ -685,6 +692,8 @@ function leaveRoom() {
   }
   if (!mesh) return
   el('turnBadge').hidden = true
+  transportStates.clear()
+  renderTransportBadge()
   clearInterval(statsTimer)
   statsTimer = undefined
   clearTimeout(statsInitialTimer)
@@ -830,6 +839,70 @@ function appendFileMessage({ author, meta, color, name, type, data, mine, direct
   pruneMessages()
 }
 
+const transportOrder = ['ws', 'nostr', 'mqtt', 'tabs']
+const transportLabels = { ws: 'WS', nostr: 'Nostr', mqtt: 'MQTT', tabs: 'Tabs' }
+
+function sanitizeTransportUrl(raw) {
+  if (!raw) return ''
+  try {
+    const parsed = new URL(raw)
+    return parsed.host + (parsed.pathname && parsed.pathname !== '/' ? parsed.pathname : '')
+  } catch {
+    return ''
+  }
+}
+
+function renderTransportBadge() {
+  const badge = el('transportBadge')
+  if (!mesh || mesh.manual || transportStates.size === 0) {
+    badge.hidden = true
+    badge.textContent = ''
+    badge.removeAttribute('title')
+    badge.classList.remove('degraded')
+    return
+  }
+  const onlineKinds = new Set()
+  let hasNetworkConnecting = false
+  let hasAnyConnecting = false
+  const lines = []
+  for (const kind of transportOrder) {
+    for (const ev of transportStates.values()) {
+      if (ev.transport !== kind) continue
+      if (ev.state === 'online') onlineKinds.add(kind)
+      if (ev.state === 'connecting') {
+        hasAnyConnecting = true
+        if (kind !== 'tabs') hasNetworkConnecting = true
+      }
+      const host = sanitizeTransportUrl(ev.url)
+      const label = transportLabels[kind] + (host ? ' (' + host + ')' : '')
+      lines.push(label + ': ' + ev.state + (ev.reason ? ' — ' + ev.reason : ''))
+    }
+  }
+  const hasNetworkOnline =
+    onlineKinds.has('ws') || onlineKinds.has('nostr') || onlineKinds.has('mqtt')
+  let text
+  let degraded = false
+  if (hasNetworkOnline) {
+    text = transportOrder
+      .filter((k) => onlineKinds.has(k))
+      .map((k) => transportLabels[k])
+      .join(' · ')
+  } else if (onlineKinds.has('tabs')) {
+    text = hasNetworkConnecting ? 'Tabs · Connecting…' : 'Tabs only'
+    degraded = true
+  } else if (hasAnyConnecting) {
+    text = 'Signaling…'
+    degraded = true
+  } else {
+    text = 'Signaling offline'
+    degraded = true
+  }
+  badge.textContent = text
+  badge.title = lines.join('\n')
+  badge.classList.toggle('degraded', degraded)
+  badge.hidden = false
+}
+
 function renderStatus() {
   if (!mesh) return
   const count = mesh.peers.length
@@ -849,6 +922,7 @@ function renderStatus() {
     el('status').textContent = 'Connecting to discovery...'
   }
 
+  renderTransportBadge()
   renderPeers()
   if (mesh.manual) renderRecipients()
 }
