@@ -118,7 +118,8 @@
   "scripts": {
     "clean": "node -e \"import('node:fs').then(fs => fs.rmSync('dist', { recursive: true, force: true }))\"",
     "build": "tsc -p tsconfig.json",
-    "check:pkg": "publint",
+    "check:readme": "node scripts/check-readme.mjs",
+    "check:pkg": "publint && npm run check:readme",
     "demo": "npm run build && node examples/build.mjs",
     "test": "npm run demo && playwright test",
     "demo:tabs": "npm run demo && node examples/serve.mjs",

@@ -97,7 +97,11 @@ jobs:
               'dist/room-stats.js',
               'dist/voice-helpers.js',
               'dist/voice-meter.js',
+              'docs/api.md',
               'docs/behavior.md',
+              'docs/guide.md',
+              'docs/signaling-and-production.md',
+              'docs/voice-and-media.md',
               'README.md',
               'LICENSE'
             ])
@@ -106,7 +110,11 @@ jobs:
             if (!files.includes(req)) throw new Error('Missing required file in tarball: ' + req);
           }
           const forbidden = files.filter(
-            (f) => f === 'dist/playground.html' || f.startsWith('ai-context/') || f.startsWith('tests/')
+            (f) =>
+              f === 'dist/playground.html' ||
+              f.startsWith('ai-context/') ||
+              f.startsWith('scripts/') ||
+              f.startsWith('tests/')
           );
           if (forbidden.length > 0) {
             throw new Error('Forbidden files in tarball: ' + forbidden.join(', '));
