@@ -4,20 +4,10 @@ import {
   isRoomClosed,
   onRoomClose,
   type ListenOptions,
-  type PeerStreamMeta,
   type Room
 } from './room.js'
-import {
-  applyAudioVolume,
-  buildAudioConstraints,
-  classifyMicError,
-  defaultAudioConstraints,
-  evictPeerPref,
-  getIosAudioSession,
-  normalizeDeviceIdArg,
-  validatePeerIdArg
-} from './voice-helpers.js'
-import { createVoiceMeter, type MeterEntry } from './voice-meter.js'
+import { createLocalMic, defaultAudioConstraints, normalizeDeviceIdArg } from './voice-mic.js'
+import { createRemoteAudio } from './voice-remote.js'
 
 /** Current state of the local microphone managed by `createVoice()`. */
 export type MicStatus = 'off' | 'requesting' | 'live' | 'muted' | 'error'
@@ -153,15 +143,6 @@ export interface Voice extends VoiceSnapshot {
   close(): void
 }
 
-interface RemoteStreamEntry extends MeterEntry {
-  audio: HTMLAudioElement
-  blocked: boolean
-}
-
-const gestureEvents = ['pointerdown', 'pointerup', 'touchend', 'click', 'keydown'] as const
-const captureOpts: AddEventListenerOptions = { capture: true }
-const maxRemoteStreamsPerPeer = 4
-const maxPeerAudioPrefs = 128
 const minSpeakingIntervalMs = 50
 const maxSpeakingIntervalMs = 60_000
 const defaultSpeakingThreshold = 0.03
@@ -388,71 +369,22 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
     }
   }
 
-  let volume = initialVolume
-  let deafened = Boolean(options?.deafened)
-  let micStatus: MicStatus = 'off'
-  let micError: MicError | null = null
-  let autoplayBlocked = false
-  let selfSpeaking = false
   let closed = false
-
-  let localStream: MediaStream | null = null
-  let localMeter: MeterEntry | null = null
-  let localTrackCleanups: Array<() => void> = []
-  let micEpoch = 0
-  let switchEpoch = 0
-  let inFlightMic: Promise<MicStatus> | null = null
-  let swapQueue: Promise<void> = Promise.resolve()
-
-  let audioSessionSwitched = false
-  let prevAudioSessionType: string | null = null
-
-  let meterTimer: ReturnType<typeof setInterval> | undefined
-  let gestureListenersAttached = false
-  let visibilityListenerAttached = false
-
-  const remotePeers = new Map<string, Map<string, RemoteStreamEntry>>()
-  const speakingPeers = new Set<string>()
-  const peerVolumes = new Map<string, number>()
-  const mutedPeers = new Set<string>()
   const changes = createListeners<[VoiceSnapshot]>()
-
-  const meter = createVoiceMeter({
-    enabled: speakingDetection,
-    threshold: speakingThreshold,
-    isClosed: () => closed,
-    onContextPaused: attachGestureListeners,
-    onContextRunning: reconcileUnlockState
-  })
-
-  const buildConstraints = (deviceOverride: string | null, exact: boolean) =>
-    buildAudioConstraints(baseConstraints, deviceOverride, exact)
-
-  function effectiveVolumeFor(peerId: string): number {
-    return Math.max(0, Math.min(1, volume * (peerVolumes.get(peerId) ?? 1)))
-  }
-
-  function effectiveMutedFor(peerId: string): boolean {
-    return deafened || mutedPeers.has(peerId)
-  }
-
-  function buildPeerVolumes(): Readonly<Record<string, number>> {
-    return Object.freeze(Object.fromEntries(peerVolumes))
-  }
 
   function buildSnapshot(): VoiceSnapshot {
     return Object.freeze({
-      micStatus,
-      micError,
-      deviceId: selectedDeviceId,
-      autoplayBlocked,
-      deafened,
-      volume,
-      selfSpeaking,
-      remotePeers: Object.freeze([...remotePeers.keys()]),
-      speakingPeers: Object.freeze([...speakingPeers]),
-      mutedPeers: Object.freeze([...mutedPeers]),
-      peerVolumes: buildPeerVolumes()
+      micStatus: mic.status,
+      micError: mic.error,
+      deviceId: mic.deviceId,
+      autoplayBlocked: remote.autoplayBlocked,
+      deafened: remote.deafened,
+      volume: remote.volume,
+      selfSpeaking: remote.selfSpeaking,
+      remotePeers: remote.remotePeers,
+      speakingPeers: remote.speakingPeers,
+      mutedPeers: remote.mutedPeers,
+      peerVolumes: remote.peerVolumes
     })
   }
 
@@ -461,784 +393,103 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
     changes.fire(buildSnapshot())
   }
 
-  function restoreAudioSession(): void {
-    if (!audioSessionSwitched) return
-    audioSessionSwitched = false
-    const prev = prevAudioSessionType
-    prevAudioSessionType = null
-    if (prev === null) return
-    const session = getIosAudioSession()
-    if (session && session.type === 'play-and-record') {
-      try {
-        session.type = prev
-      } catch {
-        // Ignore restricted audioSession writes.
-      }
-    }
-  }
+  const remote = createRemoteAudio({
+    initialVolume,
+    initialDeafened: Boolean(options?.deafened),
+    autoUnlock,
+    speakingDetection,
+    speakingThreshold,
+    speakingIntervalMs,
+    streamTag,
+    strictStreamTag,
+    onChange: emitChange
+  })
 
-  function switchAudioSessionForMic(): void {
-    const session = getIosAudioSession()
-    if (!session || session.type === 'play-and-record') return
-    const prev = session.type
-    try {
-      session.type = 'play-and-record'
-      if (session.type === 'play-and-record') {
-        audioSessionSwitched = true
-        prevAudioSessionType = prev
-      }
-    } catch {
-      // Ignore unsupported audioSession writes.
-    }
-  }
-
-  function hasBlockedRemoteAudio(): boolean {
-    for (const streams of remotePeers.values()) {
-      for (const entry of streams.values()) {
-        if (entry.blocked || entry.audio.paused) return true
-      }
-    }
-    return false
-  }
-
-  function attachGestureListeners(): void {
-    if (!autoUnlock || closed || gestureListenersAttached || typeof window === 'undefined') return
-    gestureListenersAttached = true
-    for (const type of gestureEvents) {
-      window.addEventListener(type, unlockAudio, captureOpts)
-    }
-  }
-
-  function detachGestureListeners(): void {
-    if (!gestureListenersAttached || typeof window === 'undefined') return
-    gestureListenersAttached = false
-    for (const type of gestureEvents) {
-      window.removeEventListener(type, unlockAudio, captureOpts)
-    }
-  }
-
-  function markAutoplayBlocked(): void {
-    if (closed) return
-    const changed = !autoplayBlocked
-    autoplayBlocked = true
-    attachGestureListeners()
-    if (changed) emitChange()
-  }
-
-  function reconcileUnlockState(): void {
-    if (closed) return
-    let changed = false
-    if (autoplayBlocked && !hasBlockedRemoteAudio()) {
-      autoplayBlocked = false
-      changed = true
-    }
-    if (!autoplayBlocked && !meter.isPaused()) {
-      detachGestureListeners()
-    }
-    if (changed) emitChange()
-  }
-
-  function tryPlayEntry(peerId: string, streamId: string, entry: RemoteStreamEntry): void {
-    let playPromise: Promise<void> | undefined
-    try {
-      playPromise = entry.audio.play()
-    } catch {
-      return
-    }
-    if (!playPromise || typeof playPromise.then !== 'function') return
-    void playPromise
-      .then(() => {
-        if (closed || remotePeers.get(peerId)?.get(streamId) !== entry) return
-        entry.blocked = false
-        reconcileUnlockState()
-      })
-      .catch((err: unknown) => {
-        if (closed || remotePeers.get(peerId)?.get(streamId) !== entry) return
-        const name =
-          err && typeof err === 'object' && 'name' in err
-            ? String((err as { name: unknown }).name)
-            : ''
-        if (name !== 'NotAllowedError') return
-        entry.blocked = true
-        markAutoplayBlocked()
-      })
-  }
-
-  // Never gate on an in-flight boolean or await audioCtx.resume(): on iOS Safari,
-  // pointerdown is not a media activation gesture and leaves audioCtx.resume()
-  // pending forever until a subsequent touchend/pointerup/click calls resume() again.
-  function unlockRemoteAudio(reattachOnPausedCtx = false): void {
-    if (closed) return
-    if (meter.isPaused()) {
-      meter.resume(reconcileUnlockState)
-      if (reattachOnPausedCtx) attachGestureListeners()
-    }
-    let attemptedPlay = false
-    for (const [peerId, streams] of remotePeers) {
-      for (const [streamId, entry] of streams) {
-        if (entry.audio.paused) {
-          attemptedPlay = true
-          tryPlayEntry(peerId, streamId, entry)
-        }
-      }
-    }
-    if (!attemptedPlay && !reattachOnPausedCtx) {
-      reconcileUnlockState()
-    }
-  }
-
-  function unlockAudio(): void {
-    unlockRemoteAudio(false)
-  }
-
-  function ensureMeter(): void {
-    if (!speakingDetection || closed || meterTimer !== undefined) return
-    if (remotePeers.size === 0 && !localMeter) return
-    meterTimer = setInterval(() => {
-      if (closed) return
-      let changed = false
-      for (const [peerId, streams] of remotePeers) {
-        let active = false
-        for (const entry of streams.values()) {
-          if (meter.isActive(entry)) {
-            active = true
-            break
-          }
-        }
-        const was = speakingPeers.has(peerId)
-        if (active && !was) {
-          speakingPeers.add(peerId)
-          changed = true
-        } else if (!active && was) {
-          speakingPeers.delete(peerId)
-          changed = true
-        }
-      }
-
-      const nextSelf = micStatus === 'live' && meter.isActive(localMeter)
-      if (nextSelf !== selfSpeaking) {
-        selfSpeaking = nextSelf
-        changed = true
-      }
-
-      if (changed) emitChange()
-    }, speakingIntervalMs)
-  }
-
-  function stopMeterIfEmpty(): void {
-    if (remotePeers.size === 0) {
-      speakingPeers.clear()
-      autoplayBlocked = false
-      if (!meter.isPaused()) {
-        detachGestureListeners()
-      }
-    }
-    if (remotePeers.size > 0 || localMeter) return
-    if (meterTimer !== undefined) {
-      clearInterval(meterTimer)
-      meterTimer = undefined
-    }
-    meter.closeContext()
-    detachGestureListeners()
-  }
-
-  function teardownLocalStream(detachFromRoom: boolean): boolean {
-    let changed = false
-    for (const cleanup of localTrackCleanups) cleanup()
-    localTrackCleanups = []
-
-    if (localMeter) {
-      meter.disconnect(localMeter)
-      localMeter = null
-    }
-    if (selfSpeaking) {
-      selfSpeaking = false
-      changed = true
-    }
-    if (localStream) {
-      const stream = localStream
-      localStream = null
-      if (detachFromRoom && !isRoomClosed(room)) {
-        try {
-          room.removeStream(stream, targetPeer)
-        } catch {
-          // Ignore if room closed concurrently.
-        }
-      }
-      for (const track of stream.getTracks()) track.stop()
-      changed = true
-    }
-    if (micStatus !== 'off') {
-      micStatus = 'off'
-      changed = true
-    }
-    if (micError !== null) {
-      micError = null
-      changed = true
-    }
-    restoreAudioSession()
-    stopMeterIfEmpty()
-    return changed
-  }
-
-  function bindLocalTrackEnded(stream: MediaStream): void {
-    for (const cleanup of localTrackCleanups) cleanup()
-    localTrackCleanups = []
-    const onTrackEnded = () => {
-      if (closed || localStream !== stream) return
-      const changed = teardownLocalStream(true)
-      if (changed) emitChange()
-    }
-    for (const track of stream.getAudioTracks()) {
-      track.addEventListener('ended', onTrackEnded, { once: true })
-      localTrackCleanups.push(() => track.removeEventListener('ended', onTrackEnded))
-    }
-  }
-
-  function failMic(error: MicError): 'error' {
-    restoreAudioSession()
-    micStatus = 'error'
-    micError = error
-    emitChange()
-    return 'error'
-  }
-
-  function applySoftMute(muted: boolean): void {
-    if (closed || !localStream) return
-    const next = Boolean(muted)
-    const nextStatus: MicStatus = next ? 'muted' : 'live'
-    if (micStatus === nextStatus) return
-    for (const track of localStream.getAudioTracks()) {
-      track.enabled = !next
-    }
-    micStatus = nextStatus
-    micError = null
-    if (next) selfSpeaking = false
-    emitChange()
-  }
-
-  function acquireMic(): Promise<MicStatus> {
-    if (closed) return Promise.resolve('off')
-    if (inFlightMic) return inFlightMic
-
-    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
-      return Promise.resolve(
-        failMic(
-          Object.freeze({
-            code: 'insecure-context',
-            message: 'Microphone access requires HTTPS or localhost'
-          })
-        )
-      )
-    }
-
-    const epoch = ++micEpoch
-    const requestedDeviceId = selectedDeviceId
-    const requestedDeviceExact = selectedDeviceExact
-    micStatus = 'requesting'
-    micError = null
-    emitChange()
-    if (closed || epoch !== micEpoch) return Promise.resolve('off')
-
-    switchAudioSessionForMic()
-
-    const promise = (async (): Promise<MicStatus> => {
-      let stream: MediaStream
-      let fellBackToDefault = false
-      try {
-        stream = await navigator.mediaDevices.getUserMedia({
-          audio: buildConstraints(requestedDeviceId, requestedDeviceExact)
-        })
-      } catch (err) {
-        if (closed || epoch !== micEpoch) return 'off'
-        const classified = classifyMicError(err)
-        if (
-          fallbackToDefaultOnNotFound &&
-          requestedDeviceId !== null &&
-          classified.code === 'not-found'
-        ) {
-          try {
-            stream = await navigator.mediaDevices.getUserMedia({
-              audio: buildConstraints(null, false)
-            })
-            fellBackToDefault = true
-          } catch (fallbackErr) {
-            if (closed || epoch !== micEpoch) return 'off'
-            return failMic(classifyMicError(fallbackErr))
-          }
-        } else {
-          return failMic(classified)
-        }
-      }
-
-      if (closed || epoch !== micEpoch || isRoomClosed(room)) {
-        for (const track of stream.getTracks()) track.stop()
-        if (!closed && epoch === micEpoch) {
-          return failMic(Object.freeze({ code: 'room-closed', message: 'Room is closed' }))
-        }
-        return 'off'
-      }
-
-      try {
-        room.addStream(stream, {
-          ...(targetPeer !== undefined ? { to: targetPeer } : {}),
-          tag: streamTag
-        })
-      } catch {
-        for (const track of stream.getTracks()) track.stop()
-        return failMic(Object.freeze({ code: 'room-closed', message: 'Room is closed' }))
-      }
-
-      localStream = stream
-      const actualDeviceId = stream.getAudioTracks()[0]?.getSettings?.().deviceId
-      const resolvedActual =
-        typeof actualDeviceId === 'string' && actualDeviceId.length > 0 ? actualDeviceId : null
-      if (fellBackToDefault) {
-        selectedDeviceId = resolvedActual
-        selectedDeviceExact = false
-      } else {
-        selectedDeviceId = requestedDeviceId ?? resolvedActual
-      }
-      micStatus = 'live'
-      micError = null
-
-      bindLocalTrackEnded(stream)
-
-      const m = meter.createAnalyser(stream)
-      localMeter = m.analyser ? m : null
-      ensureMeter()
-      unlockAudio()
-      emitChange()
-      return 'live'
-    })()
-
-    inFlightMic = promise
-    void promise.finally(() => {
-      if (inFlightMic === promise) {
-        inFlightMic = null
-      }
-    })
-    return promise
-  }
-
-  function teardownRemoteEntry(entry: RemoteStreamEntry): void {
-    meter.disconnect(entry)
-    try {
-      entry.audio.pause()
-    } catch {
-      // Ignore non-standard audio element implementations.
-    }
-    entry.audio.srcObject = null
-    entry.audio.remove()
-  }
-
-  function addRemoteStream(peerId: string, stream: MediaStream, meta?: PeerStreamMeta): void {
-    if (closed || typeof document === 'undefined' || !document.body) return
-    if (!stream || typeof stream.getAudioTracks !== 'function') return
-    if (stream.getAudioTracks().length === 0) return
-    const incomingTag = meta?.tag
-    if (incomingTag === undefined ? strictStreamTag : incomingTag !== streamTag) return
-
-    let byPeer = remotePeers.get(peerId)
-    if (!byPeer) {
-      byPeer = new Map()
-      remotePeers.set(peerId, byPeer)
-    }
-    if (byPeer.has(stream.id)) return
-    if (byPeer.size >= maxRemoteStreamsPerPeer) return
-
-    const audio = document.createElement('audio')
-    audio.autoplay = true
-    audio.setAttribute('playsinline', '')
-    audio.hidden = true
-    audio.muted = effectiveMutedFor(peerId)
-    applyAudioVolume(audio, effectiveVolumeFor(peerId))
-    audio.srcObject = stream
-    document.body.append(audio)
-
-    const m = meter.createAnalyser(stream)
-    const entry: RemoteStreamEntry = { audio, blocked: false, ...m }
-    byPeer.set(stream.id, entry)
-
-    const onPlaybackAccepted = () => {
-      if (closed || remotePeers.get(peerId)?.get(stream.id) !== entry || entry.audio.paused) return
-      entry.blocked = false
-      reconcileUnlockState()
-    }
-    audio.addEventListener('play', onPlaybackAccepted)
-    audio.addEventListener('playing', onPlaybackAccepted)
-
-    tryPlayEntry(peerId, stream.id, entry)
-    ensureMeter()
-    emitChange()
-  }
-
-  function removeRemoteStream(peerId: string, stream: MediaStream): void {
-    if (closed) return
-    const byPeer = remotePeers.get(peerId)
-    const entry = byPeer?.get(stream.id)
-    if (!entry || !byPeer) return
-
-    teardownRemoteEntry(entry)
-    byPeer.delete(stream.id)
-    if (byPeer.size === 0) {
-      remotePeers.delete(peerId)
-      speakingPeers.delete(peerId)
-    }
-    stopMeterIfEmpty()
-    reconcileUnlockState()
-    emitChange()
-  }
-
-  const onVisibilityChange = () => {
-    if (closed || typeof document === 'undefined' || document.visibilityState !== 'visible') return
-    unlockRemoteAudio(true)
-  }
-
-  function closeInternal(roomClosing: boolean): void {
-    if (closed) return
-    closed = true
-    micEpoch++
-    switchEpoch++
-    inFlightMic = null
-
-    offStream()
-    offStreamEnd()
-    offRoomClose()
-    if (visibilityListenerAttached && typeof document !== 'undefined') {
-      visibilityListenerAttached = false
-      document.removeEventListener('visibilitychange', onVisibilityChange)
-    }
-    detachGestureListeners()
-
-    teardownLocalStream(!roomClosing)
-
-    for (const byPeer of remotePeers.values()) {
-      for (const entry of byPeer.values()) {
-        teardownRemoteEntry(entry)
-      }
-    }
-    remotePeers.clear()
-    speakingPeers.clear()
-    peerVolumes.clear()
-    mutedPeers.clear()
-    autoplayBlocked = false
-    stopMeterIfEmpty()
-    changes.clear()
-  }
+  const mic = createLocalMic({
+    room,
+    baseConstraints,
+    initialDeviceId: selectedDeviceId,
+    initialDeviceExact: selectedDeviceExact,
+    fallbackToDefaultOnNotFound,
+    targetPeer,
+    streamTag,
+    onLocalStream: remote.setLocalStream,
+    onChange: emitChange
+  })
 
   let offStream = () => {}
   let offStreamEnd = () => {}
   let offRoomClose = () => {}
 
-  if (isRoomClosed(room)) {
+  function closeInternal(roomClosing: boolean): void {
+    if (closed) return
     closed = true
+    offStream()
+    offStreamEnd()
+    offRoomClose()
+    mic.close(roomClosing)
+    remote.close()
     changes.clear()
+  }
+
+  if (isRoomClosed(room)) {
+    closeInternal(true)
   } else {
-    offStream = room.onPeerStream(addRemoteStream)
-    offStreamEnd = room.onPeerStreamEnd(removeRemoteStream)
+    offStream = room.onPeerStream(remote.addRemoteStream)
+    offStreamEnd = room.onPeerStreamEnd(remote.removeRemoteStream)
     offRoomClose = onRoomClose(room, () => closeInternal(true))
-
-    if (autoUnlock && typeof document !== 'undefined') {
-      visibilityListenerAttached = true
-      document.addEventListener('visibilitychange', onVisibilityChange)
-    }
-
     for (const [peerId, stream, meta] of getRoomRemoteStreams(room)) {
-      addRemoteStream(peerId, stream, meta)
+      remote.addRemoteStream(peerId, stream, meta)
     }
   }
 
   return {
     get micStatus() {
-      return micStatus
+      return mic.status
     },
     get micError() {
-      return micError
+      return mic.error
     },
     get deviceId() {
-      return selectedDeviceId
+      return mic.deviceId
     },
     get autoplayBlocked() {
-      return autoplayBlocked
+      return remote.autoplayBlocked
     },
     get deafened() {
-      return deafened
+      return remote.deafened
     },
     get volume() {
-      return volume
+      return remote.volume
     },
     get selfSpeaking() {
-      return selfSpeaking
+      return remote.selfSpeaking
     },
     get remotePeers() {
-      return Object.freeze([...remotePeers.keys()])
+      return remote.remotePeers
     },
     get speakingPeers() {
-      return Object.freeze([...speakingPeers])
+      return remote.speakingPeers
     },
     get mutedPeers() {
-      return Object.freeze([...mutedPeers])
+      return remote.mutedPeers
     },
     get peerVolumes() {
-      return buildPeerVolumes()
+      return remote.peerVolumes
     },
     getSnapshot: buildSnapshot,
-    toggleMic(): Promise<MicStatus> {
-      if (closed) return Promise.resolve('off')
-      if (inFlightMic) return inFlightMic
-      if (localStream) {
-        applySoftMute(micStatus === 'live')
-        return Promise.resolve(micStatus)
-      }
-      return acquireMic()
-    },
-    startMic(): Promise<MicStatus> {
-      if (closed) return Promise.resolve('off')
-      if (inFlightMic) return inFlightMic
-      if (localStream) {
-        applySoftMute(false)
-        return Promise.resolve('live')
-      }
-      return acquireMic()
-    },
-    setMuted: applySoftMute,
-    stopMic(): void {
-      if (closed) return
-      const wasRequesting = inFlightMic !== null
-      micEpoch++
-      switchEpoch++
-      inFlightMic = null
-      const changed = teardownLocalStream(true)
-      if (changed || wasRequesting) emitChange()
-    },
-    async switchDevice(deviceId?: string | null): Promise<MicStatus> {
-      const nextDeviceId = normalizeDeviceIdArg(deviceId)
-      if (closed) return 'off'
-      if (inFlightMic !== null) {
-        micEpoch++
-        switchEpoch++
-        inFlightMic = null
-        selectedDeviceId = nextDeviceId
-        selectedDeviceExact = nextDeviceId !== null
-        return acquireMic()
-      }
-      if (!localStream || (micStatus !== 'live' && micStatus !== 'muted')) {
-        const hadError = micStatus === 'error' || micError !== null
-        const deviceChanged = selectedDeviceId !== nextDeviceId
-        selectedDeviceId = nextDeviceId
-        selectedDeviceExact = nextDeviceId !== null
-        if (hadError) {
-          micStatus = 'off'
-          micError = null
-        }
-        if (hadError || deviceChanged) {
-          emitChange()
-        }
-        return micStatus
-      }
-      if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
-        micError = Object.freeze({
-          code: 'insecure-context',
-          message: 'Microphone access requires HTTPS or localhost'
-        })
-        emitChange()
-        return micStatus
-      }
-      if (typeof room.replaceStreamTrack !== 'function') {
-        throw new TypeError('Room instance does not support replaceStreamTrack')
-      }
-
-      const epoch = micEpoch
-      const sEpoch = ++switchEpoch
-      const isStale = () =>
-        closed || epoch !== micEpoch || sEpoch !== switchEpoch || !localStream || isRoomClosed(room)
-
-      let newStream: MediaStream
-      try {
-        newStream = await navigator.mediaDevices.getUserMedia({
-          audio: buildConstraints(nextDeviceId, nextDeviceId !== null)
-        })
-      } catch (err) {
-        if (closed) return 'off'
-        if (epoch !== micEpoch || sEpoch !== switchEpoch) return micStatus
-        micError = classifyMicError(err)
-        emitChange()
-        return micStatus
-      }
-
-      if (isStale()) {
-        for (const t of newStream.getTracks()) t.stop()
-        return closed ? 'off' : micStatus
-      }
-
-      let resultStatus: MicStatus = micStatus
-      const runSwap = swapQueue.then(async () => {
-        if (isStale()) {
-          for (const t of newStream.getTracks()) t.stop()
-          resultStatus = closed ? 'off' : micStatus
-          return
-        }
-        const audioTracks = newStream.getAudioTracks()
-        const newTrack = audioTracks[0]
-        for (const extra of newStream.getTracks()) {
-          if (extra !== newTrack) extra.stop()
-        }
-        const targetStream = localStream!
-        const oldTrack = targetStream.getAudioTracks()[0]
-        if (!newTrack || !oldTrack) {
-          newTrack?.stop()
-          resultStatus = micStatus
-          return
-        }
-        newTrack.enabled = micStatus === 'live'
-        for (const cleanup of localTrackCleanups) cleanup()
-        localTrackCleanups = []
-
-        try {
-          await room.replaceStreamTrack(targetStream, oldTrack, newTrack)
-        } catch (err) {
-          if (!targetStream.getTracks().includes(oldTrack)) {
-            oldTrack.stop()
-          }
-          newTrack.stop()
-          if (!closed && epoch === micEpoch && localStream === targetStream) {
-            if (!targetStream.getAudioTracks().length) {
-              teardownLocalStream(true)
-            } else {
-              bindLocalTrackEnded(targetStream)
-            }
-            micError = classifyMicError(err)
-            emitChange()
-          }
-          resultStatus = closed ? 'off' : micStatus
-          return
-        }
-
-        // oldTrack has been removed from targetStream; always release hardware even if cancelled mid-await.
-        oldTrack.stop()
-
-        if (closed || epoch !== micEpoch || localStream !== targetStream) {
-          newTrack.stop()
-          resultStatus = closed ? 'off' : micStatus
-          return
-        }
-        if (sEpoch !== switchEpoch) {
-          // A newer switchDevice() is queued next in swapQueue and will replace newTrack!
-          bindLocalTrackEnded(targetStream)
-          resultStatus = micStatus
-          return
-        }
-
-        bindLocalTrackEnded(targetStream)
-        if (localMeter) {
-          meter.disconnect(localMeter)
-          localMeter = null
-        }
-        const m = meter.createAnalyser(targetStream)
-        localMeter = m.analyser ? m : null
-        ensureMeter()
-
-        const actualDeviceId = newTrack.getSettings?.().deviceId
-        selectedDeviceId =
-          nextDeviceId ??
-          (typeof actualDeviceId === 'string' && actualDeviceId.length > 0 ? actualDeviceId : null)
-        selectedDeviceExact = nextDeviceId !== null
-        micError = null
-        emitChange()
-        resultStatus = micStatus
-      })
-      swapQueue = runSwap.catch(() => {})
-      await runSwap
-      return resultStatus
-    },
-    setVolume(nextVolume: number): void {
-      if (typeof nextVolume !== 'number' || !Number.isFinite(nextVolume)) {
-        throw new RangeError('Expected a finite volume')
-      }
-      if (closed) return
-      const clamped = Math.max(0, Math.min(1, nextVolume))
-      if (clamped === volume) return
-      volume = clamped
-      for (const [peerId, byPeer] of remotePeers) {
-        const eff = effectiveVolumeFor(peerId)
-        for (const entry of byPeer.values()) {
-          applyAudioVolume(entry.audio, eff)
-        }
-      }
-      emitChange()
-    },
-    setPeerVolume(peerId: string, nextPeerVolume: number): void {
-      validatePeerIdArg(peerId)
-      if (typeof nextPeerVolume !== 'number' || !Number.isFinite(nextPeerVolume)) {
-        throw new RangeError('Expected a finite volume')
-      }
-      if (closed) return
-      const clamped = Math.max(0, Math.min(1, nextPeerVolume))
-      const prev = peerVolumes.get(peerId) ?? 1
-      if (clamped === prev) return
-      if (clamped === 1) {
-        peerVolumes.delete(peerId)
-      } else {
-        if (!peerVolumes.has(peerId)) {
-          evictPeerPref(peerVolumes, remotePeers, maxPeerAudioPrefs)
-        }
-        peerVolumes.delete(peerId)
-        peerVolumes.set(peerId, clamped)
-      }
-      const byPeer = remotePeers.get(peerId)
-      if (byPeer) {
-        const eff = effectiveVolumeFor(peerId)
-        for (const entry of byPeer.values()) {
-          applyAudioVolume(entry.audio, eff)
-        }
-      }
-      emitChange()
-    },
-    getPeerVolume(peerId: string): number {
-      if (typeof peerId !== 'string' || peerId.length === 0) return 1
-      return peerVolumes.get(peerId) ?? 1
-    },
-    setDeafened(nextDeafened: boolean): void {
-      if (closed) return
-      const next = Boolean(nextDeafened)
-      if (next === deafened) return
-      deafened = next
-      for (const [peerId, byPeer] of remotePeers) {
-        const effMuted = effectiveMutedFor(peerId)
-        for (const entry of byPeer.values()) {
-          entry.audio.muted = effMuted
-        }
-      }
-      if (!next) unlockAudio()
-      emitChange()
-    },
-    setPeerMuted(peerId: string, muted: boolean): void {
-      validatePeerIdArg(peerId)
-      if (closed) return
-      const next = Boolean(muted)
-      const was = mutedPeers.has(peerId)
-      if (next === was) return
-      if (next) {
-        evictPeerPref(mutedPeers, remotePeers, maxPeerAudioPrefs)
-        mutedPeers.add(peerId)
-      } else {
-        mutedPeers.delete(peerId)
-      }
-      const byPeer = remotePeers.get(peerId)
-      if (byPeer) {
-        const effMuted = effectiveMutedFor(peerId)
-        for (const entry of byPeer.values()) {
-          entry.audio.muted = effMuted
-        }
-      }
-      if (!next && !deafened) unlockAudio()
-      emitChange()
-    },
-    isPeerMuted(peerId: string): boolean {
-      return typeof peerId === 'string' && mutedPeers.has(peerId)
-    },
-    unlockAudio,
+    toggleMic: mic.toggleMic,
+    startMic: mic.startMic,
+    setMuted: mic.setMuted,
+    stopMic: mic.stopMic,
+    switchDevice: mic.switchDevice,
+    setVolume: remote.setVolume,
+    setPeerVolume: remote.setPeerVolume,
+    getPeerVolume: remote.getPeerVolume,
+    setDeafened: remote.setDeafened,
+    setPeerMuted: remote.setPeerMuted,
+    isPeerMuted: remote.isPeerMuted,
+    unlockAudio: remote.unlockAudio,
     onChange(fn, listenOpts) {
       return changes.add(fn, listenOpts)
     },

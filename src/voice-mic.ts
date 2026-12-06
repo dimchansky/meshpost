@@ -1,0 +1,546 @@
+import { isRoomClosed, type Room } from './room.js'
+import type { MicError, MicStatus } from './voice.js'
+
+/** @internal */
+export interface AudioSessionLike {
+  type: string
+}
+
+interface NavigatorWithAudioSession {
+  audioSession?: AudioSessionLike
+}
+
+/** @internal */
+export interface MicAudioAdapter {
+  readonly getUserMedia: ((constraints: MediaStreamConstraints) => Promise<MediaStream>) | undefined
+  getAudioSession: () => AudioSessionLike | null
+}
+
+/** @internal */
+export const defaultAudioConstraints: MediaTrackConstraints = Object.freeze({
+  echoCancellation: true,
+  noiseSuppression: true,
+  autoGainControl: true
+})
+
+/** @internal */
+export const defaultMicAudioAdapter: MicAudioAdapter = {
+  get getUserMedia() {
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) return undefined
+    return (constraints: MediaStreamConstraints) => navigator.mediaDevices.getUserMedia(constraints)
+  },
+  getAudioSession() {
+    if (typeof navigator === 'undefined') return null
+    const session = (navigator as unknown as NavigatorWithAudioSession).audioSession
+    return session && typeof session === 'object' && typeof session.type === 'string'
+      ? session
+      : null
+  }
+}
+
+/** @internal */
+export function normalizeDeviceIdArg(deviceId: string | null | undefined): string | null {
+  if (deviceId === undefined || deviceId === null || deviceId === '') return null
+  if (typeof deviceId !== 'string' || deviceId.trim().length === 0) {
+    throw new TypeError('Expected deviceId to be a non-empty string, null, or undefined')
+  }
+  return deviceId
+}
+
+function buildAudioConstraints(
+  baseConstraints: MediaTrackConstraints | true,
+  deviceOverride: string | null,
+  exact: boolean
+): MediaTrackConstraints | boolean {
+  if (deviceOverride !== null) {
+    const base =
+      typeof baseConstraints === 'object' ? { ...baseConstraints } : { ...defaultAudioConstraints }
+    base.deviceId = exact ? { exact: deviceOverride } : { ideal: deviceOverride }
+    return base
+  }
+  if (baseConstraints === true) return true
+  const copy = { ...baseConstraints }
+  delete copy.deviceId
+  return copy
+}
+
+function classifyMicError(err: unknown): MicError {
+  const name =
+    err && typeof err === 'object' && 'name' in err ? String((err as { name: unknown }).name) : ''
+  if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+    return Object.freeze({
+      code: 'permission-denied',
+      message: 'Microphone permission denied'
+    })
+  }
+  if (
+    name === 'NotFoundError' ||
+    name === 'DevicesNotFoundError' ||
+    name === 'OverconstrainedError' ||
+    name === 'ConstraintNotSatisfiedError'
+  ) {
+    return Object.freeze({
+      code: 'not-found',
+      message: 'No matching microphone device found'
+    })
+  }
+  if (name === 'NotReadableError' || name === 'TrackStartError') {
+    return Object.freeze({
+      code: 'in-use',
+      message: 'Microphone is already in use by another application'
+    })
+  }
+  if (name === 'SecurityError') {
+    return Object.freeze({
+      code: 'insecure-context',
+      message: 'Microphone access requires HTTPS or localhost'
+    })
+  }
+  return Object.freeze({
+    code: 'unknown',
+    message: 'Could not access microphone'
+  })
+}
+
+/** @internal */
+export interface LocalMicConfig {
+  readonly room: Room
+  readonly baseConstraints: MediaTrackConstraints | true
+  readonly initialDeviceId: string | null
+  readonly initialDeviceExact: boolean
+  readonly fallbackToDefaultOnNotFound: boolean
+  readonly targetPeer: string | undefined
+  readonly streamTag: string
+  readonly audio?: MicAudioAdapter
+  readonly onLocalStream: (
+    stream: MediaStream | null,
+    options: {
+      readonly isLive: boolean
+      readonly rebindAnalyser?: boolean
+      readonly unlock?: boolean
+    }
+  ) => void
+  readonly onChange: () => void
+}
+
+/** @internal */
+export interface LocalMic {
+  readonly status: MicStatus
+  readonly error: MicError | null
+  readonly deviceId: string | null
+  toggleMic(): Promise<MicStatus>
+  startMic(): Promise<MicStatus>
+  setMuted(muted: boolean): void
+  stopMic(): void
+  switchDevice(deviceId?: string | null): Promise<MicStatus>
+  close(roomClosing: boolean): void
+}
+
+/** @internal */
+export function createLocalMic(config: LocalMicConfig): LocalMic {
+  const {
+    room,
+    baseConstraints,
+    fallbackToDefaultOnNotFound,
+    targetPeer,
+    streamTag,
+    onLocalStream,
+    onChange
+  } = config
+  const audio = config.audio ?? defaultMicAudioAdapter
+
+  let selectedDeviceId = config.initialDeviceId
+  let selectedDeviceExact = config.initialDeviceExact
+  let micStatus: MicStatus = 'off'
+  let micError: MicError | null = null
+  let closed = false
+
+  let localStream: MediaStream | null = null
+  let localTrackCleanups: Array<() => void> = []
+  let micEpoch = 0
+  let switchEpoch = 0
+  let inFlightMic: Promise<MicStatus> | null = null
+  let swapQueue: Promise<void> = Promise.resolve()
+
+  let audioSessionSwitched = false
+  let prevAudioSessionType: string | null = null
+
+  const buildConstraints = (deviceOverride: string | null, exact: boolean) =>
+    buildAudioConstraints(baseConstraints, deviceOverride, exact)
+
+  function restoreAudioSession(): void {
+    if (!audioSessionSwitched) return
+    audioSessionSwitched = false
+    const prev = prevAudioSessionType
+    prevAudioSessionType = null
+    if (prev === null) return
+    const session = audio.getAudioSession()
+    if (session && session.type === 'play-and-record') {
+      try {
+        session.type = prev
+      } catch {
+        // Ignore restricted audioSession writes.
+      }
+    }
+  }
+
+  function switchAudioSessionForMic(): void {
+    const session = audio.getAudioSession()
+    if (!session || session.type === 'play-and-record') return
+    const prev = session.type
+    try {
+      session.type = 'play-and-record'
+      if (session.type === 'play-and-record') {
+        audioSessionSwitched = true
+        prevAudioSessionType = prev
+      }
+    } catch {
+      // Ignore unsupported audioSession writes.
+    }
+  }
+
+  function teardownLocalStream(detachFromRoom: boolean): boolean {
+    let changed = false
+    for (const cleanup of localTrackCleanups) cleanup()
+    localTrackCleanups = []
+
+    if (localStream) {
+      const stream = localStream
+      localStream = null
+      if (detachFromRoom && !isRoomClosed(room)) {
+        try {
+          room.removeStream(stream, targetPeer)
+        } catch {
+          // Ignore if room closed concurrently.
+        }
+      }
+      for (const track of stream.getTracks()) track.stop()
+      changed = true
+    }
+    if (micStatus !== 'off') {
+      micStatus = 'off'
+      changed = true
+    }
+    if (micError !== null) {
+      micError = null
+      changed = true
+    }
+    onLocalStream(null, { isLive: false })
+    restoreAudioSession()
+    return changed
+  }
+
+  function bindLocalTrackEnded(stream: MediaStream): void {
+    for (const cleanup of localTrackCleanups) cleanup()
+    localTrackCleanups = []
+    const onTrackEnded = () => {
+      if (closed || localStream !== stream) return
+      const changed = teardownLocalStream(true)
+      if (changed) onChange()
+    }
+    for (const track of stream.getAudioTracks()) {
+      track.addEventListener('ended', onTrackEnded, { once: true })
+      localTrackCleanups.push(() => track.removeEventListener('ended', onTrackEnded))
+    }
+  }
+
+  function failMic(error: MicError): 'error' {
+    restoreAudioSession()
+    micStatus = 'error'
+    micError = error
+    onChange()
+    return 'error'
+  }
+
+  function applySoftMute(muted: boolean): void {
+    if (closed || !localStream) return
+    const next = Boolean(muted)
+    const nextStatus: MicStatus = next ? 'muted' : 'live'
+    if (micStatus === nextStatus) return
+    for (const track of localStream.getAudioTracks()) {
+      track.enabled = !next
+    }
+    micStatus = nextStatus
+    micError = null
+    onLocalStream(localStream, { isLive: !next })
+    onChange()
+  }
+
+  function acquireMic(): Promise<MicStatus> {
+    if (closed) return Promise.resolve('off')
+    if (inFlightMic) return inFlightMic
+
+    const getUserMedia = audio.getUserMedia
+    if (!getUserMedia) {
+      return Promise.resolve(
+        failMic(
+          Object.freeze({
+            code: 'insecure-context',
+            message: 'Microphone access requires HTTPS or localhost'
+          })
+        )
+      )
+    }
+
+    const epoch = ++micEpoch
+    const requestedDeviceId = selectedDeviceId
+    const requestedDeviceExact = selectedDeviceExact
+    micStatus = 'requesting'
+    micError = null
+    onChange()
+    if (closed || epoch !== micEpoch) return Promise.resolve('off')
+
+    switchAudioSessionForMic()
+
+    const promise = (async (): Promise<MicStatus> => {
+      let stream: MediaStream
+      let fellBackToDefault = false
+      try {
+        stream = await getUserMedia({
+          audio: buildConstraints(requestedDeviceId, requestedDeviceExact)
+        })
+      } catch (err) {
+        if (closed || epoch !== micEpoch) return 'off'
+        const classified = classifyMicError(err)
+        if (
+          fallbackToDefaultOnNotFound &&
+          requestedDeviceId !== null &&
+          classified.code === 'not-found'
+        ) {
+          try {
+            stream = await getUserMedia({ audio: buildConstraints(null, false) })
+            fellBackToDefault = true
+          } catch (fallbackErr) {
+            if (closed || epoch !== micEpoch) return 'off'
+            return failMic(classifyMicError(fallbackErr))
+          }
+        } else {
+          return failMic(classified)
+        }
+      }
+
+      if (closed || epoch !== micEpoch || isRoomClosed(room)) {
+        for (const track of stream.getTracks()) track.stop()
+        if (!closed && epoch === micEpoch) {
+          return failMic(Object.freeze({ code: 'room-closed', message: 'Room is closed' }))
+        }
+        return 'off'
+      }
+
+      try {
+        room.addStream(stream, {
+          ...(targetPeer !== undefined ? { to: targetPeer } : {}),
+          tag: streamTag
+        })
+      } catch {
+        for (const track of stream.getTracks()) track.stop()
+        return failMic(Object.freeze({ code: 'room-closed', message: 'Room is closed' }))
+      }
+
+      localStream = stream
+      const actualDeviceId = stream.getAudioTracks()[0]?.getSettings?.().deviceId
+      const resolvedActual =
+        typeof actualDeviceId === 'string' && actualDeviceId.length > 0 ? actualDeviceId : null
+      if (fellBackToDefault) {
+        selectedDeviceId = resolvedActual
+        selectedDeviceExact = false
+      } else {
+        selectedDeviceId = requestedDeviceId ?? resolvedActual
+      }
+      micStatus = 'live'
+      micError = null
+
+      bindLocalTrackEnded(stream)
+      onLocalStream(stream, { isLive: true, rebindAnalyser: true, unlock: true })
+      onChange()
+      return 'live'
+    })()
+
+    inFlightMic = promise
+    void promise.finally(() => {
+      if (inFlightMic === promise) inFlightMic = null
+    })
+    return promise
+  }
+
+  return {
+    get status() {
+      return micStatus
+    },
+    get error() {
+      return micError
+    },
+    get deviceId() {
+      return selectedDeviceId
+    },
+    toggleMic() {
+      if (closed) return Promise.resolve('off')
+      if (inFlightMic) return inFlightMic
+      if (localStream) {
+        applySoftMute(micStatus === 'live')
+        return Promise.resolve(micStatus)
+      }
+      return acquireMic()
+    },
+    startMic() {
+      if (closed) return Promise.resolve('off')
+      if (inFlightMic) return inFlightMic
+      if (localStream) {
+        applySoftMute(false)
+        return Promise.resolve('live')
+      }
+      return acquireMic()
+    },
+    setMuted: applySoftMute,
+    stopMic() {
+      if (closed) return
+      const wasRequesting = inFlightMic !== null
+      micEpoch++
+      switchEpoch++
+      inFlightMic = null
+      const changed = teardownLocalStream(true)
+      if (changed || wasRequesting) onChange()
+    },
+    async switchDevice(deviceId?: string | null) {
+      const nextDeviceId = normalizeDeviceIdArg(deviceId)
+      if (closed) return 'off'
+      if (inFlightMic !== null) {
+        micEpoch++
+        switchEpoch++
+        inFlightMic = null
+        selectedDeviceId = nextDeviceId
+        selectedDeviceExact = nextDeviceId !== null
+        return acquireMic()
+      }
+      if (!localStream || (micStatus !== 'live' && micStatus !== 'muted')) {
+        const hadError = micStatus === 'error' || micError !== null
+        const deviceChanged = selectedDeviceId !== nextDeviceId
+        selectedDeviceId = nextDeviceId
+        selectedDeviceExact = nextDeviceId !== null
+        if (hadError) {
+          micStatus = 'off'
+          micError = null
+        }
+        if (hadError || deviceChanged) onChange()
+        return micStatus
+      }
+      const getUserMedia = audio.getUserMedia
+      if (!getUserMedia) {
+        micError = Object.freeze({
+          code: 'insecure-context',
+          message: 'Microphone access requires HTTPS or localhost'
+        })
+        onChange()
+        return micStatus
+      }
+      if (typeof room.replaceStreamTrack !== 'function') {
+        throw new TypeError('Room instance does not support replaceStreamTrack')
+      }
+
+      const epoch = micEpoch
+      const sEpoch = ++switchEpoch
+      const isStale = () =>
+        closed || epoch !== micEpoch || sEpoch !== switchEpoch || !localStream || isRoomClosed(room)
+
+      let newStream: MediaStream
+      try {
+        newStream = await getUserMedia({
+          audio: buildConstraints(nextDeviceId, nextDeviceId !== null)
+        })
+      } catch (err) {
+        if (closed) return 'off'
+        if (epoch !== micEpoch || sEpoch !== switchEpoch) return micStatus
+        micError = classifyMicError(err)
+        onChange()
+        return micStatus
+      }
+
+      if (isStale()) {
+        for (const t of newStream.getTracks()) t.stop()
+        return closed ? 'off' : micStatus
+      }
+
+      let resultStatus: MicStatus = micStatus
+      const runSwap = swapQueue.then(async () => {
+        if (isStale()) {
+          for (const t of newStream.getTracks()) t.stop()
+          resultStatus = closed ? 'off' : micStatus
+          return
+        }
+        const audioTracks = newStream.getAudioTracks()
+        const newTrack = audioTracks[0]
+        for (const extra of newStream.getTracks()) {
+          if (extra !== newTrack) extra.stop()
+        }
+        const targetStream = localStream!
+        const oldTrack = targetStream.getAudioTracks()[0]
+        if (!newTrack || !oldTrack) {
+          newTrack?.stop()
+          resultStatus = micStatus
+          return
+        }
+        newTrack.enabled = micStatus === 'live'
+        for (const cleanup of localTrackCleanups) cleanup()
+        localTrackCleanups = []
+
+        try {
+          await room.replaceStreamTrack(targetStream, oldTrack, newTrack)
+        } catch (err) {
+          if (!targetStream.getTracks().includes(oldTrack)) {
+            oldTrack.stop()
+          }
+          newTrack.stop()
+          if (!closed && epoch === micEpoch && localStream === targetStream) {
+            if (!targetStream.getAudioTracks().length) {
+              teardownLocalStream(true)
+            } else {
+              bindLocalTrackEnded(targetStream)
+            }
+            micError = classifyMicError(err)
+            onChange()
+          }
+          resultStatus = closed ? 'off' : micStatus
+          return
+        }
+
+        // oldTrack has been removed from targetStream; always release hardware even if cancelled mid-await.
+        oldTrack.stop()
+
+        if (closed || epoch !== micEpoch || localStream !== targetStream) {
+          newTrack.stop()
+          resultStatus = closed ? 'off' : micStatus
+          return
+        }
+        if (sEpoch !== switchEpoch) {
+          // A newer switchDevice() is queued next in swapQueue and will replace newTrack!
+          bindLocalTrackEnded(targetStream)
+          resultStatus = micStatus
+          return
+        }
+
+        bindLocalTrackEnded(targetStream)
+        onLocalStream(targetStream, { isLive: micStatus === 'live', rebindAnalyser: true })
+
+        const actualDeviceId = newTrack.getSettings?.().deviceId
+        selectedDeviceId =
+          nextDeviceId ??
+          (typeof actualDeviceId === 'string' && actualDeviceId.length > 0 ? actualDeviceId : null)
+        selectedDeviceExact = nextDeviceId !== null
+        micError = null
+        onChange()
+        resultStatus = micStatus
+      })
+      swapQueue = runSwap.catch(() => {})
+      await runSwap
+      return resultStatus
+    },
+    close(roomClosing: boolean) {
+      if (closed) return
+      closed = true
+      micEpoch++
+      switchEpoch++
+      inFlightMic = null
+      teardownLocalStream(!roomClosing)
+    }
+  }
+}

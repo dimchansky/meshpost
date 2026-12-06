@@ -1,0 +1,366 @@
+import { describe, it } from 'node:test'
+import assert from 'node:assert/strict'
+import { createLocalMic, defaultAudioConstraints } from '../../dist/voice-mic.js'
+import { createRemoteAudio } from '../../dist/voice-remote.js'
+import { createMockMesh } from './helpers/mock-room.mjs'
+
+function makeFakeTrack(id, deviceId = id) {
+  const listeners = new Map()
+  return {
+    id,
+    kind: 'audio',
+    enabled: true,
+    stopped: false,
+    getSettings: () => ({ deviceId }),
+    addEventListener(type, fn) {
+      const set = listeners.get(type) ?? new Set()
+      set.add(fn)
+      listeners.set(type, set)
+    },
+    removeEventListener(type, fn) {
+      listeners.get(type)?.delete(fn)
+    },
+    stop() {
+      this.stopped = true
+    },
+    _emitEnded() {
+      for (const fn of [...(listeners.get('ended') ?? [])]) fn()
+    }
+  }
+}
+
+function makeFakeStream(id, track) {
+  const tracks = [track]
+  return {
+    id,
+    getTracks: () => [...tracks],
+    getAudioTracks: () => tracks.filter((t) => t.kind === 'audio'),
+    addTrack: (t) => tracks.push(t),
+    removeTrack: (t) => {
+      const i = tracks.indexOf(t)
+      if (i >= 0) tracks.splice(i, 1)
+    }
+  }
+}
+
+function makeRoomWithMedia() {
+  const mesh = createMockMesh()
+  const peer = mesh.makePeer('11111111-0000-4000-8000-000000000001')
+  const added = []
+  const removed = []
+  const replaced = []
+  peer.room.addStream = (stream, opts) => added.push([stream, opts])
+  peer.room.removeStream = (stream, opts) => removed.push([stream, opts])
+  peer.room.replaceStreamTrack = async (stream, oldTrack, newTrack) => {
+    replaced.push([stream, oldTrack, newTrack])
+    stream.removeTrack(oldTrack)
+    stream.addTrack(newTrack)
+  }
+  return { room: peer.room, added, removed, replaced }
+}
+
+describe('LocalMic: fallback, coalescing, iOS audioSession, and switchDevice races', () => {
+  it('silently falls back to default mic on initial not-found and restores iOS audioSession across exits', async () => {
+    const { room, added, removed } = makeRoomWithMedia()
+    const audioSession = { type: 'playback' }
+    const calls = []
+    const statuses = []
+    const tDefault = makeFakeTrack('t-default', 'hw-default')
+
+    const mic = createLocalMic({
+      room,
+      baseConstraints: defaultAudioConstraints,
+      initialDeviceId: 'unplugged-usb',
+      initialDeviceExact: true,
+      fallbackToDefaultOnNotFound: true,
+      targetPeer: undefined,
+      streamTag: 'voice',
+      audio: {
+        async getUserMedia(constraints) {
+          calls.push(constraints)
+          if (calls.length === 1) {
+            const err = new Error('Missing device')
+            err.name = 'NotFoundError'
+            throw err
+          }
+          return makeFakeStream('s-default', tDefault)
+        },
+        getAudioSession: () => audioSession
+      },
+      onLocalStream() {},
+      onChange() {
+        statuses.push(mic.status)
+      }
+    })
+
+    // Coalesce two concurrent toggleMic() calls
+    const [s1, s2] = await Promise.all([mic.toggleMic(), mic.toggleMic()])
+    assert.equal(s1, 'live')
+    assert.equal(s2, 'live')
+    assert.equal(calls.length, 2) // 1st failed with NotFoundError, 2nd fallback to default
+    assert.equal(statuses.includes('error'), false) // zero 'error' flash!
+    assert.equal(mic.deviceId, 'hw-default')
+    assert.equal(audioSession.type, 'play-and-record')
+    assert.equal(added.length, 1)
+
+    // Track ended restores audioSession and removes stream
+    tDefault._emitEnded()
+    assert.equal(mic.status, 'off')
+    assert.equal(audioSession.type, 'playback')
+    assert.equal(removed.length, 1)
+    assert.equal(tDefault.stopped, true)
+    mic.close(false)
+  })
+
+  it('cancels in-flight getUserMedia on stopMic() and stops leaked hardware track immediately', async () => {
+    const { room } = makeRoomWithMedia()
+    const audioSession = { type: 'playback' }
+    let resolveGum
+    const lateTrack = makeFakeTrack('t-late', 'hw-late')
+
+    const mic = createLocalMic({
+      room,
+      baseConstraints: defaultAudioConstraints,
+      initialDeviceId: null,
+      initialDeviceExact: false,
+      fallbackToDefaultOnNotFound: false,
+      targetPeer: undefined,
+      streamTag: 'voice',
+      audio: {
+        getUserMedia: () => new Promise((r) => (resolveGum = r)),
+        getAudioSession: () => audioSession
+      },
+      onLocalStream() {},
+      onChange() {}
+    })
+
+    const pending = mic.startMic()
+    assert.equal(mic.status, 'requesting')
+    assert.equal(audioSession.type, 'play-and-record')
+
+    mic.stopMic()
+    assert.equal(mic.status, 'off')
+    assert.equal(audioSession.type, 'playback')
+
+    resolveGum(makeFakeStream('s-late', lateTrack))
+    assert.equal(await pending, 'off')
+    assert.equal(lateTrack.stopped, true)
+    mic.close(false)
+  })
+
+  it('handles racing switchDevice calls, preserves soft-mute, and resets pre-join error', async () => {
+    const { room, replaced } = makeRoomWithMedia()
+    const t0 = makeFakeTrack('t0', 'mic-0')
+    const tSlow = makeFakeTrack('t-slow', 'mic-slow')
+    const tFast = makeFakeTrack('t-fast', 'mic-fast')
+    let resolveSlow
+    const analyserRebinds = []
+
+    const mic = createLocalMic({
+      room,
+      baseConstraints: defaultAudioConstraints,
+      initialDeviceId: null,
+      initialDeviceExact: false,
+      fallbackToDefaultOnNotFound: true,
+      targetPeer: undefined,
+      streamTag: 'voice',
+      audio: {
+        async getUserMedia(c) {
+          const id = c.audio?.deviceId?.exact
+          if (id === 'broken-live') {
+            const err = new Error('Missing')
+            err.name = 'NotFoundError'
+            throw err
+          }
+          if (id === 'mic-slow') {
+            return await new Promise(
+              (r) => (resolveSlow = () => r(makeFakeStream('s-slow', tSlow)))
+            )
+          }
+          if (id === 'mic-fast') return makeFakeStream('s-fast', tFast)
+          return makeFakeStream('s-0', t0)
+        },
+        getAudioSession: () => null
+      },
+      onLocalStream(_stream, opts) {
+        analyserRebinds.push(opts)
+      },
+      onChange() {}
+    })
+
+    assert.equal(await mic.startMic(), 'live')
+    // Soft-mute must NOT trigger analyser rebind
+    mic.setMuted(true)
+    assert.equal(mic.status, 'muted')
+    assert.equal(analyserRebinds.at(-1).rebindAnalyser, undefined)
+
+    // Live switchDevice to broken device must NOT auto-fallback -> reports not-found while staying muted
+    assert.equal(await mic.switchDevice('broken-live'), 'muted')
+    assert.equal(mic.error?.code, 'not-found')
+
+    // Race: switchDevice('mic-slow') starts, then switchDevice('mic-fast') supersedes it
+    const pSlow = mic.switchDevice('mic-slow')
+    const pFast = mic.switchDevice('mic-fast')
+    assert.equal(await pFast, 'muted')
+    assert.equal(mic.deviceId, 'mic-fast')
+    assert.equal(tFast.enabled, false) // soft-mute preserved across hot-swap!
+    assert.equal(t0.stopped, true)
+    assert.equal(replaced.length, 1)
+
+    resolveSlow()
+    await pSlow
+    assert.equal(tSlow.stopped, true) // stale track stopped immediately!
+    assert.equal(mic.deviceId, 'mic-fast')
+    mic.close(false)
+  })
+})
+
+describe('RemoteAudio: tag filtering, autoplay unlock, per-peer mixer, and speaking meter', () => {
+  function makeFakeRemoteAdapter(opts = {}) {
+    const elements = []
+    let gestureHandler = null
+    let gestureAttachCount = 0
+    let gestureDetachCount = 0
+    let rmsByte = 128
+
+    const adapter = {
+      createAudioElement() {
+        let paused = true
+        const listeners = new Map()
+        const el = {
+          autoplay: false,
+          hidden: false,
+          muted: false,
+          volume: 1,
+          srcObject: null,
+          removed: false,
+          get paused() {
+            return paused
+          },
+          setAttribute() {},
+          addEventListener(type, fn) {
+            const set = listeners.get(type) ?? new Set()
+            set.add(fn)
+            listeners.set(type, set)
+          },
+          play() {
+            if (opts.blockUntilUnlock && !opts.unlocked) {
+              const err = new Error('Blocked')
+              err.name = 'NotAllowedError'
+              return Promise.reject(err)
+            }
+            paused = false
+            return Promise.resolve()
+          },
+          pause() {
+            paused = true
+          },
+          remove() {
+            this.removed = true
+          }
+        }
+        elements.push(el)
+        return el
+      },
+      createAudioContext() {
+        return {
+          state: 'running',
+          onstatechange: null,
+          destination: {},
+          createGain: () => ({ gain: { value: 1 }, connect() {}, disconnect() {} }),
+          createMediaStreamSource: () => ({ connect() {}, disconnect() {} }),
+          createAnalyser: () => ({
+            fftSize: 256,
+            connect() {},
+            disconnect() {},
+            getByteTimeDomainData(arr) {
+              arr.fill(rmsByte)
+            }
+          }),
+          resume: () => Promise.resolve(),
+          close: () => Promise.resolve()
+        }
+      },
+      attachGestureUnlock(handler) {
+        gestureAttachCount++
+        gestureHandler = handler
+        return () => {
+          gestureDetachCount++
+          gestureHandler = null
+        }
+      },
+      attachVisibility: () => () => {}
+    }
+
+    return {
+      adapter,
+      elements,
+      fireGesture: () => gestureHandler?.(),
+      setLoud: (loud) => (rmsByte = loud ? 220 : 128),
+      counts: () => ({ gestureAttachCount, gestureDetachCount })
+    }
+  }
+
+  it('filters stream tags, recovers autoplayBlocked on gesture, and enforces 128-peer mixer LRU', async () => {
+    const state = { blockUntilUnlock: true, unlocked: false }
+    const fake = makeFakeRemoteAdapter(state)
+    const remote = createRemoteAudio({
+      initialVolume: 0.5,
+      initialDeafened: false,
+      autoUnlock: true,
+      speakingDetection: true,
+      speakingThreshold: 0.03,
+      speakingIntervalMs: 50,
+      streamTag: 'voice',
+      strictStreamTag: true,
+      adapter: fake.adapter,
+      onChange() {}
+    })
+
+    const peerId = '22222222-0000-4000-8000-000000000002'
+    // Wrong tag and untagged (strictStreamTag: true) are ignored
+    remote.addRemoteStream(peerId, makeFakeStream('screen-s', makeFakeTrack('t1')), {
+      tag: 'screen'
+    })
+    remote.addRemoteStream(peerId, makeFakeStream('untagged-s', makeFakeTrack('t2')), {})
+    assert.deepEqual(remote.remotePeers, [])
+
+    // Matching 'voice' stream hits NotAllowedError -> autoplayBlocked = true + gestures attached
+    const voiceStream = makeFakeStream('voice-s', makeFakeTrack('t3'))
+    remote.addRemoteStream(peerId, voiceStream, { tag: 'voice' })
+    await new Promise((r) => setTimeout(r, 15))
+    assert.deepEqual(remote.remotePeers, [peerId])
+    assert.equal(remote.autoplayBlocked, true)
+    assert.equal(fake.counts().gestureAttachCount, 1)
+
+    // User gesture unlocks playback -> autoplayBlocked = false + gestures detached
+    state.unlocked = true
+    fake.fireGesture()
+    await new Promise((r) => setTimeout(r, 15))
+    assert.equal(remote.autoplayBlocked, false)
+    assert.equal(fake.counts().gestureDetachCount, 1)
+
+    // Per-peer volume scales with master volume (0.5 * 0.4 = 0.2) and sparse map removes 1
+    remote.setPeerVolume(peerId, 0.4)
+    assert.ok(Math.abs(fake.elements[0].volume - 0.2) < 1e-9)
+    assert.deepEqual(remote.peerVolumes, { [peerId]: 0.4 })
+    remote.setPeerVolume(peerId, 1)
+    assert.deepEqual(remote.peerVolumes, {})
+
+    // Speaking detection polls loud signal and updates speakingPeers
+    fake.setLoud(true)
+    await new Promise((r) => setTimeout(r, 75))
+    assert.deepEqual(remote.speakingPeers, [peerId])
+
+    // 130 peer volume prefs cap at 128, keeping active peerId intact
+    remote.setPeerVolume(peerId, 0.6)
+    for (let i = 0; i < 130; i++) {
+      remote.setPeerVolume(`inactive-peer-${i}`, 0.5)
+    }
+    assert.equal(Object.keys(remote.peerVolumes).length, 128)
+    assert.equal(remote.getPeerVolume(peerId), 0.6)
+
+    remote.close()
+    assert.equal(fake.elements[0].removed, true)
+  })
+})
