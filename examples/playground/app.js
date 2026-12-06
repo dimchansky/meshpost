@@ -370,8 +370,6 @@ async function connectRoom(nameOverride) {
 
     const inviteEl = el('invite')
     inviteEl.href = nextInviteUrl
-    inviteEl.target = '_blank'
-    inviteEl.rel = 'noopener'
     inviteEl.hidden = useManual
     inviteEl.title = activeConfig.turnKey
       ? activeConfig.pass
