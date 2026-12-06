@@ -1,0 +1,115 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Meshpost — Minimal P2P Chat</title>
+    <!--
+      Zero-build browser example using <script type="importmap">.
+      Run `npm run demo:tabs` and open http://127.0.0.1:4173/minimal-chat.html in two tabs,
+      or point these URLs at a CDN such as https://esm.sh/@dimchansky/meshpost/room.
+      Customize the room with ?room=my-room&pass=my-secret.
+    -->
+    <script type="importmap">
+      {
+        "imports": {
+          "@dimchansky/meshpost/room": "/dist/room.js",
+          "@dimchansky/meshpost/public": "/dist/public.js",
+          "@dimchansky/meshpost/channel": "/dist/channel.js"
+        }
+      }
+    </script>
+    <style>
+      body {
+        font:
+          15px/1.5 system-ui,
+          sans-serif;
+        max-width: 560px;
+        margin: 24px auto;
+        padding: 0 16px;
+      }
+      #log {
+        border: 1px solid #d0d7de;
+        border-radius: 8px;
+        padding: 12px;
+        min-height: 200px;
+        max-height: 55vh;
+        overflow-y: auto;
+        margin: 12px 0;
+      }
+      form {
+        display: flex;
+        gap: 8px;
+      }
+      input {
+        flex: 1;
+        padding: 8px 10px;
+      }
+    </style>
+  </head>
+  <body>
+    <h1 id="title">Meshpost Minimal Chat</h1>
+    <p id="status">Connecting…</p>
+    <div id="log"></div>
+    <form id="form">
+      <input id="input" placeholder="Type a message…" autocomplete="off" />
+      <button type="submit">Send</button>
+    </form>
+
+    <script type="module">
+      import { joinRoom } from '@dimchansky/meshpost/room'
+      import { publicSignaling } from '@dimchansky/meshpost/public'
+      import { createCodecChannel, textCodec } from '@dimchansky/meshpost/channel'
+
+      const params = new URLSearchParams(location.search)
+      const roomName = (params.get('room') || '').trim() || 'meshpost-demo'
+      const password = (params.get('pass') ?? 'demo-password').trim()
+
+      const statusEl = document.getElementById('status')
+      const logEl = document.getElementById('log')
+      const formEl = document.getElementById('form')
+      const inputEl = document.getElementById('input')
+      document.getElementById('title').textContent = `Room: ${roomName}`
+
+      const append = (author, text) => {
+        const line = document.createElement('div')
+        line.textContent = `${author}: ${text}`
+        logEl.append(line)
+        logEl.scrollTop = logEl.scrollHeight
+      }
+
+      const room = joinRoom(roomName, {
+        ...(password ? { password } : {}),
+        signaling: publicSignaling()
+      })
+      const chat = createCodecChannel(room, 'chat', textCodec, { delivery: 'reliable' })
+
+      const updateStatus = () => {
+        statusEl.textContent = `You: ${room.id.slice(0, 6)} · Peers: ${room.peers.length} · Signaling: ${room.signalingState}`
+      }
+      room.onPeerJoin((id) => {
+        updateStatus()
+        append('system', `${id.slice(0, 6)} joined`)
+      })
+      room.onPeerLeave((id) => {
+        updateStatus()
+        append('system', `${id.slice(0, 6)} left`)
+      })
+      room.onSignalingChange(updateStatus)
+      room.onError((err) => append('error', `${err.code}: ${err.message}`))
+      chat.onMessage((from, text) => append(from.slice(0, 6), text))
+      updateStatus()
+
+      formEl.addEventListener('submit', (event) => {
+        event.preventDefault()
+        const text = inputEl.value.trim()
+        if (!text) return
+        chat.send(text)
+        append('you', text)
+        inputEl.value = ''
+      })
+
+      // Tab close and F5 reload cleanup (including ghost-session reclaim) are handled automatically by joinRoom().
+    </script>
+  </body>
+</html>

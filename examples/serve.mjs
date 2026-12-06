@@ -6,6 +6,7 @@ import { createServer } from 'node:http'
 import { readFile } from 'node:fs/promises'
 
 const file = new URL('../dist/playground.html', import.meta.url)
+const minimalChatFile = new URL('./minimal-chat.html', import.meta.url)
 const distDir = new URL('../dist/', import.meta.url)
 const distModulePattern = /^\/dist\/([a-z0-9-]+\.js)$/
 const roomName = /^[a-zA-Z0-9_-]{1,64}$/
@@ -119,6 +120,20 @@ const server = createServer(async (req, res) => {
       res.end(req.method === 'HEAD' ? undefined : bytes)
     } catch {
       res.writeHead(500).end('Run npm run demo first.')
+    }
+    return
+  }
+
+  if (url.pathname === '/minimal-chat.html' && (req.method === 'GET' || req.method === 'HEAD')) {
+    try {
+      const bytes = await readFile(minimalChatFile)
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-store'
+      })
+      res.end(req.method === 'HEAD' ? undefined : bytes)
+    } catch {
+      res.writeHead(404).end('Not found')
     }
     return
   }

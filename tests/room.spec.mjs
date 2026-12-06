@@ -1,5 +1,6 @@
 import { test, expect } from '@playwright/test'
 import { build } from 'esbuild'
+import { execFileSync } from 'node:child_process'
 import { createHmac, timingSafeEqual } from 'node:crypto'
 import { createServer } from 'node:http'
 import { fileURLToPath } from 'node:url'
@@ -7330,4 +7331,45 @@ test('v0.6.0 A.1: observeSignaling, IdentityStore.current, onAudioInputsChange({
     pB.evaluate(() => window.room.leave())
   ])
   await Promise.all([pA.close(), pB.close()])
+})
+
+test('v0.6.0 examples: minimal-chat.html zero-build importmap E2E and headless-bot.mjs syntax', async ({
+  context
+}) => {
+  // 1. Verify examples/serve.mjs serves /minimal-chat.html cleanly on GET & HEAD
+  const [getRes, headRes] = await Promise.all([
+    fetch(`${origin}/minimal-chat.html`),
+    fetch(`${origin}/minimal-chat.html`, { method: 'HEAD' })
+  ])
+  expect(getRes.status).toBe(200)
+  expect(getRes.headers.get('content-type')).toContain('text/html')
+  expect(headRes.status).toBe(200)
+
+  // 2. Block outbound public relays so the test exercises real minimal-chat.html strictly offline via localTabs
+  await context.routeWebSocket(/wss:\/\/.*/, (ws) => {
+    ws.close({ code: 1001, reason: 'offline-test' })
+  })
+
+  const room = `minimal-e2e-${Date.now()}`
+  const chatUrl = `${origin}/minimal-chat.html?room=${encodeURIComponent(room)}&pass=test-secret`
+  const [tabA, tabB] = await Promise.all([context.newPage(), context.newPage()])
+  await Promise.all([tabA.goto(chatUrl), tabB.goto(chatUrl)])
+
+  await expect(tabA.locator('#status')).toContainText('Peers: 1')
+  await expect(tabB.locator('#status')).toContainText('Peers: 1')
+
+  await tabA.locator('#input').fill('hello from tab A')
+  await tabA.locator('button[type="submit"]').click()
+  await expect(tabB.locator('#log')).toContainText('hello from tab A')
+
+  await tabB.locator('#input').fill('reply from tab B')
+  await tabB.locator('button[type="submit"]').click()
+  await expect(tabA.locator('#log')).toContainText('reply from tab B')
+
+  await Promise.all([tabA.close(), tabB.close()])
+  await context.unrouteAll({ behavior: 'ignoreErrors' })
+
+  // 3. Verify examples/headless-bot.mjs parses cleanly as Node ESM
+  const botPath = fileURLToPath(new URL('../examples/headless-bot.mjs', import.meta.url))
+  execFileSync(process.execPath, ['--check', botPath], { stdio: 'pipe' })
 })
