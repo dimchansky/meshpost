@@ -20,12 +20,14 @@ export function createSetupController({
   query,
   identityStore,
   getMesh,
+  shouldConfirmLeave,
   onConnectRoom,
   onLeave
 }) {
   let activeMode = false
   let activeRelay = null
   let inviteUrl = ''
+  let leaveArmed = false
   const replies = new Map()
   const copyTimers = new Map()
 
@@ -108,8 +110,7 @@ export function createSetupController({
     el('regenPassword').disabled = !passwordSupported
     if (!passwordSupported) {
       el('password').value = ''
-      el('passwordNote').textContent =
-        'Passwords over relays require HTTPS or localhost (use npm run demo:tabs).'
+      el('passwordNote').textContent = 'Passwords over relays require HTTPS or localhost.'
       el('passwordNote').hidden = false
     } else {
       el('passwordNote').hidden = true
@@ -268,9 +269,49 @@ export function createSetupController({
     }
   }
 
+  function setInviteGuestMode(invite) {
+    const banner = el('inviteBanner')
+    const settingsFields = el('roomSettingsFields')
+    const modeSwitch = el('modeSwitch')
+    const toggleBtn = el('toggleInviteSettings')
+    if (!banner || !settingsFields) return
+    const isGuestInvite = Boolean(invite?.hasRoom)
+    banner.hidden = !isGuestInvite
+    settingsFields.hidden = isGuestInvite
+    if (modeSwitch) modeSwitch.hidden = isGuestInvite
+    if (toggleBtn) {
+      toggleBtn.textContent = 'Edit room settings'
+      toggleBtn.setAttribute('aria-expanded', 'false')
+    }
+    if (isGuestInvite) {
+      el('inviteRoomName').textContent = invite.room
+      const badge = el('inviteRoomBadge')
+      if (invite.mode === 'manual') {
+        badge.textContent = 'Offline mode'
+      } else if (invite.pass) {
+        badge.textContent = invite.privateTopic ? 'E2E · Private' : 'E2E encrypted'
+      } else {
+        badge.textContent = 'Open room'
+      }
+    }
+  }
+
+  function disarmLeave() {
+    if (!leaveArmed) return
+    leaveArmed = false
+    const leaveBtn = el('leave')
+    leaveBtn.textContent = 'Leave room'
+    leaveBtn.classList.remove('confirming')
+    const cancelBtn = el('cancelLeave')
+    if (cancelBtn) cancelBtn.hidden = true
+  }
+
   function syncOutgoingField() {
     const next = replies.get(el('recipient').value) ?? ''
     if (el('outgoing').value !== next) el('outgoing').value = next
+    el('copyOutgoing').disabled = !next
+    const step3 = el('manualStep3')
+    if (step3) step3.hidden = replies.size === 0
   }
 
   function handleManualOutgoing(peerId, text) {
@@ -351,18 +392,58 @@ export function createSetupController({
     }
   }
 
+  el('toggleInviteSettings')?.addEventListener('click', () => {
+    const settingsFields = el('roomSettingsFields')
+    const modeSwitch = el('modeSwitch')
+    const btn = el('toggleInviteSettings')
+    const opening = settingsFields.hidden
+    settingsFields.hidden = !opening
+    if (modeSwitch) modeSwitch.hidden = !opening
+    btn.textContent = opening ? 'Hide room settings' : 'Edit room settings'
+    btn.setAttribute('aria-expanded', String(opening))
+  })
+
   el('exchange').onsubmit = (event) => {
     event.preventDefault()
     el('error').textContent = ''
+    const manualErr = el('manualError')
+    if (manualErr) manualErr.textContent = ''
     try {
       getMesh()?.manual?.accept(el('incoming').value)
       el('incoming').value = ''
     } catch (error) {
-      el('error').textContent = error.message
+      if (manualErr) manualErr.textContent = error.message
+      else el('error').textContent = error.message
     }
   }
 
+  el('cancelLeave')?.addEventListener('click', () => {
+    disarmLeave()
+    el('leave').focus()
+    const live = el('leaveConfirmLive')
+    if (live) live.textContent = 'Leave cancelled.'
+  })
+
+  window.addEventListener('keydown', (e) => {
+    if (e.code === 'Escape' && leaveArmed) {
+      disarmLeave()
+      el('leave').focus()
+    }
+  })
+
   el('leave').onclick = () => {
+    if (!leaveArmed && shouldConfirmLeave?.()) {
+      leaveArmed = true
+      const leaveBtn = el('leave')
+      leaveBtn.textContent = 'Confirm leave?'
+      leaveBtn.classList.add('confirming')
+      const cancelBtn = el('cancelLeave')
+      if (cancelBtn) cancelBtn.hidden = false
+      const live = el('leaveConfirmLive')
+      if (live) live.textContent = 'Press Confirm leave again to exit the room, or Cancel.'
+      return
+    }
+    disarmLeave()
     clearSession()
     onLeave()
   }
@@ -375,6 +456,19 @@ export function createSetupController({
     bindManual(manual) {
       el('contact').value = manual ? manual.contact() : ''
       el('manual').hidden = !manual
+      const details = el('manualDetails')
+      if (details) details.open = true
+      const badge = el('manualBadge')
+      if (badge) badge.textContent = ''
+      const manualErr = el('manualError')
+      if (manualErr) manualErr.textContent = ''
+      syncOutgoingField()
+    },
+    onManualPeerConnected() {
+      const details = el('manualDetails')
+      if (details && details.open) details.open = false
+      const badge = el('manualBadge')
+      if (badge) badge.textContent = '· Connected (expand to add another peer)'
     },
     clearManualHint() {
       el('manualHint').textContent = ''
@@ -382,6 +476,7 @@ export function createSetupController({
     renderIdentityPreview,
     ensureIdentity,
     applySavedSessionToForm(saved) {
+      setInviteGuestMode(null)
       applyConfigToForm(saved, {
         generateDefaultPassword: false,
         allowSavedTurnFallback: false
@@ -414,17 +509,27 @@ export function createSetupController({
         generateDefaultPassword: !invite?.hasRoom,
         allowSavedTurnFallback: !invite?.hasTurn
       })
+      setInviteGuestMode(invite)
     },
     resetSessionUi() {
+      disarmLeave()
       clearCopyTimers()
       activeRelay = null
       inviteUrl = ''
       replies.clear()
       el('recipient').replaceChildren()
       for (const id of ['outgoing', 'incoming', 'contact']) el(id).value = ''
+      el('copyOutgoing').disabled = true
+      const step3 = el('manualStep3')
+      if (step3) step3.hidden = true
       el('manual').hidden = true
       el('manualHint').textContent = ''
+      const manualErr = el('manualError')
+      if (manualErr) manualErr.textContent = ''
+      const badge = el('manualBadge')
+      if (badge) badge.textContent = ''
       el('error').textContent = ''
+      setInviteGuestMode(null)
       updateAdvancedSummary()
       updateModeToggleHref()
     }

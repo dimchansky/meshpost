@@ -150,6 +150,20 @@ describe('playground/canvas-model: Lamport ordering, caps, undo/redo, and snapsh
     const redone = doc.redoLocal('peer-b')
     assert.equal(redone.stroke.id, s1.id)
     assert.equal(doc.getCounts('peer-b').hasMine, true)
+
+    // Clear mine pushes all cleared strokes as an undoable redo batch
+    const s2 = doc.beginStroke('peer-b', { mode: 0, widthIdx: 2, hex: '#16a34a' })
+    doc.applyLocalSegments('peer-b', s2, [[0.4, 0.4, 0.5, 0.5]])
+    assert.equal(doc.clearMineLocal('peer-b'), true)
+    assert.equal(doc.getCounts('peer-b').hasMine, false)
+    assert.equal(doc.getCounts('peer-b').hasRedo, true)
+    const restoredBatch = doc.redoLocal('peer-b')
+    assert.equal(restoredBatch.strokes.length, 2)
+    assert.deepEqual(
+      restoredBatch.strokes.map((s) => s.id),
+      [s1.id, s2.id]
+    )
+    assert.equal(doc.getCounts('peer-b').hasMine, true)
   })
 
   it('merges async snapshots without losing live strokes, mid-stroke tails, or resurrecting undone/cleared ink', () => {

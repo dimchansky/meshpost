@@ -84,7 +84,25 @@
       </header>
 
       <section id="setupCard" class="card setup-card">
+        <p id="setupLead" class="setup-lead">
+          Shared canvas, chat, 8 MiB files, and voice — direct P2P with zero backend.
+        </p>
         <form id="setup">
+          <div id="inviteBanner" class="invite-banner" hidden>
+            <div class="invite-banner-main">
+              <span>You’re invited to <strong id="inviteRoomName"></strong></span>
+              <span id="inviteRoomBadge" class="badge"></span>
+            </div>
+            <button
+              type="button"
+              id="toggleInviteSettings"
+              class="link-btn"
+              aria-expanded="false"
+              aria-controls="roomSettingsFields"
+            >
+              Edit room settings
+            </button>
+          </div>
           <label>
             <span class="label-text">Your name <span class="muted">(optional)</span></span>
             <input
@@ -94,162 +112,168 @@
               autocomplete="nickname"
             />
           </label>
-          <label>
-            Room
-            <input
-              id="name"
-              required
-              pattern="[A-Za-z0-9_\-]{1,64}"
-              maxlength="64"
-              title="Use 1 to 64 letters, digits, hyphens, or underscores"
-            />
-          </label>
-          <div class="field-group">
-            <label for="password" class="field-label">
-              Password <span class="muted">(optional)</span>
-            </label>
-            <div class="input-row password-row">
+          <div id="roomSettingsFields">
+            <label>
+              Room
               <input
-                id="password"
-                type="password"
+                id="name"
+                required
+                pattern="[A-Za-z0-9_\-]{1,64}"
                 maxlength="64"
-                spellcheck="false"
-                autocomplete="off"
-                placeholder="No password"
+                title="Use 1 to 64 letters, digits, hyphens, or underscores"
               />
-              <button
-                type="button"
-                id="togglePassword"
-                class="ghost icon-btn"
-                aria-label="Show password"
-                aria-pressed="false"
-                title="Show or hide password"
-              >
-                <svg
-                  id="eyeOpen"
-                  width="18"
-                  height="18"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="2"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                  aria-hidden="true"
-                >
-                  <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z" />
-                  <circle cx="12" cy="12" r="3" />
-                </svg>
-                <svg
-                  id="eyeClosed"
-                  width="18"
-                  height="18"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="2"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                  aria-hidden="true"
-                  hidden
-                >
-                  <path d="M9.88 9.88a3 3 0 1 0 4.24 4.24" />
-                  <path
-                    d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"
-                  />
-                  <path
-                    d="M6.61 6.61A13.53 13.53 0 0 0 2 12s3.5 7 10 7a9.74 9.74 0 0 0 5.39-1.61"
-                  />
-                  <line x1="2" y1="2" x2="22" y2="22" />
-                </svg>
-              </button>
-              <button
-                type="button"
-                id="regenPassword"
-                class="ghost"
-                title="Generate a strong password"
-              >
-                New
-              </button>
-            </div>
-            <p id="passwordNote" class="hint" hidden></p>
-          </div>
-          <details id="advanced" class="advanced-box">
-            <summary id="advancedSummary">Advanced (Privacy, TURN &amp; WebSocket)</summary>
-            <div class="advanced-body">
-              <div id="identityGroup" class="identity-row">
-                <span class="identity-label">
-                  Device identity:
-                  <code id="identityPreview" class="identity-code">…</code>
-                </span>
+            </label>
+            <div class="field-group">
+              <label for="password" class="field-label">
+                Password <span class="muted">(optional)</span>
+              </label>
+              <div class="input-row password-row">
+                <input
+                  id="password"
+                  type="password"
+                  maxlength="64"
+                  spellcheck="false"
+                  autocomplete="off"
+                  placeholder="No password"
+                />
                 <button
                   type="button"
-                  id="regenIdentity"
-                  class="ghost small-btn"
-                  title="Generate a fresh WebCrypto ECDSA P-256 identity"
+                  id="togglePassword"
+                  class="ghost icon-btn"
+                  aria-label="Show password"
+                  aria-pressed="false"
+                  title="Show or hide password"
                 >
-                  New ID
+                  <svg
+                    id="eyeOpen"
+                    width="18"
+                    height="18"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    aria-hidden="true"
+                  >
+                    <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7Z" />
+                    <circle cx="12" cy="12" r="3" />
+                  </svg>
+                  <svg
+                    id="eyeClosed"
+                    width="18"
+                    height="18"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    aria-hidden="true"
+                    hidden
+                  >
+                    <path d="M9.88 9.88a3 3 0 1 0 4.24 4.24" />
+                    <path
+                      d="M10.73 5.08A10.43 10.43 0 0 1 12 5c7 0 10 7 10 7a13.16 13.16 0 0 1-1.67 2.68"
+                    />
+                    <path
+                      d="M6.61 6.61A13.53 13.53 0 0 0 2 12s3.5 7 10 7a9.74 9.74 0 0 0 5.39-1.61"
+                    />
+                    <line x1="2" y1="2" x2="22" y2="22" />
+                  </svg>
+                </button>
+                <button
+                  type="button"
+                  id="regenPassword"
+                  class="ghost"
+                  title="Generate a strong password"
+                >
+                  New
                 </button>
               </div>
-              <label class="checkbox-label">
-                <input id="privateTopic" type="checkbox" />
-                <span>Hide room activity on relays (private topic)</span>
-              </label>
-              <label>
-                Public relays
-                <select id="publicTransport">
-                  <option value="auto">Auto (WS + MQTT + Nostr port 443)</option>
-                  <option value="nostr">Nostr relays only (port 443)</option>
-                  <option value="mqtt">MQTT brokers only</option>
-                </select>
-              </label>
-              <label>
-                Signaling WebSocket URL
-                <input
-                  id="wsUrl"
-                  type="text"
-                  inputmode="url"
-                  maxlength="256"
-                  spellcheck="false"
-                  autocomplete="off"
-                  placeholder="wss://your-relay.example/ws"
-                />
-              </label>
-              <p class="muted small advanced-hint">
-                TURN broker: HTTPS endpoint (<code>POST</code> → <code>{ iceServers }</code>), not a
-                raw <code>turn:</code> URL.
+              <p id="passwordHelp" class="field-hint">
+                Auto-generated for E2E encryption and included in invite links. Clear for an open
+                room.
               </p>
-              <label>
-                TURN broker URL
-                <input
-                  id="turnUrl"
-                  type="text"
-                  inputmode="url"
-                  maxlength="256"
-                  spellcheck="false"
-                  autocomplete="off"
-                  placeholder="https://your-turn.workers.dev"
-                />
-              </label>
-              <label>
-                Access key
-                <input
-                  id="turnKey"
-                  type="password"
-                  maxlength="128"
-                  spellcheck="false"
-                  autocomplete="off"
-                  placeholder="Shared secret key"
-                />
-              </label>
-              <label class="checkbox-label">
-                <input id="rememberTurn" type="checkbox" />
-                <span>Remember TURN settings on this device</span>
-              </label>
+              <p id="passwordNote" class="hint" hidden></p>
             </div>
-          </details>
+            <details id="advanced" class="advanced-box">
+              <summary id="advancedSummary">Advanced (Privacy, TURN &amp; WebSocket)</summary>
+              <div class="advanced-body">
+                <div id="identityGroup" class="identity-row">
+                  <span class="identity-label">
+                    Device identity:
+                    <code id="identityPreview" class="identity-code">…</code>
+                  </span>
+                  <button
+                    type="button"
+                    id="regenIdentity"
+                    class="ghost small-btn"
+                    title="Generate a fresh WebCrypto ECDSA P-256 identity"
+                  >
+                    New ID
+                  </button>
+                </div>
+                <label class="checkbox-label">
+                  <input id="privateTopic" type="checkbox" />
+                  <span>Hide room activity on relays (private topic)</span>
+                </label>
+                <label>
+                  Public relays
+                  <select id="publicTransport">
+                    <option value="auto">Auto (WS + MQTT + Nostr port 443)</option>
+                    <option value="nostr">Nostr relays only (port 443)</option>
+                    <option value="mqtt">MQTT brokers only</option>
+                  </select>
+                </label>
+                <label>
+                  Signaling WebSocket URL
+                  <input
+                    id="wsUrl"
+                    type="text"
+                    inputmode="url"
+                    maxlength="256"
+                    spellcheck="false"
+                    autocomplete="off"
+                    placeholder="wss://your-relay.example/ws"
+                  />
+                </label>
+                <p class="muted small advanced-hint">
+                  TURN broker: HTTPS endpoint (<code>POST</code> → <code>{ iceServers }</code>), not
+                  a raw <code>turn:</code> URL.
+                </p>
+                <label>
+                  TURN broker URL
+                  <input
+                    id="turnUrl"
+                    type="text"
+                    inputmode="url"
+                    maxlength="256"
+                    spellcheck="false"
+                    autocomplete="off"
+                    placeholder="https://your-turn.workers.dev"
+                  />
+                </label>
+                <label>
+                  Access key
+                  <input
+                    id="turnKey"
+                    type="password"
+                    maxlength="128"
+                    spellcheck="false"
+                    autocomplete="off"
+                    placeholder="Shared secret key"
+                  />
+                </label>
+                <label class="checkbox-label">
+                  <input id="rememberTurn" type="checkbox" />
+                  <span>Remember TURN settings on this device</span>
+                </label>
+              </div>
+            </details>
+          </div>
           <button id="joinBtn" class="primary">Join room</button>
-          <p class="mode-switch">
+          <p id="modeSwitch" class="mode-switch">
             <a id="modeToggle" href="#mode=manual">Offline mode (connect with text codes)</a>
           </p>
         </form>
@@ -327,7 +351,68 @@
                 </svg>
                 <span>Inspector</span>
               </button>
+              <div class="popover-anchor popover-align-end">
+                <button
+                  type="button"
+                  id="shortcutsBtn"
+                  class="ghost icon-btn"
+                  aria-label="Keyboard shortcuts"
+                  aria-haspopup="true"
+                  aria-expanded="false"
+                  aria-controls="shortcutsPopover"
+                  title="Keyboard shortcuts"
+                >
+                  <svg
+                    width="16"
+                    height="16"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="2"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    aria-hidden="true"
+                  >
+                    <circle cx="12" cy="12" r="10" />
+                    <path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3" />
+                    <path d="M12 17h.01" />
+                  </svg>
+                </button>
+                <div
+                  id="shortcutsPopover"
+                  class="toolbar-popover shortcuts-popover"
+                  role="region"
+                  aria-label="Keyboard shortcuts"
+                  hidden
+                >
+                  <p class="shortcuts-title">Keyboard shortcuts</p>
+                  <dl class="shortcuts-list">
+                    <div class="shortcut-row">
+                      <dt><kbd>M</kbd></dt>
+                      <dd>Toggle microphone</dd>
+                    </div>
+                    <div class="shortcut-row">
+                      <dt><kbd>B</kbd> / <kbd>E</kbd></dt>
+                      <dd>Brush / Eraser</dd>
+                    </div>
+                    <div class="shortcut-row">
+                      <dt><kbd>Ctrl</kbd>+<kbd>Z</kbd></dt>
+                      <dd>Undo stroke</dd>
+                    </div>
+                    <div class="shortcut-row">
+                      <dt><kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd></dt>
+                      <dd>Redo / restore clear</dd>
+                    </div>
+                    <div class="shortcut-row">
+                      <dt><kbd>Esc</kbd></dt>
+                      <dd>Close menu or cancel</dd>
+                    </div>
+                  </dl>
+                </div>
+              </div>
               <button type="button" id="leave" class="ghost danger">Leave room</button>
+              <button type="button" id="cancelLeave" class="ghost" hidden>Cancel</button>
+              <span id="leaveConfirmLive" class="sr-only" aria-live="assertive"></span>
             </div>
           </div>
         </div>
@@ -352,31 +437,45 @@
         </button>
 
         <section id="manual" class="card" hidden>
-          <h3>Offline connection</h3>
-          <p class="muted small">
-            Step 1: Send your code to a friend. Step 2: Paste their code or reply below.
-          </p>
-          <div class="manual-grid">
-            <div class="field-row">
-              <label>Your contact <textarea id="contact" readonly></textarea></label>
-              <button type="button" id="copyContact" class="secondary">Copy</button>
-            </div>
-            <div>
-              <label>
-                Outgoing recipient
-                <select id="recipient"></select>
-              </label>
-              <div class="field-row">
-                <label>Reply to send <textarea id="outgoing" readonly></textarea></label>
-                <button type="button" id="copyOutgoing" class="secondary">Copy</button>
+          <details id="manualDetails" class="manual-details" open>
+            <summary class="manual-summary">
+              <span>Offline connection</span>
+              <span id="manualBadge" class="muted small"></span>
+            </summary>
+            <div class="manual-body">
+              <div class="manual-step">
+                <div class="field-row">
+                  <label>
+                    1. Share your contact code
+                    <textarea id="contact" readonly></textarea>
+                  </label>
+                  <button type="button" id="copyContact" class="secondary">Copy</button>
+                </div>
+              </div>
+              <form id="exchange" class="manual-step">
+                <label>
+                  2. Paste friend’s code or reply
+                  <textarea id="incoming" required></textarea>
+                </label>
+                <p id="manualError" class="manual-error" role="alert"></p>
+                <button class="primary">Apply connection text</button>
+              </form>
+              <p id="manualHint" class="hint" role="status"></p>
+              <div id="manualStep3" class="manual-step" hidden>
+                <label>
+                  Outgoing recipient
+                  <select id="recipient"></select>
+                </label>
+                <div class="field-row">
+                  <label>
+                    3. Send reply back
+                    <textarea id="outgoing" readonly></textarea>
+                  </label>
+                  <button type="button" id="copyOutgoing" class="secondary" disabled>Copy</button>
+                </div>
               </div>
             </div>
-          </div>
-          <p id="manualHint" class="hint" role="status"></p>
-          <form id="exchange">
-            <label>Incoming contact or reply <textarea id="incoming" required></textarea></label>
-            <button class="primary">Apply connection text</button>
-          </form>
+          </details>
         </section>
 
         <div class="card peers-bar">
@@ -593,10 +692,19 @@
                     >
                       Clear all
                     </button>
+                    <button
+                      type="button"
+                      id="cancelClearAll"
+                      class="ghost small-btn menu-item"
+                      hidden
+                    >
+                      Cancel
+                    </button>
                   </div>
                 </div>
               </div>
             </div>
+            <span id="canvasStatus" class="sr-only" role="status" aria-live="assertive"></span>
             <div id="field" role="region" aria-label="Shared pointer and drawing canvas">
               <canvas id="canvas" aria-hidden="true"></canvas>
             </div>
@@ -613,6 +721,12 @@
                 <option value="">Everyone</option>
               </select>
             </div>
+            <div id="offlineDmBar" class="offline-dm-bar" hidden>
+              <span><strong id="offlineDmName"></strong> left the room.</span>
+              <button type="button" id="switchToEveryone" class="ghost small-btn">
+                Switch to Everyone
+              </button>
+            </div>
             <div id="transferStatus" class="transfer-status" hidden>
               <span id="transferLabel" class="muted small"></span>
               <div
@@ -626,6 +740,13 @@
               >
                 <div id="transferFill" class="transfer-fill"></div>
               </div>
+            </div>
+            <div id="chatEmpty" class="chat-empty">
+              <p class="chat-empty-title">No messages yet</p>
+              <p class="muted small">
+                Messages and files up to 8 MiB travel direct P2P with zero server storage. Drop or
+                paste an image anywhere in this panel.
+              </p>
             </div>
             <ol id="messages" aria-live="polite"></ol>
             <form id="chat" class="chat-form">

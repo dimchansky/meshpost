@@ -39,6 +39,8 @@ export function createPlaygroundCanvas({
   expandBtn,
   clearMineBtn,
   clearAllBtn,
+  cancelClearAllBtn,
+  canvasStatusEl,
   getSelfId,
   getPeerIds,
   getMaxDrawPayloadBytes,
@@ -49,7 +51,8 @@ export function createPlaygroundCanvas({
   onMoveCursor,
   onSendRipple,
   onToolChange,
-  onSendDraw
+  onSendDraw,
+  onStatusMessage
 }) {
   const doc = createCanvasDocument()
   const ctx = canvasEl.getContext('2d')
@@ -89,7 +92,6 @@ export function createPlaygroundCanvas({
   let drawFrame
   let pendingSegments = []
 
-  let clearAllConfirmTimer
   let clearAllArmed = false
   let expanded = false
 
@@ -232,14 +234,17 @@ export function createPlaygroundCanvas({
     updateButtons()
   }
 
+  function announceCanvas(msg) {
+    if (canvasStatusEl) canvasStatusEl.textContent = msg
+  }
+
   function disarmClearAll() {
-    clearTimeout(clearAllConfirmTimer)
-    clearAllConfirmTimer = undefined
     if (clearAllArmed) {
       clearAllArmed = false
       clearAllBtn.textContent = 'Clear all'
       clearAllBtn.classList.remove('confirming')
     }
+    if (cancelClearAllBtn) cancelClearAllBtn.hidden = true
   }
 
   function updateButtons() {
@@ -329,7 +334,8 @@ export function createPlaygroundCanvas({
     const res = doc.redoLocal(selfId)
     if (!res) return
     renderPlan(res.plan)
-    sendStrokeChunks(res.stroke, res.stroke.segments)
+    updateButtons()
+    for (const stroke of res.strokes) sendStrokeChunks(stroke, stroke.segments)
   }
 
   function savePng() {
@@ -594,6 +600,16 @@ export function createPlaygroundCanvas({
     updateButtons()
     onSendDraw({ kind: 'clearMine' })
     setMoreMenuOpen(false)
+    announceCanvas('Cleared your strokes. Click Redo to restore.')
+    onStatusMessage?.('Cleared your strokes — click Redo to restore')
+  }
+
+  if (cancelClearAllBtn) {
+    cancelClearAllBtn.onclick = () => {
+      disarmClearAll()
+      clearAllBtn.focus()
+      announceCanvas('Clear all cancelled.')
+    }
   }
 
   clearAllBtn.onclick = () => {
@@ -602,8 +618,8 @@ export function createPlaygroundCanvas({
       clearAllArmed = true
       clearAllBtn.textContent = 'Confirm clear?'
       clearAllBtn.classList.add('confirming')
-      clearTimeout(clearAllConfirmTimer)
-      clearAllConfirmTimer = setTimeout(disarmClearAll, 3000)
+      if (cancelClearAllBtn) cancelClearAllBtn.hidden = false
+      announceCanvas('Press Confirm clear again to erase everyone’s drawings, or Cancel.')
       return
     }
     disarmClearAll()
@@ -613,6 +629,7 @@ export function createPlaygroundCanvas({
     updateButtons()
     onSendDraw({ kind: 'clearAll' })
     setMoreMenuOpen(false)
+    announceCanvas('Canvas cleared for everyone.')
   }
 
   const handleKeyDown = (e) => {
@@ -755,6 +772,10 @@ export function createPlaygroundCanvas({
     updateButtons,
     getToolState() {
       return { tool: eraserMode ? 'eraser' : 'brush', color: selectedHex }
+    },
+    hasStrokes() {
+      const selfId = getSelfId()
+      return selfId ? doc.getCounts(selfId).hasAny : false
     },
     getMySnapshot() {
       const mine = doc.exportSnapshot(getSelfId())

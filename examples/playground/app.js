@@ -166,6 +166,8 @@ const canvas = createPlaygroundCanvas({
   expandBtn: el('expandCanvas'),
   clearMineBtn: el('clearMine'),
   clearAllBtn: el('clearAll'),
+  cancelClearAllBtn: el('cancelClearAll'),
+  canvasStatusEl: el('canvasStatus'),
   getSelfId: () => mesh?.id ?? null,
   getPeerIds: () => mesh?.peers ?? [],
   getMaxDrawPayloadBytes: () => mesh?.maxDrawPayloadBytes ?? 16_300,
@@ -179,7 +181,8 @@ const canvas = createPlaygroundCanvas({
     syncMyPresence()
     if (mesh) peers.updateSelfToolSwatch(toolState)
   },
-  onSendDraw: (op) => mesh?.sendDraw(op)
+  onSendDraw: (op) => mesh?.sendDraw(op),
+  onStatusMessage: chat.appendSystemMessage
 })
 
 const peers = createPeersController({
@@ -203,6 +206,8 @@ const setup = createSetupController({
   query,
   identityStore,
   getMesh: () => mesh,
+  shouldConfirmLeave: () =>
+    Boolean(mesh && (mesh.peers.length > 0 || canvas.hasStrokes() || chat.hasMessages())),
   onConnectRoom: connectRoom,
   onLeave: leaveRoom
 })
@@ -358,7 +363,10 @@ async function connectRoom(nameOverride) {
         onError: (err) => handleRoomError(err, Boolean(turnConfig)),
         onPeerJoin(peerId) {
           canvas.markPeerJoin(peerId)
-          if (mesh?.manual) setup.clearManualHint()
+          if (mesh?.manual) {
+            setup.clearManualHint()
+            setup.onManualPeerConnected()
+          }
           const elapsedMs = Math.max(0, Math.round(performance.now() - roomJoinedAt))
           if (!mesh?.manual && elapsedMs < 30_000) peers.recordPeerConnect(peerId, elapsedMs)
           const snapshot = canvas.getMySnapshot()
@@ -458,7 +466,7 @@ async function connectRoom(nameOverride) {
     renderMyId()
     el('setupCard').hidden = true
     el('session').hidden = false
-    el('message').focus()
+    el('roomTitle').focus({ preventScroll: true })
     canvas.resize()
     canvas.updateButtons()
     chat.renderTargetSelect()
@@ -484,7 +492,16 @@ async function connectRoom(nameOverride) {
   }
 }
 
+function setShortcutsOpen(open) {
+  const pop = el('shortcutsPopover')
+  const btn = el('shortcutsBtn')
+  if (!pop || !btn) return
+  pop.hidden = !open
+  btn.setAttribute('aria-expanded', String(open))
+}
+
 function leaveRoom() {
+  setShortcutsOpen(false)
   if (connectAbort) {
     connectAbort.abort()
     connectAbort = null
@@ -508,6 +525,26 @@ function leaveRoom() {
 el('inspectorToggle').onclick = () => {
   setInspectorOpen(!inspectorOpen)
 }
+
+el('shortcutsBtn')?.addEventListener('click', () => {
+  const pop = el('shortcutsPopover')
+  if (pop) setShortcutsOpen(pop.hidden)
+})
+
+document.addEventListener('pointerdown', (event) => {
+  const pop = el('shortcutsPopover')
+  const btn = el('shortcutsBtn')
+  if (!pop || pop.hidden || !(event.target instanceof Node)) return
+  if (!pop.contains(event.target) && !btn?.contains(event.target)) setShortcutsOpen(false)
+})
+
+window.addEventListener('keydown', (e) => {
+  const pop = el('shortcutsPopover')
+  if (e.code === 'Escape' && pop && !pop.hidden) {
+    setShortcutsOpen(false)
+    el('shortcutsBtn')?.focus()
+  }
+})
 
 el('themeToggle').onclick = () => {
   const nextDark = document.documentElement.dataset.theme !== 'dark'

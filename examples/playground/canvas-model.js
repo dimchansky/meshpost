@@ -201,12 +201,24 @@ export function createCanvasDocument({
     redoLocal(selfId) {
       if (localRedoStack.length === 0) return null
       const restored = localRedoStack.pop()
+      if (restored.kind === 'batch') {
+        for (const stroke of restored.strokes) {
+          appendChunk(selfId, stroke, stroke.segments, { isLocal: true })
+        }
+        return {
+          strokes: restored.strokes,
+          plan: { kind: 'redraw', strokes: getOrderedStrokes() }
+        }
+      }
       const plan = appendChunk(selfId, restored, restored.segments, { isLocal: true })
-      return { stroke: restored, plan }
+      return { stroke: restored, strokes: [restored], plan }
     },
     clearMineLocal(selfId) {
-      localRedoStack.length = 0
-      if (!peerStrokes.delete(selfId)) return false
+      const cleared = peerStrokes.get(selfId)
+      if (!cleared || cleared.length === 0) return false
+      peerStrokes.delete(selfId)
+      localRedoStack.push({ kind: 'batch', strokes: cleared.slice() })
+      if (localRedoStack.length > maxRedoStrokes) localRedoStack.shift()
       return true
     },
     clearAllLocal(knownPeerIds) {

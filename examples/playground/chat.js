@@ -141,11 +141,17 @@ export function createChatController({
     }
   }
 
+  function syncEmptyState() {
+    const emptyEl = el('chatEmpty')
+    if (emptyEl) emptyEl.hidden = el('messages').children.length > 0
+  }
+
   function appendItem(item, forceScroll = false) {
     const list = el('messages')
     const nearBottom = list.scrollHeight - list.scrollTop - list.clientHeight < 48
     list.append(item)
     pruneMessages()
+    syncEmptyState()
     if (forceScroll || nearBottom) list.scrollTop = list.scrollHeight
   }
 
@@ -271,6 +277,14 @@ export function createChatController({
     const nextValue = directTarget ?? ''
     if (select.value !== nextValue) select.value = nextValue
     bar.classList.toggle('private-mode', Boolean(directTarget))
+    const offlineBar = el('offlineDmBar')
+    if (offlineBar) {
+      const showOffline = Boolean(directTarget && directTargetOffline)
+      offlineBar.hidden = !showOffline
+      if (showOffline) {
+        el('offlineDmName').textContent = directTargetOfflineLabel || 'This peer'
+      }
+    }
   }
 
   function guardOfflineDirectTarget() {
@@ -447,6 +461,14 @@ export function createChatController({
     el('message').focus()
   }
 
+  el('switchToEveryone').onclick = () => {
+    directTarget = null
+    directTargetOffline = false
+    directTargetOfflineLabel = ''
+    renderTargetSelect()
+    el('message').focus()
+  }
+
   el('lightboxClose').onclick = closeLightbox
   el('lightbox').addEventListener('close', resetLightboxDom)
   el('lightbox').addEventListener('click', (event) => {
@@ -546,6 +568,9 @@ export function createChatController({
         if (id) elNode.style.color = peerColor(id)
       }
     },
+    hasMessages() {
+      return el('messages').children.length > 0
+    },
     reset() {
       directTarget = null
       directTargetOffline = false
@@ -561,6 +586,7 @@ export function createChatController({
       renderTargetSelect()
       el('messages').replaceChildren()
       el('message').value = ''
+      syncEmptyState()
     }
   }
 }
