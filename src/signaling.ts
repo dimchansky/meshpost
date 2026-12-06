@@ -1,3 +1,5 @@
+import { reportAsyncError } from './listeners.js'
+
 /** Individual ICE candidate entry carried inside a Trickle ICE `'ice'` signal. */
 export interface IceCandidatePayload {
   /** SDP candidate attribute string (`''` signals end-of-candidates). */
@@ -202,16 +204,6 @@ export function withLoopbackFallback<T extends Signal>(signal: T): T {
   return index ? { ...signal, sdp: lines.join(eol) } : signal
 }
 
-function reportObserverError(error: unknown): void {
-  if (typeof globalThis.reportError === 'function') {
-    globalThis.reportError(error)
-  } else {
-    queueMicrotask(() => {
-      throw error
-    })
-  }
-}
-
 /**
  * Decorate any `Signaling` adapter to observe per-session `SignalingState` transitions
  * (`'connecting'`, `'online'`, `'offline'`, `'closed'`) without altering `Room` or `Discovery`.
@@ -239,7 +231,7 @@ export function observeSignaling(
       try {
         onChange(state, reason)
       } catch (error) {
-        reportObserverError(error)
+        reportAsyncError(error)
       }
     }
 

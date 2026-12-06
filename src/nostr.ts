@@ -8,24 +8,18 @@ import {
   sha256,
   verifySchnorr
 } from './bip340.js'
+import { fromBase64Url, toBase64Url } from './crypto.js'
+import { createPresenceTracker, type RelayMessage } from './presence.js'
 import {
-  createReplayGuard,
-  fromBase64Url,
-  maxMidLength,
-  openPayload,
-  sealPayload,
-  toBase64Url
-} from './crypto.js'
-import {
-  createErrorThrottle,
-  createPresenceTracker,
+  createRelayEnvelope,
   createRelayPool,
   normalizeWsRelayUrl,
-  validatePositiveTimeout,
-  type RelayMessage
+  resolveSessionPassword,
+  resolveSessionWebSocket,
+  validateCommonSignalingOptions,
+  validatePositiveTimeout
 } from './relay-core.js'
 import {
-  isUuid,
   namespaceHash,
   type Discovery,
   type Signaling,
@@ -60,13 +54,11 @@ export interface NostrSignalingOptions {
 
 const wsOpen = 1
 const encoder = new TextEncoder()
-const decoder = new TextDecoder()
 
 const ephemeralKind = 25050
 const maxFrameChars = 128 * 1024
 const maxContentChars = 96 * 1024
 const maxSeenEventIds = 2048
-const maxDecryptQueueDepth = 64
 const maxSchnorrVerifiesPerSec = 64
 const maxCreatedAtSkewSec = 120
 const defaultHandshakeTimeoutMs = 10_000
@@ -140,38 +132,16 @@ export function nostrSignaling(options: NostrSignalingOptions = {}): Signaling {
   ) {
     throw new TypeError('Invalid appId')
   }
-  if (
-    options.password !== undefined &&
-    (typeof options.password !== 'string' || options.password.length === 0)
-  ) {
-    throw new TypeError('Invalid password')
-  }
-  if (options.privateTopic !== undefined && typeof options.privateTopic !== 'boolean') {
-    throw new TypeError('Invalid privateTopic option')
-  }
-  if (options.WebSocket !== undefined && typeof options.WebSocket !== 'function') {
-    throw new TypeError('Invalid WebSocket constructor')
-  }
+  validateCommonSignalingOptions(options)
 
   return (discovery: Discovery) => {
-    const WsCtor: WebSocketConstructor | undefined = options.WebSocket ?? globalThis.WebSocket
-    if (typeof WsCtor !== 'function') {
-      throw new Error('WebSocket is not available in this runtime; pass options.WebSocket')
-    }
+    const WsCtor = resolveSessionWebSocket(options.WebSocket)
     const appId = options.appId ?? discovery.appId
-    const password = options.password ?? discovery.password
     const privateTopic = options.privateTopic ?? false
-    if (privateTopic && password === undefined) {
-      throw new TypeError('privateTopic requires a room password')
-    }
-    if (password !== undefined) {
-      if (typeof password !== 'string' || password.length === 0) {
-        throw new TypeError('Invalid password')
-      }
-      if (!globalThis.crypto?.subtle) {
-        throw new Error('Password encryption requires a secure context (crypto.subtle)')
-      }
-    }
+    const { password } = resolveSessionPassword(
+      options.password ?? discovery.password,
+      privateTopic
+    )
 
     const { secretKey, pubkeyHex } = generateSessionKeypair()
     const baseScope = appId + ':' + discovery.room
@@ -181,18 +151,16 @@ export function nostrSignaling(options: NostrSignalingOptions = {}): Signaling {
 
     const seenEventIds = new Map<string, number>()
     const inFlightEventIds = new Set<string>()
-    const replayGuard = createReplayGuard()
     const subIdsBySocket = new Map<WebSocket, string>()
-    let subMapSnapshot = new Map<WebSocket, string>()
-    let pendingDecryptCount = 0
     let verifyWindowStart = 0
     let verifyCount = 0
 
-    const emitError = createErrorThrottle(discovery)
-    const emitDecryptFailed = () =>
-      emitError('decrypt-failed', 'Failed to decrypt Nostr signaling message')
-    const emitClockSkew = () =>
-      emitError('clock-skew', 'Nostr signaling message rejected due to system clock skew (>60s)')
+    const envelope = createRelayEnvelope({
+      discovery,
+      password,
+      baseScope,
+      transportLabel: 'Nostr'
+    })
 
     const recordEventId = (eventId: string, now = Date.now()) => {
       if (seenEventIds.size >= maxSeenEventIds) {
@@ -220,20 +188,9 @@ export function nostrSignaling(options: NostrSignalingOptions = {}): Signaling {
     ) => {
       if (pool.isClosed() || !roomTag) return
       const targetTag = body.to ? roomTag + ':' + body.to : roomTag
-      const mid = fixedMid ?? pool.nextMid()
-      const plainJson = JSON.stringify({ ...body, from: discovery.self, mid, ts: Date.now() })
-      let content: string
-      try {
-        const key = await pool.getKey()
-        content = key
-          ? toBase64Url(
-              await sealPayload(key, encoder.encode(plainJson), 'meshpost/1/nostr:' + targetTag)
-            )
-          : plainJson
-      } catch {
-        return
-      }
-      if (pool.isClosed()) return
+      const sealed = await envelope.sealJson(body, 'meshpost/1/nostr:' + targetTag, fixedMid)
+      if (!sealed || pool.isClosed()) return
+      const content = envelope.isEncrypted ? toBase64Url(sealed.bytes) : sealed.plainJson
       const frame = buildSignedFrame(targetTag, content)
       for (const ws of targetSockets ?? pool.readySockets) {
         if (ws.readyState === wsOpen) {
@@ -281,50 +238,30 @@ export function nostrSignaling(options: NostrSignalingOptions = {}): Signaling {
       const peerPubkeyHex = ev.pubkey
       const content = ev.content
 
-      if (password !== undefined) {
+      if (envelope.isEncrypted) {
         const boxed = fromBase64Url(content)
         if (!boxed) {
-          emitDecryptFailed()
+          envelope.emitDecryptFailed()
           return
         }
-        if (pendingDecryptCount >= maxDecryptQueueDepth) return
-        pendingDecryptCount++
         inFlightEventIds.add(eventId)
-        void (async () => {
-          try {
-            const key = await pool.getKey()
-            if (!key || pool.isClosed() || seenEventIds.has(eventId)) return
-            const plain = await openPayload(key, boxed, 'meshpost/1/nostr:' + tTag)
-            if (pool.isClosed()) return
-            if (!plain) {
-              emitDecryptFailed()
-              return
+        void envelope
+          .openEncrypted(boxed, 'meshpost/1/nostr:' + tTag, {
+            isClosed: () => pool.isClosed() || seenEventIds.has(eventId),
+            afterDecrypt() {
+              if (!verifySchnorr(hexToBytes(sigHex), idBytes, hexToBytes(peerPubkeyHex))) {
+                return false
+              }
+              recordEventId(eventId)
+              return true
+            },
+            onFinally() {
+              inFlightEventIds.delete(eventId)
             }
-            if (!verifySchnorr(hexToBytes(sigHex), idBytes, hexToBytes(peerPubkeyHex))) return
-            recordEventId(eventId)
-
-            let data: Partial<RelayMessage> | null = null
-            try {
-              data = JSON.parse(decoder.decode(plain)) as Partial<RelayMessage> | null
-            } catch {
-              return
-            }
-            if (!data || !isUuid(data.from) || data.from === discovery.self) return
-            if (data.to !== undefined && data.to !== discovery.self) return
-            const check = replayGuard.checkAuthenticated(data.from, data)
-            if (check === 'clock-skew') {
-              emitClockSkew()
-              return
-            }
-            if (check !== 'ok') return
-            presence.dispatch(data)
-          } catch {
-            // Ignore unexpected errors.
-          } finally {
-            inFlightEventIds.delete(eventId)
-            pendingDecryptCount--
-          }
-        })()
+          })
+          .then((data) => {
+            if (data && !pool.isClosed()) presence.dispatch(data)
+          })
         return
       }
 
@@ -338,34 +275,29 @@ export function nostrSignaling(options: NostrSignalingOptions = {}): Signaling {
       if (!verifySchnorr(hexToBytes(sigHex), idBytes, hexToBytes(peerPubkeyHex))) return
       recordEventId(eventId, now)
 
-      let data: Partial<RelayMessage> | null = null
-      try {
-        data = JSON.parse(content) as Partial<RelayMessage> | null
-      } catch {
-        return
-      }
-      if (!data || !isUuid(data.from) || data.from === discovery.self) return
-      if (data.to !== undefined && data.to !== discovery.self) return
-      if (
-        data.mid !== undefined &&
-        (typeof data.mid !== 'string' || data.mid.length === 0 || data.mid.length > maxMidLength)
-      ) {
-        return
-      }
-      if (typeof data.mid === 'string' && !replayGuard.recordMid(data.from + ':' + data.mid, now)) {
-        return
-      }
-      presence.dispatch(data)
+      const data = envelope.parsePlaintext(content, now)
+      if (data) presence.dispatch(data)
     }
 
-    const pool = createRelayPool<string>({
+    const shutdownSocket = (ws: WebSocket, subId: string | undefined, byeFrame?: string) => {
+      try {
+        if (ws.readyState === wsOpen) {
+          if (byeFrame) ws.send(byeFrame)
+          if (subId) ws.send(JSON.stringify(['CLOSE', subId]))
+        }
+        ws.close()
+      } catch {
+        // Ignore shutdown errors.
+      }
+    }
+
+    const pool = createRelayPool({
       discovery,
       urls,
       handshakeTimeoutMs,
       offlineReason: 'All Nostr relays disconnected',
-      password,
+      envelope,
       privateTopic,
-      baseScope,
       createSocket: (url) => new WsCtor(url),
       attachSocket(ws, controls) {
         const subId =
@@ -465,31 +397,34 @@ export function nostrSignaling(options: NostrSignalingOptions = {}): Signaling {
         for (const [evId, at] of seenEventIds) {
           if (now - at >= 120_000) seenEventIds.delete(evId)
         }
-        replayGuard.prune(now)
+        envelope.prune(now)
         if (hasReadySockets) void publishEvent({ type: 'heartbeat' })
       },
       sendSignal(to, signal) {
         void publishEvent({ type: 'signal', to, signal })
       },
-      buildPlainBye: (byeJson) => (roomTag ? buildSignedFrame(roomTag, byeJson) : undefined),
-      buildEncryptedBye: (boxed) =>
-        roomTag ? buildSignedFrame(roomTag, toBase64Url(boxed)) : undefined,
-      byeAad: () => (roomTag ? 'meshpost/1/nostr:' + roomTag : undefined),
-      onBeforeClose() {
-        subMapSnapshot = new Map(subIdsBySocket)
+      onClose(allSockets, readySockets) {
+        const subIds = new Map(subIdsBySocket)
         subIdsBySocket.clear()
-      },
-      shutdownSocket(ws, byeFrame) {
-        try {
-          if (ws.readyState === wsOpen) {
-            if (byeFrame) ws.send(byeFrame)
-            const subId = subMapSnapshot.get(ws)
-            if (subId) ws.send(JSON.stringify(['CLOSE', subId]))
-          }
-          ws.close()
-        } catch {
-          // Ignore shutdown errors.
+        const readySet = new Set(readySockets)
+        for (const ws of allSockets) {
+          if (!readySet.has(ws)) shutdownSocket(ws, subIds.get(ws))
         }
+        envelope.flushBye({
+          aad: roomTag ? 'meshpost/1/nostr:' + roomTag : undefined,
+          hasReadyTargets: readySockets.length > 0,
+          onPlain(byeJson) {
+            const frame = roomTag ? buildSignedFrame(roomTag, byeJson) : undefined
+            for (const ws of readySockets) shutdownSocket(ws, subIds.get(ws), frame)
+          },
+          onEncrypted(boxed) {
+            const frame = roomTag ? buildSignedFrame(roomTag, toBase64Url(boxed)) : undefined
+            for (const ws of readySockets) shutdownSocket(ws, subIds.get(ws), frame)
+          },
+          onDoneNoBye() {
+            for (const ws of readySockets) shutdownSocket(ws, subIds.get(ws))
+          }
+        })
       }
     })
 

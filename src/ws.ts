@@ -6,10 +6,15 @@ import {
   sealEnvelope,
   toBase64Url
 } from './crypto.js'
+import { createErrorThrottle } from './presence.js'
 import {
-  createErrorThrottle,
+  maxDecryptQueueDepth,
   normalizeWsRelayUrl,
+  resolveSessionPassword,
+  resolveSessionWebSocket,
   safeCloseSocket,
+  startKeyDerivation,
+  validateCommonSignalingOptions,
   validatePositiveTimeout
 } from './relay-core.js'
 import {
@@ -73,7 +78,6 @@ const defaultOptionalHandshakeTimeoutMs = 4_000
 const maxFrameBytes = 128 * 1024
 const maxPeers = 256
 const maxEncryptQueueDepth = 128
-const maxDecryptQueueDepth = 64
 const defaultHandshakeTimeoutMs = 10_000
 const defaultPingIntervalMs = 25_000
 const insecureWsMessage =
@@ -95,36 +99,18 @@ function createWsSignaling(url: string, options: WsSignalingOptions, optional: b
   if (options.encrypt !== undefined && typeof options.encrypt !== 'boolean') {
     throw new TypeError('Invalid encrypt option')
   }
-  if (options.privateTopic !== undefined && typeof options.privateTopic !== 'boolean') {
-    throw new TypeError('Invalid privateTopic option')
-  }
-  if (options.WebSocket !== undefined && typeof options.WebSocket !== 'function') {
-    throw new TypeError('Invalid WebSocket constructor')
-  }
+  validateCommonSignalingOptions(options)
 
   return (discovery: Discovery) => {
-    const WsCtor: WebSocketConstructor | undefined = options.WebSocket ?? globalThis.WebSocket
-    if (typeof WsCtor !== 'function') {
-      throw new Error('WebSocket is not available in this runtime; pass options.WebSocket')
-    }
-    const password = discovery.password
+    const WsCtor = resolveSessionWebSocket(options.WebSocket)
     const encrypt = options.encrypt ?? true
     const privateTopic = options.privateTopic ?? false
-    if (privateTopic && password === undefined) {
-      throw new TypeError('privateTopic requires a room password')
-    }
-    if (privateTopic && !encrypt) {
-      throw new Error('privateTopic requires encrypt: true')
-    }
-    const useEncryption = password !== undefined && encrypt
-    if (password !== undefined) {
-      if (typeof password !== 'string' || password.length === 0) {
-        throw new TypeError('Invalid password')
-      }
-      if (useEncryption && !globalThis.crypto?.subtle) {
-        throw new Error(insecureWsMessage)
-      }
-    }
+    const { password, useEncryption } = resolveSessionPassword(
+      discovery.password,
+      privateTopic,
+      encrypt,
+      insecureWsMessage
+    )
 
     const baseScope = discovery.appId + ':' + discovery.room
     let roomKey = privateTopic
@@ -133,7 +119,7 @@ function createWsSignaling(url: string, options: WsSignalingOptions, optional: b
 
     const knownPeers = new Set<string>()
     const replayGuard = createReplayGuard()
-    const emitError = createErrorThrottle(discovery)
+    const emitError = createErrorThrottle((code, message) => discovery.error?.(code, message))
     let ws: WebSocket | undefined
     let closed = false
     let reportedOnline = false
@@ -147,9 +133,10 @@ function createWsSignaling(url: string, options: WsSignalingOptions, optional: b
     let sendChain: Promise<void> = Promise.resolve()
     let recvChain: Promise<void> = Promise.resolve()
     let resolvedKey: CryptoKey | undefined
-    const keysPromise = useEncryption
-      ? deriveSignalingKeys(password, baseScope, insecureWsMessage)
-      : undefined
+    const keysPromise =
+      useEncryption && password !== undefined
+        ? deriveSignalingKeys(password, baseScope, insecureWsMessage)
+        : undefined
 
     let handshakeTimer: ReturnType<typeof setTimeout> | undefined
     let pingTimer: ReturnType<typeof setInterval> | undefined
@@ -428,33 +415,22 @@ function createWsSignaling(url: string, options: WsSignalingOptions, optional: b
       }
     }
 
-    if (keysPromise && privateTopic) {
-      void keysPromise
-        .then((keys) => {
-          if (closed) return
-          roomKey = 'p_' + keys.privateId
-          resolvedKey = keys.aeadKey
-          connect()
-        })
-        .catch(() => {
-          if (closed) return
-          reportOffline('WebSocket signaling key derivation failed')
-        })
-    } else {
-      if (keysPromise) {
-        void keysPromise
-          .then((keys) => {
-            resolvedKey = keys.aeadKey
-          })
-          .catch(() => {
-            if (closed) return
-            reportOffline('WebSocket signaling key derivation failed')
-            safeCloseSocket(ws)
-          })
+    startKeyDerivation({
+      keysPromise,
+      privateTopic,
+      isClosed: () => closed,
+      onResolvedKey(key) {
+        resolvedKey = key
+      },
+      onPrivateKeys(keys) {
+        roomKey = 'p_' + keys.privateId
+      },
+      onConnect: connect,
+      onError() {
+        reportOffline('WebSocket signaling key derivation failed')
+        safeCloseSocket(ws)
       }
-      // Defer initial connect so synchronous errors never fire before callers attach listeners.
-      queueMicrotask(connect)
-    }
+    })
 
     return {
       trickle: true,

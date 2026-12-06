@@ -1,14 +1,14 @@
-import { createReplayGuard, maxMidLength, openPayload, sealPayload } from './crypto.js'
+import { createPresenceTracker, type RelayMessage } from './presence.js'
 import {
-  createErrorThrottle,
-  createPresenceTracker,
+  createRelayEnvelope,
   createRelayPool,
   normalizeWsRelayUrl,
-  validatePositiveTimeout,
-  type RelayMessage
+  resolveSessionPassword,
+  resolveSessionWebSocket,
+  validateCommonSignalingOptions,
+  validatePositiveTimeout
 } from './relay-core.js'
 import {
-  isUuid,
   namespaceHash,
   type Discovery,
   type Signaling,
@@ -197,46 +197,29 @@ export function mqttSignaling(options: MqttSignalingOptions = {}): Signaling {
   )
   const handshakeTimeoutMs = options.handshakeTimeoutMs ?? defaultMqttHandshakeTimeoutMs
   validatePositiveTimeout(handshakeTimeoutMs, 'Invalid MQTT handshake timeout')
-  if (
-    options.password !== undefined &&
-    (typeof options.password !== 'string' || options.password.length === 0)
-  ) {
-    throw new TypeError('Invalid password')
-  }
-  if (options.privateTopic !== undefined && typeof options.privateTopic !== 'boolean') {
-    throw new TypeError('Invalid privateTopic option')
-  }
-  if (options.WebSocket !== undefined && typeof options.WebSocket !== 'function') {
-    throw new TypeError('Invalid WebSocket constructor')
-  }
+  validateCommonSignalingOptions(options)
 
   return (discovery: Discovery) => {
-    const WsCtor: WebSocketConstructor | undefined = options.WebSocket ?? globalThis.WebSocket
-    if (typeof WsCtor !== 'function') {
-      throw new Error('WebSocket is not available in this runtime; pass options.WebSocket')
-    }
+    const WsCtor = resolveSessionWebSocket(options.WebSocket)
     const appId = options.appId ?? discovery.appId
-    const password = options.password ?? discovery.password
     const privateTopic = options.privateTopic ?? false
-    if (privateTopic && password === undefined) {
-      throw new TypeError('privateTopic requires a room password')
-    }
-    if (password !== undefined) {
-      if (typeof password !== 'string' || password.length === 0) {
-        throw new TypeError('Invalid password')
-      }
-      if (!globalThis.crypto?.subtle) {
-        throw new Error('Password encryption requires a secure context (crypto.subtle)')
-      }
-    }
+    const { password } = resolveSessionPassword(
+      options.password ?? discovery.password,
+      privateTopic
+    )
 
     const baseScope = appId + ':' + discovery.room
     let roomTopic = privateTopic ? '' : 'meshpost/1/' + namespaceHash(baseScope)
     let inboxTopic = privateTopic ? '' : roomTopic + '/' + discovery.self
     const initialHelloMid = discovery.self.slice(0, 8) + ':h0'
-    const replayGuard = createReplayGuard()
-    const emitError = createErrorThrottle(discovery)
     let nextPacketId = 1
+
+    const envelope = createRelayEnvelope({
+      discovery,
+      password,
+      baseScope,
+      transportLabel: 'MQTT'
+    })
 
     const presence = createPresenceTracker(discovery, (to) => {
       void publishRaw({ type: 'present', to })
@@ -249,19 +232,9 @@ export function mqttSignaling(options: MqttSignalingOptions = {}): Signaling {
     ) => {
       if (pool.isClosed() || !roomTopic) return
       const targetTopic = body.to ? roomTopic + '/' + body.to : roomTopic
-      const mid = fixedMid ?? pool.nextMid()
-      const plain = encoder.encode(
-        JSON.stringify({ ...body, from: discovery.self, mid, ts: Date.now() })
-      )
-      let payload: Uint8Array
-      try {
-        const key = await pool.getKey()
-        payload = key ? await sealPayload(key, plain, targetTopic) : plain
-      } catch {
-        return
-      }
-      if (pool.isClosed()) return
-      const frame = buildPublish(targetTopic, payload)
+      const sealed = await envelope.sealJson(body, targetTopic, fixedMid)
+      if (!sealed || pool.isClosed()) return
+      const frame = buildPublish(targetTopic, sealed.bytes)
       for (const ws of targetSockets ?? pool.readySockets) {
         if (ws.readyState === wsOpen) {
           try {
@@ -273,63 +246,37 @@ export function mqttSignaling(options: MqttSignalingOptions = {}): Signaling {
       }
     }
 
-    const handlePayload = async (msgTopic: string, raw: Uint8Array) => {
+    const handlePayload = (msgTopic: string, raw: Uint8Array) => {
       if (pool.isClosed()) return
-      let key: CryptoKey | undefined
-      try {
-        key = await pool.getKey()
-      } catch {
+      if (!envelope.isEncrypted) {
+        const data = envelope.parsePlaintext(raw)
+        if (data) presence.dispatch(data)
         return
       }
-      if (pool.isClosed()) return
-      let plain: Uint8Array | null
-      try {
-        plain = key ? await openPayload(key, raw, msgTopic) : raw
-      } catch {
-        plain = null
-      }
-      if (pool.isClosed()) return
-      if (!plain) {
-        if (key) emitError('decrypt-failed', 'Failed to decrypt MQTT signaling message')
-        return
-      }
-      let data: Partial<RelayMessage> | null = null
-      try {
-        data = JSON.parse(decoder.decode(plain)) as Partial<RelayMessage> | null
-      } catch {
-        return
-      }
-      if (!data || !isUuid(data.from) || data.from === discovery.self) return
-      if (data.to !== undefined && data.to !== discovery.self) return
-      if (key) {
-        const check = replayGuard.checkAuthenticated(data.from, data)
-        if (check === 'clock-skew') {
-          emitError('clock-skew', 'MQTT signaling message rejected due to system clock skew (>60s)')
-          return
-        }
-        if (check !== 'ok') return
-      } else {
-        if (
-          data.mid !== undefined &&
-          (typeof data.mid !== 'string' || data.mid.length === 0 || data.mid.length > maxMidLength)
-        ) {
-          return
-        }
-        if (typeof data.mid === 'string' && !replayGuard.recordMid(data.from + ':' + data.mid)) {
-          return
-        }
-      }
-      presence.dispatch(data)
+      void envelope.openEncrypted(raw, msgTopic, { isClosed: pool.isClosed }).then((data) => {
+        if (data && !pool.isClosed()) presence.dispatch(data)
+      })
     }
 
-    const pool = createRelayPool<Uint8Array>({
+    const shutdownSocket = (ws: WebSocket, byeFrame?: Uint8Array) => {
+      try {
+        if (ws.readyState === wsOpen) {
+          if (byeFrame) ws.send(byeFrame)
+          ws.send(disconnectPkt)
+        }
+        ws.close()
+      } catch {
+        // Ignore shutdown errors.
+      }
+    }
+
+    const pool = createRelayPool({
       discovery,
       urls,
       handshakeTimeoutMs,
       offlineReason: 'All MQTT relays disconnected',
-      password,
+      envelope,
       privateTopic,
-      baseScope,
       createSocket(url) {
         const ws = new WsCtor(url, ['mqtt'])
         ws.binaryType = 'arraybuffer'
@@ -401,7 +348,7 @@ export function mqttSignaling(options: MqttSignalingOptions = {}): Signaling {
             onPublish(msg) {
               if (!subscribed) return
               if (msg.topic === roomTopic || msg.topic === inboxTopic) {
-                void handlePayload(msg.topic, msg.payload)
+                handlePayload(msg.topic, msg.payload)
               }
             },
             onError() {
@@ -423,26 +370,32 @@ export function mqttSignaling(options: MqttSignalingOptions = {}): Signaling {
       },
       onSweep(now, hasReadySockets) {
         presence.prune(now)
-        replayGuard.prune(now)
+        envelope.prune(now)
         if (hasReadySockets) void publishRaw({ type: 'heartbeat' })
       },
       sendSignal(to, signal) {
         void publishRaw({ type: 'signal', to, signal })
       },
-      buildPlainBye: (byeJson) =>
-        roomTopic ? buildPublish(roomTopic, encoder.encode(byeJson)) : undefined,
-      buildEncryptedBye: (boxed) => (roomTopic ? buildPublish(roomTopic, boxed) : undefined),
-      byeAad: () => roomTopic || undefined,
-      shutdownSocket(ws, byeFrame) {
-        try {
-          if (ws.readyState === wsOpen) {
-            if (byeFrame) ws.send(byeFrame)
-            ws.send(disconnectPkt)
-          }
-          ws.close()
-        } catch {
-          // Ignore shutdown errors.
+      onClose(allSockets, readySockets) {
+        const readySet = new Set(readySockets)
+        for (const ws of allSockets) {
+          if (!readySet.has(ws)) shutdownSocket(ws)
         }
+        envelope.flushBye({
+          aad: roomTopic || undefined,
+          hasReadyTargets: readySockets.length > 0,
+          onPlain(byeJson) {
+            const frame = roomTopic ? buildPublish(roomTopic, encoder.encode(byeJson)) : undefined
+            for (const ws of readySockets) shutdownSocket(ws, frame)
+          },
+          onEncrypted(boxed) {
+            const frame = roomTopic ? buildPublish(roomTopic, boxed) : undefined
+            for (const ws of readySockets) shutdownSocket(ws, frame)
+          },
+          onDoneNoBye() {
+            for (const ws of readySockets) shutdownSocket(ws)
+          }
+        })
       }
     })
 

@@ -1,6 +1,7 @@
 import { combineSignaling, withLocalTabsInternal } from './combine.js'
 import { mqttSignaling } from './mqtt.js'
 import { nostrSignaling } from './nostr.js'
+import { normalizeWsRelayUrl, validatePositiveTimeout } from './relay-core.js'
 import {
   observeSignaling,
   type Discovery,
@@ -82,12 +83,6 @@ export interface PublicSignalingOptions {
   onTransportChange?: (event: PublicTransportEvent) => void
 }
 
-function validateTimeoutMs(value: number, label: string): void {
-  if (!Number.isSafeInteger(value) || value <= 0 || value > 2_147_483_647) {
-    throw new RangeError(`Invalid ${label}`)
-  }
-}
-
 function observeTransport(
   adapter: Signaling,
   transport: PublicTransportKind,
@@ -120,19 +115,13 @@ function normalizeWsUrls(raw: string | readonly string[] | undefined): string[] 
   }
   const deduped = new Set<string>()
   for (const item of raw) {
-    if (typeof item !== 'string' || item.length === 0) {
-      throw new TypeError('Invalid WebSocket signaling URL')
-    }
-    let parsed: URL
-    try {
-      parsed = new URL(item)
-    } catch {
-      throw new TypeError('Invalid WebSocket signaling URL')
-    }
-    if (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:') {
-      throw new TypeError('WebSocket signaling URL must use ws: or wss:')
-    }
-    deduped.add(parsed.toString())
+    deduped.add(
+      normalizeWsRelayUrl(
+        item,
+        'Invalid WebSocket signaling URL',
+        'WebSocket signaling URL must use ws: or wss:'
+      )
+    )
     if (deduped.size > maxOptionalWsUrls) {
       throw new RangeError(`Too many wsUrls (max ${maxOptionalWsUrls} unique URLs)`)
     }
@@ -186,8 +175,8 @@ export function publicSignaling(options: PublicSignalingOptions = {}): Signaling
       'publicSignaling requires at least one public relay transport (mqtt or nostr)'
     )
   }
-  validateTimeoutMs(wsHandshakeTimeoutMs, 'wsHandshakeTimeoutMs')
-  validateTimeoutMs(handshakeTimeoutMs, 'handshakeTimeoutMs')
+  validatePositiveTimeout(wsHandshakeTimeoutMs, 'Invalid wsHandshakeTimeoutMs')
+  validatePositiveTimeout(handshakeTimeoutMs, 'Invalid handshakeTimeoutMs')
 
   const normalizedWsUrls = normalizeWsUrls(wsUrls)
   const adapters: Signaling[] = []
