@@ -333,8 +333,8 @@ export function createSetupController({
     input.type = show ? 'text' : 'password'
     el('togglePassword').setAttribute('aria-pressed', String(show))
     el('togglePassword').setAttribute('aria-label', show ? 'Hide password' : 'Show password')
-    el('eyeOpen').hidden = show
-    el('eyeClosed').hidden = !show
+    el('eyeOpen').toggleAttribute('hidden', show)
+    el('eyeClosed').toggleAttribute('hidden', !show)
   }
 
   el('regenPassword').onclick = () => {

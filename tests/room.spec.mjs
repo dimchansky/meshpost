@@ -20,6 +20,16 @@ const library = (
 const origin = `http://127.0.0.1:${process.env.MESHPOST_TEST_PORT ?? '4174'}`
 const file = new URL('../dist/playground.html', import.meta.url).href
 
+async function leavePlayground(page) {
+  const btn = page.locator('#leave')
+  await btn.click()
+  if (await btn.isVisible()) {
+    if ((await btn.textContent())?.trim() === 'Confirm leave?') {
+      await btn.click()
+    }
+  }
+}
+
 async function peer(context, name, opts = {}) {
   const {
     loseAnswer = false,
@@ -479,6 +489,9 @@ test('playground auto-generates password, shares display names via profile chann
       'joined'
     )
     await alice.locator('#leave').click()
+    await expect(alice.locator('#leave')).toHaveText('Confirm leave?')
+    await expect(alice.locator('#cancelLeave')).toBeVisible()
+    await alice.locator('#leave').click()
     await expect(bob.locator('#messages .msg-system', { hasText: 'left' }).first()).toContainText(
       'Alice ('
     )
@@ -563,7 +576,7 @@ test('standalone HTML connects isolated profiles using only pasted text and no c
     }
     const contact = await a.locator('#contact').inputValue()
     await apply(b, contact.replace('manual-test', 'different-room'))
-    await expect(b.locator('#error')).toContainText('Wrong room')
+    await expect(b.locator('#manualError')).toContainText('Wrong room')
     await apply(b, contact)
     const used = new Set()
     await expect
@@ -1225,6 +1238,7 @@ test('playground collaborative canvas syncs strokes, clear mine, late-join snaps
     await expect(a.locator('#clearAll')).toBeEnabled()
 
     // Clear mine on A removes only left-half ink on both peers, preserving B's right-half ink.
+    await a.locator('#canvasMoreBtn').click()
     await a.locator('#clearMine').click()
     await expect.poll(() => inkPixels(a, 'left')).toBe(0)
     await expect.poll(() => inkPixels(b, 'left')).toBe(0)
@@ -1241,9 +1255,11 @@ test('playground collaborative canvas syncs strokes, clear mine, late-join snaps
     await expect.poll(() => inkPixels(c, 'right')).toBeGreaterThan(20)
     expect(await inkPixels(c, 'left')).toBe(0)
 
-    // Clear all requires two-step confirmation and then clears canvases for everyone.
+    // Clear all requires two-step confirmation with explicit Cancel and then clears canvases for everyone.
+    await a.locator('#canvasMoreBtn').click()
     await a.locator('#clearAll').click()
     await expect(a.locator('#clearAll')).toHaveText('Confirm clear?')
+    await expect(a.locator('#cancelClearAll')).toBeVisible()
     expect(await inkPixels(a, 'right')).toBeGreaterThan(20)
     await a.locator('#clearAll').click()
     await expect.poll(() => inkPixels(a, 'right')).toBe(0)
@@ -2913,6 +2929,7 @@ test('playground pro UX: stroke undo/redo sync, brush color/size, inline rename,
   }
 
   // Pick Red color + Large brush on A and draw two strokes on the left half; B draws on the right.
+  await a.locator('#colorMenuBtn').click()
   await a.getByRole('button', { name: 'Brush color Red' }).click()
   await a.getByRole('button', { name: 'Large brush' }).click()
   await stroke(a, 0.1, 0.25, 0.35, 0.25)
@@ -2941,6 +2958,7 @@ test('playground pro UX: stroke undo/redo sync, brush color/size, inline rename,
   await expect.poll(() => inkPixels(b, 'left')).toBeGreaterThan(20)
 
   // Single click (no drag) on canvas leaves a dot and can be undone cleanly.
+  await a.locator('#canvasMoreBtn').click()
   await a.locator('#clearMine').click()
   await expect.poll(() => inkPixels(a, 'left')).toBe(0)
   const fieldBox = await a.locator('#field').boundingBox()
@@ -5187,8 +5205,11 @@ test('Step 6: stream tags (0-RTT, mid-session, glare), createVoice tag isolation
     .poll(() => u1.evaluate(() => window.__switchedDevices))
     .toEqual(['studio-mic', 'headset-mic'])
 
-  // u2 sees 🔊 on u1's pill, inspects u1 -> sets volume to 35% and clicks Mute -> pill shows 🔇!
-  await expect(u2.locator('#peerList button[data-peer-id]')).toContainText('🔊')
+  // u2 sees live audio SVG badge on u1's pill, inspects u1 -> sets volume to 35% and clicks Mute -> muted SVG badge!
+  await expect(u2.locator('#peerList button[data-peer-id]')).toHaveAttribute(
+    'data-audio-state',
+    'live'
+  )
   await u2.locator('#peerList button[data-peer-id]').click()
   await expect(u2.locator('#peerDetails')).toBeVisible()
   await u2.locator('#peerVolume').evaluate((el) => {
@@ -5203,10 +5224,13 @@ test('Step 6: stream tags (0-RTT, mid-session, glare), createVoice tag isolation
   await u2.locator('#mutePeerBtn').click()
   await expect(u2.locator('#mutePeerBtn')).toHaveText('Unmute')
   await expect(u2.locator('#mutePeerBtn')).toHaveAttribute('aria-pressed', 'true')
-  await expect(u2.locator('#peerList button[data-peer-id]')).toContainText('🔇')
+  await expect(u2.locator('#peerList button[data-peer-id]')).toHaveAttribute(
+    'data-audio-state',
+    'muted'
+  )
   expect(await u2.evaluate(() => document.querySelector('audio').muted)).toBe(true)
 
-  await Promise.all([u1.locator('#leave').click(), u2.locator('#leave').click()])
+  await Promise.all([leavePlayground(u1), leavePlayground(u2)])
   await Promise.all([u1.close(), u2.close()])
 })
 
@@ -5783,7 +5807,7 @@ test('ws-worker zombie eviction + token bucket and Playground hosted Cloudflare 
     await expect(pB.locator('#status')).toContainText('Connected peers: 1')
     expect(wsConnections).toBe(2)
 
-    await Promise.all([pA.locator('#leave').click(), pB.locator('#leave').click()])
+    await Promise.all([leavePlayground(pA), leavePlayground(pB)])
 
     // Subtest B: Hosted Cloudflare WS rejects (1013) -> zero reconnect storm and zero 'signaling-error' spam!
     rejectHostedWs = true
@@ -5848,7 +5872,7 @@ test('ws-worker zombie eviction + token bucket and Playground hosted Cloudflare 
     await new Promise((r) => setTimeout(r, 900))
     expect(wsConnections).toBe(2)
 
-    await Promise.all([pA.locator('#leave').click(), pB.locator('#leave').click()])
+    await Promise.all([leavePlayground(pA), leavePlayground(pB)])
     await Promise.all([pA.close(), pB.close()])
   } finally {
     await Promise.all([ctxA.close(), ctxB.close(), nostrRelay.close()])
@@ -7373,4 +7397,79 @@ test('v0.6.0 examples: minimal-chat.html zero-build importmap E2E and headless-b
   // 3. Verify examples/headless-bot.mjs parses cleanly as Node ESM
   const botPath = fileURLToPath(new URL('../examples/headless-bot.mjs', import.meta.url))
   execFileSync(process.execPath, ['--check', botPath], { stdio: 'pipe' })
+})
+
+test('playground studio UX: invite guest card, Mesh Inspector, shortcuts popover, undoable Clear mine & Leave confirm', async ({
+  browser
+}) => {
+  const ctxA = await browser.newContext()
+  const ctxB = await browser.newContext()
+  try {
+    const a = await ctxA.newPage()
+    await a.goto(origin + '/')
+    await a.locator('#displayName').fill('Host')
+    await a.locator('#name').fill('studio-ux-' + Date.now())
+    await a.locator('#joinBtn').click()
+
+    // Calm guest defaults: chat empty state visible, protocol pills hidden, short Verified ID shown, waiting dot
+    await expect(a.locator('#chatEmpty')).toBeVisible()
+    await expect(a.locator('.pill-tag').first()).toBeHidden()
+    await expect(a.locator('#statusDot')).toHaveClass(/waiting/)
+    await expect(a.locator('#myId')).toContainText('✓ ID ')
+    expect((await a.locator('#myId').textContent()).trim().startsWith('✓ ID ')).toBe(true)
+
+    // Mesh Inspector reveals protocol pills and full 36-char session UUID
+    await a.locator('#inspectorToggle').click()
+    await expect(a.locator('#inspectorToggle')).toHaveAttribute('aria-pressed', 'true')
+    await expect(a.locator('.pill-tag').first()).toBeVisible()
+    await expect(a.locator('#myId')).toContainText('Session ')
+    await a.locator('#inspectorToggle').click()
+    await expect(a.locator('.pill-tag').first()).toBeHidden()
+
+    // Keyboard shortcuts popover opens and closes on Escape
+    await a.locator('#shortcutsBtn').click()
+    await expect(a.locator('#shortcutsPopover')).toBeVisible()
+    await a.keyboard.press('Escape')
+    await expect(a.locator('#shortcutsPopover')).toBeHidden()
+
+    // Invite link opens focused guest welcome card hiding room/password/advanced behind "Edit room settings"
+    const inviteHref = await a.locator('#invite').getAttribute('href')
+    const b = await ctxB.newPage()
+    await b.goto(inviteHref)
+    await expect(b.locator('#inviteBanner')).toBeVisible()
+    await expect(b.locator('#roomSettingsFields')).toBeHidden()
+    await b.locator('#toggleInviteSettings').click()
+    await expect(b.locator('#roomSettingsFields')).toBeVisible()
+    await b.locator('#displayName').fill('Guest')
+    await b.locator('#joinBtn').click()
+
+    await expect(a.locator('#status')).toContainText('Connected peers: 1')
+    await expect(a.locator('#statusDot')).toHaveClass(/connected/)
+    await expect(a.locator('#chatEmpty')).toBeHidden()
+
+    // Draw, Clear mine via More menu, then restore via Redo!
+    const box = await a.locator('#field').boundingBox()
+    await a.mouse.move(box.x + box.width * 0.2, box.y + box.height * 0.3)
+    await a.mouse.down()
+    await a.mouse.move(box.x + box.width * 0.45, box.y + box.height * 0.6, { steps: 5 })
+    await a.mouse.up()
+    await a.locator('#canvasMoreBtn').click()
+    await a.locator('#clearMine').click()
+    await expect(a.locator('#redoStroke')).toBeEnabled()
+    await a.locator('#redoStroke').click()
+    await expect(a.locator('#undoStroke')).toBeEnabled()
+
+    // Leave room confirmation can be cancelled cleanly and confirmed on second click
+    await a.locator('#leave').click()
+    await expect(a.locator('#leave')).toHaveText('Confirm leave?')
+    await expect(a.locator('#cancelLeave')).toBeVisible()
+    await a.locator('#cancelLeave').click()
+    await expect(a.locator('#leave')).toHaveText('Leave room')
+    await expect(a.locator('#session')).toBeVisible()
+    await leavePlayground(a)
+    await expect(a.locator('#setupCard')).toBeVisible()
+    await leavePlayground(b)
+  } finally {
+    await Promise.all([ctxA.close(), ctxB.close()])
+  }
 })

@@ -114,8 +114,8 @@ function clearUnread() {
 function applyTheme(dark) {
   document.documentElement.dataset.theme = dark ? 'dark' : 'light'
   const btn = el('themeToggle')
-  el('iconMoon').hidden = dark
-  el('iconSun').hidden = !dark
+  el('iconMoon').toggleAttribute('hidden', dark)
+  el('iconSun').toggleAttribute('hidden', !dark)
   btn.setAttribute('aria-label', dark ? 'Switch to light mode' : 'Switch to dark mode')
   btn.title = dark ? 'Switch to light theme' : 'Switch to dark theme'
   chat?.refreshThemeColors()
