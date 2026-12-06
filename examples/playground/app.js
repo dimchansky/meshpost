@@ -5,7 +5,7 @@ import { createPlaygroundCanvas } from './canvas.js'
 import { createChatController } from './chat.js'
 import { sanitizeName } from './codec.js'
 import { connectMesh, createIdentityStore, fetchTurnCredentials, maxFileBytes } from './mesh.js'
-import { createPeersController } from './peers.js'
+import { createPeersController, summarizeTransports } from './peers.js'
 import {
   canEncryptSignaling,
   clearSession,
@@ -33,8 +33,33 @@ let connectAbort = null
 let roomJoinedAt = 0
 
 const identityStore = createIdentityStore({ key: 'meshpost-identity' })
-const joinNotices = new Map()
-const joinNoticeTimers = new Map()
+const transportStates = new Map()
+
+function renderTransportBadge() {
+  const badge = el('transportBadge')
+  const summary = !mesh || mesh.manual ? null : summarizeTransports(transportStates)
+  if (!summary) {
+    badge.hidden = true
+    badge.textContent = ''
+    badge.removeAttribute('title')
+    badge.classList.remove('degraded')
+    return
+  }
+  badge.textContent = summary.text
+  badge.title = summary.title
+  badge.classList.toggle('degraded', summary.degraded)
+  badge.hidden = false
+}
+
+function recordTransport(ev) {
+  transportStates.set(ev.transport + (ev.url ? ':' + ev.url : ''), ev)
+  renderTransportBadge()
+}
+
+function clearTransports() {
+  transportStates.clear()
+  renderTransportBadge()
+}
 
 function peerColor(peerId) {
   const key = (mesh && (peerId === mesh.id ? mesh.userId : mesh.peerUserId(peerId))) || peerId
@@ -83,12 +108,14 @@ const chat = createChatController({
   maxFileBytes
 })
 
+const isLightboxOpen = () => Boolean(el('lightbox')?.open)
+
 const voice = createVoiceController({
   voiceBtn: el('voiceToggle'),
   stopMicBtn: el('stopMic'),
   micSelect: el('micSelect'),
   audioUnlockBtn: el('audioUnlock'),
-  getMesh: () => mesh,
+  isShortcutBlocked: isLightboxOpen,
   onStatusMessage: chat.appendSystemMessage,
   onChange: () => {
     if (mesh) {
@@ -115,14 +142,14 @@ const canvas = createPlaygroundCanvas({
   getPeerIds: () => mesh?.peers ?? [],
   getMaxDrawPayloadBytes: () => mesh?.maxDrawPayloadBytes ?? 16_300,
   getRoomName: () => el('roomTitle').textContent || 'meshpost',
-  isShortcutBlocked: () => Boolean(el('lightbox')?.open),
+  isShortcutBlocked: isLightboxOpen,
   peerLabel,
   peerColor,
   onMoveCursor: (pos) => mesh?.cursors.set(pos),
   onSendRipple: (point) => mesh?.sendRipple(point),
-  onToolChange: () => {
+  onToolChange: (toolState) => {
     syncMyPresence()
-    if (mesh) peers.renderPeers()
+    if (mesh) peers.updateSelfToolSwatch(toolState)
   },
   onSendDraw: (op) => mesh?.sendDraw(op)
 })
@@ -131,15 +158,15 @@ const peers = createPeersController({
   el,
   getMesh: () => mesh,
   getMyName: () => myName,
-  setMyName: (name) => {
-    myName = name
-  },
   getToolState: () => canvas.getToolState(),
-  syncMyPresence,
-  updateSelfCanvasLabel: (id) => canvas.updatePeerLabel(id),
   peerLabel,
-  voice,
-  onRenderChatTargets: chat.renderTargetSelect,
+  onRename: (nextName) => {
+    myName = nextName
+    el('displayName').value = nextName
+    saveName(nextName)
+    syncMyPresence()
+    peers.renderPeers()
+  },
   onSelectDirectTarget: chat.setDirectTarget
 })
 
@@ -170,7 +197,7 @@ function renderStatus() {
     el('status').textContent = 'Connecting to discovery...'
   }
 
-  peers.renderTransportBadge()
+  renderTransportBadge()
   peers.renderPeers()
   if (mesh.manual) setup.renderRecipients()
 }
@@ -251,7 +278,7 @@ async function connectRoom(nameOverride) {
     const identity = await setup.ensureIdentity().catch(() => undefined)
     if (controller.signal.aborted) return
 
-    peers.clearTransports()
+    clearTransports()
     roomJoinedAt = performance.now()
     nextMesh = connectMesh(
       {
@@ -270,7 +297,7 @@ async function connectRoom(nameOverride) {
       {
         onManualOutgoing: setup.handleManualOutgoing,
         onSignalingChange: renderStatus,
-        onTransportChange: peers.recordTransport,
+        onTransportChange: recordTransport,
         onError: (err) => handleRoomError(err, Boolean(turnConfig)),
         onPeerJoin(peerId) {
           canvas.markPeerJoin(peerId)
@@ -279,43 +306,24 @@ async function connectRoom(nameOverride) {
           if (!mesh?.manual && elapsedMs < 30_000) peers.recordPeerConnect(peerId, elapsedMs)
           const snapshot = canvas.getMySnapshot()
           if (snapshot) void mesh?.sendSnapshot(snapshot, peerId)
-          clearTimeout(joinNoticeTimers.get(peerId))
-          joinNoticeTimers.set(
-            peerId,
-            setTimeout(() => {
-              joinNoticeTimers.delete(peerId)
-              if (mesh && mesh.peers.includes(peerId) && !joinNotices.has(peerId)) {
-                joinNotices.set(peerId, chat.appendSystemMessage(peerLabel(peerId) + ' joined'))
-              }
-            }, 150)
-          )
+          chat.announcePeerJoin(peerId)
+          chat.renderTargetSelect()
           renderStatus()
           peers.scheduleInitialStats()
         },
         onPeerLeave(peerId) {
           const label = peerLabel(peerId)
-          clearTimeout(joinNoticeTimers.get(peerId))
-          joinNoticeTimers.delete(peerId)
-          joinNotices.delete(peerId)
           canvas.removePeer(peerId)
           peers.onPeerLeave(peerId)
-          chat.onPeerLeave(peerId)
+          chat.onPeerLeave(peerId, label)
           chat.appendSystemMessage(label + ' left')
           renderStatus()
         },
         onPresenceChange(peerId, next, _prev, reason) {
           if (reason === 'leave') return
           canvas.updatePeerLabel(peerId)
-          if (next) {
-            if (joinNoticeTimers.has(peerId)) {
-              clearTimeout(joinNoticeTimers.get(peerId))
-              joinNoticeTimers.delete(peerId)
-              joinNotices.set(peerId, chat.appendSystemMessage(peerLabel(peerId) + ' joined'))
-            } else {
-              const notice = joinNotices.get(peerId)
-              if (notice && notice.isConnected) notice.textContent = peerLabel(peerId) + ' joined'
-            }
-          }
+          if (next) chat.refreshPeerJoin(peerId)
+          chat.renderTargetSelect()
           peers.renderPeers()
         },
         onCursorChange: (peerId, next) => canvas.handleRemoteCursor(peerId, next),
@@ -403,6 +411,7 @@ async function connectRoom(nameOverride) {
     el('message').focus()
     canvas.resize()
     canvas.updateButtons()
+    chat.renderTargetSelect()
     peers.startStatsPolling()
     renderStatus()
   } catch (error) {
@@ -410,6 +419,7 @@ async function connectRoom(nameOverride) {
       voice.reset()
       nextMesh.leave()
       if (mesh === nextMesh) mesh = null
+      clearTransports()
       el('turnBadge').hidden = true
       setup.resetSessionUi()
       el('setupCard').hidden = false
@@ -435,9 +445,7 @@ function leaveRoom() {
   mesh.leave()
   mesh = null
   clearUnread()
-  for (const timer of joinNoticeTimers.values()) clearTimeout(timer)
-  joinNoticeTimers.clear()
-  joinNotices.clear()
+  clearTransports()
   peers.reset()
   chat.reset()
   setup.resetSessionUi()

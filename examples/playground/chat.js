@@ -8,6 +8,9 @@ import {
   sanitizeFileName
 } from './codec.js'
 
+const maxRetainedMessages = 50
+const maxRetainedBlobBytes = 32 * 1024 * 1024
+
 export function createChatController({
   el,
   getMesh,
@@ -17,10 +20,16 @@ export function createChatController({
   maxFileBytes
 }) {
   let directTarget = null
-  let incomingTransferPeer = null
-  let incomingTransferTimer
+  let directTargetOffline = false
+  let directTargetOfflineLabel = ''
+  let nextTransferSeq = 0
   let lightboxUrl = null
-  const messageObjectUrls = new WeakMap()
+  let retainedBlobBytes = 0
+
+  const activeTransfers = new Map() // key -> { label, pct, timer? }
+  const joinNotices = new Map() // peerId -> <li>
+  const joinNoticeTimers = new Map() // peerId -> timer
+  const messageBlobs = new WeakMap() // <li> -> { url, bytes }
   const activeObjectUrls = new Set()
 
   function resetLightboxDom() {
@@ -40,53 +49,92 @@ export function createChatController({
     const dl = el('lightboxDownload')
     dl.href = blobUrl
     dl.download = name
-    if (typeof dialog.showModal === 'function') {
-      if (!dialog.open) dialog.showModal()
-    } else {
-      dialog.setAttribute('open', '')
-    }
+    if (!dialog.open) dialog.showModal()
   }
 
   function closeLightbox() {
     const dialog = el('lightbox')
-    if (dialog.open) {
-      if (typeof dialog.close === 'function') dialog.close()
-      else dialog.removeAttribute('open')
-    }
-    resetLightboxDom()
+    if (dialog.open) dialog.close()
+    else resetLightboxDom()
   }
 
-  function showTransferProgress(label, pct) {
-    const clamped = Math.max(0, Math.min(100, pct))
-    el('transferLabel').textContent = label
+  function renderTransferBar() {
+    const statusEl = el('transferStatus')
+    if (activeTransfers.size === 0) {
+      statusEl.hidden = true
+      el('transferLabel').textContent = ''
+      el('transferFill').style.width = '0%'
+      el('transferBar').setAttribute('aria-valuenow', '0')
+      return
+    }
+    // Display the most recently updated transfer, noting if others run concurrently.
+    let latest = null
+    for (const entry of activeTransfers.values()) latest = entry
+    const clamped = Math.max(0, Math.min(100, latest.pct))
+    const suffix = activeTransfers.size > 1 ? ` (+${activeTransfers.size - 1} more)` : ''
+    el('transferLabel').textContent = latest.label + suffix
     el('transferFill').style.width = clamped + '%'
     el('transferBar').setAttribute('aria-valuenow', String(clamped))
-    el('transferStatus').hidden = false
+    statusEl.hidden = false
   }
 
-  function hideTransferProgress() {
-    clearTimeout(incomingTransferTimer)
-    incomingTransferTimer = undefined
-    incomingTransferPeer = null
-    el('transferStatus').hidden = true
-    el('transferLabel').textContent = ''
-    el('transferFill').style.width = '0%'
-    el('transferBar').setAttribute('aria-valuenow', '0')
+  function upsertTransfer(key, label, pct, timeoutMs) {
+    const prev = activeTransfers.get(key)
+    if (prev?.timer) clearTimeout(prev.timer)
+    const entry = { label, pct }
+    if (timeoutMs) {
+      entry.timer = setTimeout(() => clearTransfer(key), timeoutMs)
+    }
+    // Re-insert so iteration order keeps most recent last.
+    activeTransfers.delete(key)
+    activeTransfers.set(key, entry)
+    renderTransferBar()
+  }
+
+  function clearTransfer(key) {
+    const entry = activeTransfers.get(key)
+    if (!entry) return
+    if (entry.timer) clearTimeout(entry.timer)
+    activeTransfers.delete(key)
+    renderTransferBar()
+  }
+
+  function clearAllTransfers() {
+    for (const entry of activeTransfers.values()) {
+      if (entry.timer) clearTimeout(entry.timer)
+    }
+    activeTransfers.clear()
+    renderTransferBar()
+  }
+
+  function revokeMessageBlob(node) {
+    const blob = messageBlobs.get(node)
+    if (!blob) return
+    if (blob.url === lightboxUrl) closeLightbox()
+    URL.revokeObjectURL(blob.url)
+    activeObjectUrls.delete(blob.url)
+    retainedBlobBytes = Math.max(0, retainedBlobBytes - blob.bytes)
+    messageBlobs.delete(node)
   }
 
   function pruneMessages() {
     const list = el('messages')
-    while (list.children.length > 50) {
+    while (list.children.length > maxRetainedMessages) {
       const old = list.lastChild
       if (!old) break
-      const url = messageObjectUrls.get(old)
-      if (url) {
-        if (url === lightboxUrl) closeLightbox()
-        URL.revokeObjectURL(url)
-        activeObjectUrls.delete(url)
-        messageObjectUrls.delete(old)
-      }
+      revokeMessageBlob(old)
       old.remove()
+    }
+    // Enforce total retained Blob memory budget by evicting oldest file blobs first.
+    if (retainedBlobBytes > maxRetainedBlobBytes) {
+      for (let node = list.lastChild; node && retainedBlobBytes > maxRetainedBlobBytes; ) {
+        const prev = node.previousSibling
+        if (messageBlobs.has(node)) {
+          revokeMessageBlob(node)
+          node.remove()
+        }
+        node = prev
+      }
     }
   }
 
@@ -130,12 +178,14 @@ export function createChatController({
     item.className = 'msg' + (mine ? ' mine' : '') + (direct ? ' direct' : '')
     const wrap = document.createElement('div')
     wrap.className = 'msg-file'
-    const safeType = safePreviewTypes.has(type) ? type : 'application/octet-stream'
+    const isPreview = safePreviewTypes.has(type)
+    const safeType = isPreview ? type : 'application/octet-stream'
     const blobUrl = URL.createObjectURL(new Blob([data], { type: safeType }))
     activeObjectUrls.add(blobUrl)
-    messageObjectUrls.set(item, blobUrl)
+    retainedBlobBytes += data.byteLength
+    messageBlobs.set(item, { url: blobUrl, bytes: data.byteLength })
 
-    if (safePreviewTypes.has(safeType)) {
+    if (isPreview) {
       const imgBtn = document.createElement('button')
       imgBtn.type = 'button'
       imgBtn.className = 'msg-img-btn'
@@ -143,6 +193,8 @@ export function createChatController({
       imgBtn.setAttribute('aria-label', 'View ' + name + ' full size')
       const img = document.createElement('img')
       img.className = 'msg-img'
+      img.loading = 'lazy'
+      img.decoding = 'async'
       img.src = blobUrl
       img.alt = name
       imgBtn.append(img)
@@ -166,19 +218,55 @@ export function createChatController({
     const select = el('chatTargetSelect')
     const bar = el('chatTargetBar')
     const peers = mesh ? mesh.peers : []
-    if (directTarget && !peers.includes(directTarget)) directTarget = null
-    const current = directTarget ?? ''
-    select.replaceChildren(new Option('Everyone', ''))
-    for (const peerId of peers) {
-      select.add(new Option(peerLabel(peerId), peerId))
+
+    if (directTarget && peers.includes(directTarget)) {
+      directTargetOffline = false
+      directTargetOfflineLabel = ''
+    } else if (directTarget && !directTargetOffline) {
+      directTargetOffline = true
+      directTargetOfflineLabel = directTarget.slice(0, 8)
     }
-    select.value = current
+
+    const desired = [['', 'Everyone']]
+    for (const peerId of peers) {
+      desired.push([peerId, peerLabel(peerId)])
+    }
+    if (directTarget && directTargetOffline) {
+      desired.push([directTarget, directTargetOfflineLabel + ' (offline)'])
+    }
+
+    // Diff options in-place so an open native <select> menu is never closed unnecessarily.
+    let changed = select.options.length !== desired.length
+    if (!changed) {
+      for (let i = 0; i < desired.length; i++) {
+        const opt = select.options[i]
+        if (opt.value !== desired[i][0] || opt.textContent !== desired[i][1]) {
+          changed = true
+          break
+        }
+      }
+    }
+    if (changed) {
+      select.replaceChildren(...desired.map(([val, label]) => new Option(label, val)))
+    }
+    const nextValue = directTarget ?? ''
+    if (select.value !== nextValue) select.value = nextValue
     bar.classList.toggle('private-mode', Boolean(directTarget))
+  }
+
+  function guardOfflineDirectTarget() {
+    if (!directTarget || !directTargetOffline) return false
+    appendSystemMessage(
+      'Recipient ' + directTargetOfflineLabel + ' left — switch to another peer or Everyone',
+      true
+    )
+    return true
   }
 
   async function sendSharedFile(file) {
     const activeMesh = getMesh()
     if (!file || !activeMesh) return
+    if (guardOfflineDirectTarget()) return
     if (file.size > maxFileBytes) {
       appendSystemMessage('File is too large (max ' + formatBytes(maxFileBytes) + ')', true)
       return
@@ -196,15 +284,29 @@ export function createChatController({
       return
     }
     if (getMesh() !== activeMesh) return
-    showTransferProgress('Sending ' + cleanName + '… 0%', 0)
+    if (target && !activeMesh.peers.includes(target)) {
+      directTargetOffline = true
+      directTargetOfflineLabel = directTargetOfflineLabel || target.slice(0, 8)
+      renderTargetSelect()
+      guardOfflineDirectTarget()
+      return
+    }
+
+    const transferKey = 'out:' + ++nextTransferSeq
+    const recipientCount = target ? 1 : Math.max(1, activeMesh.peers.length)
+    const sentByPeer = new Map()
+    upsertTransfer(transferKey, 'Sending ' + cleanName + '… 0%', 0)
     try {
       const results = await activeMesh.sendFile(envelope, {
         ...(target ? { to: target } : {}),
-        onProgress(_peerId, sentBytes, totalBytes) {
+        onProgress(peerId, sentBytes, totalBytes) {
           if (getMesh() !== activeMesh) return
-          const pct =
-            totalBytes > 0 ? Math.min(100, Math.round((sentBytes / totalBytes) * 100)) : 100
-          showTransferProgress('Sending ' + cleanName + '… ' + pct + '%', pct)
+          sentByPeer.set(peerId, sentBytes)
+          let sum = 0
+          for (const v of sentByPeer.values()) sum += v
+          const denom = totalBytes * Math.max(recipientCount, sentByPeer.size)
+          const pct = denom > 0 ? Math.min(100, Math.round((sum / denom) * 100)) : 100
+          upsertTransfer(transferKey, 'Sending ' + cleanName + '… ' + pct + '%', pct)
         }
       })
       if (getMesh() !== activeMesh) return
@@ -225,8 +327,15 @@ export function createChatController({
         mine: true,
         direct: Boolean(target)
       })
+    } catch (error) {
+      if (getMesh() === activeMesh) {
+        appendSystemMessage(
+          'Could not send "' + cleanName + '": ' + (error?.message || 'transfer failed'),
+          true
+        )
+      }
     } finally {
-      if (getMesh() === activeMesh) hideTransferProgress()
+      if (getMesh() === activeMesh) clearTransfer(transferKey)
     }
   }
 
@@ -235,6 +344,7 @@ export function createChatController({
     const mesh = getMesh()
     const text = el('message').value.trim()
     if (!text || !mesh) return
+    if (guardOfflineDirectTarget()) return
     const results = directTarget ? mesh.sendDirect(text, directTarget) : mesh.sendChat(text)
     const accepted = [...results.values()].filter((status) => status === 'accepted').length
     const meta = directTarget
@@ -273,10 +383,11 @@ export function createChatController({
     if (!chatPanel.contains(event.relatedTarget)) chatPanel.classList.remove('drag-over')
   })
   chatPanel.addEventListener('drop', (event) => {
-    event.preventDefault()
     chatPanel.classList.remove('drag-over')
     const file = event.dataTransfer?.files?.[0]
-    if (file && getMesh()) void sendSharedFile(file)
+    if (!file) return
+    event.preventDefault()
+    if (getMesh()) void sendSharedFile(file)
   })
   chatPanel.addEventListener('paste', (event) => {
     if (!getMesh()) return
@@ -296,8 +407,18 @@ export function createChatController({
   })
 
   el('chatTargetSelect').onchange = () => {
-    directTarget = el('chatTargetSelect').value || null
-    el('chatTargetBar').classList.toggle('private-mode', Boolean(directTarget))
+    const next = el('chatTargetSelect').value || null
+    const mesh = getMesh()
+    if (next && mesh && mesh.peers.includes(next)) {
+      directTarget = next
+      directTargetOffline = false
+      directTargetOfflineLabel = ''
+    } else if (!next) {
+      directTarget = null
+      directTargetOffline = false
+      directTargetOfflineLabel = ''
+    }
+    renderTargetSelect()
     el('message').focus()
   }
 
@@ -311,8 +432,38 @@ export function createChatController({
     appendSystemMessage,
     appendMessage,
     renderTargetSelect,
+    announcePeerJoin(peerId) {
+      clearTimeout(joinNoticeTimers.get(peerId))
+      joinNoticeTimers.set(
+        peerId,
+        setTimeout(() => {
+          joinNoticeTimers.delete(peerId)
+          const mesh = getMesh()
+          if (mesh && mesh.peers.includes(peerId) && !joinNotices.has(peerId)) {
+            joinNotices.set(peerId, appendSystemMessage(peerLabel(peerId) + ' joined'))
+          }
+        }, 150)
+      )
+    },
+    refreshPeerJoin(peerId) {
+      if (joinNoticeTimers.has(peerId)) {
+        clearTimeout(joinNoticeTimers.get(peerId))
+        joinNoticeTimers.delete(peerId)
+        joinNotices.set(peerId, appendSystemMessage(peerLabel(peerId) + ' joined'))
+        return
+      }
+      const notice = joinNotices.get(peerId)
+      if (!notice) return
+      if (!notice.isConnected) {
+        joinNotices.delete(peerId)
+        return
+      }
+      notice.textContent = peerLabel(peerId) + ' joined'
+    },
     setDirectTarget(peerId) {
       directTarget = peerId
+      directTargetOffline = false
+      directTargetOfflineLabel = ''
       renderTargetSelect()
       el('message').focus()
     },
@@ -321,10 +472,8 @@ export function createChatController({
         progress.totalBytes > 0
           ? Math.min(100, Math.round((progress.receivedBytes / progress.totalBytes) * 100))
           : 100
-      incomingTransferPeer = peerId
-      clearTimeout(incomingTransferTimer)
-      incomingTransferTimer = setTimeout(hideTransferProgress, 10_000)
-      showTransferProgress(
+      upsertTransfer(
+        'in:' + peerId,
         'Receiving from ' +
           peerLabel(peerId) +
           '… ' +
@@ -332,13 +481,12 @@ export function createChatController({
           '% (' +
           formatBytes(progress.totalBytes) +
           ')',
-        pct
+        pct,
+        10_000
       )
     },
     handleIncomingFile(peerId, bytes) {
-      if (incomingTransferPeer === peerId || incomingTransferPeer === null) {
-        hideTransferProgress()
-      }
+      clearTransfer('in:' + peerId)
       const decoded = decodeFileEnvelope(bytes)
       if (!decoded) return
       appendFileMessage({
@@ -355,16 +503,29 @@ export function createChatController({
       })
       markUnread()
     },
-    onPeerLeave(peerId) {
-      if (directTarget === peerId) directTarget = null
-      if (incomingTransferPeer === peerId) hideTransferProgress()
+    onPeerLeave(peerId, label) {
+      clearTimeout(joinNoticeTimers.get(peerId))
+      joinNoticeTimers.delete(peerId)
+      joinNotices.delete(peerId)
+      clearTransfer('in:' + peerId)
+      if (directTarget === peerId) {
+        directTargetOffline = true
+        directTargetOfflineLabel = label || peerId.slice(0, 8)
+      }
+      renderTargetSelect()
     },
     reset() {
       directTarget = null
+      directTargetOffline = false
+      directTargetOfflineLabel = ''
+      for (const timer of joinNoticeTimers.values()) clearTimeout(timer)
+      joinNoticeTimers.clear()
+      joinNotices.clear()
       closeLightbox()
       for (const url of activeObjectUrls) URL.revokeObjectURL(url)
       activeObjectUrls.clear()
-      hideTransferProgress()
+      retainedBlobBytes = 0
+      clearAllTransfers()
       renderTargetSelect()
       el('messages').replaceChildren()
       el('message').value = ''

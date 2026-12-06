@@ -21,6 +21,7 @@ import {
   validateRoomName
 } from '../../examples/playground/session.js'
 import { pickSignaling } from '../../examples/playground/relay.js'
+import { summarizeTransports } from '../../examples/playground/peers.js'
 
 describe('playground/codec: binary codecs, snapshot bounds, and sanitization', () => {
   it('round-trips drawCodec ops, clamps out-of-range coordinates, and rejects malformed frames', () => {
@@ -341,5 +342,46 @@ describe('playground/session & relay: RoomConfig invariants, invites, and transp
     } finally {
       globalThis.BroadcastChannel = prevBC
     }
+  })
+})
+
+describe('playground/peers: summarizeTransports badge reduction & URL sanitization', () => {
+  it('orders online transports, handles degraded states, and strips query tokens from tooltips', () => {
+    assert.equal(summarizeTransports(new Map()), null)
+
+    const wsAndTabs = new Map([
+      ['tabs', { transport: 'tabs', state: 'online' }],
+      [
+        'ws:wss://relay.example/ws?token=super-secret',
+        { transport: 'ws', url: 'wss://relay.example/ws?token=super-secret', state: 'online' }
+      ],
+      ['nostr', { transport: 'nostr', state: 'online' }]
+    ])
+    const res = summarizeTransports(wsAndTabs)
+    assert.equal(res.text, 'WS · Nostr · Tabs')
+    assert.equal(res.degraded, false)
+    assert.ok(res.title.includes('WS (relay.example/ws): online'))
+    assert.ok(!res.title.includes('super-secret'))
+
+    const tabsConnecting = new Map([
+      ['tabs', { transport: 'tabs', state: 'online' }],
+      ['ws', { transport: 'ws', state: 'connecting' }]
+    ])
+    assert.deepEqual(summarizeTransports(tabsConnecting), {
+      text: 'Tabs · Connecting…',
+      title: 'WS: connecting\nTabs: online',
+      degraded: true
+    })
+
+    const tabsOnly = new Map([
+      ['tabs', { transport: 'tabs', state: 'online' }],
+      ['ws', { transport: 'ws', state: 'offline', reason: 'timeout' }]
+    ])
+    assert.equal(summarizeTransports(tabsOnly).text, 'Tabs only')
+    assert.equal(summarizeTransports(tabsOnly).degraded, true)
+
+    const offline = new Map([['ws', { transport: 'ws', state: 'offline' }]])
+    assert.equal(summarizeTransports(offline).text, 'Signaling offline')
+    assert.equal(summarizeTransports(offline).degraded, true)
   })
 })

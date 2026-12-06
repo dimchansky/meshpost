@@ -1,7 +1,6 @@
-// Peer roster pills, transport diagnostics badge, stats polling, RPC ping, inspector, & inline rename.
+// Peer roster pills, transport summary helper, stats polling, RPC ping, inspector, & inline rename.
 
 import { formatBytes, sanitizeName } from './codec.js'
-import { saveName } from './session.js'
 
 const statsPollIntervalMs = 2000
 const transportOrder = ['ws', 'nostr', 'mqtt', 'tabs']
@@ -17,17 +16,65 @@ function sanitizeTransportUrl(raw) {
   }
 }
 
+/** Pure reducer summarizing active signaling transport events for `#transportBadge`. */
+export function summarizeTransports(transportStates) {
+  if (!transportStates || transportStates.size === 0) return null
+  const onlineKinds = new Set()
+  let hasNetworkConnecting = false
+  let hasAnyConnecting = false
+  const lines = []
+  for (const kind of transportOrder) {
+    for (const ev of transportStates.values()) {
+      if (ev.transport !== kind) continue
+      if (ev.state === 'online') onlineKinds.add(kind)
+      if (ev.state === 'connecting') {
+        hasAnyConnecting = true
+        if (kind !== 'tabs') hasNetworkConnecting = true
+      }
+      const host = sanitizeTransportUrl(ev.url)
+      const label = transportLabels[kind] + (host ? ' (' + host + ')' : '')
+      lines.push(label + ': ' + ev.state + (ev.reason ? ' — ' + ev.reason : ''))
+    }
+  }
+  const hasNetworkOnline =
+    onlineKinds.has('ws') || onlineKinds.has('nostr') || onlineKinds.has('mqtt')
+  let text
+  let degraded = false
+  if (hasNetworkOnline) {
+    text = transportOrder
+      .filter((k) => onlineKinds.has(k))
+      .map((k) => transportLabels[k])
+      .join(' · ')
+  } else if (onlineKinds.has('tabs')) {
+    text = hasNetworkConnecting ? 'Tabs · Connecting…' : 'Tabs only'
+    degraded = true
+  } else if (hasAnyConnecting) {
+    text = 'Signaling…'
+    degraded = true
+  } else {
+    text = 'Signaling offline'
+    degraded = true
+  }
+  return { text, title: lines.join('\n'), degraded }
+}
+
+function applyToolSwatch(swatch, toolState) {
+  if (toolState.tool === 'eraser') {
+    swatch.className = 'peer-tool-swatch eraser'
+    swatch.style.background = ''
+    swatch.textContent = '⌫'
+  } else {
+    swatch.className = 'peer-tool-swatch'
+    swatch.textContent = ''
+    swatch.style.background = toolState.color
+  }
+}
+
 function createToolSwatch(toolState) {
   if (!toolState) return null
   const swatch = document.createElement('span')
   swatch.setAttribute('aria-hidden', 'true')
-  if (toolState.tool === 'eraser') {
-    swatch.className = 'peer-tool-swatch eraser'
-    swatch.textContent = '⌫'
-  } else {
-    swatch.className = 'peer-tool-swatch'
-    swatch.style.background = toolState.color
-  }
+  applyToolSwatch(swatch, toolState)
   return swatch
 }
 
@@ -41,17 +88,19 @@ function createVerifiedBadge(userId) {
   return badge
 }
 
+function isPeerSpeaking(voice, peerId) {
+  return Boolean(
+    voice && !voice.deafened && !voice.isPeerMuted(peerId) && voice.speakingPeers.includes(peerId)
+  )
+}
+
 export function createPeersController({
   el,
   getMesh,
   getMyName,
-  setMyName,
   getToolState,
-  syncMyPresence,
-  updateSelfCanvasLabel,
   peerLabel,
-  voice,
-  onRenderChatTargets,
+  onRename,
   onSelectDirectTarget
 }) {
   let inspectedPeer = null
@@ -63,64 +112,19 @@ export function createPeersController({
   const peerRpcInfo = new Map()
   const pingingPeers = new Set()
   const peerConnectMs = new Map()
-  const transportStates = new Map()
 
-  function renderTransportBadge() {
+  function getInspected() {
     const mesh = getMesh()
-    const badge = el('transportBadge')
-    if (!mesh || mesh.manual || transportStates.size === 0) {
-      badge.hidden = true
-      badge.textContent = ''
-      badge.removeAttribute('title')
-      badge.classList.remove('degraded')
-      return
-    }
-    const onlineKinds = new Set()
-    let hasNetworkConnecting = false
-    let hasAnyConnecting = false
-    const lines = []
-    for (const kind of transportOrder) {
-      for (const ev of transportStates.values()) {
-        if (ev.transport !== kind) continue
-        if (ev.state === 'online') onlineKinds.add(kind)
-        if (ev.state === 'connecting') {
-          hasAnyConnecting = true
-          if (kind !== 'tabs') hasNetworkConnecting = true
-        }
-        const host = sanitizeTransportUrl(ev.url)
-        const label = transportLabels[kind] + (host ? ' (' + host + ')' : '')
-        lines.push(label + ': ' + ev.state + (ev.reason ? ' — ' + ev.reason : ''))
-      }
-    }
-    const hasNetworkOnline =
-      onlineKinds.has('ws') || onlineKinds.has('nostr') || onlineKinds.has('mqtt')
-    let text
-    let degraded = false
-    if (hasNetworkOnline) {
-      text = transportOrder
-        .filter((k) => onlineKinds.has(k))
-        .map((k) => transportLabels[k])
-        .join(' · ')
-    } else if (onlineKinds.has('tabs')) {
-      text = hasNetworkConnecting ? 'Tabs · Connecting…' : 'Tabs only'
-      degraded = true
-    } else if (hasAnyConnecting) {
-      text = 'Signaling…'
-      degraded = true
-    } else {
-      text = 'Signaling offline'
-      degraded = true
-    }
-    badge.textContent = text
-    badge.title = lines.join('\n')
-    badge.classList.toggle('degraded', degraded)
-    badge.hidden = false
+    if (!mesh || !inspectedPeer || !mesh.peers.includes(inspectedPeer)) return null
+    return { mesh, peerId: inspectedPeer }
   }
 
-  function formatPeerMeta(stats, peerId) {
+  function formatPeerMeta(voice, stats, peerId) {
     const parts = []
-    if (peerId && voice.isPeerMuted(peerId)) parts.push('🔇')
-    else if (peerId && voice.hasRemoteAudio(peerId)) parts.push('🔊')
+    if (voice && peerId) {
+      if (voice.isPeerMuted(peerId)) parts.push('🔇')
+      else if (voice.remotePeers.includes(peerId)) parts.push('🔊')
+    }
     if (stats) {
       if (stats.rttMs !== null) parts.push(stats.rttMs + ' ms')
       if (stats.route === 'relay') parts.push('relay')
@@ -149,28 +153,30 @@ export function createPeersController({
     return parts.join(' · ')
   }
 
-  function applyPeerStats(pill, stats, peerId) {
+  function applyPeerStats(pill, voice, stats, peerId) {
     const meta = pill.querySelector('.peer-meta')
-    const nextMeta = formatPeerMeta(stats, peerId)
+    const nextMeta = formatPeerMeta(voice, stats, peerId)
     if (meta && meta.textContent !== nextMeta) meta.textContent = nextMeta
     const nextTitle = formatPeerTitle(stats, peerId)
     if (pill.title !== nextTitle) pill.title = nextTitle
-    pill.classList.toggle('speaking', Boolean(peerId && voice.isSpeaking(peerId)))
+    pill.classList.toggle('speaking', Boolean(peerId && isPeerSpeaking(voice, peerId)))
   }
 
   function renderPeerDetails() {
-    const mesh = getMesh()
     const details = el('peerDetails')
     const textEl = el('peerDetailsText')
     const pingBtn = el('pingPeerBtn')
-    if (!mesh || !inspectedPeer || !mesh.peers.includes(inspectedPeer)) {
+    const current = getInspected()
+    if (!current) {
       details.hidden = true
       if (textEl.textContent) textEl.textContent = ''
       pingBtn.disabled = false
       pingBtn.textContent = 'Ping (RPC)'
       return
     }
-    const rpc = peerRpcInfo.get(inspectedPeer)
+    const { mesh, peerId } = current
+    const voice = mesh.voice
+    const rpc = peerRpcInfo.get(peerId)
     let rpcSuffix = ''
     if (rpc) {
       if (rpc.error) {
@@ -180,32 +186,33 @@ export function createPeersController({
         rpcSuffix = ` · RPC ping ${rpc.rttMs} ms (clock Δ ${sign}${rpc.clockOffsetMs} ms)`
       }
     }
-    const uid = mesh.peerUserId(inspectedPeer)
+    const uid = mesh.peerUserId(peerId)
     const idSuffix = uid ? ' · Verified ID: ' + uid.slice(0, 8) : ''
-    const presence = mesh.presence.get(inspectedPeer)
+    const presence = mesh.presence.get(peerId)
     const toolSuffix = presence
       ? presence.tool === 'eraser'
         ? ' · Tool: Eraser'
         : ' · Tool: Brush ' + presence.color.toUpperCase()
       : ''
     const next =
-      peerLabel(inspectedPeer) +
+      peerLabel(peerId) +
       idSuffix +
       ' · ' +
-      formatPeerTitle(peerStats.get(inspectedPeer), inspectedPeer) +
+      formatPeerTitle(peerStats.get(peerId), peerId) +
       toolSuffix +
       rpcSuffix
     if (textEl.textContent !== next) textEl.textContent = next
     if (uid) textEl.title = 'Verified WebCrypto P-256 userId: ' + uid
     else textEl.removeAttribute('title')
-    const busy = pingingPeers.has(inspectedPeer)
+    const busy = pingingPeers.has(peerId)
     pingBtn.disabled = busy
     pingBtn.textContent = busy ? 'Pinging…' : 'Ping (RPC)'
-    const muted = voice.isPeerMuted(inspectedPeer)
+    const muted = voice.isPeerMuted(peerId)
     const muteBtn = el('mutePeerBtn')
     muteBtn.setAttribute('aria-pressed', String(muted))
+    muteBtn.setAttribute('aria-label', muted ? 'Unmute peer' : 'Mute peer')
     muteBtn.textContent = muted ? 'Unmute' : 'Mute'
-    const pct = Math.round(voice.getPeerVolume(inspectedPeer) * 100)
+    const pct = Math.round(voice.getPeerVolume(peerId) * 100)
     const volInput = el('peerVolume')
     if (document.activeElement !== volInput) {
       volInput.value = String(pct)
@@ -215,13 +222,21 @@ export function createPeersController({
   }
 
   function updateSpeakingIndicators() {
-    if (!getMesh()) return
+    const mesh = getMesh()
+    if (!mesh) return
+    const voice = mesh.voice
     const selfPill = el('peerList').querySelector('.peer-pill.self')
-    if (selfPill) selfPill.classList.toggle('speaking', voice.isSelfSpeaking())
+    if (selfPill) selfPill.classList.toggle('speaking', voice.selfSpeaking)
     for (const pill of el('peerList').querySelectorAll('button[data-peer-id]')) {
       const id = pill.dataset.peerId
-      if (id) applyPeerStats(pill, peerStats.get(id), id)
+      if (id) applyPeerStats(pill, voice, peerStats.get(id), id)
     }
+  }
+
+  function updateSelfToolSwatch(toolState) {
+    const selfPill = el('peerList').querySelector('.peer-pill.self')
+    const swatch = selfPill?.querySelector('.peer-tool-swatch')
+    if (swatch) applyToolSwatch(swatch, toolState)
   }
 
   async function refreshPeerStats() {
@@ -241,7 +256,7 @@ export function createPeersController({
       }
       for (const pill of el('peerList').querySelectorAll('button[data-peer-id]')) {
         const id = pill.dataset.peerId
-        if (id) applyPeerStats(pill, peerStats.get(id), id)
+        if (id) applyPeerStats(pill, activeMesh.voice, peerStats.get(id), id)
       }
       renderPeerDetails()
     } finally {
@@ -252,6 +267,7 @@ export function createPeersController({
   function renderPeers() {
     const mesh = getMesh()
     if (!mesh) return
+    const voice = mesh.voice
     const container = el('peerList')
     const active = document.activeElement
     const focusedPeerId = active instanceof HTMLElement ? active.dataset.peerId : null
@@ -260,7 +276,7 @@ export function createPeersController({
 
     const selfPill = document.createElement('button')
     selfPill.type = 'button'
-    selfPill.className = 'peer-pill self' + (voice.isSelfSpeaking() ? ' speaking' : '')
+    selfPill.className = 'peer-pill self' + (voice.selfSpeaking ? ' speaking' : '')
     selfPill.title = 'Click to change your display name'
     const selfLed = document.createElement('span')
     selfLed.className = 'voice-led'
@@ -306,7 +322,7 @@ export function createPeersController({
       if (verified) pill.append(' ', verified)
       if (swatch) pill.append(swatch)
       pill.append(meta)
-      applyPeerStats(pill, peerStats.get(peerId), peerId)
+      applyPeerStats(pill, voice, peerStats.get(peerId), peerId)
       pill.onclick = () => {
         inspectedPeer = inspectedPeer === peerId ? null : peerId
         renderPeers()
@@ -317,20 +333,18 @@ export function createPeersController({
     }
     restoreFocus?.focus()
     renderPeerDetails()
-    onRenderChatTargets()
   }
 
   el('pingPeerBtn').onclick = async () => {
-    const activeMesh = getMesh()
-    const target = inspectedPeer
-    if (!activeMesh || !target || pingingPeers.has(target) || !activeMesh.peers.includes(target))
-      return
+    const current = getInspected()
+    if (!current || pingingPeers.has(current.peerId)) return
+    const { mesh: activeMesh, peerId: target } = current
     pingingPeers.add(target)
     renderPeerDetails()
     const t0 = performance.now()
     const clientSendNow = Date.now()
     try {
-      const res = await activeMesh.pingPeer(target, { timeoutMs: 4_000 })
+      const res = await activeMesh.pingPeer(target)
       if (getMesh() !== activeMesh || !activeMesh.peers.includes(target)) return
       const rttMs = Math.max(0, Math.round(performance.now() - t0))
       const midpoint = clientSendNow + rttMs / 2
@@ -347,39 +361,32 @@ export function createPeersController({
   }
 
   el('mutePeerBtn').onclick = () => {
-    const mesh = getMesh()
-    if (!mesh || !inspectedPeer || !mesh.peers.includes(inspectedPeer)) return
-    voice.setPeerMuted(inspectedPeer, !voice.isPeerMuted(inspectedPeer))
-    renderPeerDetails()
-    updateSpeakingIndicators()
+    const current = getInspected()
+    if (!current) return
+    const { voice } = current.mesh
+    voice.setPeerMuted(current.peerId, !voice.isPeerMuted(current.peerId))
   }
 
   el('peerVolume').oninput = () => {
-    const mesh = getMesh()
-    if (!mesh || !inspectedPeer || !mesh.peers.includes(inspectedPeer)) return
+    const current = getInspected()
+    if (!current) return
     const pct = Math.max(0, Math.min(100, Number(el('peerVolume').value) || 0))
     el('peerVolumeValue').textContent = Math.round(pct) + '%'
-    voice.setPeerVolume(inspectedPeer, pct / 100)
+    current.mesh.voice.setPeerVolume(current.peerId, pct / 100)
   }
 
   el('messagePeerBtn').onclick = () => {
-    const mesh = getMesh()
-    if (!mesh || !inspectedPeer || !mesh.peers.includes(inspectedPeer)) return
-    onSelectDirectTarget(inspectedPeer)
+    const current = getInspected()
+    if (!current) return
+    onSelectDirectTarget(current.peerId)
   }
 
   el('renameForm').onsubmit = (event) => {
     event.preventDefault()
-    const mesh = getMesh()
-    if (!mesh) return
+    if (!getMesh()) return
     const nextName = sanitizeName(el('renameInput').value)
-    setMyName(nextName)
-    el('displayName').value = nextName
-    saveName(nextName)
-    syncMyPresence()
-    updateSelfCanvasLabel(mesh.id)
     el('renameForm').hidden = true
-    renderPeers()
+    onRename(nextName)
   }
 
   el('renameCancel').onclick = () => {
@@ -391,15 +398,6 @@ export function createPeersController({
   })
 
   return {
-    recordTransport(ev) {
-      transportStates.set(ev.transport + (ev.url ? ':' + ev.url : ''), ev)
-      renderTransportBadge()
-    },
-    clearTransports() {
-      transportStates.clear()
-      renderTransportBadge()
-    },
-    renderTransportBadge,
     recordPeerConnect(peerId, elapsedMs) {
       peerConnectMs.set(peerId, elapsedMs)
     },
@@ -418,6 +416,7 @@ export function createPeersController({
     renderPeers,
     renderPeerDetails,
     updateSpeakingIndicators,
+    updateSelfToolSwatch,
     onPeerLeave(peerId) {
       peerStats.delete(peerId)
       peerRpcInfo.delete(peerId)
@@ -433,8 +432,6 @@ export function createPeersController({
       statsPolling = false
       inspectedPeer = null
       el('renameForm').hidden = true
-      transportStates.clear()
-      renderTransportBadge()
       peerStats.clear()
       peerRpcInfo.clear()
       pingingPeers.clear()

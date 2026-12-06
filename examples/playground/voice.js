@@ -1,5 +1,5 @@
-// Thin DOM controller binding playground buttons, zero-renegotiation mic switcher,
-// per-peer audio controls, autoplay banner, and the `KeyM` shortcut to `createVoice()`.
+// Thin DOM controller binding playground voice buttons, zero-renegotiation mic switcher,
+// autoplay banner, and the `KeyM` shortcut to `createVoice()`.
 
 import { listAudioInputs, onAudioInputsChange } from './mesh.js'
 import { isEditableTarget, loadSavedMicDevice, saveMicDevice } from './session.js'
@@ -9,19 +9,22 @@ export function createVoiceController({
   stopMicBtn,
   micSelect,
   audioUnlockBtn,
-  getMesh,
+  isShortcutBlocked,
   onStatusMessage,
   onChange
 }) {
   let activeVoice = null
-  let lastSnapshot = null
   let unsubscribe = null
   let unsubscribeDevices = null
-  let prevMicActive = false
-  let stoppingManually = false
+  let switchingDevice = false
+  let prevStopReason = null
+
+  function syncMicSelectValue(targetId) {
+    const val = targetId && [...micSelect.options].some((o) => o.value === targetId) ? targetId : ''
+    if (micSelect.value !== val) micSelect.value = val
+  }
 
   function hideMicSelect() {
-    if (!micSelect) return
     if (document.activeElement === micSelect) voiceBtn.focus()
     micSelect.hidden = true
     micSelect.disabled = false
@@ -29,7 +32,7 @@ export function createVoiceController({
   }
 
   function renderMicOptions(devices) {
-    if (!micSelect || !activeVoice) {
+    if (!activeVoice) {
       hideMicSelect()
       return
     }
@@ -38,13 +41,11 @@ export function createVoiceController({
       hideMicSelect()
       return
     }
-    micSelect.replaceChildren()
-    micSelect.add(new Option('System default', ''))
+    micSelect.replaceChildren(new Option('System default', ''))
     selectable.forEach((dev, idx) => {
       micSelect.add(new Option(dev.label || `Microphone ${idx + 1}`, dev.deviceId))
     })
-    const currentId = activeVoice.deviceId ?? loadSavedMicDevice()
-    micSelect.value = currentId && selectable.some((d) => d.deviceId === currentId) ? currentId : ''
+    syncMicSelectValue(activeVoice.deviceId ?? loadSavedMicDevice())
     micSelect.hidden = false
   }
 
@@ -65,15 +66,16 @@ export function createVoiceController({
 
     if (!activeVoice) {
       hideMicSelect()
-    } else if (micSelect && !micSelect.hidden && document.activeElement !== micSelect) {
-      const target = snapshot?.deviceId ?? loadSavedMicDevice() ?? ''
-      const nextVal = target && [...micSelect.options].some((o) => o.value === target) ? target : ''
-      if (micSelect.value !== nextVal) micSelect.value = nextVal
+    } else {
+      micSelect.disabled = switchingDevice || status === 'requesting'
+      if (!micSelect.hidden && document.activeElement !== micSelect) {
+        syncMicSelectValue(snapshot?.deviceId ?? loadSavedMicDevice())
+      }
     }
   }
 
   async function handleToggleMic() {
-    const voice = activeVoice ?? getMesh()?.voice ?? null
+    const voice = activeVoice
     if (!voice || voice.micStatus === 'requesting') return
     const wasInactive = voice.micStatus === 'off' || voice.micStatus === 'error'
     const requestedId = wasInactive ? (voice.deviceId ?? loadSavedMicDevice()) : null
@@ -91,9 +93,7 @@ export function createVoiceController({
       if (activeVoice === voice) renderMicOptions(devices)
     } else if (next === 'error') {
       onStatusMessage(
-        voice.micError?.code === 'insecure-context'
-          ? 'Microphone access requires HTTPS or localhost'
-          : 'Could not access microphone (check browser permissions)',
+        voice.micError?.message || 'Could not access microphone (check browser permissions)',
         true
       )
     }
@@ -106,38 +106,32 @@ export function createVoiceController({
   stopMicBtn.onclick = () => {
     if (!activeVoice) return
     if (activeVoice.micStatus !== 'live' && activeVoice.micStatus !== 'muted') return
-    stoppingManually = true
     activeVoice.stopMic()
-    stoppingManually = false
     onStatusMessage('Microphone off')
   }
 
-  if (micSelect) {
-    micSelect.onchange = async () => {
-      const voice = activeVoice
-      if (!voice) return
-      const targetDeviceId = micSelect.value || null
-      micSelect.disabled = true
-      try {
-        await voice.switchDevice(targetDeviceId)
-        if (activeVoice !== voice) return
-        if (voice.micError) {
-          onStatusMessage(voice.micError.message, true)
-          const fallbackVal =
-            voice.deviceId && [...micSelect.options].some((o) => o.value === voice.deviceId)
-              ? voice.deviceId
-              : ''
-          micSelect.value = fallbackVal
-        } else {
-          saveMicDevice(targetDeviceId ?? '')
-        }
-      } catch (err) {
-        if (activeVoice === voice) {
-          onStatusMessage(err?.message || 'Could not switch microphone', true)
-        }
-      } finally {
-        if (activeVoice === voice && micSelect) micSelect.disabled = false
+  micSelect.onchange = async () => {
+    const voice = activeVoice
+    if (!voice || voice.micStatus === 'requesting') return
+    const targetDeviceId = micSelect.value || null
+    switchingDevice = true
+    micSelect.disabled = true
+    try {
+      await voice.switchDevice(targetDeviceId)
+      if (activeVoice !== voice) return
+      if (voice.micError) {
+        onStatusMessage(voice.micError.message, true)
+        syncMicSelectValue(voice.deviceId)
+      } else {
+        saveMicDevice(targetDeviceId ?? '')
       }
+    } catch (err) {
+      if (activeVoice === voice) {
+        onStatusMessage(err?.message || 'Could not switch microphone', true)
+      }
+    } finally {
+      switchingDevice = false
+      if (activeVoice === voice) micSelect.disabled = voice.micStatus === 'requesting'
     }
   }
 
@@ -145,61 +139,51 @@ export function createVoiceController({
     activeVoice?.unlockAudio()
   }
 
-  window.addEventListener('keydown', (e) => {
-    if (!activeVoice && !getMesh()) return
-    if (e.repeat || e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return
-    if (e.code !== 'KeyM' || isEditableTarget(e.target)) return
+  const handleKeyDown = (e) => {
+    if (!activeVoice) return
+    if (e.repeat || e.isComposing || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return
+    if (e.code !== 'KeyM' || isEditableTarget(e.target) || isShortcutBlocked()) return
     void handleToggleMic()
-  })
+  }
+  window.addEventListener('keydown', handleKeyDown)
 
   return {
     attach(voice) {
       unsubscribe?.()
       unsubscribeDevices?.()
       activeVoice = voice
-      lastSnapshot = voice.getSnapshot()
-      prevMicActive = lastSnapshot.micStatus === 'live' || lastSnapshot.micStatus === 'muted'
+      switchingDevice = false
+      const initial = voice.getSnapshot()
+      prevStopReason = initial.micStopReason
       unsubscribeDevices = onAudioInputsChange(
         (devices) => {
           if (activeVoice === voice) renderMicOptions(devices)
         },
         { immediate: true }
       )
-      syncUi(lastSnapshot)
+      syncUi(initial)
       unsubscribe = voice.onChange((snapshot) => {
-        lastSnapshot = snapshot
-        const nowActive = snapshot.micStatus === 'live' || snapshot.micStatus === 'muted'
-        if (prevMicActive && snapshot.micStatus === 'off' && !stoppingManually) {
+        if (prevStopReason !== 'ended' && snapshot.micStopReason === 'ended') {
           onStatusMessage('Microphone disconnected', true)
         }
-        prevMicActive = nowActive
+        prevStopReason = snapshot.micStopReason
         syncUi(snapshot)
         onChange()
       })
     },
-    hasRemoteAudio: (peerId) => Boolean(lastSnapshot?.remotePeers.includes(peerId)),
-    isSpeaking: (peerId) =>
-      Boolean(
-        lastSnapshot &&
-          !lastSnapshot.deafened &&
-          !lastSnapshot.mutedPeers.includes(peerId) &&
-          lastSnapshot.speakingPeers.includes(peerId)
-      ),
-    isSelfSpeaking: () => Boolean(lastSnapshot?.selfSpeaking),
-    isPeerMuted: (peerId) => Boolean(lastSnapshot?.mutedPeers.includes(peerId)),
-    setPeerMuted: (peerId, muted) => activeVoice?.setPeerMuted(peerId, muted),
-    getPeerVolume: (peerId) => lastSnapshot?.peerVolumes[peerId] ?? 1,
-    setPeerVolume: (peerId, vol) => activeVoice?.setPeerVolume(peerId, vol),
     reset() {
       unsubscribe?.()
       unsubscribe = null
       unsubscribeDevices?.()
       unsubscribeDevices = null
       activeVoice = null
-      lastSnapshot = null
-      prevMicActive = false
-      stoppingManually = false
+      switchingDevice = false
+      prevStopReason = null
       syncUi(null)
+    },
+    dispose() {
+      this.reset()
+      window.removeEventListener('keydown', handleKeyDown)
     }
   }
 }
