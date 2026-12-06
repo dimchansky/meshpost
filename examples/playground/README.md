@@ -57,4 +57,4 @@ All `@dimchansky/meshpost` integration is intentionally kept clean and modular s
 - [../headless-bot.mjs](../headless-bot.mjs) — Headless Node.js 22+ peer with `werift`, Verified ID, chat echo, and RPC `ping`
 - [../ws-worker/README.md](../ws-worker/README.md) — Cloudflare Worker + Durable Object WebSocket signaling relay
 - [../turn-worker/README.md](../turn-worker/README.md) — Cloudflare Worker short-lived TURN credential broker
-- [../../README.md](../../README.md) · [../../docs/behavior.md](../../docs/behavior.md)
+- [../../README.md](../../README.md) · [../../docs/guide.md](../../docs/guide.md) · [../../docs/voice-and-media.md](../../docs/voice-and-media.md) · [../../docs/signaling-and-production.md](../../docs/signaling-and-production.md) · [../../docs/api.md](../../docs/api.md) · [../../docs/behavior.md](../../docs/behavior.md)
