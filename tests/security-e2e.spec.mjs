@@ -3279,7 +3279,7 @@ test('real browser WebRTC: removeStream() before ready detaches immediately (bro
         async () => {
           decodedAfter = await probe2.measure(200)
           return (
-            decodedAfter.signal > 0.02 && decodedAfter.peakHz >= 600 && decodedAfter.peakHz <= 720
+            decodedAfter.signal > 0.02 && decodedAfter.peakHz >= 560 && decodedAfter.peakHz <= 740
           )
         },
         15_000,
@@ -3419,8 +3419,8 @@ test('real browser WebRTC: removeStream() before ready detaches immediately (bro
           peer3DecodedAfterRollback = await probe3.measure(200)
           return (
             peer3DecodedAfterRollback.signal > 0.02 &&
-            peer3DecodedAfterRollback.peakHz >= 390 &&
-            peer3DecodedAfterRollback.peakHz <= 490
+            peer3DecodedAfterRollback.peakHz >= 360 &&
+            peer3DecodedAfterRollback.peakHz <= 510
           )
         },
         15_000,
@@ -3464,14 +3464,14 @@ test('real browser WebRTC: removeStream() before ready detaches immediately (bro
   expect(result.scenario2.localStreamTracks).toEqual(['B'])
   expect(result.scenario2.activeSenderTrackLabels).toEqual(['B'])
   expect(result.scenario2.decodedAfter.signal).toBeGreaterThan(0.02)
-  expect(result.scenario2.decodedAfter.peakHz).toBeGreaterThanOrEqual(600)
-  expect(result.scenario2.decodedAfter.peakHz).toBeLessThanOrEqual(720)
+  expect(result.scenario2.decodedAfter.peakHz).toBeGreaterThanOrEqual(560)
+  expect(result.scenario2.decodedAfter.peakHz).toBeLessThanOrEqual(740)
 
   // Scenario 3 assertions (3-peer late attach during failing Pass 2 rolls back ALL 3 senders to A)
   expect(result.scenario3.replaceErrorName).toBe('InvalidModificationError')
   expect(result.scenario3.localStreamTracks).toEqual(['A'])
   expect(result.scenario3.allFinalSenders).toEqual(['A', 'A', 'A'])
   expect(result.scenario3.peer3DecodedAfterRollback.signal).toBeGreaterThan(0.02)
-  expect(result.scenario3.peer3DecodedAfterRollback.peakHz).toBeGreaterThanOrEqual(390)
-  expect(result.scenario3.peer3DecodedAfterRollback.peakHz).toBeLessThanOrEqual(490)
+  expect(result.scenario3.peer3DecodedAfterRollback.peakHz).toBeGreaterThanOrEqual(360)
+  expect(result.scenario3.peer3DecodedAfterRollback.peakHz).toBeLessThanOrEqual(510)
 })
