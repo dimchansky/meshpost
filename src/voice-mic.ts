@@ -534,20 +534,24 @@ export function createLocalMic(config: LocalMicConfig): LocalMic {
           const stillRegistered = isRoomStreamRegistered(room, targetStream, targetPeer)
           let hasOldTrack = false
           let hasNewTrack = false
-          let hasAnyAudioTrack = false
+          let hasLiveAudioTrack = false
+          let hasEndedAudioTrack = false
           try {
             const tracksNow = targetStream.getTracks()
             hasOldTrack = tracksNow.includes(oldTrack)
             hasNewTrack = tracksNow.includes(newTrack)
-            hasAnyAudioTrack = targetStream.getAudioTracks().length > 0
+            const audioNow = targetStream.getAudioTracks()
+            hasLiveAudioTrack = audioNow.some((t) => t.readyState !== 'ended')
+            hasEndedAudioTrack = audioNow.length > 0 && !hasLiveAudioTrack
           } catch {
             hasOldTrack = false
             hasNewTrack = false
-            hasAnyAudioTrack = false
+            hasLiveAudioTrack = false
+            hasEndedAudioTrack = false
           }
 
           if (!closed && epoch === micEpoch && localStream === targetStream) {
-            if (!stillRegistered || !hasAnyAudioTrack) {
+            if (!stillRegistered || (!hasLiveAudioTrack && !hasEndedAudioTrack)) {
               // Room unregistered the corrupted publication (or local stream lost its audio track):
               // tear down local mic state, stop all captured tracks, and transition to 'error' so
               // callers see the mic is no longer publishing and can call startMic() again cleanly.
@@ -563,6 +567,22 @@ export function createLocalMic(config: LocalMicConfig): LocalMic {
                 } catch {}
               }
               failMic(classifyMicError(err))
+            } else if (hasEndedAudioTrack) {
+              // The restored original track ended while replaceStreamTrack() was in flight and
+              // localTrackCleanups was detached: run the standard hardware-ended transition so
+              // callers leave 'live'/'muted', clear the stream, and can re-acquire via startMic().
+              teardownLocalStream(true, 'ended')
+              if (!hasOldTrack) {
+                try {
+                  oldTrack.stop()
+                } catch {}
+              }
+              if (!hasNewTrack) {
+                try {
+                  newTrack.stop()
+                } catch {}
+              }
+              onChange()
             } else {
               if (!hasOldTrack) {
                 try {
@@ -606,6 +626,13 @@ export function createLocalMic(config: LocalMicConfig): LocalMic {
           // A newer switchDevice() is queued next in swapQueue and will replace newTrack!
           bindLocalTrackEnded(targetStream)
           resultStatus = micStatus
+          return
+        }
+
+        if (newTrack.readyState === 'ended') {
+          teardownLocalStream(true, 'ended')
+          onChange()
+          resultStatus = 'off'
           return
         }
 

@@ -3804,6 +3804,152 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
         roomA.leave()
         roomB.leave()
       }
+
+      // --- Outcome 3: Original mic ends (readyState='ended' + 'ended' event) DURING in-flight switchDevice()
+      //                and replaceStreamTrack() subsequently rejects -> voice transitions to 'off' with
+      //                micStopReason='ended', detaches stream, stops tracks, and next startMic() calls getUserMedia()! ---
+      const bus3 = createPlaintextMemoryBus()
+      const senderPcs3 = []
+      class TrackedPC3 extends hub.FakeRTCPeerConnection {
+        constructor(cfg) {
+          super(cfg)
+          this._senders = []
+          senderPcs3.push(this)
+        }
+        addTrack(track, stream) {
+          const s = super.addTrack(track, stream)
+          this._senders.push(s)
+          return s
+        }
+      }
+      const roomEndA = joinRoom('voice-ended-during-swap', {
+        password: 'voice-ended-swap-secret',
+        RTCPeerConnection: TrackedPC3,
+        signaling: bus3.signaling()
+      })
+      const roomEndB = joinRoom('voice-ended-during-swap', {
+        password: 'voice-ended-swap-secret',
+        RTCPeerConnection: hub.FakeRTCPeerConnection,
+        signaling: bus3.signaling()
+      })
+      const voiceEnd = createVoice(roomEndA, {
+        speakingDetection: false,
+        autoUnlock: false
+      })
+      try {
+        await waitFor(
+          () => roomEndA.peers.includes(roomEndB.id) && roomEndB.peers.includes(roomEndA.id)
+        )
+        const makeReadyTrack = (id, deviceId) => {
+          const listeners = new Map()
+          return {
+            id,
+            kind: 'audio',
+            enabled: true,
+            readyState: 'live',
+            stopCalls: 0,
+            getSettings: () => ({ deviceId }),
+            addEventListener(type, fn) {
+              const set = listeners.get(type) ?? new Set()
+              set.add(fn)
+              listeners.set(type, set)
+            },
+            removeEventListener(type, fn) {
+              listeners.get(type)?.delete(fn)
+            },
+            stop() {
+              this.stopCalls++
+              this.readyState = 'ended'
+            },
+            emitHardwareEnded() {
+              this.readyState = 'ended'
+              for (const fn of [...(listeners.get('ended') ?? [])]) fn()
+            }
+          }
+        }
+        const makeStream = (id, tr) => {
+          const list = [tr]
+          return {
+            id,
+            getTracks: () => [...list],
+            getAudioTracks: () => list.filter((t) => t.kind === 'audio'),
+            addTrack(t) {
+              if (!list.includes(t)) list.push(t)
+            },
+            removeTrack(t) {
+              const i = list.indexOf(t)
+              if (i >= 0) list.splice(i, 1)
+            }
+          }
+        }
+
+        const tOldEnd = makeReadyTrack('v-end-old', 'mic-old')
+        const tNewFail = makeReadyTrack('v-end-new', 'mic-new')
+        const tFresh = makeReadyTrack('v-end-fresh', 'mic-fresh')
+        const sOldEnd = makeStream('s-end-old', tOldEnd)
+        const sNewFail = makeStream('s-end-new', tNewFail)
+        const sFresh = makeStream('s-end-fresh', tFresh)
+
+        let gumCalls = 0
+        getUserMediaImpl = async () => {
+          gumCalls++
+          if (gumCalls === 1) return sOldEnd
+          if (gumCalls === 2) return sNewFail
+          return sFresh
+        }
+
+        assert.equal(await voiceEnd.startMic(), 'live')
+        assert.equal(gumCalls, 1)
+        const activeSender3 = senderPcs3
+          .flatMap((pc) => pc._senders)
+          .find((s) => s.track === tOldEnd)
+        assert.ok(activeSender3)
+
+        let releaseReject = null
+        let enteredReplace = null
+        const enteredReplaceP = new Promise((r) => (enteredReplace = r))
+        activeSender3.replaceTrack = async () => {
+          enteredReplace()
+          await new Promise((r) => (releaseReject = r))
+          throw new DOMException('Simulated replace rejection', 'InvalidModificationError')
+        }
+
+        const swapP = voiceEnd.switchDevice('mic-new')
+        await enteredReplaceP
+        // While replaceStreamTrack() is in flight (ended listener detached), old mic ends!
+        tOldEnd.emitHardwareEnded()
+        releaseReject()
+
+        const statusAfterEndedRollback = await swapP
+        assert.equal(statusAfterEndedRollback, 'off')
+        assert.equal(voiceEnd.micStatus, 'off')
+        assert.equal(voiceEnd.micStopReason, 'ended')
+        assert.equal(tNewFail.stopCalls, 1, 'aborted replacement track must be stopped')
+        assert.equal(tOldEnd.stopCalls, 1, 'ended original track must be released via teardown')
+        assert.equal(
+          activeSender3.track,
+          null,
+          'publication must be detached from Room when restored track already ended'
+        )
+        await assert.rejects(
+          () => roomEndA.replaceStreamTrack(sOldEnd, tOldEnd, tFresh),
+          /Stream is not attached to this room/i
+        )
+
+        // Subsequent startMic() MUST invoke getUserMedia() for a brand-new mic and return 'live'!
+        assert.equal(await voiceEnd.startMic(), 'live')
+        assert.equal(
+          gumCalls,
+          3,
+          'startMic() must call getUserMedia() after ended-during-swap teardown'
+        )
+        assert.equal(voiceEnd.micStatus, 'live')
+        assert.equal(tFresh.stopCalls, 0)
+      } finally {
+        voiceEnd.close()
+        roomEndA.leave()
+        roomEndB.leave()
+      }
     } finally {
       if (origNavigatorDesc) {
         Object.defineProperty(globalThis, 'navigator', origNavigatorDesc)
