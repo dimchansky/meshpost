@@ -147,8 +147,9 @@ export interface RoomOptions {
    * Optional custom `RTCPeerConnection` constructor for headless runtimes (such as Node.js 22+) or tests.
    * Security requirement: for password-protected rooms and DTLS-bound `PeerIdentity` verification, the
    * injected WebRTC stack MUST enforce RFC 8122 DTLS certificate fingerprint verification against SDP
-   * `a=fingerprint:` in both DTLS roles (experimentally verified in browsers and pinned `werift@0.29.3`;
-   * older `werift` versions such as `0.22.2` do not enforce RFC 8122 — see `SECURITY.md`).
+   * `a=fingerprint:` in both DTLS roles (native browsers and CI-verified pinned `werift@0.29.3`;
+   * `werift@0.22.2` has a confirmed RFC 8122 defect, and other `werift` versions are excluded from
+   * support without individual verification — see `SECURITY.md`).
    */
   RTCPeerConnection?: RTCPeerConnectionConstructor
 }
@@ -988,26 +989,47 @@ export function joinRoom(name: string, options: RoomOptions): Room {
       if (!stream || typeof stream.getTracks !== 'function')
         throw new TypeError('Expected a MediaStream')
       const { to, tag } = parseStreamTarget(toOrOptions, true)
+      if (to === self) return
+
+      const targetLinks: PeerLink[] = []
+      if (to === undefined) {
+        for (const peer of peers.values()) {
+          if (peer.link?.ready) targetLinks.push(peer.link)
+        }
+      } else {
+        const link = peers.get(to)?.link
+        if (link?.ready) targetLinks.push(link)
+      }
+
+      const attached: PeerLink[] = []
+      try {
+        for (const link of targetLinks) {
+          if (link.attachStream(stream, false)) {
+            attached.push(link)
+          }
+        }
+      } catch (error) {
+        for (const link of attached) {
+          link.rollbackStream(stream)
+        }
+        throw error
+      }
+
       if (tag !== undefined) localStreamTags.set(stream, tag)
       if (to === undefined) {
         broadcastStreams.add(stream)
-        for (const peer of peers.values()) {
-          if (peer.link?.ready) peer.link.attachStream(stream, true)
+      } else {
+        let set = peerStreams.get(to)
+        if (!set) {
+          set = new Set()
+          peerStreams.set(to, set)
         }
-        return
+        set.add(stream)
       }
-      if (to === self) {
-        if (!isStreamRegistered(stream)) localStreamTags.delete(stream)
-        return
+
+      for (const link of attached) {
+        link.scheduleRenegotiate()
       }
-      let set = peerStreams.get(to)
-      if (!set) {
-        set = new Set()
-        peerStreams.set(to, set)
-      }
-      set.add(stream)
-      const link = peers.get(to)?.link
-      if (link?.ready) link.attachStream(stream, true)
     },
     removeStream(stream, toOrOptions) {
       const { to } = parseStreamTarget(toOrOptions, false)

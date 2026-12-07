@@ -210,6 +210,8 @@ export interface PeerLink {
   getStats(): Promise<PeerStats | null>
   attachStream(stream: MediaStream, renegotiate?: boolean): boolean
   detachStream(stream: MediaStream, renegotiate?: boolean): boolean
+  rollbackStream(stream: MediaStream): void
+  scheduleRenegotiate(): void
   reconcileStreams(): void
   replaceTrack(
     stream: MediaStream,
@@ -322,6 +324,7 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
   let renegotiateQueued = false
   const pendingStreamEnds = new Set<string>()
   const senders = new Map<MediaStream, RTCRtpSender[]>()
+  const uncommittedAttach = new Map<MediaStream, boolean>()
   const remoteStreams = new Map<string, MediaStream>()
   const remoteStreamTags = new Map<string, string>()
 
@@ -388,32 +391,54 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
     }
   }
 
-  const attachStreamInternal = (stream: MediaStream): boolean => {
-    if (closed || (requirePeerAuth && !authVerified) || senders.has(stream)) return false
-    const tracks = stream.getTracks()
-    if (tracks.length === 0) return false
-    const added: RTCRtpSender[] = []
-    for (const track of tracks) {
-      added.push(pc.addTrack(track, stream))
-    }
-    senders.set(stream, added)
-    pendingStreamEnds.delete(stream.id)
-    return true
-  }
-
-  const detachStreamInternal = (stream: MediaStream): boolean => {
-    const added = senders.get(stream)
-    if (!added) return false
-    senders.delete(stream)
-    for (const sender of added) {
+  const removeSenders = (senderList: readonly RTCRtpSender[]) => {
+    for (const sender of senderList) {
       try {
         pc.removeTrack(sender)
       } catch {
         // Ignore if connection is closing.
       }
     }
+  }
+
+  const attachStreamInternal = (stream: MediaStream): boolean => {
+    if (closed || (requirePeerAuth && !authVerified) || senders.has(stream)) return false
+    const tracks = stream.getTracks()
+    if (tracks.length === 0) return false
+    const hadPendingEnd = pendingStreamEnds.has(stream.id)
+    const added: RTCRtpSender[] = []
+    try {
+      for (const track of tracks) {
+        added.push(pc.addTrack(track, stream))
+      }
+    } catch (error) {
+      removeSenders(added)
+      throw error
+    }
+    senders.set(stream, added)
+    pendingStreamEnds.delete(stream.id)
+    uncommittedAttach.set(stream, hadPendingEnd)
+    return true
+  }
+
+  const detachStreamInternal = (stream: MediaStream): boolean => {
+    const added = senders.get(stream)
+    if (!added) return false
+    uncommittedAttach.delete(stream)
+    senders.delete(stream)
+    removeSenders(added)
     pendingStreamEnds.add(stream.id)
     return true
+  }
+
+  const rollbackStreamInternal = (stream: MediaStream): void => {
+    const added = senders.get(stream)
+    if (!added) return
+    const hadPendingEnd = uncommittedAttach.get(stream) ?? false
+    uncommittedAttach.delete(stream)
+    senders.delete(stream)
+    removeSenders(added)
+    if (hadPendingEnd) pendingStreamEnds.add(stream.id)
   }
 
   const readCurrentFingerprints = (): {
@@ -446,6 +471,7 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
   }
 
   const enqueueRenegotiate = () => {
+    uncommittedAttach.clear()
     renegotiateQueued = true
     rtcQueue = rtcQueue.then(async () => {
       if (
@@ -643,6 +669,7 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
     remoteStreams.clear()
     remoteStreamTags.clear()
     senders.clear()
+    uncommittedAttach.clear()
     pendingStreamEnds.clear()
     pendingCandidates.length = 0
     early.length = 0
@@ -672,7 +699,14 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
     const desired = getDesiredStreams()
     let needsRenegotiate = false
     for (const stream of desired) {
-      if (attachStreamInternal(stream)) needsRenegotiate = true
+      try {
+        if (attachStreamInternal(stream)) {
+          uncommittedAttach.delete(stream)
+          needsRenegotiate = true
+        }
+      } catch {
+        onMediaError('Failed to attach media stream')
+      }
     }
     for (const stream of [...senders.keys()]) {
       if (!desired.has(stream) && detachStreamInternal(stream)) {
@@ -936,7 +970,11 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
   // reconcileStreams() attaches desired streams via in-band renegotiation strictly after ready.
   if (!requirePeerAuth && self < peerId) {
     for (const stream of getDesiredStreams()) {
-      attachStreamInternal(stream)
+      try {
+        if (attachStreamInternal(stream)) uncommittedAttach.delete(stream)
+      } catch {
+        // Rollback already happened inside attachStreamInternal; skip conflicting stream.
+      }
     }
   }
 
@@ -1422,13 +1460,20 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
     attachStream(stream, renegotiate = true) {
       if (requirePeerAuth && !authVerified) return false
       const added = attachStreamInternal(stream)
-      if (added && renegotiate && ready) enqueueRenegotiate()
+      if (added && renegotiate && ready) {
+        uncommittedAttach.delete(stream)
+        enqueueRenegotiate()
+      }
       return added
     },
     detachStream(stream, renegotiate = true) {
       const removed = detachStreamInternal(stream)
       if (removed && renegotiate && ready) enqueueRenegotiate()
       return removed
+    },
+    rollbackStream: rollbackStreamInternal,
+    scheduleRenegotiate() {
+      if (!closed && ready) enqueueRenegotiate()
     },
     reconcileStreams,
     async replaceTrack(stream, oldTrack, newTrack) {

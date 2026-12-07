@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import {
   copyFileSync,
   mkdirSync,
@@ -12,6 +12,7 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { classifyRfc8122ProbeOutcome } from '../../scripts/test-werift.mjs'
 
 const repoRoot = resolve(import.meta.dirname, '..', '..')
 const read = (rel) => readFileSync(resolve(repoRoot, rel), 'utf8')
@@ -164,7 +165,7 @@ describe('examples/headless-bot.mjs CLI validation', () => {
     assert.match(gen.stderr, /Missing peer dependency "werift"/i)
   })
 
-  it('rejects werift@0.22.2, prerelease werift@0.29.3-alpha.1, and unreadable metadata in protected mode', () => {
+  it('enforces exact werift@0.29.3 in protected mode (rejecting older, newer, prereleases, and unreadable metadata) and disables identity in --open mode for unverified stacks', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'meshpost-bot-ver-'))
     try {
       const botCopy = join(dir, 'headless-bot.mjs')
@@ -172,14 +173,22 @@ describe('examples/headless-bot.mjs CLI validation', () => {
       mkdirSync(join(dir, 'node_modules', '@dimchansky'), { recursive: true })
       symlinkSync(repoRoot, join(dir, 'node_modules', '@dimchansky', 'meshpost'), 'dir')
 
-      const runWithFakeWerift = (pkgContent) => {
+      const installFakeWerift = (pkgContent) => {
         const wDir = join(dir, 'node_modules', 'werift')
         rmSync(wDir, { recursive: true, force: true })
         mkdirSync(join(wDir, 'lib'), { recursive: true })
-        writeFileSync(join(wDir, 'lib', 'index.mjs'), 'export class RTCPeerConnection {}\n', 'utf8')
+        writeFileSync(
+          join(wDir, 'lib', 'index.mjs'),
+          'export class RTCPeerConnection { close() {} }\n',
+          'utf8'
+        )
         if (pkgContent !== null) {
           writeFileSync(join(wDir, 'package.json'), pkgContent, 'utf8')
         }
+      }
+
+      const runProtectedWithFakeWerift = (pkgContent) => {
+        installFakeWerift(pkgContent)
         return spawnSync(
           process.execPath,
           [botCopy, 'r', 'ws://127.0.0.1:1/ws', '--password-stdin'],
@@ -193,15 +202,16 @@ describe('examples/headless-bot.mjs CLI validation', () => {
         )
       }
 
-      // 1. Vulnerable 0.22.2 (even with strict exports hiding ./package.json!) -> refused with version error
-      const resOld = runWithFakeWerift(
+      // 1. Vulnerable 0.22.2 (with strict exports hiding ./package.json) -> refused
+      const resOld = runProtectedWithFakeWerift(
         JSON.stringify({ name: 'werift', version: '0.22.2', exports: { '.': './lib/index.mjs' } })
       )
       assert.equal(resOld.status, 1)
-      assert.match(resOld.stderr, /Refusing protected room with werift@0\.22\.2/)
+      assert.match(resOld.stderr, /Refusing protected room with unverified werift@0\.22\.2/)
+      assert.match(resOld.stderr, /npm install --save-exact werift@0\.29\.3/)
 
-      // 2. Prerelease 0.29.3-alpha.1 -> strictly < 0.29.3, refused fail-closed!
-      const resPre = runWithFakeWerift(
+      // 2. Prerelease 0.29.3-alpha.1 -> strictly < 0.29.3, refused fail-closed
+      const resPre = runProtectedWithFakeWerift(
         JSON.stringify({
           name: 'werift',
           version: '0.29.3-alpha.1',
@@ -209,17 +219,205 @@ describe('examples/headless-bot.mjs CLI validation', () => {
         })
       )
       assert.equal(resPre.status, 1)
-      assert.match(resPre.stderr, /Refusing protected room with werift@0\.29\.3-alpha\.1/)
+      assert.match(
+        resPre.stderr,
+        /Refusing protected room with unverified werift@0\.29\.3-alpha\.1/
+      )
 
-      // 3. Corrupt/unreadable package.json metadata -> distinct error (NOT "Missing peer dependency")
-      const resBadMeta = runWithFakeWerift(
+      // 3. Unverified newer stable 0.29.4 -> refused by default in protected mode
+      const resNewer = runProtectedWithFakeWerift(
+        JSON.stringify({ name: 'werift', version: '0.29.4', exports: { '.': './lib/index.mjs' } })
+      )
+      assert.equal(resNewer.status, 1)
+      assert.match(resNewer.stderr, /Refusing protected room with unverified werift@0\.29\.4/)
+      assert.match(resNewer.stderr, /WERIFT_VERSION=0\.29\.4/)
+
+      // 4. Unverified newer prerelease 0.29.4-rc.1 -> refused by default in protected mode
+      const resNewerPre = runProtectedWithFakeWerift(
+        JSON.stringify({
+          name: 'werift',
+          version: '0.29.4-rc.1',
+          exports: { '.': './lib/index.mjs' }
+        })
+      )
+      assert.equal(resNewerPre.status, 1)
+      assert.match(
+        resNewerPre.stderr,
+        /Refusing protected room with unverified werift@0\.29\.4-rc\.1/
+      )
+      assert.match(resNewerPre.stderr, /WERIFT_VERSION=0\.29\.4-rc\.1/)
+
+      // 5. Corrupt/unreadable package.json metadata -> distinct error (NOT "Missing peer dependency")
+      const resBadMeta = runProtectedWithFakeWerift(
         JSON.stringify({ name: 'werift', exports: { '.': './lib/index.mjs' } })
       )
       assert.equal(resBadMeta.status, 1)
       assert.match(resBadMeta.stderr, /Unable to read installed "werift" version metadata/)
       assert.doesNotMatch(resBadMeta.stderr, /Missing peer dependency/)
+
+      // 6. --open mode with unverified werift (0.22.2, 0.29.4, 0.29.4-rc.1): allowed for open interop,
+      //    but MUST disable DTLS-bound PeerIdentity and never claim a Verified ID.
+      const runOpenWithFakeWerift = (ver) => {
+        installFakeWerift(
+          JSON.stringify({ name: 'werift', version: ver, exports: { '.': './lib/index.mjs' } })
+        )
+        return new Promise((resolveRun, rejectRun) => {
+          const child = spawn(
+            process.execPath,
+            [botCopy, 'open-check', 'ws://127.0.0.1:1/ws', '--open'],
+            {
+              cwd: dir,
+              env: { ...process.env, MESHPOST_ROOM_SECRET: undefined },
+              stdio: ['ignore', 'pipe', 'pipe']
+            }
+          )
+          let stdout = ''
+          let stderr = ''
+          let termSent = false
+          const timer = setTimeout(() => {
+            child.kill('SIGKILL')
+            rejectRun(
+              new Error(`Timed out waiting for --open startup (${ver}):\n${stdout}\n${stderr}`)
+            )
+          }, 5_000)
+          const checkReady = () => {
+            if (!termSent && stdout.includes('joining "open-check"')) {
+              termSent = true
+              clearTimeout(timer)
+              child.kill('SIGTERM')
+            }
+          }
+          child.stdout.on('data', (c) => {
+            stdout += c.toString('utf8')
+            checkReady()
+          })
+          child.stderr.on('data', (c) => {
+            stderr += c.toString('utf8')
+          })
+          child.once('exit', (code) => {
+            clearTimeout(timer)
+            resolveRun({ code, stdout, stderr })
+          })
+        })
+      }
+
+      for (const ver of ['0.22.2', '0.29.4', '0.29.4-rc.1']) {
+        const out = await runOpenWithFakeWerift(ver)
+        assert.equal(
+          out.code,
+          0,
+          `--open with werift@${ver} should exit cleanly on SIGTERM (stdout=${out.stdout}, stderr=${out.stderr})`
+        )
+        assert.match(out.stderr, /disabling DTLS-bound PeerIdentity in --open mode/)
+        assert.match(out.stdout, /identity disabled — unverified werift/)
+        assert.doesNotMatch(out.stdout, /\buserId\b/)
+      }
+
+      // 7. --open mode with verified 0.29.3 enables DTLS-bound PeerIdentity cleanly (no unverified notice)
+      const outVerifiedOpen = await runOpenWithFakeWerift('0.29.3')
+      assert.equal(outVerifiedOpen.code, 0, outVerifiedOpen.stderr)
+      assert.doesNotMatch(outVerifiedOpen.stderr, /disabling DTLS-bound PeerIdentity/)
+      assert.match(outVerifiedOpen.stdout, /userId [A-Za-z0-9_-]{12}…/)
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
+  })
+})
+
+describe('scripts/test-werift.mjs strict RFC 8122 verdict classifier', () => {
+  const baseNeg = {
+    name: 'tamper-offer (answer=active)',
+    isNegative: true,
+    iceConnected: true,
+    actualRoles: ['server', 'client'],
+    expectedRoles: ['server', 'client'],
+    expectedVerifier: 'pc2',
+    dc1Open: false,
+    dc2Open: false,
+    msgOk: false,
+    dtlsFailed: true
+  }
+
+  it('requires exact errorDetail === "fingerprint-failure" on the expected verifying peer', () => {
+    const pass = classifyRfc8122ProbeOutcome({
+      ...baseNeg,
+      dtlsErrors: [
+        { side: 'pc2', detail: 'fingerprint-failure', message: 'certificate fingerprint mismatch' },
+        { side: 'pc1', detail: 'dtls-failure', message: 'bad_certificate alert' }
+      ]
+    })
+    assert.equal(pass.verdict, 'PASS')
+
+    // Generic error whose free-form message happens to mention "fingerprint" MUST be INCONCLUSIVE
+    const genericMsg = classifyRfc8122ProbeOutcome({
+      ...baseNeg,
+      dtlsErrors: [
+        { side: 'pc2', detail: 'dtls-failure', message: 'generic error mentioning fingerprint' }
+      ]
+    })
+    assert.equal(genericMsg.verdict, 'INCONCLUSIVE')
+    assert.match(genericMsg.reason, /no structured errorDetail === "fingerprint-failure"/)
+
+    const nullDetailMsg = classifyRfc8122ProbeOutcome({
+      ...baseNeg,
+      dtlsErrors: [{ side: 'pc2', detail: null, message: 'Fingerprint error text only' }]
+    })
+    assert.equal(nullDetailMsg.verdict, 'INCONCLUSIVE')
+
+    // Exact code observed on the WRONG side (pc1 instead of expected pc2) MUST be INCONCLUSIVE
+    const wrongSide = classifyRfc8122ProbeOutcome({
+      ...baseNeg,
+      dtlsErrors: [{ side: 'pc1', detail: 'fingerprint-failure', message: 'wrong side' }]
+    })
+    assert.equal(wrongSide.verdict, 'INCONCLUSIVE')
+    assert.match(wrongSide.reason, /unexpected peer instead of pc2/)
+
+    // Missing DTLS error event completely MUST be INCONCLUSIVE (even if dtlsFailed is true)
+    const missingEvent = classifyRfc8122ProbeOutcome({
+      ...baseNeg,
+      dtlsErrors: []
+    })
+    assert.equal(missingEvent.verdict, 'INCONCLUSIVE')
+    assert.match(missingEvent.reason, /missing DTLS error event/)
+
+    // Open DataChannel on tampered SDP MUST be FAIL
+    const fail = classifyRfc8122ProbeOutcome({
+      ...baseNeg,
+      dc1Open: true,
+      dtlsFailed: false,
+      dtlsErrors: []
+    })
+    assert.equal(fail.verdict, 'FAIL')
+
+    // Positive control verifies ICE, roles, channels, and ping message
+    const ctrlPass = classifyRfc8122ProbeOutcome({
+      name: 'control (answer=active)',
+      isNegative: false,
+      iceConnected: true,
+      actualRoles: ['server', 'client'],
+      expectedRoles: ['server', 'client'],
+      expectedVerifier: null,
+      dc1Open: true,
+      dc2Open: true,
+      msgOk: true,
+      dtlsFailed: false,
+      dtlsErrors: []
+    })
+    assert.equal(ctrlPass.verdict, 'PASS')
+
+    const ctrlWrongRole = classifyRfc8122ProbeOutcome({
+      name: 'control (answer=active)',
+      isNegative: false,
+      iceConnected: true,
+      actualRoles: ['client', 'server'],
+      expectedRoles: ['server', 'client'],
+      expectedVerifier: null,
+      dc1Open: true,
+      dc2Open: true,
+      msgOk: true,
+      dtlsFailed: false,
+      dtlsErrors: []
+    })
+    assert.equal(ctrlWrongRole.verdict, 'INCONCLUSIVE')
   })
 })

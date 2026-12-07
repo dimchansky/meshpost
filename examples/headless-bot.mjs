@@ -3,14 +3,15 @@
 // Security notes:
 // - Avoid passing room secrets as CLI arguments (process.argv is visible in shell history and
 //   process listings like `ps`). Prefer --password-stdin, --password-file, or --generate-secret.
-// - Protected rooms require a WebRTC stack that enforces RFC 8122 DTLS certificate fingerprint
-//   verification against SDP `a=fingerprint:` in both DTLS client and server roles.
-//   `werift@0.29.3` is the exact version experimentally verified with Meshpost; older versions
-//   (such as `0.22.2`) and prereleases of `0.29.3` are refused by this example in protected mode
-//   (see SECURITY.md).
+// - Protected rooms and DTLS-bound PeerIdentity verification require a WebRTC stack that enforces
+//   RFC 8122 DTLS certificate fingerprint verification against SDP `a=fingerprint:` in both DTLS
+//   client and server roles. `werift@0.29.3` is the exact version experimentally verified with
+//   Meshpost; this example requires `0.29.3` in protected mode (refusing older, prerelease, and
+//   unverified newer versions) and disables DTLS-bound PeerIdentity in `--open` mode whenever a
+//   different `werift` version is installed (see SECURITY.md).
 //
 // Usage:
-//   npm install @dimchansky/meshpost werift@0.29.3
+//   npm install @dimchansky/meshpost && npm install --save-exact werift@0.29.3
 //   # 1. Generate a fresh 128-bit room secret and print it once (caution: stdout may be logged):
 //   node examples/headless-bot.mjs my-room ws://127.0.0.1:4173/ws --generate-secret
 //   # 2. Pass an existing secret safely via stdin:
@@ -216,36 +217,41 @@ try {
   weriftResolvedUrl = import.meta.resolve('werift')
 } catch {
   console.error(
-    `Missing peer dependency "werift". Install the verified version with: npm install werift@${verifiedWeriftVersion}`
+    `Missing peer dependency "werift". Install the verified version with: npm install --save-exact werift@${verifiedWeriftVersion}`
   )
   process.exit(1)
 }
 
+let installedVersion = null
+try {
+  installedVersion = readInstalledWeriftVersion(weriftResolvedUrl)
+} catch {
+  installedVersion = null
+}
+const versionStatus = installedVersion ? classifyWeriftVersion(installedVersion) : 'missing'
+const isVerifiedWerift = versionStatus === 'verified'
+
 if (password !== undefined) {
-  let installedVersion = null
-  try {
-    installedVersion = readInstalledWeriftVersion(weriftResolvedUrl)
-  } catch {
-    installedVersion = null
-  }
   if (!installedVersion) {
     console.error(
       `Unable to read installed "werift" version metadata; refusing protected room without verified RFC 8122 version (werift@${verifiedWeriftVersion}).`
     )
     process.exit(1)
   }
-  const status = classifyWeriftVersion(installedVersion)
-  if (status === 'older' || status === 'invalid') {
+  if (!isVerifiedWerift) {
+    const verifyHint =
+      versionStatus === 'newer' || versionStatus === 'newer-prerelease'
+        ? ` Verify it separately first with: WERIFT_VERSION=${installedVersion} node scripts/test-werift.mjs --require-rfc8122`
+        : ''
     console.error(
-      `Refusing protected room with werift@${installedVersion}: RFC 8122 DTLS certificate fingerprint verification requires verified werift@${verifiedWeriftVersion} (or a newer verified release). Install with: npm install werift@${verifiedWeriftVersion}`
+      `Refusing protected room with unverified werift@${installedVersion}: only werift@${verifiedWeriftVersion} is experimentally verified for RFC 8122 DTLS certificate fingerprint verification. Install with: npm install --save-exact werift@${verifiedWeriftVersion}.${verifyHint}`
     )
     process.exit(1)
   }
-  if (status === 'newer' || status === 'newer-prerelease') {
-    console.error(
-      `Warning: werift@${installedVersion} is newer than the experimentally verified version (${verifiedWeriftVersion}). Verify RFC 8122 compliance with: WERIFT_VERSION=${installedVersion} node scripts/test-werift.mjs --require-rfc8122`
-    )
-  }
+} else if (!isVerifiedWerift) {
+  console.error(
+    `Notice: werift@${installedVersion ?? 'unknown'} is not the verified RFC 8122 release (${verifiedWeriftVersion}); disabling DTLS-bound PeerIdentity in --open mode (no Verified ID).`
+  )
 }
 
 let RTCPeerConnection
@@ -258,12 +264,12 @@ try {
   process.exit(1)
 }
 
-// Generate a non-extractable ECDSA P-256 identity so remote peers can verify room.peerUserId(id).
-const identity = await createIdentity({ extractable: false })
+// Enable DTLS-bound ECDSA P-256 identity ONLY when the underlying WebRTC stack is RFC 8122-verified.
+const identity = isVerifiedWerift ? await createIdentity({ extractable: false }) : undefined
 
 const room = joinRoom(parsed.roomName, {
   ...(password !== undefined ? { password } : {}),
-  identity,
+  ...(identity ? { identity } : {}),
   RTCPeerConnection,
   // Node.js 22+ includes global WebSocket; pass { WebSocket } on older runtimes.
   signaling: wsSignaling(parsed.wsUrl)
@@ -271,15 +277,18 @@ const room = joinRoom(parsed.roomName, {
 
 const chat = createCodecChannel(room, 'chat', textCodec, { delivery: 'reliable' })
 const ping = createRpc(room, 'ping')
+const greetingPrefix = 'Hello from headless bot '
+const echoPrefix = 'echo: '
+const botLabel = identity ? identity.userId.slice(0, 8) : room.id.slice(0, 8)
 
 room.onSignalingChange((state, reason) => {
   console.log(`[signaling] ${state}${reason ? ` (${reason})` : ''}`)
 })
 
 room.onPeerJoin((peerId) => {
-  const verified = room.peerUserId(peerId)
+  const verified = identity ? room.peerUserId(peerId) : null
   console.log(`[join] ${peerId}${verified ? ` (verified ${verified.slice(0, 12)}…)` : ''}`)
-  chat.send(`Hello from headless bot (${identity.userId.slice(0, 8)})!`, { to: peerId })
+  chat.send(`${greetingPrefix}(${botLabel})!`, { to: peerId })
 })
 
 room.onPeerLeave((peerId) => {
@@ -292,20 +301,18 @@ room.onError((err) => {
 
 chat.onMessage((from, text) => {
   console.log(`[chat] ${from.slice(0, 8)}: ${text}`)
-  chat.send(`echo: ${text}`, { to: from })
+  // Keep bot-to-bot exchanges finite: never echo automated greetings or prior echoes.
+  if (text.startsWith(echoPrefix) || text.startsWith(greetingPrefix)) return
+  chat.send(`${echoPrefix}${text}`, { to: from })
 })
 
 ping.handle((_from, payload) => ({
   pong: true,
   botId: room.id,
-  userId: identity.userId,
+  userId: identity?.userId ?? null,
   received: payload ?? null,
   at: Date.now()
 }))
-
-console.log(
-  `Bot ${room.id.slice(0, 8)} (userId ${identity.userId.slice(0, 12)}…) joining "${parsed.roomName}" (${password ? 'protected' : 'open room — no shared-secret auth'}) via ${parsed.wsUrl}`
-)
 
 const shutdown = () => {
   console.log('Leaving room…')
@@ -314,3 +321,7 @@ const shutdown = () => {
 }
 process.once('SIGINT', shutdown)
 process.once('SIGTERM', shutdown)
+
+console.log(
+  `Bot ${room.id.slice(0, 8)} (${identity ? `userId ${identity.userId.slice(0, 12)}…` : 'identity disabled — unverified werift'}) joining "${parsed.roomName}" (${password ? 'protected' : 'open room — no shared-secret auth'}) via ${parsed.wsUrl}`
+)

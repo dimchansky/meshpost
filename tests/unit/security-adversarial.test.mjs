@@ -2392,4 +2392,117 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
       rB.leave()
     }
   })
+
+  it('rolls back partial addStream() failures atomically across single peer and multi-peer broadcast', async () => {
+    const hub = createFakeWebRtcHub()
+    const bus = createPlaintextMemoryBus()
+    const senderPcs = []
+    class StrictTrackPC extends hub.FakeRTCPeerConnection {
+      constructor(cfg) {
+        super(cfg)
+        this._activeTracks = new Set()
+        senderPcs.push(this)
+      }
+      addTrack(track, stream) {
+        if (this._activeTracks.has(track)) {
+          throw new DOMException('A sender already exists for the track.', 'InvalidAccessError')
+        }
+        this._activeTracks.add(track)
+        return super.addTrack(track, stream)
+      }
+      removeTrack(sender) {
+        if (sender?.track) this._activeTracks.delete(sender.track)
+        return super.removeTrack(sender)
+      }
+    }
+
+    const secret = 'atomic-rollback-secret-128'
+    const sender = joinRoom('atomic-media-room', {
+      password: secret,
+      RTCPeerConnection: StrictTrackPC,
+      signaling: bus.signaling()
+    })
+    const peer1 = joinRoom('atomic-media-room', {
+      password: secret,
+      RTCPeerConnection: hub.FakeRTCPeerConnection,
+      signaling: bus.signaling()
+    })
+    const peer2 = joinRoom('atomic-media-room', {
+      password: secret,
+      RTCPeerConnection: hub.FakeRTCPeerConnection,
+      signaling: bus.signaling()
+    })
+
+    try {
+      await waitFor(
+        () =>
+          sender.peers.includes(peer1.id) &&
+          sender.peers.includes(peer2.id) &&
+          peer1.peers.includes(sender.id) &&
+          peer2.peers.includes(sender.id)
+      )
+
+      const vidTrack = { id: 'vid-1', kind: 'video', stop() {} }
+      const forbiddenAudioTrack = { id: 'aud-forbidden', kind: 'audio', stop() {} }
+      const videoStream = { id: 's-vid', getTracks: () => [vidTrack] }
+      const compositeStream = {
+        id: 's-composite',
+        getTracks: () => [forbiddenAudioTrack, vidTrack]
+      }
+
+      // Attach videoStream ONLY to peer2, then attempt broadcast of compositeStream [audio, vidTrack]
+      sender.addStream(videoStream, { to: peer2.id })
+      assert.throws(
+        () => sender.addStream(compositeStream),
+        (err) => err?.name === 'InvalidAccessError'
+      )
+
+      // No sender PC may still hold forbiddenAudioTrack, and vidTrack must exist on exactly 1 PC (peer2)
+      const activePerPc = senderPcs.map((pc) => [...pc._activeTracks])
+      assert.equal(
+        activePerPc.some((tracks) => tracks.includes(forbiddenAudioTrack)),
+        false,
+        'failed broadcast addStream must roll back forbiddenAudioTrack on every peer'
+      )
+      assert.equal(
+        activePerPc.filter((tracks) => tracks.includes(vidTrack)).length,
+        1,
+        'original targeted videoStream on peer2 must be preserved while peer1 rollback removes duplicate'
+      )
+
+      // Targeted partial failure directly on peer2 must also roll back forbiddenAudioTrack and preserve vidTrack
+      assert.throws(
+        () => sender.addStream(compositeStream, { to: peer2.id }),
+        (err) => err?.name === 'InvalidAccessError'
+      )
+      const activeAfterTargeted = senderPcs.map((pc) => [...pc._activeTracks])
+      assert.equal(
+        activeAfterTargeted.some((tracks) => tracks.includes(forbiddenAudioTrack)),
+        false
+      )
+      assert.equal(activeAfterTargeted.filter((tracks) => tracks.includes(vidTrack)).length, 1)
+
+      // Late-joining peer3 must NOT receive compositeStream (broadcastStreams stayed clean)
+      const peer3 = joinRoom('atomic-media-room', {
+        password: secret,
+        RTCPeerConnection: hub.FakeRTCPeerConnection,
+        signaling: bus.signaling()
+      })
+      try {
+        await waitFor(() => sender.peers.includes(peer3.id) && peer3.peers.includes(sender.id))
+        const activeWithPeer3 = senderPcs.map((pc) => [...pc._activeTracks])
+        assert.equal(
+          activeWithPeer3.some((tracks) => tracks.includes(forbiddenAudioTrack)),
+          false,
+          'late joiner must not inherit rolled-back compositeStream'
+        )
+      } finally {
+        peer3.leave()
+      }
+    } finally {
+      sender.leave()
+      peer1.leave()
+      peer2.leave()
+    }
+  })
 })

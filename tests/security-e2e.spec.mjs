@@ -1209,3 +1209,392 @@ test('real browser WebRTC MITM: active splicing across two established DTLS conn
     )
   }
 })
+
+test('real browser WebRTC: failed partial addStream() rolls back leaked audio tracks across single peer and multi-peer broadcast (with positive audio RTP control)', async ({
+  context
+}) => {
+  const page = await context.newPage()
+  await page.goto(origin)
+  await page.addScriptTag({ content: library })
+
+  const result = await page.evaluate(async () => {
+    const waitFor = async (fn, ms = 15_000, label = 'condition') => {
+      const deadline = Date.now() + ms
+      while (Date.now() < deadline) {
+        if (await fn()) return
+        await new Promise((r) => setTimeout(r, 40))
+      }
+      throw new Error('Timed out waiting for ' + label)
+    }
+
+    const createMemorySignaling = () => {
+      const members = new Map()
+      const broadcast = () => {
+        const ids = [...members.keys()]
+        for (const [self, d] of members) d.roster(ids.filter((id) => id !== self))
+      }
+      return () => (d) => {
+        members.set(d.self, d)
+        queueMicrotask(() => {
+          if (!members.has(d.self)) return
+          d.status('online')
+          broadcast()
+        })
+        return {
+          trickle: true,
+          send(to, sig) {
+            members.get(to)?.receive(d.self, sig)
+            return true
+          },
+          close() {
+            members.delete(d.self)
+            broadcast()
+          }
+        }
+      }
+    }
+
+    const makeCanvasVideoTrack = (colorA, colorB) => {
+      const canvas = document.createElement('canvas')
+      canvas.width = 64
+      canvas.height = 64
+      const ctx2d = canvas.getContext('2d')
+      let tick = 0
+      const paint = () => {
+        ctx2d.fillStyle = tick++ % 2 === 0 ? colorA : colorB
+        ctx2d.fillRect(0, 0, 64, 64)
+      }
+      paint()
+      const timer = setInterval(paint, 50)
+      const stream = canvas.captureStream(15)
+      const track = stream.getVideoTracks()[0]
+      return {
+        track,
+        stop: () => {
+          clearInterval(timer)
+          track.stop()
+        }
+      }
+    }
+
+    const makeAudioTrack = (freq) => {
+      const audioCtx = new AudioContext()
+      void audioCtx.resume().catch(() => {})
+      const osc = audioCtx.createOscillator()
+      osc.frequency.value = freq
+      const dest = audioCtx.createMediaStreamDestination()
+      osc.connect(dest)
+      osc.start()
+      const track = dest.stream.getAudioTracks()[0]
+      return {
+        track,
+        stop: async () => {
+          track.stop()
+          try {
+            osc.stop()
+          } catch {}
+          await audioCtx.close().catch(() => {})
+        }
+      }
+    }
+
+    const sumInboundRtpBytes = async (pcs, kind) => {
+      let total = 0
+      for (const pc of pcs) {
+        if (pc.connectionState === 'closed') continue
+        const report = await pc.getStats()
+        for (const stat of report.values()) {
+          if (stat.type === 'inbound-rtp' && (stat.kind === kind || stat.mediaType === kind)) {
+            total += stat.bytesReceived ?? 0
+          }
+        }
+      }
+      return total
+    }
+
+    const makeTracker = () => {
+      const pcs = []
+      class TrackedRTCPeerConnection extends RTCPeerConnection {
+        constructor(cfg) {
+          super(cfg)
+          pcs.push(this)
+        }
+      }
+      return { pcs, RTCPeerConnection: TrackedRTCPeerConnection }
+    }
+
+    // --- Scenario A: Single-peer partial addStream() failure ---
+    const sigA = createMemorySignaling()
+    const secretA = Meshpost.generateRoomSecret()
+    const senderTracker = makeTracker()
+    const receiverTracker = makeTracker()
+
+    const sender = Meshpost.joinRoom('partial-addstream-a', {
+      appId: 'media-rollback-a',
+      password: secretA,
+      signaling: sigA(),
+      RTCPeerConnection: senderTracker.RTCPeerConnection,
+      rtcConfig: { iceServers: [] }
+    })
+    const receiver = Meshpost.joinRoom('partial-addstream-a', {
+      appId: 'media-rollback-a',
+      password: secretA,
+      signaling: sigA(),
+      RTCPeerConnection: receiverTracker.RTCPeerConnection,
+      rtcConfig: { iceServers: [] }
+    })
+
+    const receivedStreams = []
+    receiver.onPeerStream((_peerId, stream) => receivedStreams.push(stream))
+
+    const vid1 = makeCanvasVideoTrack('#ff0000', '#00ff00')
+    const vid2 = makeCanvasVideoTrack('#0000ff', '#ffff00')
+    const forbiddenAudio = makeAudioTrack(440)
+    const allowedAudio = makeAudioTrack(660)
+
+    const videoStream1 = new MediaStream([vid1.track])
+    const videoStream2 = new MediaStream([vid2.track])
+    const compositeStream = new MediaStream([forbiddenAudio.track, vid1.track])
+    const allowedAudioStream = new MediaStream([allowedAudio.track])
+
+    try {
+      await waitFor(
+        () => sender.peers.includes(receiver.id) && receiver.peers.includes(sender.id),
+        15_000,
+        'Scenario A connect'
+      )
+
+      // 1. Add initial video stream and wait for real inbound video RTP
+      sender.addStream(videoStream1)
+      await waitFor(
+        async () =>
+          receivedStreams.some((s) => s.id === videoStream1.id) &&
+          (await sumInboundRtpBytes(receiverTracker.pcs, 'video')) > 0,
+        15_000,
+        'initial videoStream1 RTP'
+      )
+      const videoBytesBefore = await sumInboundRtpBytes(receiverTracker.pcs, 'video')
+
+      // 2. Attempt to add composite stream [new forbidden audio, already-attached vid1]
+      let addErrorName = null
+      try {
+        sender.addStream(compositeStream)
+      } catch (err) {
+        addErrorName = err?.name ?? String(err)
+      }
+
+      const activeTracksAfterFailedAdd = senderTracker.pcs.flatMap((pc) =>
+        pc
+          .getSenders()
+          .map((s) => s.track?.id)
+          .filter(Boolean)
+      )
+      const forbiddenAudioInSendersAfterFailedAdd = activeTracksAfterFailedAdd.includes(
+        forbiddenAudio.track.id
+      )
+      const vid1InSendersAfterFailedAdd = activeTracksAfterFailedAdd.includes(vid1.track.id)
+
+      // 3. Call public removeStream(compositeStream) as an app would on cleanup
+      sender.removeStream(compositeStream)
+      const activeTracksAfterRemove = senderTracker.pcs.flatMap((pc) =>
+        pc
+          .getSenders()
+          .map((s) => s.track?.id)
+          .filter(Boolean)
+      )
+      const forbiddenAudioInSendersAfterRemove = activeTracksAfterRemove.includes(
+        forbiddenAudio.track.id
+      )
+
+      // 4. Add another allowed video stream to trigger normal renegotiation
+      sender.addStream(videoStream2)
+      await waitFor(
+        () => receivedStreams.some((s) => s.id === videoStream2.id),
+        15_000,
+        'videoStream2 after renegotiation'
+      )
+
+      // Wait ~800ms to observe live RTP after renegotiation
+      await new Promise((r) => setTimeout(r, 800))
+      const videoBytesAfterRenegotiation = await sumInboundRtpBytes(receiverTracker.pcs, 'video')
+      const inboundAudioBytesAfterRenegotiation = await sumInboundRtpBytes(
+        receiverTracker.pcs,
+        'audio'
+      )
+      const receiverAudioTracksAfterRenegotiation = receivedStreams.flatMap((s) =>
+        s.getAudioTracks()
+      ).length
+
+      // 5. Positive control: intentionally add allowedAudioStream and verify audio RTP flows
+      sender.addStream(allowedAudioStream)
+      await waitFor(
+        async () =>
+          receivedStreams.some((s) => s.id === allowedAudioStream.id) &&
+          (await sumInboundRtpBytes(receiverTracker.pcs, 'audio')) > 0,
+        15_000,
+        'positive control allowedAudioStream RTP'
+      )
+      const positiveControlAudioBytes = await sumInboundRtpBytes(receiverTracker.pcs, 'audio')
+
+      sender.leave()
+      receiver.leave()
+
+      // --- Scenario B: Multi-peer broadcast partial failure rollback ---
+      const sigB = createMemorySignaling()
+      const secretB = Meshpost.generateRoomSecret()
+      const bSenderTracker = makeTracker()
+      const bPeer1Tracker = makeTracker()
+      const bPeer2Tracker = makeTracker()
+
+      const bSender = Meshpost.joinRoom('partial-addstream-b', {
+        appId: 'media-rollback-b',
+        password: secretB,
+        signaling: sigB(),
+        RTCPeerConnection: bSenderTracker.RTCPeerConnection,
+        rtcConfig: { iceServers: [] }
+      })
+      const bPeer1 = Meshpost.joinRoom('partial-addstream-b', {
+        appId: 'media-rollback-b',
+        password: secretB,
+        signaling: sigB(),
+        RTCPeerConnection: bPeer1Tracker.RTCPeerConnection,
+        rtcConfig: { iceServers: [] }
+      })
+      const bPeer2 = Meshpost.joinRoom('partial-addstream-b', {
+        appId: 'media-rollback-b',
+        password: secretB,
+        signaling: sigB(),
+        RTCPeerConnection: bPeer2Tracker.RTCPeerConnection,
+        rtcConfig: { iceServers: [] }
+      })
+
+      const peer1Streams = []
+      const peer2Streams = []
+      bPeer1.onPeerStream((_p, s) => peer1Streams.push(s))
+      bPeer2.onPeerStream((_p, s) => peer2Streams.push(s))
+
+      const bVid1 = makeCanvasVideoTrack('#ff00ff', '#00ffff')
+      const bVid2 = makeCanvasVideoTrack('#ffa500', '#008000')
+      const bForbiddenAudio = makeAudioTrack(520)
+      const bVideoStream1 = new MediaStream([bVid1.track])
+      const bVideoStream2 = new MediaStream([bVid2.track])
+      const bComposite = new MediaStream([bForbiddenAudio.track, bVid1.track])
+
+      try {
+        await waitFor(
+          () =>
+            bSender.peers.includes(bPeer1.id) &&
+            bSender.peers.includes(bPeer2.id) &&
+            bPeer1.peers.includes(bSender.id) &&
+            bPeer2.peers.includes(bSender.id),
+          15_000,
+          'Scenario B 3-peer connect'
+        )
+
+        // Attach bVideoStream1 ONLY to bPeer2 (so broadcast of bComposite will succeed on bPeer1 and fail on bPeer2)
+        bSender.addStream(bVideoStream1, { to: bPeer2.id })
+        await waitFor(
+          () => peer2Streams.some((s) => s.id === bVideoStream1.id),
+          15_000,
+          'bPeer2 initial video'
+        )
+
+        let broadcastErrorName = null
+        try {
+          bSender.addStream(bComposite)
+        } catch (err) {
+          broadcastErrorName = err?.name ?? String(err)
+        }
+
+        const bSenderActiveTrackIds = bSenderTracker.pcs.flatMap((pc) =>
+          pc
+            .getSenders()
+            .map((s) => s.track?.id)
+            .filter(Boolean)
+        )
+        const bForbiddenAudioInAnySender = bSenderActiveTrackIds.includes(bForbiddenAudio.track.id)
+        const bVid1SenderCount = bSenderActiveTrackIds.filter((id) => id === bVid1.track.id).length
+
+        // Trigger renegotiation on bPeer1 with allowed bVideoStream2
+        bSender.addStream(bVideoStream2, { to: bPeer1.id })
+        await waitFor(
+          () => peer1Streams.some((s) => s.id === bVideoStream2.id),
+          15_000,
+          'bPeer1 allowed video'
+        )
+        await new Promise((r) => setTimeout(r, 800))
+        const peer1InboundAudioBytes = await sumInboundRtpBytes(bPeer1Tracker.pcs, 'audio')
+        const peer2InboundAudioBytes = await sumInboundRtpBytes(bPeer2Tracker.pcs, 'audio')
+
+        // Late joiner bPeer3 must NOT receive bComposite either (broadcastStreams stayed clean)
+        const bPeer3 = Meshpost.joinRoom('partial-addstream-b', {
+          appId: 'media-rollback-b',
+          password: secretB,
+          signaling: sigB(),
+          rtcConfig: { iceServers: [] }
+        })
+        const peer3Streams = []
+        bPeer3.onPeerStream((_p, s) => peer3Streams.push(s))
+        await waitFor(() => bPeer3.peers.includes(bSender.id), 15_000, 'bPeer3 connect')
+        await new Promise((r) => setTimeout(r, 500))
+        const peer3ReceivedStreamCount = peer3Streams.length
+
+        bPeer3.leave()
+        bSender.leave()
+        bPeer1.leave()
+        bPeer2.leave()
+
+        return {
+          scenarioA: {
+            addErrorName,
+            videoBytesBefore,
+            videoBytesAfterRenegotiation,
+            forbiddenAudioInSendersAfterFailedAdd,
+            vid1InSendersAfterFailedAdd,
+            forbiddenAudioInSendersAfterRemove,
+            inboundAudioBytesAfterRenegotiation,
+            receiverAudioTracksAfterRenegotiation,
+            positiveControlAudioBytes
+          },
+          scenarioB: {
+            broadcastErrorName,
+            bForbiddenAudioInAnySender,
+            bVid1SenderCount,
+            peer1InboundAudioBytes,
+            peer2InboundAudioBytes,
+            peer3ReceivedStreamCount
+          }
+        }
+      } finally {
+        bVid1.stop()
+        bVid2.stop()
+        await bForbiddenAudio.stop()
+      }
+    } finally {
+      vid1.stop()
+      vid2.stop()
+      await forbiddenAudio.stop()
+      await allowedAudio.stop()
+    }
+  })
+
+  // Scenario A assertions
+  expect(result.scenarioA.addErrorName).toBe('InvalidAccessError')
+  expect(result.scenarioA.forbiddenAudioInSendersAfterFailedAdd).toBe(false)
+  expect(result.scenarioA.vid1InSendersAfterFailedAdd).toBe(true)
+  expect(result.scenarioA.forbiddenAudioInSendersAfterRemove).toBe(false)
+  expect(result.scenarioA.videoBytesAfterRenegotiation).toBeGreaterThan(
+    result.scenarioA.videoBytesBefore
+  )
+  expect(result.scenarioA.inboundAudioBytesAfterRenegotiation).toBe(0)
+  expect(result.scenarioA.receiverAudioTracksAfterRenegotiation).toBe(0)
+  expect(result.scenarioA.positiveControlAudioBytes).toBeGreaterThan(0)
+
+  // Scenario B assertions
+  expect(result.scenarioB.broadcastErrorName).toBe('InvalidAccessError')
+  expect(result.scenarioB.bForbiddenAudioInAnySender).toBe(false)
+  expect(result.scenarioB.bVid1SenderCount).toBe(1) // only bPeer2's original videoStream1
+  expect(result.scenarioB.peer1InboundAudioBytes).toBe(0)
+  expect(result.scenarioB.peer2InboundAudioBytes).toBe(0)
+  expect(result.scenarioB.peer3ReceivedStreamCount).toBe(0)
+})
