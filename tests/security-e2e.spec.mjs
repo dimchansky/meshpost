@@ -3323,6 +3323,8 @@ test('real browser WebRTC: removeStream() before ready detaches immediately (bro
           return {
             signal: Number(signal.toFixed(4)),
             maxRms: Number(maxRms.toFixed(4)),
+            maxStats: Number(maxStats.toFixed(4)),
+            ctxTime: Number(ctx.currentTime.toFixed(3)),
             peakHz
           }
         }
@@ -3697,6 +3699,7 @@ test('real browser WebRTC: removeStream() before ready detaches immediately (bro
   ])
   expect(result.scenario2.decodedAfterPlainReadd.signal).toBeGreaterThan(0.02)
   if (requireAudioPitch) {
+    expect(result.scenario2.decodedAfterPlainReadd.maxRms).toBeGreaterThan(0.02)
     expect(result.scenario2.decodedAfterPlainReadd.peakHz).toBeGreaterThanOrEqual(380)
     expect(result.scenario2.decodedAfterPlainReadd.peakHz).toBeLessThanOrEqual(500)
   }
@@ -3711,6 +3714,7 @@ test('real browser WebRTC: removeStream() before ready detaches immediately (bro
   expect(result.scenario2.activeAppTracks).toBe(1)
   expect(result.scenario2.decodedAfter.signal).toBeGreaterThan(0.02)
   if (requireAudioPitch) {
+    expect(result.scenario2.decodedAfter.maxRms).toBeGreaterThan(0.02)
     expect(result.scenario2.decodedAfter.peakHz).toBeGreaterThanOrEqual(590)
     expect(result.scenario2.decodedAfter.peakHz).toBeLessThanOrEqual(730)
   }
@@ -3721,6 +3725,7 @@ test('real browser WebRTC: removeStream() before ready detaches immediately (bro
   expect(result.scenario3.allFinalSenders).toEqual(['A', 'A', 'A'])
   expect(result.scenario3.peer3DecodedAfterRollback.signal).toBeGreaterThan(0.02)
   if (requireAudioPitch) {
+    expect(result.scenario3.peer3DecodedAfterRollback.maxRms).toBeGreaterThan(0.02)
     expect(result.scenario3.peer3DecodedAfterRollback.peakHz).toBeGreaterThanOrEqual(380)
     expect(result.scenario3.peer3DecodedAfterRollback.peakHz).toBeLessThanOrEqual(500)
   }
@@ -3728,4 +3733,355 @@ test('real browser WebRTC: removeStream() before ready detaches immediately (bro
   // Scenario 4 assertions (invalid track argument leaves local MediaStream intact)
   expect(result.scenario4.invalidArgErrorName).toBe('TypeError')
   expect(result.scenario4.remainingTrackIds).toEqual([result.scenario4.expectedTrackId])
+})
+
+test('real browser WebRTC: createVoice() in onPeerJoin respects 0-RTT stream tags, active stream tags stay consistent across recipients, and replaceStreamTrack() accepts cross-realm iframe tracks while rejecting plain objects', async ({
+  context
+}) => {
+  const page = await context.newPage()
+  await page.goto(origin)
+  await page.addScriptTag({ content: library })
+  await page.click('body')
+
+  const result = await page.evaluate(async () => {
+    const waitFor = async (fn, ms = 15_000, label = 'condition') => {
+      const deadline = Date.now() + ms
+      while (Date.now() < deadline) {
+        if (await fn()) return
+        await new Promise((r) => setTimeout(r, 40))
+      }
+      throw new Error('Timed out waiting for ' + (typeof label === 'function' ? label() : label))
+    }
+
+    const txCtx = new AudioContext()
+    void txCtx.resume().catch(() => {})
+    const makeToneTrack = (freq) => {
+      const osc = txCtx.createOscillator()
+      osc.frequency.value = freq
+      const gain = txCtx.createGain()
+      gain.gain.value = 0.3
+      const dest = txCtx.createMediaStreamDestination()
+      osc.connect(gain)
+      gain.connect(dest)
+      osc.start()
+      const track = dest.stream.getAudioTracks()[0]
+      return {
+        track,
+        stop: async () => {
+          track.stop()
+          try {
+            osc.stop()
+          } catch {}
+        }
+      }
+    }
+
+    const makeBus = () => {
+      const members = new Map()
+      const broadcast = () => {
+        const ids = [...members.keys()]
+        for (const [self, d] of members) d.roster(ids.filter((id) => id !== self))
+      }
+      return () => (d) => {
+        members.set(d.self, d)
+        queueMicrotask(() => {
+          if (!members.has(d.self)) return
+          d.status('online')
+          broadcast()
+        })
+        return {
+          trickle: true,
+          send(to, sig) {
+            members.get(to)?.receive(d.self, sig)
+            return true
+          },
+          close() {
+            members.delete(d.self)
+            broadcast()
+          }
+        }
+      }
+    }
+
+    // =========================================================================
+    // Part 1: Open room with 0-RTT pre-attached audio + createVoice() inside onPeerJoin
+    //         (tag='screen' must NOT enter voice.remotePeers; tag='voice' MUST enter)
+    // =========================================================================
+    const runOpenRoomVoiceJoinCase = async (tag) => {
+      const bus = makeBus()
+      const r1 = Meshpost.joinRoom(`open-voice-join-${tag}`, {
+        appId: 'open-vj',
+        signaling: bus(),
+        rtcConfig: { iceServers: [] }
+      })
+      const r2 = Meshpost.joinRoom(`open-voice-join-${tag}`, {
+        appId: 'open-vj',
+        signaling: bus(),
+        rtcConfig: { iceServers: [] }
+      })
+      const offerer = r1.id < r2.id ? r1 : r2
+      const answerer = r1.id < r2.id ? r2 : r1
+      const tone = makeToneTrack(tag === 'screen' ? 520 : 440)
+      const stream = new MediaStream([tone.track])
+
+      let voice = null
+      const order = []
+      const seenTags = []
+      let remotePeersImmediatelyInJoin = null
+
+      answerer.onPeerJoin((peerId) => {
+        order.push(`join:${peerId === offerer.id}`)
+        voice = Meshpost.createVoice(answerer, {
+          speakingDetection: false,
+          autoUnlock: false
+        })
+        remotePeersImmediatelyInJoin = [...voice.remotePeers]
+      })
+      answerer.onPeerStream((peerId, _s, meta) => {
+        order.push(`stream:${peerId === offerer.id}:${meta.tag ?? 'none'}`)
+        seenTags.push(meta.tag ?? null)
+      })
+
+      // Attach BEFORE peers connect so offerer sends 0-RTT media with hello.st tag
+      offerer.addStream(stream, { tag })
+
+      try {
+        await waitFor(
+          () =>
+            offerer.peers.includes(answerer.id) &&
+            answerer.peers.includes(offerer.id) &&
+            seenTags.length >= 1,
+          15_000,
+          `open room voice join case (${tag})`
+        )
+        await new Promise((r) => setTimeout(r, 150))
+        return {
+          order,
+          seenTags,
+          remotePeersImmediatelyInJoin,
+          remotePeersAfterStream: voice ? [...voice.remotePeers] : null,
+          offererId: offerer.id
+        }
+      } finally {
+        voice?.close()
+        r1.leave()
+        r2.leave()
+        await tone.stop()
+      }
+    }
+
+    const openScreenCase = await runOpenRoomVoiceJoinCase('screen')
+    const openVoiceCase = await runOpenRoomVoiceJoinCase('voice')
+
+    // =========================================================================
+    // Part 2: Consistent active stream tag across broadcast + targeted + late joiner
+    // =========================================================================
+    const bus2 = makeBus()
+    const sec2 = Meshpost.generateRoomSecret()
+    const s2 = Meshpost.joinRoom('consistent-tag-room', {
+      appId: 'tag-cons',
+      password: sec2,
+      signaling: bus2(),
+      rtcConfig: { iceServers: [] }
+    })
+    const p1 = Meshpost.joinRoom('consistent-tag-room', {
+      appId: 'tag-cons',
+      password: sec2,
+      signaling: bus2(),
+      rtcConfig: { iceServers: [] }
+    })
+    const p1Events = []
+    p1.onPeerStream((_p, st, m) => p1Events.push(['start', st.id, m.tag ?? null]))
+    p1.onPeerStreamEnd((_p, st, m) => p1Events.push(['end', st.id, m.tag ?? null]))
+
+    const tagTone = makeToneTrack(440)
+    const tagStream = new MediaStream([tagTone.track])
+    let p2 = null
+    let part2
+    try {
+      await waitFor(() => s2.peers.includes(p1.id) && p1.peers.includes(s2.id), 15_000, 'Part 2 p1')
+
+      // Publish broadcast with tag='voice', pin targeted registration for p1, then remove broadcast
+      s2.addStream(tagStream, { tag: 'voice' })
+      s2.addStream(tagStream, { to: p1.id, tag: 'voice' })
+      await waitFor(() => p1Events.length === 1, 15_000, 'Part 2 p1 initial stream')
+      s2.removeStream(tagStream)
+
+      // Conflicting tag while targeted registration is still active MUST throw before changing state
+      let conflictError = null
+      try {
+        s2.addStream(tagStream, { tag: 'screen' })
+      } catch (err) {
+        conflictError = err?.message ?? String(err)
+      }
+
+      // Join late peer p2 -> must NOT receive stream yet (failed broadcast addStream changed nothing)
+      p2 = Meshpost.joinRoom('consistent-tag-room', {
+        appId: 'tag-cons',
+        password: sec2,
+        signaling: bus2(),
+        rtcConfig: { iceServers: [] }
+      })
+      const p2Events = []
+      p2.onPeerStream((_p, st, m) => p2Events.push(['start', st.id, m.tag ?? null]))
+      p2.onPeerStreamEnd((_p, st, m) => p2Events.push(['end', st.id, m.tag ?? null]))
+      await waitFor(() => s2.peers.includes(p2.id) && p2.peers.includes(s2.id), 15_000, 'Part 2 p2')
+      await new Promise((r) => setTimeout(r, 250))
+      const p2EventsWhileBroadcastAbsent = [...p2Events]
+
+      // Re-add broadcast omitting tag -> inherits active 'voice', so p1 AND p2 both see 'voice'
+      s2.addStream(tagStream)
+      await waitFor(() => p2Events.length === 1, 15_000, 'Part 2 p2 inherited voice')
+      const p1TagWhileVoice = p1Events[p1Events.length - 1]?.[2] ?? null
+      const p2TagWhileVoice = p2Events[p2Events.length - 1]?.[2] ?? null
+
+      // Now remove ALL active registrations (broadcast + targeted p1) and re-publish with tag='screen'
+      s2.removeStream(tagStream)
+      s2.removeStream(tagStream, { to: p1.id })
+      s2.addStream(tagStream, { tag: 'screen' })
+      await waitFor(
+        () =>
+          p1Events.some(([t, , tag]) => t === 'start' && tag === 'screen') &&
+          p2Events.some(([t, , tag]) => t === 'start' && tag === 'screen'),
+        15_000,
+        'Part 2 both peers receive screen after full remove+readd'
+      )
+
+      part2 = {
+        conflictError,
+        p2EventsWhileBroadcastAbsent,
+        p1TagWhileVoice,
+        p2TagWhileVoice,
+        p1LastEvent: p1Events[p1Events.length - 1],
+        p2LastEvent: p2Events[p2Events.length - 1]
+      }
+    } finally {
+      p2?.leave()
+      s2.leave()
+      p1.leave()
+      await tagTone.stop()
+    }
+
+    // =========================================================================
+    // Part 3: Cross-realm same-origin iframe MediaStreamTrack succeeds in
+    //         replaceStreamTrack(), while plain object { kind: 'audio' } rejects
+    //         with TypeError and preserves the current track
+    // =========================================================================
+    const iframe = document.createElement('iframe')
+    document.body.appendChild(iframe)
+    const iWin = iframe.contentWindow
+    const iCtx = new iWin.AudioContext()
+    void iCtx.resume().catch(() => {})
+    const iOsc = iCtx.createOscillator()
+    iOsc.frequency.value = 660
+    const iDest = iCtx.createMediaStreamDestination()
+    iOsc.connect(iDest)
+    iOsc.start()
+    const iframeTrack = iDest.stream.getAudioTracks()[0]
+
+    const bus3 = makeBus()
+    const sec3 = Meshpost.generateRoomSecret()
+    const s3Tpcs = []
+    class TrackedPC3 extends RTCPeerConnection {
+      constructor(c) {
+        super(c)
+        s3Tpcs.push(this)
+      }
+    }
+    const rA = Meshpost.joinRoom('iframe-track-room', {
+      appId: 'iframe-tr',
+      password: sec3,
+      signaling: bus3(),
+      RTCPeerConnection: TrackedPC3,
+      rtcConfig: { iceServers: [] }
+    })
+    const rB = Meshpost.joinRoom('iframe-track-room', {
+      appId: 'iframe-tr',
+      password: sec3,
+      signaling: bus3(),
+      rtcConfig: { iceServers: [] }
+    })
+    const parentTone = makeToneTrack(440)
+    const crossStream = new MediaStream([parentTone.track])
+    let part3
+    try {
+      await waitFor(() => rA.peers.includes(rB.id) && rB.peers.includes(rA.id), 15_000, 'Part 3')
+      rA.addStream(crossStream)
+      await waitFor(
+        () => s3Tpcs.some((pc) => pc.getSenders().some((s) => s.track === parentTone.track)),
+        10_000,
+        'Part 3 initial sender'
+      )
+
+      const isCrossRealm =
+        !(iframeTrack instanceof window.MediaStreamTrack) &&
+        iframeTrack instanceof iWin.MediaStreamTrack
+
+      // 3a: Valid cross-realm track from same-origin iframe MUST succeed
+      await rA.replaceStreamTrack(crossStream, parentTone.track, iframeTrack)
+      const streamAfterIframe = crossStream.getTracks().map((t) => t.id)
+      const senderHasIframeTrack = s3Tpcs.some((pc) =>
+        pc.getSenders().some((s) => s.track === iframeTrack)
+      )
+
+      // 3b: Plain object { kind: 'audio' } MUST reject with TypeError and keep iframeTrack intact
+      let plainObjErrName = null
+      try {
+        await rA.replaceStreamTrack(crossStream, iframeTrack, { kind: 'audio' })
+      } catch (err) {
+        plainObjErrName = err?.name ?? String(err)
+      }
+      const streamAfterInvalid = crossStream.getTracks().map((t) => t.id)
+
+      part3 = {
+        isCrossRealm,
+        iframeTrackId: iframeTrack.id,
+        streamAfterIframe,
+        senderHasIframeTrack,
+        plainObjErrName,
+        streamAfterInvalid
+      }
+    } finally {
+      rA.leave()
+      rB.leave()
+      await parentTone.stop()
+      iframeTrack.stop()
+      try {
+        iOsc.stop()
+      } catch {}
+      await iCtx.close().catch(() => {})
+      iframe.remove()
+    }
+
+    await txCtx.close().catch(() => {})
+    return { openScreenCase, openVoiceCase, part2, part3 }
+  })
+
+  // Part 1 assertions: createVoice() inside onPeerJoin honors 0-RTT stream tags
+  expect(result.openScreenCase.order).toEqual(['join:true', 'stream:true:screen'])
+  expect(result.openScreenCase.remotePeersImmediatelyInJoin).toEqual([])
+  expect(result.openScreenCase.remotePeersAfterStream).toEqual([])
+
+  expect(result.openVoiceCase.order).toEqual(['join:true', 'stream:true:voice'])
+  expect(result.openVoiceCase.remotePeersImmediatelyInJoin).toEqual([
+    result.openVoiceCase.offererId
+  ])
+  expect(result.openVoiceCase.remotePeersAfterStream).toEqual([result.openVoiceCase.offererId])
+
+  // Part 2 assertions: fixed active tag across existing & late recipients
+  expect(result.part2.conflictError).toMatch(/already published with a different tag/i)
+  expect(result.part2.p2EventsWhileBroadcastAbsent).toEqual([])
+  expect(result.part2.p1TagWhileVoice).toBe('voice')
+  expect(result.part2.p2TagWhileVoice).toBe('voice')
+  expect(result.part2.p1LastEvent[0]).toBe('start')
+  expect(result.part2.p1LastEvent[2]).toBe('screen')
+  expect(result.part2.p2LastEvent[0]).toBe('start')
+  expect(result.part2.p2LastEvent[2]).toBe('screen')
+
+  // Part 3 assertions: cross-realm iframe MediaStreamTrack accepted; plain object rejected without corrupting stream
+  expect(result.part3.isCrossRealm).toBe(true)
+  expect(result.part3.streamAfterIframe).toEqual([result.part3.iframeTrackId])
+  expect(result.part3.senderHasIframeTrack).toBe(true)
+  expect(result.part3.plainObjErrName).toBe('TypeError')
+  expect(result.part3.streamAfterInvalid).toEqual([result.part3.iframeTrackId])
 })

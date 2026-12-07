@@ -992,6 +992,14 @@ export function joinRoom(name: string, options: RoomOptions): Room {
       const { to, tag } = parseStreamTarget(toOrOptions, true)
       if (to === self) return
       if (stream.getTracks().length === 0) return
+      if (isStreamRegistered(stream)) {
+        const existingTag = localStreamTags.get(stream)
+        if (tag !== undefined && tag !== existingTag) {
+          throw new Error(
+            'Stream is already published with a different tag; remove all active registrations before changing its tag'
+          )
+        }
+      }
 
       const targetLinks: PeerLink[] = []
       if (to === undefined) {
@@ -1061,11 +1069,7 @@ export function joinRoom(name: string, options: RoomOptions): Room {
         typeof oldTrack.kind !== 'string' ||
         !newTrack ||
         typeof newTrack.kind !== 'string' ||
-        oldTrack.kind !== newTrack.kind ||
-        (typeof MediaStream === 'function' &&
-          stream instanceof MediaStream &&
-          typeof MediaStreamTrack === 'function' &&
-          (!(oldTrack instanceof MediaStreamTrack) || !(newTrack instanceof MediaStreamTrack)))
+        oldTrack.kind !== newTrack.kind
       ) {
         return Promise.reject(new TypeError('Expected matching-kind MediaStreamTrack instances'))
       }
@@ -1104,17 +1108,26 @@ export function joinRoom(name: string, options: RoomOptions): Room {
         }
 
         const rollbackAll = async (restoreStream: boolean): Promise<unknown[]> => {
+          const rollbackFailures: unknown[] = []
           // Restore local MediaStream synchronously first so any peer attached during rollback
-          // immediately receives oldTrack instead of newTrack.
+          // immediately receives oldTrack instead of newTrack. Isolate throws from custom
+          // MediaStream implementations so sender rollback/halting still completes on all peers.
           if (restoreStream) {
-            if (!stream.getTracks().includes(oldTrack)) {
-              stream.addTrack(oldTrack)
+            try {
+              if (!stream.getTracks().includes(oldTrack)) {
+                stream.addTrack(oldTrack)
+              }
+            } catch (err) {
+              rollbackFailures.push(err)
             }
-            if (stream.getTracks().includes(newTrack)) {
-              stream.removeTrack(newTrack)
+            try {
+              if (stream.getTracks().includes(newTrack)) {
+                stream.removeTrack(newTrack)
+              }
+            } catch (err) {
+              rollbackFailures.push(err)
             }
           }
-          const rollbackFailures: unknown[] = []
           const failedLinks = new Set<PeerLink>()
           for (let pass = 0; pass < maxConvergencePasses; pass++) {
             const links = linksWithTrack(newTrack, failedLinks)
@@ -1193,8 +1206,8 @@ export function joinRoom(name: string, options: RoomOptions): Room {
         }
 
         if (stopped) {
-          await rollbackAll(false)
-          throw new Error('Room is closed')
+          const rollbackFailures = await rollbackAll(false)
+          throwCombined([new Error('Room is closed')], rollbackFailures)
         }
         if (!isStreamRegistered(stream)) {
           const rollbackFailures = await rollbackAll(false)
@@ -1235,8 +1248,8 @@ export function joinRoom(name: string, options: RoomOptions): Room {
         let converged = false
         for (let pass = 0; pass < maxConvergencePasses; pass++) {
           if (stopped) {
-            await rollbackAll(true)
-            throw new Error('Room is closed')
+            const rollbackFailures = await rollbackAll(true)
+            throwCombined([new Error('Room is closed')], rollbackFailures)
           }
           if (!isStreamRegistered(stream)) {
             const rollbackFailures = await rollbackAll(true)

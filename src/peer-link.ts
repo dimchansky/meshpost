@@ -799,6 +799,13 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
     userId = verifiedUserId
     ready = true
 
+    // Hydrate final hello.st metadata for early 0-RTT streams BEFORE invoking onReady()
+    // so callers inspecting getRemoteStreams() (such as createVoice() inside onPeerJoin)
+    // immediately observe the exact meta.tag before onPeerStream fires.
+    for (const record of remoteStreams.values()) {
+      record.meta = remoteMetaFor(record.stream.id)
+    }
+
     onReady()
     if (closed) return
 
@@ -806,9 +813,7 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
       if (closed) break
       const record = remoteStreams.get(stream.id)
       if (!record || record.stream !== stream) continue
-      const meta = remoteMetaFor(stream.id)
-      record.meta = meta
-      onStream(stream, meta)
+      onStream(stream, record.meta)
     }
     earlyStreams.length = 0
     for (const raw of earlyRtc) {
