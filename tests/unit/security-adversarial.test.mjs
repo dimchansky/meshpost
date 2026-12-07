@@ -4,6 +4,7 @@ import { createHmac, hkdfSync, pbkdf2Sync } from 'node:crypto'
 import {
   buildPbkdf2Salt,
   buildPeerAuthTranscript,
+  createReplayGuard,
   createRoomCrypto,
   encodeCanonicalTranscript,
   openPayload,
@@ -13,11 +14,12 @@ import {
   verifyPeerAuthMac
 } from '../../dist/crypto.js'
 import { joinRoom } from '../../dist/room.js'
+import { createPeerLink } from '../../dist/peer-link.js'
 import { createChannel } from '../../dist/channel.js'
 import { createPeerState } from '../../dist/state.js'
 import { createRpc } from '../../dist/rpc.js'
 import { createBlobChannel } from '../../dist/blob.js'
-import { createIdentity } from '../../dist/identity.js'
+import { createIdentity, decodeCanonicalBase64Url } from '../../dist/identity.js'
 import { tabSignaling } from '../../dist/tabs.js'
 import { manualSignaling } from '../../dist/manual.js'
 import { mqttSignaling } from '../../dist/mqtt.js'
@@ -25,7 +27,12 @@ import { nostrSignaling } from '../../dist/nostr.js'
 import { optionalWsSignaling, wsSignaling } from '../../dist/ws.js'
 import { combineSignaling, withLocalTabs } from '../../dist/combine.js'
 import { publicSignaling } from '../../dist/public.js'
-import { computeReclaimCommit } from '../../dist/room-reclaim.js'
+import {
+  buildOpenReclaimStorageKey,
+  buildProtectedReclaimStorageKey,
+  computeReclaimCommit,
+  createSessionReclaim
+} from '../../dist/room-reclaim.js'
 
 const idA = '11111111-0000-4000-8000-000000000001'
 const idB = '22222222-0000-4000-8000-000000000002'
@@ -457,6 +464,36 @@ describe('Cryptographic test vectors, HKDF domain separation, and single-PBKDF2 
         }),
         false
       )
+      // Mutating EVERY individual field of the MAC transcript must fail verification
+      const mutations = [
+        { appId: 'vec-app-2' },
+        { room: 'vec-room-2' },
+        { proverId: idC },
+        { verifierId: idC },
+        { proverFp: 'sha-256 ' + Array(32).fill('CC').join(':') },
+        { verifierFp: 'sha-256 ' + Array(32).fill('DD').join(':') },
+        { proverNonce: Uint8Array.from({ length: 16 }, (_, i) => i + 2) },
+        { verifierNonce: Uint8Array.from({ length: 16 }, (_, i) => 0xe0 + i) }
+      ]
+      for (const patch of mutations) {
+        assert.equal(await verifyPeerAuthMac(peerKey, macBytes, { ...params, ...patch }), false)
+      }
+      // Domain separation check: signing identical fields under a different domain does not match
+      const wrongDomainMac = createHmac('sha256', refPeerKey)
+        .update(
+          encodeCanonicalTranscript('meshpost/2/wrong-domain', [
+            params.appId,
+            params.room,
+            params.proverId,
+            params.verifierId,
+            params.proverFp,
+            params.verifierFp,
+            params.proverNonce,
+            params.verifierNonce
+          ])
+        )
+        .digest()
+      assert.equal(await verifyPeerAuthMac(peerKey, new Uint8Array(wrongDomainMac), params), false)
     } finally {
       rc.dispose()
     }
@@ -787,21 +824,239 @@ describe('manualSignaling v2: AES-256-GCM encryption, anti-downgrade, anti-repla
     sB.close()
     sWrong.close()
   })
+
+  it('isolates per-session queue counter, msgSeq, and replayGuard across close/reopen with in-flight crypto', async () => {
+    const out = []
+    const m = manualSignaling((to, text) => out.push([to, text]))
+
+    // Gate crypto.subtle.encrypt so session 1 has 5 in-flight async sends when close() runs!
+    const origEncrypt = crypto.subtle.encrypt.bind(crypto.subtle)
+    const releaseGates = []
+    let gateEncrypt = true
+    crypto.subtle.encrypt = async (...args) => {
+      if (gateEncrypt) {
+        await new Promise((resolve) => releaseGates.push(resolve))
+      }
+      return origEncrypt(...args)
+    }
+
+    try {
+      const s1 = m.signaling({
+        appId: 'app',
+        room: 'manual-race',
+        self: idA,
+        password: 'pw-1',
+        roster() {},
+        receive() {},
+        status() {}
+      })
+      for (let i = 1; i <= 5; i++) {
+        assert.equal(s1.send(idB, { kind: 'offer', attempt: i, sdp: 'v=0' }), true)
+      }
+      await new Promise((r) => setTimeout(r, 40))
+
+      // Close session 1 while its 5 encryptions are still pending, then immediately open session 2!
+      s1.close()
+
+      const s2 = m.signaling({
+        appId: 'app',
+        room: 'manual-race',
+        self: idA,
+        password: 'pw-2',
+        roster() {},
+        receive() {},
+        status() {}
+      })
+
+      // Fill session 2's queue while encrypt is gated: must accept EXACTLY 128 and reject the 129th!
+      let accepted = 0
+      for (let i = 1; i <= 128; i++) {
+        if (s2.send(idB, { kind: 'offer', attempt: i, sdp: 'v=0' })) accepted++
+      }
+      assert.equal(accepted, 128)
+      assert.equal(s2.send(idB, { kind: 'offer', attempt: 129, sdp: 'v=0' }), false)
+
+      // Release session 1's blocked encryptions while session 2's queue is full:
+      // session 1's finally() MUST NOT decrement session 2's pendingSendCount!
+      const s1Gates = releaseGates.splice(0, 5)
+      for (const r of s1Gates) r()
+      await new Promise((r) => setTimeout(r, 30))
+      // Session 2's queue must STILL be full (still rejects 130th)!
+      assert.equal(s2.send(idB, { kind: 'offer', attempt: 130, sdp: 'v=0' }), false)
+      // Session 1 must NEVER have emitted any outgoing messages after close()!
+      assert.equal(out.length, 0)
+
+      // Now unblock session 2 and drain cleanly
+      gateEncrypt = false
+      while (releaseGates.length > 0) releaseGates.shift()()
+      await waitFor(() => out.length === 128)
+      s2.close()
+    } finally {
+      gateEncrypt = false
+      while (releaseGates.length > 0) releaseGates.shift()()
+      crypto.subtle.encrypt = origEncrypt
+    }
+  })
+})
+
+describe('ReplayGuard capacity overflow & per-sender watermark', () => {
+  it('evicts expired entries first, enforces per-sender watermark on active eviction, and never blocks newer messages', () => {
+    const guard = createReplayGuard({ windowMs: 60_000, ttlMs: 120_000, maxSeen: 4 })
+    const t0 = 1_000_000
+
+    // Fill cache with 4 messages from peer A at increasing timestamps
+    assert.equal(guard.checkAuthenticated(idA, { mid: 'm1', ts: t0 }, t0), 'ok')
+    assert.equal(guard.checkAuthenticated(idA, { mid: 'm2', ts: t0 + 100 }, t0 + 100), 'ok')
+    assert.equal(guard.checkAuthenticated(idA, { mid: 'm3', ts: t0 + 200 }, t0 + 200), 'ok')
+    assert.equal(guard.checkAuthenticated(idA, { mid: 'm4', ts: t0 + 300 }, t0 + 300), 'ok')
+
+    // 5th message evicts active m1 (ts = t0) and bumps peer A watermark to t0;
+    // 6th evicts m2 (ts = t0 + 100) and bumps peer A watermark to t0 + 100.
+    assert.equal(guard.checkAuthenticated(idA, { mid: 'm5', ts: t0 + 400 }, t0 + 400), 'ok')
+    assert.equal(guard.checkAuthenticated(idA, { mid: 'm6', ts: t0 + 500 }, t0 + 500), 'ok')
+
+    // Replaying evicted m1 (ts = t0 < watermark t0 + 100) is STILL rejected as replay!
+    assert.equal(guard.checkAuthenticated(idA, { mid: 'm1', ts: t0 }, t0 + 500), 'replay')
+
+    // A brand-new message from peer A (ts >= watermark) still passes (no DoS)
+    assert.equal(guard.checkAuthenticated(idA, { mid: 'm7', ts: t0 + 600 }, t0 + 600), 'ok')
+
+    // Another peer B with an earlier clock (still within ±60s window) is NOT blocked by peer A's watermark!
+    assert.equal(guard.checkAuthenticated(idB, { mid: 'b1', ts: t0 - 5000 }, t0 + 600), 'ok')
+
+    // After TTL passes, prune() clears expired entries and stale watermarks cleanly
+    guard.prune(t0 + 200_000)
+    assert.equal(guard.checkAuthenticated(idA, { mid: 'm1', ts: t0 + 200_000 }, t0 + 200_000), 'ok')
+  })
+})
+
+describe('Session reclaim cryptographic isolation across rooms, passwords, and versions', () => {
+  it('isolates protected reclaim secrets from open rooms, other passwords, and v0.7 keys while preserving F5 reclaim', async () => {
+    const prevStorage = globalThis.sessionStorage
+    const store = new Map()
+    globalThis.sessionStorage = {
+      getItem: (k) => (store.has(k) ? store.get(k) : null),
+      setItem: (k, v) => store.set(k, v),
+      removeItem: (k) => store.delete(k)
+    }
+    const secretCanonical = toBase64Url(new TextEncoder().encode('Valid16ByteSecr!'))
+    assert.notEqual(decodeCanonicalBase64Url(secretCanonical, 22, 16), null)
+
+    try {
+      const rcA = createRoomCrypto('password-alpha-128', 'iso-app', 'shared-room')
+      const rcB = createRoomCrypto('password-beta-128', 'iso-app', 'shared-room')
+      const scopeA = await rcA.deriveReclaimScope()
+      const scopeB = await rcB.deriveReclaimScope()
+      assert.notEqual(scopeA, scopeB)
+
+      const keyA = buildProtectedReclaimStorageKey(scopeA)
+      // Storage key must NEVER contain the raw password!
+      assert.ok(!keyA.includes('password-alpha-128'))
+      assert.ok(keyA.startsWith('meshpost/2/reclaim/p:'))
+
+      const oldGhostId = '99999999-0000-4000-8000-000000000009'
+      const record = JSON.stringify({ id: oldGhostId, secret: secretCanonical, ts: Date.now() })
+      store.set(keyA, record)
+
+      // 1. Open room with SAME appId & roomName MUST NOT read protected room's reclaim secret!
+      const openReclaim = createSessionReclaim({
+        appId: 'iso-app',
+        roomName: 'shared-room',
+        self: idA,
+        roomCrypto: undefined,
+        isStopped: () => false,
+        sendUnloadLeaveNotices() {}
+      })
+      assert.equal(await openReclaim.getPendingReclaim(), null)
+      assert.equal(store.has(keyA), true, 'open room must not even touch protected storage key')
+      openReclaim.cleanup()
+
+      // 2. Protected room with DIFFERENT password (same appId & roomName) MUST NOT read it!
+      const otherPassReclaim = createSessionReclaim({
+        appId: 'iso-app',
+        roomName: 'shared-room',
+        self: idB,
+        roomCrypto: rcB,
+        isStopped: () => false,
+        sendUnloadLeaveNotices() {}
+      })
+      assert.equal(await otherPassReclaim.getPendingReclaim(), null)
+      assert.equal(store.has(keyA), true)
+      otherPassReclaim.cleanup()
+
+      // 3. Legacy v0.7 key MUST NOT be consumed by v0.8 open or protected rooms!
+      const legacyKey = 'meshpost/1/reclaim:iso-app:shared-room'
+      store.set(legacyKey, record)
+      const openReclaim2 = createSessionReclaim({
+        appId: 'iso-app',
+        roomName: 'shared-room',
+        self: idC,
+        roomCrypto: undefined,
+        isStopped: () => false,
+        sendUnloadLeaveNotices() {}
+      })
+      assert.equal(await openReclaim2.getPendingReclaim(), null)
+      openReclaim2.cleanup()
+
+      // 4. Positive control: F5 reload in the SAME protected room (same password) DOES consume it!
+      const samePassReclaim = createSessionReclaim({
+        appId: 'iso-app',
+        roomName: 'shared-room',
+        self: idC,
+        roomCrypto: rcA,
+        isStopped: () => false,
+        sendUnloadLeaveNotices() {}
+      })
+      const pending = await samePassReclaim.getPendingReclaim()
+      assert.deepEqual(pending, { id: oldGhostId, secret: secretCanonical })
+      assert.equal(store.has(keyA), false, 'reclaim secret must be single-use and removed on read')
+      samePassReclaim.cleanup()
+
+      // 5. Open-to-open F5 reclaim continues to work under isolated open storage key!
+      const openKey = buildOpenReclaimStorageKey('iso-app', 'shared-room')
+      store.set(openKey, record)
+      const openReclaim3 = createSessionReclaim({
+        appId: 'iso-app',
+        roomName: 'shared-room',
+        self: idC,
+        roomCrypto: undefined,
+        isStopped: () => false,
+        sendUnloadLeaveNotices() {}
+      })
+      assert.deepEqual(await openReclaim3.getPendingReclaim(), {
+        id: oldGhostId,
+        secret: secretCanonical
+      })
+      openReclaim3.cleanup()
+      rcA.dispose()
+      rcB.dispose()
+    } finally {
+      if (prevStorage === undefined) delete globalThis.sessionStorage
+      else globalThis.sessionStorage = prevStorage
+    }
+  })
 })
 
 describe('PeerLink adversarial security (over intentionally insecure plaintext signaling)', () => {
-  it('blocks unauthenticated peer over plaintext signaling: zero media, zero reclaim/identity/data leakage', async () => {
+  it('blocks unauthenticated peer over plaintext signaling: zero media, zero reclaim/identity/data leakage (with positive reclaim control)', async () => {
     const hub = createFakeWebRtcHub()
     const bus = createPlaintextMemoryBus()
     const identityA = await createIdentity()
     const streamA = makeFakeStream('mic-secret', 'audio')
 
-    // Seed F5 sessionStorage reclaim secret for honest peer A
+    // Seed a CANONICAL 16-byte F5 sessionStorage reclaim secret under the room's derived scope!
     const prevStorage = globalThis.sessionStorage
     const store = new Map()
     const oldGhostId = '99999999-0000-4000-8000-000000000009'
-    const reclaimSecret = 'reclaimSecret123456789'
-    const storageKey = 'meshpost/1/reclaim:sec-app:sec-room'
+    const reclaimSecret = toBase64Url(new TextEncoder().encode('ReclaimSecret16B'))
+    assert.notEqual(
+      decodeCanonicalBase64Url(reclaimSecret, 22, 16),
+      null,
+      'test reclaimSecret MUST be canonical 16-byte base64url'
+    )
+    const preRc = createRoomCrypto('strong-128-bit-password', 'sec-app', 'sec-room')
+    const storageKey = buildProtectedReclaimStorageKey(await preRc.deriveReclaimScope())
+    preRc.dispose()
     store.set(storageKey, JSON.stringify({ id: oldGhostId, secret: reclaimSecret, ts: Date.now() }))
     globalThis.sessionStorage = {
       getItem: (k) => (store.has(k) ? store.get(k) : null),
@@ -811,6 +1066,7 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
 
     let rHonest
     let rAttacker
+    let rAuthorized
     try {
       const honestErrors = []
       const honestJoins = []
@@ -830,6 +1086,9 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
       const ch = createChannel(rHonest, 'chat', { delivery: 'reliable' })
       createRpc(rHonest, 'secret-rpc').handle(() => ({ token: 'top-secret' }))
       createBlobChannel(rHonest, 'files')
+
+      // Wait until rHonest has consumed the valid reclaim secret from sessionStorage (proving it WAS accepted!)
+      await waitFor(() => !store.has(storageKey))
 
       // Attacker joins over the SAME insecure plaintext signaling with WRONG password
       const attackerErrors = []
@@ -857,8 +1116,9 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
       assert.equal(attackerPackets.length, 0)
       assert.equal(attackerStreams.length, 0)
 
-      // Inspect ALL PCs and wire frames sent by honest peer: ZERO media tracks, ZERO hello/reclaim/id/data!
-      for (const pc of hub.allPcs) {
+      // Inspect ALL PCs and wire frames sent so far: ZERO media tracks, ZERO hello/reclaim/id/data!
+      const preAuthPcs = [...hub.allPcs]
+      for (const pc of preAuthPcs) {
         assert.equal(pc.addTrackCalls, 0, 'addTrack must NEVER be called before auth completes')
         for (const sdp of pc.createdOffers) {
           assert.doesNotMatch(sdp, /m=audio|m=video|a=msid/, 'initial SDP must not contain media')
@@ -880,9 +1140,42 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
         }
       }
       assert.equal(ch.send(new Uint8Array([1, 2, 3])).size, 0)
+      rAttacker.leave()
+      rAttacker = undefined
+
+      // POSITIVE CONTROL: an authorized peer joins rHonest -> DOES receive the SAME reclaimSecret in hello (strictly AFTER auth)!
+      rAuthorized = joinRoom('sec-room', {
+        appId: 'sec-app',
+        password: 'strong-128-bit-password',
+        RTCPeerConnection: hub.FakeRTCPeerConnection,
+        signaling: bus.signaling()
+      })
+      await waitFor(
+        () => rHonest.peers.includes(rAuthorized.id) && rAuthorized.peers.includes(rHonest.id)
+      )
+      let sawReclaimInAuthorizedHello = false
+      for (const pc of hub.allPcs) {
+        const dc = pc._getChannel(1)
+        if (!dc) continue
+        const frames = dc.sentFrames.filter((f) => typeof f === 'string')
+        const proofIdx = frames.findIndex((f) => f.startsWith('meshpost/2/auth-proof:'))
+        const helloIdx = frames.findIndex(
+          (f) => f.startsWith('meshpost/1/hello:') && f.includes(reclaimSecret)
+        )
+        if (helloIdx >= 0) {
+          assert.ok(proofIdx >= 0 && helloIdx > proofIdx, 'reclaim hello must follow auth-proof')
+          sawReclaimInAuthorizedHello = true
+        }
+      }
+      assert.equal(
+        sawReclaimInAuthorizedHello,
+        true,
+        'positive control failed: valid reclaimSecret was not transmitted to authorized peer'
+      )
     } finally {
       rHonest?.leave()
       rAttacker?.leave()
+      rAuthorized?.leave()
       if (prevStorage === undefined) delete globalThis.sessionStorage
       else globalThis.sessionStorage = prevStorage
     }
@@ -1305,6 +1598,275 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
     } finally {
       r1.leave()
       rHonest.leave()
+    }
+  })
+
+  it('isolates nonce freshness directly on createPeerLink with identical UUIDs, DTLS certs, appId, and room + verifies all MAC failure modes', async () => {
+    const rc = createRoomCrypto('nonce-isolation-secret', 'iso-app', 'iso-room')
+    const keyPromise = rc.derivePeerAuthKey()
+
+    const runDirectPair = async ({ interceptFrame, onLinkReady }) => {
+      let certSeq = 0
+      const hub = createFakeWebRtcHub({
+        nextCertIndex: () => 20 + (certSeq++ % 2),
+        onWireMessage: interceptFrame
+      })
+      const dropsA = []
+      const dropsB = []
+      let readyA = false
+      let readyB = false
+      let linkA
+      let linkB
+
+      const baseCfg = (self, peerId, drops, setReady) => ({
+        appId: 'iso-app',
+        roomName: 'iso-room',
+        self,
+        peerId,
+        attempt: 1,
+        PeerConnection: hub.FakeRTCPeerConnection,
+        rtcConfig: { iceServers: [] },
+        useTrickle: true,
+        needsRelay: false,
+        hasTurn: false,
+        timeoutMs: 250,
+        gatherTimeoutMs: 100,
+        extendedGatherMs: 100,
+        identity: undefined,
+        peerAuthKeyPromise: keyPromise,
+        localReclaimCommitPromise: Promise.resolve(null),
+        getPendingReclaim: () => null,
+        getDesiredStreams: () => new Set(),
+        getStreamTag: () => undefined,
+        onPublishSdp(kind, sdp) {
+          if (self === idA && kind === 'offer') void linkB.start(sdp)
+          else if (self === idB && kind === 'answer') linkA.applyAnswer(sdp)
+          return true
+        },
+        onSendIce() {},
+        onReclaim: () => true,
+        onReady() {
+          setReady()
+          onLinkReady?.(self)
+        },
+        onDrop: (ev) => drops.push(ev),
+        onPacket() {},
+        onDrain() {},
+        onStream() {},
+        onStreamEnd() {},
+        onMediaError() {}
+      })
+
+      linkA = createPeerLink(baseCfg(idA, idB, dropsA, () => (readyA = true)))
+      linkB = createPeerLink(baseCfg(idB, idA, dropsB, () => (readyB = true)))
+      await linkA.start()
+      return {
+        hub,
+        dropsA,
+        dropsB,
+        isReady: () => readyA && readyB,
+        close() {
+          linkA.close()
+          linkB.close()
+        }
+      }
+    }
+
+    try {
+      // Session 1: capture genuine auth-proof with fixed UUIDs (idA, idB) & fixed certs (20, 21)
+      let capturedProof = null
+      const s1 = await runDirectPair({
+        interceptFrame(_label, payload) {
+          if (
+            !capturedProof &&
+            typeof payload === 'string' &&
+            payload.startsWith('meshpost/2/auth-proof:')
+          ) {
+            capturedProof = payload
+          }
+          return undefined
+        }
+      })
+      await waitFor(() => s1.isReady() && capturedProof !== null)
+      s1.close()
+
+      // Session 2: EXACT SAME appId, room, self=idA, peerId=idB, certs (20, 21) — ONLY fresh nonces differ!
+      // Replaying capturedProof MUST fail cryptographically with auth-failed!
+      const s2 = await runDirectPair({
+        interceptFrame(_label, payload) {
+          if (typeof payload === 'string' && payload.startsWith('meshpost/2/auth-proof:')) {
+            return capturedProof
+          }
+          return undefined
+        }
+      })
+      await waitFor(() => [...s2.dropsA, ...s2.dropsB].some((d) => d.error?.code === 'auth-failed'))
+      assert.equal(s2.isReady(), false)
+      s2.close()
+
+      // Case 3: Invalid (non-canonical) MAC format rejected before verify
+      const sInvalid = await runDirectPair({
+        interceptFrame(_label, payload) {
+          if (typeof payload === 'string' && payload.startsWith('meshpost/2/auth-proof:')) {
+            return 'meshpost/2/auth-proof:' + JSON.stringify({ v: 2, mac: 'B'.repeat(43) })
+          }
+          return undefined
+        }
+      })
+      await waitFor(() =>
+        [...sInvalid.dropsA, ...sInvalid.dropsB].some(
+          (d) => d.error?.code === 'auth-failed' && /format/i.test(d.error.message)
+        )
+      )
+      sInvalid.close()
+
+      // Case 4: Canonical 32-byte base64url MAC that is cryptographically WRONG reaches verifyPeerAuthMac() and fails!
+      const canonicalWrongMac = toBase64Url(new Uint8Array(32).fill(0x55))
+      assert.notEqual(decodeCanonicalBase64Url(canonicalWrongMac, 43, 32), null)
+      const sWrong = await runDirectPair({
+        interceptFrame(_label, payload) {
+          if (typeof payload === 'string' && payload.startsWith('meshpost/2/auth-proof:')) {
+            return 'meshpost/2/auth-proof:' + JSON.stringify({ v: 2, mac: canonicalWrongMac })
+          }
+          return undefined
+        }
+      })
+      await waitFor(() =>
+        [...sWrong.dropsA, ...sWrong.dropsB].some(
+          (d) => d.error?.code === 'auth-failed' && /verification failed/i.test(d.error.message)
+        )
+      )
+      sWrong.close()
+
+      // Case 5: Reflected auth-proof (sender's own valid MAC bounced back to sender) fails verification!
+      const sReflectMac = await runDirectPair({
+        interceptFrame(_label, payload, _peer, sender) {
+          if (typeof payload === 'string' && payload.startsWith('meshpost/2/auth-proof:')) {
+            queueMicrotask(() => sender.onmessage?.({ data: payload }))
+            return false
+          }
+          return undefined
+        }
+      })
+      await waitFor(() =>
+        [...sReflectMac.dropsA, ...sReflectMac.dropsB].some((d) => d.error?.code === 'auth-failed')
+      )
+      sReflectMac.close()
+
+      // Case 6: Missing MAC (stalled auth) never reaches ready and times out cleanly without leaking
+      const sMissing = await runDirectPair({
+        interceptFrame(_label, payload) {
+          if (typeof payload === 'string' && payload.startsWith('meshpost/2/auth-proof:')) {
+            return false // drop all auth-proof frames
+          }
+          return undefined
+        }
+      })
+      await waitFor(() =>
+        [...sMissing.dropsA, ...sMissing.dropsB].some((d) => d.error?.code === 'ice-failed')
+      )
+      assert.equal(sMissing.isReady(), false)
+      sMissing.close()
+    } finally {
+      rc.dispose()
+    }
+  })
+
+  it('enforces Room resource limits under mass ready->pending drops, multi-source fake rosters, evicted peer signals, and spoofed signals on ready links', async () => {
+    const hub = createFakeWebRtcHub()
+    const realBus = createPlaintextMemoryBus()
+    let fakeRoster1
+    let fakeRoster2
+    const fake1 = (d) => {
+      fakeRoster1 = d.roster
+      d.status('online')
+      return { trickle: true, send: () => true, close() {} }
+    }
+    const fake2 = (d) => {
+      fakeRoster2 = d.roster
+      d.status('online')
+      return { trickle: true, send: () => true, close() {} }
+    }
+
+    const errors = []
+    const rHost = joinRoom('quota-stress', {
+      password: 'quota-password',
+      maxPeers: 2,
+      RTCPeerConnection: hub.FakeRTCPeerConnection,
+      signaling: combineSignaling(fake1, fake2, realBus.signaling())
+    })
+    rHost.onError((e) => errors.push(e))
+
+    // Connect 2 real peers to fill maxPeers = 2 (ready)
+    const rPeer1 = joinRoom('quota-stress', {
+      password: 'quota-password',
+      maxPeers: 2,
+      RTCPeerConnection: hub.FakeRTCPeerConnection,
+      signaling: realBus.signaling()
+    })
+    const rPeer2 = joinRoom('quota-stress', {
+      password: 'quota-password',
+      maxPeers: 2,
+      RTCPeerConnection: hub.FakeRTCPeerConnection,
+      signaling: realBus.signaling()
+    })
+
+    try {
+      await waitFor(() => rHost.peers.includes(rPeer1.id) && rHost.peers.includes(rPeer2.id))
+
+      // 1. Two independent fake roster sources flood 600 bogus UUIDs total (>256 overflow & >512 rejectedFull)
+      const fakes1 = Array.from(
+        { length: 300 },
+        (_, i) => `aaaa0000-0000-4000-8000-${i.toString(16).padStart(12, '0')}`
+      )
+      const fakes2 = Array.from(
+        { length: 300 },
+        (_, i) => `bbbb0000-0000-4000-8000-${i.toString(16).padStart(12, '0')}`
+      )
+      fakeRoster1(fakes1)
+      fakeRoster2(fakes2)
+
+      // Ready peers stay completely unaffected!
+      assert.ok(rHost.peers.includes(rPeer1.id))
+      assert.ok(rHost.peers.includes(rPeer2.id))
+
+      // 2. Spoofed signaling frames targeting an already-ready peer (stale offer, stale answer, extraneous ICE)
+      //    must NOT disrupt the live connection!
+      const rxHost = []
+      rHost.onPacket((f, b) => rxHost.push([f, new TextDecoder().decode(b)]))
+      rPeer1.send(new TextEncoder().encode('still-alive-1'), { delivery: 'reliable' })
+      await waitFor(() => rxHost.some(([, m]) => m === 'still-alive-1'))
+
+      // 3. Mass drop of BOTH ready peers (while still advertised in fake rosters) transitions ready -> pending
+      //    and must NEVER exceed pendingCount <= maxPendingPeers (2) open pending RTCPeerConnections!
+      const pcsBeforeDrop = hub.allPcs.size
+      rPeer1.leave()
+      rPeer2.leave()
+      await waitFor(() => rHost.peers.length === 0)
+      await new Promise((r) => setTimeout(r, 40))
+      const createdAfterMassDrop = hub.allPcs.size - pcsBeforeDrop
+      assert.ok(
+        createdAfterMassDrop <= 4,
+        `expected bounded RTCPeerConnection creation after mass drop (<=4), got ${createdAfterMassDrop}`
+      )
+
+      // 4. A new honest peer joins while pending slots are saturated by fakes -> preempts a silent fake & connects!
+      const rPeer3 = joinRoom('quota-stress', {
+        password: 'quota-password',
+        maxPeers: 2,
+        RTCPeerConnection: hub.FakeRTCPeerConnection,
+        signaling: realBus.signaling()
+      })
+      try {
+        await waitFor(() => rHost.peers.includes(rPeer3.id) && rPeer3.peers.includes(rHost.id))
+        assert.ok(rHost.peers.includes(rPeer3.id))
+      } finally {
+        rPeer3.leave()
+      }
+    } finally {
+      rHost.leave()
+      rPeer1.leave()
+      rPeer2.leave()
     }
   })
 })

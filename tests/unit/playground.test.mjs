@@ -17,6 +17,7 @@ import {
   decodeInvite,
   encodeInvite,
   generatePassword,
+  loadSession,
   normalizeRoomConfig,
   validateRelayUrl,
   validateRoomName
@@ -323,8 +324,45 @@ describe('playground/session & relay: RoomConfig invariants, invites, and transp
     )
     assert.equal(legacyLong.relay, undefined)
 
-    // Malformed #c= returns null cleanly
+    // Malformed or contradictory #c= / legacy invites & RoomConfig fail closed (never degrade to open room)
     assert.equal(decodeInvite(new URLSearchParams('c=!!!bad!!!')), null)
+    const encC = (obj) =>
+      new URLSearchParams('c=' + Buffer.from(JSON.stringify(obj)).toString('base64url'))
+    assert.equal(decodeInvite(encC({ r: 'room-1', p: null })), null)
+    assert.equal(decodeInvite(encC({ r: 'room-1', p: '' })), null)
+    assert.equal(decodeInvite(encC({ r: 'room-1', p: '   ' })), null)
+    assert.equal(decodeInvite(encC({ r: 'room-1', pt: 1 })), null)
+    assert.equal(decodeInvite(encC({ r: 'room-1', p: 'sec', pt: 1, m: 'manual' })), null)
+    assert.equal(decodeInvite(new URLSearchParams({ room: 'room-1', pass: '' })), null)
+    assert.equal(decodeInvite(new URLSearchParams({ room: 'room-1', pass: '   ' })), null)
+    assert.equal(normalizeRoomConfig({ room: 'room-1', pass: null }), null)
+    assert.equal(normalizeRoomConfig({ room: 'room-1', pass: '   ' }), null)
+    assert.equal(normalizeRoomConfig({ room: 'room-1', privateTopic: true }), null)
+    assert.equal(normalizeRoomConfig({ room: 'room-1', pass: '', privateTopic: true }), null)
+
+    // Corrupted saved session in sessionStorage clears itself and returns null (never opens unprotected room)
+    const prevSS = globalThis.sessionStorage
+    const ssMap = new Map()
+    globalThis.sessionStorage = {
+      getItem: (k) => (ssMap.has(k) ? ssMap.get(k) : null),
+      setItem: (k, v) => ssMap.set(k, v),
+      removeItem: (k) => ssMap.delete(k)
+    }
+    try {
+      for (const bad of [
+        JSON.stringify({ room: 'saved-1', pass: null }),
+        JSON.stringify({ room: 'saved-1', pass: '   ' }),
+        JSON.stringify({ room: 'saved-1', privateTopic: true }),
+        '{not-json'
+      ]) {
+        ssMap.set('meshpost-session', bad)
+        assert.equal(loadSession(), null)
+        assert.equal(ssMap.has('meshpost-session'), false)
+      }
+    } finally {
+      if (prevSS === undefined) delete globalThis.sessionStorage
+      else globalThis.sessionStorage = prevSS
+    }
 
     // validateRelayUrl allows wss:// and ws://localhost only, rejects credentials/fragments
     assert.equal(validateRelayUrl('wss://relay.example/ws'), 'wss://relay.example/ws')

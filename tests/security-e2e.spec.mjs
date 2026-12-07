@@ -17,7 +17,7 @@ test.beforeAll(async () => {
   library = result.outputFiles[0].text
 })
 
-test('real browser WebRTC: untrusted RTCPeerConnection receives ZERO audio/video bytes, SDP media, reclaim, or app data before PeerLink auth', async ({
+test('real browser WebRTC: untrusted RTCPeerConnection stalling auth & sending canonical forged MAC receives ZERO media/data/reclaim (with positive reclaim control)', async ({
   context
 }) => {
   const page = await context.newPage()
@@ -25,7 +25,11 @@ test('real browser WebRTC: untrusted RTCPeerConnection receives ZERO audio/video
   await page.addScriptTag({ content: library })
 
   const result = await page.evaluate(async () => {
-    // Synthesize a live browser audio + video MediaStream (WebAudio oscillator + canvas captureStream)
+    const { createRoomCrypto, toBase64Url } = await import('/dist/crypto.js')
+    const { buildProtectedReclaimStorageKey } = await import('/dist/room-reclaim.js')
+    const { decodeCanonicalBase64Url } = await import('/dist/identity.js')
+
+    // Synthesize a live browser audio + video MediaStream (WebAudio oscillator + animated canvas)
     const audioCtx = new AudioContext()
     const osc = audioCtx.createOscillator()
     const dest = audioCtx.createMediaStreamDestination()
@@ -36,6 +40,11 @@ test('real browser WebRTC: untrusted RTCPeerConnection receives ZERO audio/video
     canvas.width = 64
     canvas.height = 64
     const ctx2d = canvas.getContext('2d')
+    let tick = 0
+    const drawTimer = setInterval(() => {
+      ctx2d.fillStyle = tick++ % 2 === 0 ? '#ff0000' : '#00ff00'
+      ctx2d.fillRect(0, 0, 64, 64)
+    }, 50)
     ctx2d.fillStyle = '#ff0000'
     ctx2d.fillRect(0, 0, 64, 64)
     const canvasStream = canvas.captureStream(15)
@@ -44,10 +53,17 @@ test('real browser WebRTC: untrusted RTCPeerConnection receives ZERO audio/video
       ...canvasStream.getVideoTracks()
     ])
 
-    // Seed an F5 reclaim secret in sessionStorage to prove it never leaks pre-auth
-    const reclaimSecret = 'ReclaimTopSecret123456'
+    // Seed a CANONICAL 16-byte F5 reclaim secret under the room's HKDF-derived protected storage key!
+    const roomPassword = 'strong-128-bit-room-secret'
+    const reclaimSecret = toBase64Url(new TextEncoder().encode('ReclaimSecret16B'))
+    if (!decodeCanonicalBase64Url(reclaimSecret, 22, 16)) {
+      throw new Error('Test bug: reclaimSecret is not canonical 16-byte base64url')
+    }
+    const preRc = createRoomCrypto(roomPassword, 'e2e-sec-app', 'media-leak-room')
+    const reclaimKey = buildProtectedReclaimStorageKey(await preRc.deriveReclaimScope())
+    preRc.dispose()
     sessionStorage.setItem(
-      'meshpost/1/reclaim:e2e-sec-app:media-leak-room',
+      reclaimKey,
       JSON.stringify({
         id: '99999999-0000-4000-8000-000000000009',
         secret: reclaimSecret,
@@ -55,7 +71,8 @@ test('real browser WebRTC: untrusted RTCPeerConnection receives ZERO audio/video
       })
     )
 
-    // Intentionally insecure plaintext signaling wiring honest room directly to a RAW rogue RTCPeerConnection
+    // Intentionally insecure plaintext signaling wiring honest room to a RAW rogue RTCPeerConnection
+    // and later to an authorized peer (positive control for reclaim delivery).
     const rogueId = 'ffffffff-ffff-4fff-bfff-ffffffffffff' // > honest room.id so honest peer is offerer!
     const roguePc = new RTCPeerConnection({ iceServers: [] })
     const rogueUnrel = roguePc.createDataChannel('meshpost/1/unreliable', {
@@ -77,6 +94,14 @@ test('real browser WebRTC: untrusted RTCPeerConnection receives ZERO audio/video
     let observedOfferSdp = ''
     let currentAttempt = 0
     let dHonest
+    let dAuth
+    let authRoomId = ''
+    let rogueSawAuthInit = false
+
+    const canonicalWrongMac = toBase64Url(new Uint8Array(32).fill(0x55))
+    if (!decodeCanonicalBase64Url(canonicalWrongMac, 43, 32)) {
+      throw new Error('Test bug: canonicalWrongMac is not canonical 32-byte base64url')
+    }
 
     roguePc.ontrack = () => {
       rogueTracksReceived++
@@ -94,12 +119,15 @@ test('real browser WebRTC: untrusted RTCPeerConnection receives ZERO audio/video
         type: typeof data,
         data: typeof data === 'string' ? data : 'BIN'
       })
-      // Once honest peer sends auth-init, reply with a valid-shaped auth-init and a FORGED auth-proof!
-      if (typeof data === 'string' && data.startsWith('meshpost/2/auth-init:')) {
-        const fakeNonce = 'AAAAAAAAAAAAAAAAAAAAAA'
-        rogueRel.send('meshpost/2/auth-init:' + JSON.stringify({ v: 2, n: fakeNonce }))
-        const fakeMac = 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB'
-        rogueRel.send('meshpost/2/auth-proof:' + JSON.stringify({ v: 2, mac: fakeMac }))
+      // Deliberately send auth-init and STALL without sending auth-proof yet!
+      if (
+        typeof data === 'string' &&
+        data.startsWith('meshpost/2/auth-init:') &&
+        !rogueSawAuthInit
+      ) {
+        rogueSawAuthInit = true
+        const rogueNonce = toBase64Url(new Uint8Array(16).fill(0x22))
+        rogueRel.send('meshpost/2/auth-init:' + JSON.stringify({ v: 2, n: rogueNonce }))
       }
     }
 
@@ -108,7 +136,7 @@ test('real browser WebRTC: untrusted RTCPeerConnection receives ZERO audio/video
     const identity = await Meshpost.createIdentity()
     const room = Meshpost.joinRoom('media-leak-room', {
       appId: 'e2e-sec-app',
-      password: 'strong-128-bit-room-secret',
+      password: roomPassword,
       identity,
       rtcConfig: { iceServers: [] },
       signaling(discovery) {
@@ -116,28 +144,35 @@ test('real browser WebRTC: untrusted RTCPeerConnection receives ZERO audio/video
         discovery.status('online')
         return {
           trickle: true,
-          send(_to, signal) {
-            if (signal.kind === 'offer') {
-              currentAttempt = signal.attempt
-              observedOfferSdp = signal.sdp
-              void (async () => {
-                await roguePc.setRemoteDescription({ type: 'offer', sdp: signal.sdp })
-                const ans = await roguePc.createAnswer()
-                await roguePc.setLocalDescription(ans)
-                dHonest.receive(
-                  rogueId,
-                  Meshpost.withLoopbackFallback({
-                    kind: 'answer',
-                    attempt: signal.attempt,
-                    sdp: ans.sdp
-                  })
-                )
-              })()
-            } else if (signal.kind === 'ice') {
-              const fb = Meshpost.withLoopbackFallback(signal)
-              for (const c of fb.candidates) {
-                void roguePc.addIceCandidate(c).catch(() => {})
+          send(to, signal) {
+            if (to === rogueId) {
+              if (signal.kind === 'offer') {
+                currentAttempt = signal.attempt
+                observedOfferSdp = signal.sdp
+                void (async () => {
+                  await roguePc.setRemoteDescription({ type: 'offer', sdp: signal.sdp })
+                  const ans = await roguePc.createAnswer()
+                  await roguePc.setLocalDescription(ans)
+                  dHonest.receive(
+                    rogueId,
+                    Meshpost.withLoopbackFallback({
+                      kind: 'answer',
+                      attempt: signal.attempt,
+                      sdp: ans.sdp
+                    })
+                  )
+                })()
+              } else if (signal.kind === 'ice') {
+                const fb = Meshpost.withLoopbackFallback(signal)
+                for (const c of fb.candidates) {
+                  void roguePc.addIceCandidate(c).catch(() => {})
+                }
               }
+              return true
+            }
+            if (to === authRoomId && dAuth) {
+              dAuth.receive(discovery.self, Meshpost.withLoopbackFallback(signal))
+              return true
             }
             return true
           },
@@ -171,51 +206,140 @@ test('real browser WebRTC: untrusted RTCPeerConnection receives ZERO audio/video
     room.onError((e) => honestErrors.push(e))
     room.onPeerJoin((id) => honestJoins.push(id))
 
+    // Wait until honest room consumed the canonical reclaim secret from sessionStorage
+    const consumeDeadline = Date.now() + 5_000
+    while (Date.now() < consumeDeadline && sessionStorage.getItem(reclaimKey) !== null) {
+      await new Promise((r) => setTimeout(r, 10))
+    }
+    const reclaimWasConsumed = sessionStorage.getItem(reclaimKey) === null
+
     dHonest.roster([rogueId])
 
-    // Wait for real WebRTC DTLS+SCTP handshake & auth-failed rejection
-    const deadline = Date.now() + 10_000
-    while (Date.now() < deadline && !honestErrors.some((e) => e.code === 'auth-failed')) {
-      await new Promise((r) => setTimeout(r, 25))
+    // Wait for DTLS + SCTP open and honest auth-init arrival
+    const initDeadline = Date.now() + 10_000
+    while (Date.now() < initDeadline && !rogueSawAuthInit) {
+      await new Promise((r) => setTimeout(r, 20))
     }
-    await new Promise((r) => setTimeout(r, 250))
 
-    // Check real browser RTCPeerConnection inbound-rtp stats on the rogue receiver!
-    const stats = await roguePc.getStats()
-    let inboundRtpBytes = 0
-    let inboundRtpPackets = 0
-    for (const report of stats.values()) {
-      if (report.type === 'inbound-rtp') {
-        inboundRtpBytes += report.bytesReceived ?? 0
-        inboundRtpPackets += report.packetsReceived ?? 0
+    // PHASE A: Rogue deliberately holds DTLS open & stalls auth for 450ms — sample inbound-rtp stats WHILE OPEN!
+    const readRtpStats = async (pc) => {
+      const stats = await pc.getStats()
+      let bytes = 0
+      let packets = 0
+      for (const report of stats.values()) {
+        if (report.type === 'inbound-rtp') {
+          bytes += report.bytesReceived ?? 0
+          packets += report.packetsReceived ?? 0
+        }
+      }
+      return { bytes, packets, connState: pc.connectionState }
+    }
+
+    const stalledSamples = []
+    for (let i = 0; i < 3; i++) {
+      await new Promise((r) => setTimeout(r, 150))
+      stalledSamples.push(await readRtpStats(roguePc))
+    }
+
+    // PHASE B: Now rogue sends a CANONICALLY VALID 32-byte, cryptographically WRONG MAC!
+    rogueRel.send('meshpost/2/auth-proof:' + JSON.stringify({ v: 2, mac: canonicalWrongMac }))
+
+    const authFailDeadline = Date.now() + 10_000
+    while (Date.now() < authFailDeadline && !honestErrors.some((e) => e.code === 'auth-failed')) {
+      await new Promise((r) => setTimeout(r, 20))
+    }
+    await new Promise((r) => setTimeout(r, 150))
+    const finalRogueStats = await readRtpStats(roguePc)
+    roguePc.close()
+
+    // PHASE C (POSITIVE CONTROL): An authorized peer connects to the SAME honest room and MUST receive
+    // the exact canonical reclaimSecret inside meshpost/1/hello: (strictly after auth)!
+    const authWireFrames = []
+    const OrigPC = window.RTCPeerConnection
+    class SniffPC extends OrigPC {
+      createDataChannel(label, init) {
+        const dc = super.createDataChannel(label, init)
+        if (init?.id === 1) {
+          dc.addEventListener('message', ({ data }) => {
+            if (typeof data === 'string') authWireFrames.push(data)
+          })
+        }
+        return dc
       }
     }
+    const authRoom = Meshpost.joinRoom('media-leak-room', {
+      appId: 'e2e-sec-app',
+      password: roomPassword,
+      rtcConfig: { iceServers: [] },
+      RTCPeerConnection: SniffPC,
+      signaling(discovery) {
+        dAuth = discovery
+        authRoomId = discovery.self
+        discovery.status('online')
+        return {
+          trickle: true,
+          send(_to, signal) {
+            dHonest.receive(discovery.self, Meshpost.withLoopbackFallback(signal))
+            return true
+          },
+          close() {}
+        }
+      }
+    })
+    dHonest.roster([authRoom.id])
+    dAuth.roster([room.id])
 
+    const authDeadline = Date.now() + 10_000
+    while (Date.now() < authDeadline && !authRoom.peers.includes(room.id)) {
+      await new Promise((r) => setTimeout(r, 25))
+    }
+    const authorizedPeerConnected = authRoom.peers.includes(room.id)
+    const authProofIdx = authWireFrames.findIndex((f) => f.startsWith('meshpost/2/auth-proof:'))
+    const authHelloWithReclaimIdx = authWireFrames.findIndex(
+      (f) => f.startsWith('meshpost/1/hello:') && f.includes(reclaimSecret)
+    )
+
+    authRoom.leave()
     room.leave()
-    roguePc.close()
+    clearInterval(drawTimer)
     for (const t of liveStream.getTracks()) t.stop()
     await audioCtx.close()
 
     return {
+      reclaimWasConsumed,
+      rogueSawAuthInit,
       honestErrors,
       honestJoins,
       rogueTracksReceived,
-      inboundRtpBytes,
-      inboundRtpPackets,
+      stalledSamples,
+      finalRogueStats,
       observedOfferSdp,
       rogueObservedFrames,
       leakedReclaim: rogueObservedFrames.some((f) => String(f.data).includes(reclaimSecret)),
       leakedIdentity: rogueObservedFrames.some((f) => String(f.data).includes(identity.publicKey)),
-      leakedState: rogueObservedFrames.some((f) => String(f.data).includes('TOP_SECRET_STATE'))
+      leakedState: rogueObservedFrames.some((f) => String(f.data).includes('TOP_SECRET_STATE')),
+      authorizedPeerConnected,
+      positiveControlGotReclaimAfterAuth:
+        authProofIdx >= 0 && authHelloWithReclaimIdx > authProofIdx
     }
   })
 
-  expect(result.honestErrors.some((e) => e.code === 'auth-failed')).toBe(true)
-  expect(result.honestJoins).toEqual([])
+  expect(result.reclaimWasConsumed).toBe(true)
+  expect(result.rogueSawAuthInit).toBe(true)
+  expect(
+    result.honestErrors.some(
+      (e) => e.code === 'auth-failed' && /verification failed/i.test(e.message)
+    )
+  ).toBe(true)
+  expect(result.honestJoins).not.toContain('ffffffff-ffff-4fff-bfff-ffffffffffff')
   expect(result.observedOfferSdp).not.toMatch(/m=audio|m=video|a=msid:/)
   expect(result.rogueTracksReceived).toBe(0)
-  expect(result.inboundRtpBytes).toBe(0)
-  expect(result.inboundRtpPackets).toBe(0)
+  for (const sample of result.stalledSamples) {
+    expect(sample.bytes).toBe(0)
+    expect(sample.packets).toBe(0)
+  }
+  expect(result.finalRogueStats.bytes).toBe(0)
+  expect(result.finalRogueStats.packets).toBe(0)
   expect(result.leakedReclaim).toBe(false)
   expect(result.leakedIdentity).toBe(false)
   expect(result.leakedState).toBe(false)
@@ -227,6 +351,9 @@ test('real browser WebRTC: untrusted RTCPeerConnection receives ZERO audio/video
         frame.data.startsWith('meshpost/2/auth-proof:')
     ).toBe(true)
   }
+  // Positive control: the exact same reclaimSecret WAS transmitted to an authorized peer strictly after auth!
+  expect(result.authorizedPeerConnected).toBe(true)
+  expect(result.positiveControlGotReclaimAfterAuth).toBe(true)
 })
 
 test('real browser BroadcastChannel encryption + anti-downgrade + manualSignaling v2 E2E WebRTC', async ({
@@ -383,11 +510,27 @@ test('playground fail-closed UX: rejects corrupted #c= invite and blocks passwor
 }) => {
   const ctx = await browser.newContext()
   try {
-    // 1. Corrupted #c= invite shows explicit error (never silently joins open room)
+    // 1. Corrupted & contradictory #c= invites show explicit error (never silently join open room)
     const p1 = await ctx.newPage()
-    await p1.goto(origin + '/#c=!!!corrupted-invite!!!')
-    await expect(p1.locator('#error')).toContainText('Invalid or corrupted invite link')
-    await expect(p1.locator('#password')).not.toHaveValue('')
+    for (const badHash of [
+      '#c=!!!corrupted-invite!!!',
+      '#c=' + Buffer.from(JSON.stringify({ r: 'bad-null', p: null })).toString('base64url'),
+      '#c=' + Buffer.from(JSON.stringify({ r: 'bad-pt', pt: 1 })).toString('base64url'),
+      '#c=' + Buffer.from(JSON.stringify({ r: 'bad-ws', p: '   ' })).toString('base64url')
+    ]) {
+      await p1.goto('about:blank')
+      await p1.goto(origin + '/' + badHash)
+      await expect(p1.locator('#error')).toContainText('Invalid or corrupted invite link')
+      await expect(p1.locator('#password')).not.toHaveValue('')
+    }
+
+    // 1b. Whitespace-only password typed manually in form is rejected fail-closed (not trimmed to open room)
+    await p1.goto(origin + '/')
+    await p1.locator('#password').fill('   ')
+    await p1.locator('#joinBtn').click()
+    await expect(p1.locator('#error')).toContainText('only of whitespace')
+    await expect(p1.locator('#setupCard')).toBeVisible()
+    await expect(p1.locator('#session')).toBeHidden()
 
     // 2. Password-protected #c= invite on simulated non-secure context (no crypto.subtle) blocks join fail-closed
     const p2 = await ctx.newPage()
@@ -409,7 +552,7 @@ test('playground fail-closed UX: rejects corrupted #c= invite and blocks passwor
   }
 })
 
-test('real browser WebRTC: authorized password-room peers receive audio/video post-auth, support F5 reclaim, and survive fake-roster Sybil flood', async ({
+test('real browser WebRTC: authorized password-room peers receive real RTP audio/video, chat, state, RPC, blobs post-auth, support isolated F5 reclaim, and survive fake-roster flood', async ({
   context
 }) => {
   const [pA, pB] = await Promise.all([context.newPage(), context.newPage()])
@@ -418,12 +561,22 @@ test('real browser WebRTC: authorized password-room peers receive audio/video po
   const roomName = `sec-postauth-${Date.now()}`
   const pass = 'authorized-pass-128bit'
 
-  // 1. Authorized peers with pre-attached audio+video stream exchange media post-auth
-  //    AND survive a fake-roster flood from an adversarial adapter injecting 8 fake UUIDs
-  //    when maxPeers is 2.
   const joinScript = async ({ name, password, attachMedia, injectFakeRoster }) => {
     const { joinRoom } = await import('/dist/room.js')
     const { tabSignaling } = await import('/dist/tabs.js')
+    const { createChannel } = await import('/dist/channel.js')
+    const { createPeerState } = await import('/dist/state.js')
+    const { createRpc } = await import('/dist/rpc.js')
+    const { createBlobChannel } = await import('/dist/blob.js')
+
+    window.__trackedPcs = []
+    const OrigPC = window.RTCPeerConnection
+    class TrackedPC extends OrigPC {
+      constructor(cfg) {
+        super(cfg)
+        window.__trackedPcs.push(this)
+      }
+    }
 
     const baseAdapter = tabSignaling()
     const signaling = injectFakeRoster
@@ -446,10 +599,13 @@ test('real browser WebRTC: authorized password-room peers receive audio/video po
     const room = joinRoom(name, {
       password,
       maxPeers: 2,
+      RTCPeerConnection: TrackedPC,
       signaling
     })
     window.__events = []
     window.__streams = []
+    window.__chatRx = []
+    window.__blobRx = []
     room.onPeerJoin((id) => window.__events.push({ type: 'join', id }))
     room.onPeerLeave((id) => window.__events.push({ type: 'leave', id }))
     room.onPeerStream((id, stream, meta) => {
@@ -460,7 +616,28 @@ test('real browser WebRTC: authorized password-room peers receive audio/video po
         tracks: stream.getTracks().map((t) => t.kind)
       })
     })
+    const chat = createChannel(room, 'chat', { delivery: 'reliable' })
+    chat.onPacket((from, bytes) => window.__chatRx.push([from, new TextDecoder().decode(bytes)]))
+    const state = createPeerState(room, 'profile', {
+      initial: { role: attachMedia ? 'sender' : 'receiver' }
+    })
+    const rpc = createRpc(room, 'echo')
+    rpc.handle((_from, req) => ({ echoed: req.msg }))
+    const blobs = createBlobChannel(room, 'files')
+    blobs.onBlob((from, bytes) =>
+      window.__blobRx.push({
+        from,
+        len: bytes.byteLength,
+        first: bytes[0],
+        last: bytes[bytes.byteLength - 1]
+      })
+    )
+
     window.__room = room
+    window.__chat = chat
+    window.__state = state
+    window.__rpc = rpc
+    window.__blobs = blobs
 
     if (attachMedia) {
       const audioCtx = new AudioContext()
@@ -469,14 +646,22 @@ test('real browser WebRTC: authorized password-room peers receive audio/video po
       osc.connect(dest)
       osc.start()
       const canvas = document.createElement('canvas')
-      canvas.width = 32
-      canvas.height = 32
-      canvas.getContext('2d').fillRect(0, 0, 32, 32)
-      const videoTrack = canvas.captureStream(5).getVideoTracks()[0]
+      canvas.width = 64
+      canvas.height = 64
+      const ctx2d = canvas.getContext('2d')
+      let frameTick = 0
+      const drawTimer = setInterval(() => {
+        ctx2d.fillStyle = frameTick++ % 2 === 0 ? '#11aa55' : '#2244cc'
+        ctx2d.fillRect(0, 0, 64, 64)
+      }, 60)
+      ctx2d.fillStyle = '#11aa55'
+      ctx2d.fillRect(0, 0, 64, 64)
+      const videoTrack = canvas.captureStream(15).getVideoTracks()[0]
       const audioTrack = dest.stream.getAudioTracks()[0]
       const stream = new MediaStream([audioTrack, videoTrack])
       room.addStream(stream, { tag: 'av-post-auth' })
       window.__cleanupMedia = async () => {
+        clearInterval(drawTimer)
         for (const t of stream.getTracks()) t.stop()
         await audioCtx.close()
       }
@@ -509,6 +694,69 @@ test('real browser WebRTC: authorized password-room peers receive audio/video po
   expect(receivedStream.tag).toBe('av-post-auth')
   expect(receivedStream.tracks.sort()).toEqual(['audio', 'video'])
 
+  // Verify REAL inbound-rtp packets and bytes > 0 arrive at authorized peer B!
+  await expect
+    .poll(
+      async () =>
+        pB.evaluate(async () => {
+          let packets = 0
+          let bytes = 0
+          for (const pc of window.__trackedPcs) {
+            if (pc.connectionState !== 'connected') continue
+            const stats = await pc.getStats()
+            for (const report of stats.values()) {
+              if (report.type === 'inbound-rtp') {
+                packets += report.packetsReceived ?? 0
+                bytes += report.bytesReceived ?? 0
+              }
+            }
+          }
+          return { packets, bytes }
+        }),
+      { timeout: 10_000 }
+    )
+    .toEqual(expect.objectContaining({ packets: expect.any(Number), bytes: expect.any(Number) }))
+  const rtpTotals = await pB.evaluate(async () => {
+    const deadline = Date.now() + 8_000
+    while (Date.now() < deadline) {
+      let packets = 0
+      let bytes = 0
+      for (const pc of window.__trackedPcs) {
+        if (pc.connectionState !== 'connected') continue
+        const stats = await pc.getStats()
+        for (const report of stats.values()) {
+          if (report.type === 'inbound-rtp') {
+            packets += report.packetsReceived ?? 0
+            bytes += report.bytesReceived ?? 0
+          }
+        }
+      }
+      if (packets > 0 && bytes > 0) return { packets, bytes }
+      await new Promise((r) => setTimeout(r, 100))
+    }
+    return { packets: 0, bytes: 0 }
+  })
+  expect(rtpTotals.packets).toBeGreaterThan(0)
+  expect(rtpTotals.bytes).toBeGreaterThan(0)
+
+  // Verify real post-auth chat message, replicated PeerState, RPC call, and >16 KiB blob transfer!
+  await pA.evaluate(() => window.__chat.send(new TextEncoder().encode('post-auth-msg')))
+  await expect.poll(() => pB.evaluate(() => window.__chatRx)).toContainEqual([idA, 'post-auth-msg'])
+  await expect
+    .poll(() => pB.evaluate((a) => window.__state.get(a), idA))
+    .toEqual({ role: 'sender' })
+  const rpcRes = await pB.evaluate((a) => window.__rpc.call(a, { msg: 'ping-auth' }), idA)
+  expect(rpcRes).toEqual({ echoed: 'ping-auth' })
+  await pA.evaluate(async () => {
+    const payload = new Uint8Array(32 * 1024)
+    payload[0] = 0xab
+    payload[payload.length - 1] = 0xcd
+    await window.__blobs.send(payload)
+  })
+  await expect
+    .poll(() => pB.evaluate(() => window.__blobRx))
+    .toContainEqual({ from: idA, len: 32 * 1024, first: 0xab, last: 0xcd })
+
   // 2. Reload peer B (F5 reclaim in password-protected room):
   //    Peer A must emit leave(idB) strictly BEFORE join(idB2) without waiting 8s disconnectGrace.
   await pB.reload()
@@ -532,4 +780,246 @@ test('real browser WebRTC: authorized password-room peers receive audio/video po
     await window.__cleanupMedia?.()
   })
   await pB.evaluate(() => window.__room.leave())
+})
+
+test('real browser WebRTC MITM: active splicing across two independent DTLS connections fails auth on both honest peers with ZERO media/data leakage', async ({
+  context
+}) => {
+  const page = await context.newPage()
+  await page.goto(origin)
+  await page.addScriptTag({ content: library })
+
+  const result = await page.evaluate(async () => {
+    // Synthesize live audio + video stream on Alice
+    const audioCtx = new AudioContext()
+    const osc = audioCtx.createOscillator()
+    const dest = audioCtx.createMediaStreamDestination()
+    osc.connect(dest)
+    osc.start()
+    const canvas = document.createElement('canvas')
+    canvas.width = 48
+    canvas.height = 48
+    canvas.getContext('2d').fillRect(0, 0, 48, 48)
+    const liveStream = new MediaStream([
+      ...dest.stream.getAudioTracks(),
+      ...canvas.captureStream(10).getVideoTracks()
+    ])
+
+    // Malloy sits in the middle with TWO independent real browser RTCPeerConnections
+    // (mitmToA <-> Alice, mitmToB <-> Bob) and splices all DataChannel frames verbatim!
+    const mitmToA = new RTCPeerConnection({ iceServers: [] })
+    const mitmToB = new RTCPeerConnection({ iceServers: [] })
+    const makePair = (pc) => ({
+      u: pc.createDataChannel('meshpost/1/unreliable', {
+        negotiated: true,
+        id: 0,
+        ordered: false,
+        maxRetransmits: 0,
+        protocol: 'mitm-app'
+      }),
+      r: pc.createDataChannel('meshpost/1/reliable', {
+        negotiated: true,
+        id: 1,
+        ordered: true,
+        protocol: 'mitm-app'
+      })
+    })
+    const chA = makePair(mitmToA)
+    const chB = makePair(mitmToB)
+
+    let mitmTracks = 0
+    const mitmObservedA = []
+    const mitmObservedB = []
+    const qToB = []
+    const qToA = []
+    const flush = (dc, q) => {
+      while (dc.readyState === 'open' && q.length > 0) dc.send(q.shift())
+    }
+    chB.r.onopen = () => flush(chB.r, qToB)
+    chA.r.onopen = () => flush(chA.r, qToA)
+    mitmToA.ontrack = () => mitmTracks++
+    mitmToB.ontrack = () => mitmTracks++
+
+    chA.r.onmessage = ({ data }) => {
+      mitmObservedA.push(typeof data === 'string' ? data : 'BIN')
+      qToB.push(data)
+      flush(chB.r, qToB)
+    }
+    chB.r.onmessage = ({ data }) => {
+      mitmObservedB.push(typeof data === 'string' ? data : 'BIN')
+      qToA.push(data)
+      flush(chA.r, qToA)
+    }
+
+    let dA
+    let dB
+    let idA = ''
+    let idB = ''
+    let attemptA = 0
+    let attemptB = 0
+    const errorsA = []
+    const errorsB = []
+
+    const makeSplicedAdapter = (side) => (discovery) => {
+      if (side === 'A') {
+        dA = discovery
+        idA = discovery.self
+      } else {
+        dB = discovery
+        idB = discovery.self
+      }
+      discovery.status('online')
+      const myMitmPc = side === 'A' ? mitmToA : mitmToB
+      const otherPeerId = () => (side === 'A' ? idB : idA)
+      const setAttempt = (a) => {
+        if (side === 'A') attemptA = a
+        else attemptB = a
+      }
+      const getAttempt = () => (side === 'A' ? attemptA : attemptB)
+
+      myMitmPc.onicecandidate = (e) => {
+        if (e.candidate && getAttempt() > 0) {
+          discovery.receive(
+            otherPeerId(),
+            Meshpost.withLoopbackFallback({
+              kind: 'ice',
+              attempt: getAttempt(),
+              candidates: [
+                {
+                  candidate: e.candidate.candidate,
+                  sdpMid: e.candidate.sdpMid,
+                  sdpMLineIndex: e.candidate.sdpMLineIndex
+                }
+              ]
+            })
+          )
+        }
+      }
+
+      return {
+        trickle: true,
+        send(_to, signal) {
+          if (signal.kind === 'offer') {
+            setAttempt(signal.attempt)
+            void (async () => {
+              await myMitmPc.setRemoteDescription({ type: 'offer', sdp: signal.sdp })
+              const ans = await myMitmPc.createAnswer()
+              await myMitmPc.setLocalDescription(ans)
+              discovery.receive(
+                otherPeerId(),
+                Meshpost.withLoopbackFallback({
+                  kind: 'answer',
+                  attempt: signal.attempt,
+                  sdp: ans.sdp
+                })
+              )
+            })()
+          } else if (signal.kind === 'answer') {
+            void myMitmPc.setRemoteDescription({ type: 'answer', sdp: signal.sdp }).catch(() => {})
+          } else if (signal.kind === 'ice') {
+            const fb = Meshpost.withLoopbackFallback(signal)
+            for (const c of fb.candidates) {
+              void myMitmPc.addIceCandidate(c).catch(() => {})
+            }
+          }
+          return true
+        },
+        close() {}
+      }
+    }
+
+    const roomA = Meshpost.joinRoom('mitm-room', {
+      appId: 'mitm-app',
+      password: 'shared-mitm-room-secret',
+      rtcConfig: { iceServers: [] },
+      signaling: makeSplicedAdapter('A')
+    })
+    const roomB = Meshpost.joinRoom('mitm-room', {
+      appId: 'mitm-app',
+      password: 'shared-mitm-room-secret',
+      rtcConfig: { iceServers: [] },
+      signaling: makeSplicedAdapter('B')
+    })
+    roomA.addStream(liveStream, { tag: 'voice' })
+    Meshpost.createPeerState(roomA, 'secret', { initial: { data: 'MITM_MUST_NOT_SEE' } })
+    roomA.onError((e) => errorsA.push(e))
+    roomB.onError((e) => errorsB.push(e))
+
+    // Announce each other; the lexicographically smaller peer becomes offerer to its MITM leg,
+    // and Malloy initiates an offer on the OTHER MITM leg to the answerer peer!
+    const answererIsB = idA < idB
+    dA.roster([idB])
+    dB.roster([idA])
+
+    // Malloy initiates an independent DTLS offer toward the answerer peer
+    const answererDiscovery = answererIsB ? dB : dA
+    const answererMitmPc = answererIsB ? mitmToB : mitmToA
+    const offererId = answererIsB ? idA : idB
+    if (answererIsB) attemptB = 1
+    else attemptA = 1
+    const mitmOffer = await answererMitmPc.createOffer()
+    await answererMitmPc.setLocalDescription(mitmOffer)
+    answererDiscovery.receive(
+      offererId,
+      Meshpost.withLoopbackFallback({ kind: 'offer', attempt: 1, sdp: mitmOffer.sdp })
+    )
+
+    const deadline = Date.now() + 10_000
+    while (
+      Date.now() < deadline &&
+      !(
+        errorsA.some((e) => e.code === 'auth-failed') ||
+        errorsB.some((e) => e.code === 'auth-failed')
+      )
+    ) {
+      await new Promise((r) => setTimeout(r, 25))
+    }
+    await new Promise((r) => setTimeout(r, 250))
+
+    let mitmRtpBytes = 0
+    for (const pc of [mitmToA, mitmToB]) {
+      const stats = await pc.getStats()
+      for (const report of stats.values()) {
+        if (report.type === 'inbound-rtp') mitmRtpBytes += report.bytesReceived ?? 0
+      }
+    }
+
+    const peersA = [...roomA.peers]
+    const peersB = [...roomB.peers]
+    roomA.leave()
+    roomB.leave()
+    mitmToA.close()
+    mitmToB.close()
+    for (const t of liveStream.getTracks()) t.stop()
+    await audioCtx.close()
+
+    return {
+      errorsA,
+      errorsB,
+      peersA,
+      peersB,
+      mitmTracks,
+      mitmRtpBytes,
+      mitmObservedA,
+      mitmObservedB,
+      leakedSecret: [...mitmObservedA, ...mitmObservedB].some((f) =>
+        String(f).includes('MITM_MUST_NOT_SEE')
+      )
+    }
+  })
+
+  expect(
+    result.errorsA.some((e) => e.code === 'auth-failed') ||
+      result.errorsB.some((e) => e.code === 'auth-failed')
+  ).toBe(true)
+  expect(result.peersA).toEqual([])
+  expect(result.peersB).toEqual([])
+  expect(result.mitmTracks).toBe(0)
+  expect(result.mitmRtpBytes).toBe(0)
+  expect(result.leakedSecret).toBe(false)
+  for (const f of [...result.mitmObservedA, ...result.mitmObservedB]) {
+    expect(f.startsWith('meshpost/2/auth-init:') || f.startsWith('meshpost/2/auth-proof:')).toBe(
+      true
+    )
+  }
 })

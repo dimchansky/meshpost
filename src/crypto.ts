@@ -43,6 +43,7 @@ export interface RoomCrypto {
   derivePeerAuthKey(): Promise<CryptoKey>
   deriveTransportKeys(transport: SignalingCryptoTransport): Promise<DerivedSignalingKeys>
   deriveManualKey(): Promise<CryptoKey>
+  deriveReclaimScope(): Promise<string>
   dispose(): void
 }
 
@@ -163,6 +164,7 @@ export function createRoomCrypto(
 
   let peerAuthPromise: Promise<CryptoKey> | null = null
   let manualKeyPromise: Promise<CryptoKey> | null = null
+  let reclaimScopePromise: Promise<string> | null = null
   const transportPromises = new Map<SignalingCryptoTransport, Promise<DerivedSignalingKeys>>()
 
   const requireMaster = async (): Promise<CryptoKey> => {
@@ -265,12 +267,35 @@ export function createRoomCrypto(
       }
       return manualKeyPromise
     },
+    deriveReclaimScope() {
+      if (disposed) return Promise.reject(new Error('Room crypto context is closed'))
+      if (!reclaimScopePromise) {
+        reclaimScopePromise = (async () => {
+          const hkdfKey = await requireMaster()
+          const bits = await subtle.deriveBits(
+            {
+              name: 'HKDF',
+              hash: 'SHA-256',
+              salt: emptySalt,
+              info: encoder.encode('meshpost/2/reclaim-scope')
+            },
+            hkdfKey,
+            128
+          )
+          if (disposed) throw new Error('Room crypto context is closed')
+          return bytesToHex(new Uint8Array(bits))
+        })()
+        void reclaimScopePromise.catch(() => {})
+      }
+      return reclaimScopePromise
+    },
     dispose() {
       if (disposed) return
       disposed = true
       masterHkdfPromise = null
       peerAuthPromise = null
       manualKeyPromise = null
+      reclaimScopePromise = null
       transportPromises.clear()
     }
   }
@@ -445,30 +470,60 @@ export function fromBase64Url(value: unknown, maxChars = maxBoxChars): Uint8Arra
   return out && out.byteLength >= minBoxBytes ? out : null
 }
 
+const maxEvictedWatermarks = 256
+
 export function createReplayGuard(options: ReplayGuardOptions = {}): ReplayGuard {
   const windowMs = options.windowMs ?? replayWindowMs
   const ttlMs = options.ttlMs ?? Math.max(midTtlMs, windowMs * 2)
   const maxSeen = options.maxSeen ?? maxSeenMids
-  const seenMids = new Map<string, number>()
+  const seenMids = new Map<string, { at: number; from?: string; ts?: number }>()
+  // Bounded per-sender watermark updated only when an unexpired entry is evicted due to maxSeen.
+  const evictedWatermarks = new Map<string, number>()
 
-  const recordMid = (scopedMid: string, now = Date.now()): boolean => {
+  const bumpWatermark = (from: string, ts: number) => {
+    const prev = evictedWatermarks.get(from)
+    const next = prev === undefined ? ts : Math.max(prev, ts)
+    if (evictedWatermarks.has(from)) {
+      evictedWatermarks.delete(from)
+    } else if (evictedWatermarks.size >= maxEvictedWatermarks) {
+      const oldest = evictedWatermarks.keys().next().value
+      if (oldest !== undefined) evictedWatermarks.delete(oldest)
+    }
+    evictedWatermarks.set(from, next)
+  }
+
+  const recordEntry = (scopedMid: string, now: number, from?: string, ts?: number): boolean => {
     const prev = seenMids.get(scopedMid)
-    if (prev !== undefined && now - prev < ttlMs) return false
+    if (prev !== undefined && now - prev.at < ttlMs) return false
     if (seenMids.size >= maxSeen) {
-      for (const [key, at] of seenMids) {
-        if (now - at >= ttlMs || seenMids.size >= maxSeen) {
-          seenMids.delete(key)
-          if (seenMids.size < maxSeen) break
+      // First evict all naturally expired entries without advancing watermarks.
+      for (const [key, entry] of seenMids) {
+        if (now - entry.at >= ttlMs) seenMids.delete(key)
+        else break
+      }
+      // If still at capacity, evict the oldest active entry and record its per-sender watermark.
+      while (seenMids.size >= maxSeen) {
+        const oldest = seenMids.entries().next().value
+        if (!oldest) break
+        const [key, entry] = oldest
+        seenMids.delete(key)
+        if (entry.from !== undefined && entry.ts !== undefined && now - entry.at < ttlMs) {
+          bumpWatermark(entry.from, entry.ts)
         }
       }
     }
     seenMids.delete(scopedMid)
-    seenMids.set(scopedMid, now)
+    seenMids.set(
+      scopedMid,
+      from !== undefined && ts !== undefined ? { at: now, from, ts } : { at: now }
+    )
     return true
   }
 
   return {
-    recordMid,
+    recordMid(scopedMid: string, now = Date.now()): boolean {
+      return recordEntry(scopedMid, now)
+    },
     checkAuthenticated(from, data, now = Date.now()): ReplayCheckResult {
       if (
         typeof data.mid !== 'string' ||
@@ -480,11 +535,17 @@ export function createReplayGuard(options: ReplayGuardOptions = {}): ReplayGuard
         return 'invalid'
       }
       if (Math.abs(now - data.ts) > windowMs) return 'clock-skew'
-      return recordMid(from + ':' + data.mid, now) ? 'ok' : 'replay'
+      const watermark = evictedWatermarks.get(from)
+      if (watermark !== undefined && data.ts < watermark) return 'replay'
+      return recordEntry(from + ':' + data.mid, now, from, data.ts) ? 'ok' : 'replay'
     },
     prune(now = Date.now()) {
-      for (const [mid, at] of seenMids) {
-        if (now - at >= ttlMs) seenMids.delete(mid)
+      for (const [mid, entry] of seenMids) {
+        if (now - entry.at >= ttlMs) seenMids.delete(mid)
+      }
+      const cutoff = now - windowMs
+      for (const [from, watermark] of evictedWatermarks) {
+        if (watermark < cutoff) evictedWatermarks.delete(from)
       }
     }
   }

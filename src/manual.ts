@@ -46,19 +46,21 @@ function buildManualAad(d: Discovery): string {
  *   `AES-256-GCM` (`v: 2`, transport-separated HKDF key, room AAD, per-session replay guard, and
  *   strict plaintext anti-downgrade; requires `crypto.subtle`).
  */
-export function manualSignaling(outgoing: (to: string, text: string) => void): ManualSignaling {
-  let active: Discovery | undefined
-  let sessionEpoch = 0
-  let manualKeyPromise: Promise<CryptoKey> | undefined
-  let replayGuard: ReplayGuard | undefined
-  let suppressNeedFor: string | undefined
-  let msgSeq = 0
-  let pendingSendCount = 0
-  let sendChain: Promise<void> = Promise.resolve()
-  const known = new Set<string>()
-  const lastNeed = new Map<string, string>()
+interface ManualSessionState {
+  readonly discovery: Discovery
+  readonly keyPromise: Promise<CryptoKey> | undefined
+  readonly replayGuard: ReplayGuard | undefined
+  closed: boolean
+  suppressNeedFor: string | undefined
+  msgSeq: number
+  pendingSendCount: number
+  sendChain: Promise<void>
+  readonly known: Set<string>
+  readonly lastNeed: Map<string, string>
+}
 
-  const nextMid = (d: Discovery) => d.self.slice(0, 8) + ':' + ++msgSeq
+export function manualSignaling(outgoing: (to: string, text: string) => void): ManualSignaling {
+  let activeSession: ManualSessionState | undefined
 
   const encodePlain = (d: Discovery, fields: Partial<PlainEnvelope>): string =>
     JSON.stringify({
@@ -70,124 +72,126 @@ export function manualSignaling(outgoing: (to: string, text: string) => void): M
     })
 
   const encodeEncrypted = async (
-    d: Discovery,
+    session: ManualSessionState,
     keyPromise: Promise<CryptoKey>,
     payload: Record<string, unknown>
   ): Promise<string> => {
     const key = await keyPromise
+    const d = session.discovery
+    const mid = d.self.slice(0, 8) + ':' + ++session.msgSeq
     const boxed = await sealEnvelope(
       key,
-      { ...payload, from: d.self, mid: nextMid(d), ts: Date.now() },
+      { ...payload, from: d.self, mid, ts: Date.now() },
       buildManualAad(d)
     )
     return JSON.stringify({ v: 2, box: toBase64Url(boxed) })
   }
 
-  const signaling: Signaling = (d) => {
-    if (active) throw new Error('Manual adapter already in use')
-    const roomCrypto = resolveRoomCrypto(d)
-    const keyPromise = roomCrypto ? roomCrypto.deriveManualKey() : undefined
-
-    active = d
-    const myEpoch = ++sessionEpoch
-    manualKeyPromise = keyPromise
-    replayGuard = keyPromise
-      ? createReplayGuard({ windowMs: manualReplayWindowMs, ttlMs: manualMidTtlMs })
-      : undefined
-    msgSeq = 0
-    pendingSendCount = 0
-    sendChain = Promise.resolve()
-
-    queueMicrotask(() => {
-      if (active === d && sessionEpoch === myEpoch) d.status('online')
-    })
-
-    return {
-      send(to, signal) {
-        if (active !== d || sessionEpoch !== myEpoch) return false
-        if (signal.kind === 'need') {
-          const needKey = String(signal.previous)
-          if (suppressNeedFor === to || lastNeed.get(to) === needKey) return true
-          lastNeed.set(to, needKey)
-        } else {
-          lastNeed.delete(to)
-        }
-
-        if (!keyPromise) {
-          outgoing(to, encodePlain(d, { to, signal }))
-          return true
-        }
-
-        if (pendingSendCount >= maxEncryptQueueDepth) return false
-        pendingSendCount++
-        sendChain = sendChain
-          .then(async () => {
-            if (active !== d || sessionEpoch !== myEpoch) return
-            const text = await encodeEncrypted(d, keyPromise, { kind: 'signal', to, signal })
-            if (active !== d || sessionEpoch !== myEpoch) return
-            outgoing(to, text)
-          })
-          .catch(() => {
-            if (active === d && sessionEpoch === myEpoch) {
-              d.error?.('signaling-error', 'Failed to encrypt manual signaling message')
-            }
-          })
-          .finally(() => {
-            pendingSendCount--
-          })
-        return true
-      },
-      close() {
-        if (active !== d || sessionEpoch !== myEpoch) return
-        sessionEpoch++
-        active = undefined
-        manualKeyPromise = undefined
-        replayGuard = undefined
-        suppressNeedFor = undefined
-        pendingSendCount = 0
-        known.clear()
-        lastNeed.clear()
-      }
-    }
-  }
-
-  const applyAcceptedMessage = (d: Discovery, from: string, signal?: Signal) => {
-    if (!known.has(from)) {
-      known.add(from)
+  const applyAcceptedMessage = (session: ManualSessionState, from: string, signal?: Signal) => {
+    const d = session.discovery
+    if (!session.known.has(from)) {
+      session.known.add(from)
       if (signal?.kind === 'offer') {
-        suppressNeedFor = from
+        session.suppressNeedFor = from
         try {
-          d.roster([...known])
+          d.roster([...session.known])
         } finally {
-          suppressNeedFor = undefined
+          session.suppressNeedFor = undefined
         }
       } else {
-        d.roster([...known])
+        d.roster([...session.known])
       }
     }
     if (signal) d.receive(from, signal)
   }
 
+  const signaling: Signaling = (d) => {
+    if (activeSession) throw new Error('Manual adapter already in use')
+    const roomCrypto = resolveRoomCrypto(d)
+    const keyPromise = roomCrypto ? roomCrypto.deriveManualKey() : undefined
+
+    const session: ManualSessionState = {
+      discovery: d,
+      keyPromise,
+      replayGuard: keyPromise
+        ? createReplayGuard({ windowMs: manualReplayWindowMs, ttlMs: manualMidTtlMs })
+        : undefined,
+      closed: false,
+      suppressNeedFor: undefined,
+      msgSeq: 0,
+      pendingSendCount: 0,
+      sendChain: Promise.resolve(),
+      known: new Set<string>(),
+      lastNeed: new Map<string, string>()
+    }
+    activeSession = session
+
+    queueMicrotask(() => {
+      if (!session.closed && activeSession === session) d.status('online')
+    })
+
+    return {
+      send(to, signal) {
+        if (session.closed || activeSession !== session) return false
+        if (signal.kind === 'need') {
+          const needKey = String(signal.previous)
+          if (session.suppressNeedFor === to || session.lastNeed.get(to) === needKey) return true
+          session.lastNeed.set(to, needKey)
+        } else {
+          session.lastNeed.delete(to)
+        }
+
+        if (!session.keyPromise) {
+          outgoing(to, encodePlain(d, { to, signal }))
+          return true
+        }
+
+        if (session.pendingSendCount >= maxEncryptQueueDepth) return false
+        session.pendingSendCount++
+        const kp = session.keyPromise
+        session.sendChain = session.sendChain
+          .then(async () => {
+            if (session.closed || activeSession !== session) return
+            const text = await encodeEncrypted(session, kp, { kind: 'signal', to, signal })
+            if (session.closed || activeSession !== session) return
+            outgoing(to, text)
+          })
+          .catch(() => {
+            if (!session.closed && activeSession === session) {
+              d.error?.('signaling-error', 'Failed to encrypt manual signaling message')
+            }
+          })
+          .finally(() => {
+            session.pendingSendCount--
+          })
+        return true
+      },
+      close() {
+        if (session.closed) return
+        session.closed = true
+        if (activeSession === session) activeSession = undefined
+        session.suppressNeedFor = undefined
+        session.known.clear()
+        session.lastNeed.clear()
+      }
+    }
+  }
+
   return {
     signaling,
     async contact(): Promise<string> {
-      const d = active
-      const myEpoch = sessionEpoch
-      const keyPromise = manualKeyPromise
-      if (!d) throw new Error('Join a room first')
-      if (!keyPromise) return encodePlain(d, {})
-      const text = await encodeEncrypted(d, keyPromise, { kind: 'contact' })
-      if (active !== d || sessionEpoch !== myEpoch) {
+      const session = activeSession
+      if (!session || session.closed) throw new Error('Join a room first')
+      if (!session.keyPromise) return encodePlain(session.discovery, {})
+      const text = await encodeEncrypted(session, session.keyPromise, { kind: 'contact' })
+      if (session.closed || activeSession !== session) {
         throw new Error('Room closed while creating contact card')
       }
       return text
     },
     async accept(text: string): Promise<void> {
-      const d = active
-      const myEpoch = sessionEpoch
-      const keyPromise = manualKeyPromise
-      const guard = replayGuard
-      if (!d) throw new Error('Join a room first')
+      const session = activeSession
+      if (!session || session.closed) throw new Error('Join a room first')
       if (typeof text !== 'string') throw new TypeError('Connection text must be a string')
       if (text.length > maxConnectionTextChars) throw new RangeError('Connection text is too large')
 
@@ -196,8 +200,9 @@ export function manualSignaling(outgoing: (to: string, text: string) => void): M
         throw new Error('Invalid connection text')
       }
       const msg = raw as Record<string, unknown>
+      const d = session.discovery
 
-      if (!keyPromise) {
+      if (!session.keyPromise) {
         if (
           msg.v !== 1 ||
           msg.app !== d.appId ||
@@ -214,7 +219,7 @@ export function manualSignaling(outgoing: (to: string, text: string) => void): M
           }
           signal = msg.signal
         }
-        applyAcceptedMessage(d, msg.from, signal)
+        applyAcceptedMessage(session, msg.from, signal)
         return
       }
 
@@ -226,12 +231,12 @@ export function manualSignaling(outgoing: (to: string, text: string) => void): M
       if (!boxed) {
         throw new Error('Invalid encrypted connection text')
       }
-      const key = await keyPromise
-      if (active !== d || sessionEpoch !== myEpoch) {
+      const key = await session.keyPromise
+      if (session.closed || activeSession !== session) {
         throw new Error('Room closed while verifying connection text')
       }
       const env = await openEnvelope(key, boxed, buildManualAad(d))
-      if (active !== d || sessionEpoch !== myEpoch) {
+      if (session.closed || activeSession !== session) {
         throw new Error('Room closed while verifying connection text')
       }
       if (!env) {
@@ -241,7 +246,7 @@ export function manualSignaling(outgoing: (to: string, text: string) => void): M
       if (!isUuid(env.from) || env.from === d.self) {
         throw new Error('Invalid sender in connection text')
       }
-      const check = guard!.checkAuthenticated(env.from, env)
+      const check = session.replayGuard!.checkAuthenticated(env.from, env)
       if (check === 'clock-skew') {
         d.error?.(
           'clock-skew',
@@ -260,7 +265,7 @@ export function manualSignaling(outgoing: (to: string, text: string) => void): M
         if (env.signal !== undefined || env.to !== undefined) {
           throw new Error('Invalid contact card')
         }
-        applyAcceptedMessage(d, env.from)
+        applyAcceptedMessage(session, env.from)
         return
       }
 
@@ -268,7 +273,7 @@ export function manualSignaling(outgoing: (to: string, text: string) => void): M
         if (env.to !== d.self || !isSignal(env.signal)) {
           throw new Error('Invalid or misaddressed signal')
         }
-        applyAcceptedMessage(d, env.from, env.signal)
+        applyAcceptedMessage(session, env.from, env.signal)
         return
       }
 
@@ -276,8 +281,10 @@ export function manualSignaling(outgoing: (to: string, text: string) => void): M
     },
     /** Stop requesting new attempts for this contact. Existing data channels stay open. */
     forget(peer: string): void {
-      lastNeed.delete(peer)
-      if (known.delete(peer)) active?.roster([...known])
+      const session = activeSession
+      if (!session || session.closed) return
+      session.lastNeed.delete(peer)
+      if (session.known.delete(peer)) session.discovery.roster([...session.known])
     }
   }
 }

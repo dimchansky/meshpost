@@ -210,7 +210,13 @@ export function createSetupController({
       )
     }
     const room = validateRoomName((roomOverride ?? el('name').value).trim())
-    const pass = el('password').value.trim()
+    const rawPass = el('password').value
+    if (rawPass.length > 0 && rawPass.trim().length === 0) {
+      throw new Error(
+        'Password cannot consist only of whitespace. Clear the field to join an open room.'
+      )
+    }
+    const pass = rawPass.trim()
     if (pass && !canEncryptSignaling()) {
       throw new Error('Password-protected rooms require HTTPS or localhost (Web Crypto API).')
     }
@@ -615,8 +621,8 @@ export function createSetupController({
       })
 
       const invite = decodeInvite(query)
-      const invalidInvite = query.has('c') && !invite
-      if (!invite && !query.has('c')) {
+      const invalidInvite = (query.has('c') || query.has('pass')) && !invite
+      if (!invite && !invalidInvite) {
         const saved = loadSession()
         if (saved) {
           void onAutoRejoin(saved)

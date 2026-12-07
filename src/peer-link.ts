@@ -176,7 +176,10 @@ export interface PeerLinkConfig {
   readonly identity: PeerIdentity | undefined
   readonly peerAuthKeyPromise: Promise<CryptoKey> | undefined
   readonly localReclaimCommitPromise: Promise<string | null>
-  readonly getPendingReclaim: () => { readonly id: string; readonly secret: string } | null
+  readonly getPendingReclaim: () =>
+    | Promise<{ readonly id: string; readonly secret: string } | null>
+    | { readonly id: string; readonly secret: string }
+    | null
   readonly getDesiredStreams: () => ReadonlySet<MediaStream>
   readonly getStreamTag: (stream: MediaStream) => string | undefined
   readonly onPublishSdp: (kind: 'offer' | 'answer', sdp: string) => boolean
@@ -376,7 +379,7 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
   }
 
   const sendRtcControl = (payload: object): boolean => {
-    if (closed || channels.reliable.readyState !== 'open') return false
+    if (closed || !ready || !authVerified || channels.reliable.readyState !== 'open') return false
     try {
       channels.reliable.send(rtcControlPrefix + JSON.stringify(payload))
       return true
@@ -386,7 +389,7 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
   }
 
   const attachStreamInternal = (stream: MediaStream): boolean => {
-    if (closed || senders.has(stream)) return false
+    if (closed || (requirePeerAuth && !authVerified) || senders.has(stream)) return false
     const tracks = stream.getTracks()
     if (tracks.length === 0) return false
     const added: RTCRtpSender[] = []
@@ -588,6 +591,17 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
           try {
             if (incomingTags) mergeRemoteStreamTags(incomingTags)
             await pc.setRemoteDescription({ type: 'answer', sdp })
+            if (closed) return
+            if (pinnedRemoteFp !== null && !pinOrVerifyCurrentFingerprints()) {
+              dropInternal({
+                shouldRetry: true,
+                error: {
+                  code: 'auth-failed',
+                  message: 'DTLS fingerprint binding changed after media answer'
+                }
+              })
+              return
+            }
           } catch {
             if (!closed) onMediaError('Failed to apply media answer')
           }
@@ -680,6 +694,13 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
     ) {
       return
     }
+    if (requirePeerAuth && !pinOrVerifyCurrentFingerprints()) {
+      dropInternal({
+        shouldRetry: true,
+        error: { code: 'auth-failed', message: 'DTLS fingerprint binding changed before ready' }
+      })
+      return
+    }
     const reclaimMatch = pendingReclaimMatch
     pendingReclaimMatch = null
     if (reclaimMatch && !onReclaim(reclaimMatch)) return
@@ -720,7 +741,7 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
     if (rc) payload.rc = rc
     const initialTags = collectStreamTags()
     if (initialTags) payload.st = initialTags
-    const pendingReclaim = getPendingReclaim()
+    const pendingReclaim = await getPendingReclaim()
     if (pendingReclaim) {
       payload.reclaim = { id: pendingReclaim.id, secret: pendingReclaim.secret }
     }
@@ -790,6 +811,13 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
         }
         const frame = await buildHelloFrame()
         if (closed) return
+        if (requirePeerAuth && !pinOrVerifyCurrentFingerprints()) {
+          dropInternal({
+            shouldRetry: true,
+            error: { code: 'auth-failed', message: 'DTLS fingerprint binding changed before hello' }
+          })
+          return
+        }
         if (channels.reliable.readyState !== 'open') {
           dropInternal({ shouldRetry: true })
           return
@@ -1318,7 +1346,7 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
         .catch(() => dropInternal({ shouldRetry: true }))
     },
     addRemoteCandidates(candidates) {
-      if (closed) return
+      if (closed || ready) return
       if (remoteDescApplied) {
         applyCandidates(candidates)
       } else {
@@ -1402,7 +1430,7 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
     reconcileStreams,
     async replaceTrack(stream, oldTrack, newTrack) {
       const senderList = senders.get(stream)
-      if (closed || !senderList) return
+      if (closed || !ready || !authVerified || !senderList) return
       let targetSender = senderList.find((s) => s.track === oldTrack)
       if (!targetSender) {
         const sameKind = senderList.filter((s) => s.track?.kind === newTrack.kind)

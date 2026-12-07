@@ -275,6 +275,7 @@ const gatherTimeoutDefault = 2_500
 const maxPeersDefault = 32
 const maxPendingPeersCap = 32
 const maxAdvertisedOverflow = 256
+const maxRejectedFull = 512
 type Timer = ReturnType<typeof setTimeout>
 
 interface Peer {
@@ -390,6 +391,7 @@ export function joinRoom(name: string, options: RoomOptions): Room {
     appId,
     roomName: name,
     self,
+    roomCrypto,
     isStopped: () => stopped,
     sendUnloadLeaveNotices() {
       for (const peer of peers.values()) {
@@ -448,6 +450,16 @@ export function joinRoom(name: string, options: RoomOptions): Room {
     return { readyCount, pendingCount }
   }
 
+  const markRejectedFull = (id: string): boolean => {
+    if (rejectedFull.has(id)) return false
+    if (rejectedFull.size >= maxRejectedFull) {
+      const oldest = rejectedFull.values().next().value
+      if (oldest !== undefined) rejectedFull.delete(oldest)
+    }
+    rejectedFull.add(id)
+    return true
+  }
+
   const queueOverflow = (id: string) => {
     if (advertisedOverflow.has(id)) {
       advertisedOverflow.delete(id)
@@ -461,11 +473,16 @@ export function joinRoom(name: string, options: RoomOptions): Room {
     advertisedOverflow.add(id)
   }
 
-  const findEvictablePendingPeer = (allowFailingSignaled: boolean): Peer | undefined => {
+  const findEvictablePendingPeer = (
+    allowFailingSignaled: boolean,
+    allowAnyPending = false,
+    excludeId?: string
+  ): Peer | undefined => {
     let bestSilent: Peer | undefined
     let bestFailing: Peer | undefined
+    let bestOther: Peer | undefined
     for (const p of peers.values()) {
-      if (p.link?.ready) continue
+      if (p.link?.ready || p.id === excludeId) continue
       if (!p.receivedSignal) {
         if (
           !bestSilent ||
@@ -482,9 +499,17 @@ export function joinRoom(name: string, options: RoomOptions): Room {
         ) {
           bestFailing = p
         }
+      } else if (allowAnyPending) {
+        if (
+          !bestOther ||
+          p.failures > bestOther.failures ||
+          (p.failures === bestOther.failures && p.addedAt < bestOther.addedAt)
+        ) {
+          bestOther = p
+        }
       }
     }
-    return bestSilent ?? bestFailing
+    return bestSilent ?? bestFailing ?? bestOther
   }
 
   const evictPendingPeer = (victim: Peer) => {
@@ -497,6 +522,15 @@ export function joinRoom(name: string, options: RoomOptions): Room {
     }
     peers.delete(victim.id)
     if (victim.advertised) queueOverflow(victim.id)
+  }
+
+  const enforcePendingQuota = (excludeId?: string) => {
+    while (countPeers().pendingCount > maxPendingPeers) {
+      const victim =
+        findEvictablePendingPeer(true, true, excludeId) ?? findEvictablePendingPeer(true, true)
+      if (!victim) break
+      evictPendingPeer(victim)
+    }
   }
 
   const promoteFromOverflow = () => {
@@ -544,7 +578,11 @@ export function joinRoom(name: string, options: RoomOptions): Room {
     for (const [stream, meta] of endedStreams) {
       peerStreamEndListeners.fire(peer.id, stream, meta)
     }
-    if (wasReady) leaves.fire(peer.id)
+    if (wasReady) {
+      leaves.fire(peer.id)
+      // A ready peer transitioning back to pending must never push pendingCount above maxPendingPeers.
+      if (!stopped && peer.advertised) enforcePendingQuota(peer.id)
+    }
     if (
       !stopped &&
       !wasReady &&
@@ -558,7 +596,7 @@ export function joinRoom(name: string, options: RoomOptions): Room {
       peers.delete(peer.id)
       queueOverflow(peer.id)
       promoteFromOverflow()
-    } else if (shouldRetry) {
+    } else if (shouldRetry && peers.has(peer.id)) {
       retry(peer)
     }
     if (!stopped && (!peer.advertised || wasReady)) {
@@ -585,7 +623,20 @@ export function joinRoom(name: string, options: RoomOptions): Room {
   }
 
   function negotiate(peer: Peer, attempt: number, remoteOffer?: string) {
-    if (stopped || !peer.advertised || !signaling) return
+    if (stopped || !peer.advertised || !signaling || !peers.has(peer.id)) return
+    let activePendingLinks = 0
+    for (const p of peers.values()) {
+      if (p.link && !p.link.ready && p.id !== peer.id) activePendingLinks++
+    }
+    if (activePendingLinks >= maxPendingPeers) {
+      enforcePendingQuota(peer.id)
+      if (!peers.has(peer.id)) return
+      let remainingPendingLinks = 0
+      for (const p of peers.values()) {
+        if (p.link && !p.link.ready && p.id !== peer.id) remainingPendingLinks++
+      }
+      if (remainingPendingLinks >= maxPendingPeers) return
+    }
     clearTimeout(peer.retry)
     delete peer.retry
     let link: PeerLink | undefined
@@ -633,8 +684,7 @@ export function joinRoom(name: string, options: RoomOptions): Room {
           if (stopped || peer.link !== link) return
           if (countPeers().readyCount > maxPeers) {
             drop(peer, link!, true, false)
-            if (!rejectedFull.has(peer.id)) {
-              rejectedFull.add(peer.id)
+            if (markRejectedFull(peer.id)) {
               errors.fire({
                 code: 'room-full',
                 peerId: peer.id,
@@ -852,8 +902,7 @@ export function joinRoom(name: string, options: RoomOptions): Room {
         if (!peer) {
           if (readyCount >= maxPeers || pendingCount >= maxPendingPeers) {
             if (readyCount < maxPeers) queueOverflow(id)
-            if (!rejectedFull.has(id)) {
-              rejectedFull.add(id)
+            if (markRejectedFull(id)) {
               newlyRejected.push(id)
             }
             continue
