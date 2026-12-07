@@ -496,8 +496,10 @@
             </summary>
             <div class="manual-body">
               <p class="muted small manual-intro">
-                Connect without any relay server: swap codes once with a friend to establish a
-                direct P2P link.
+                Connect without any relay server: exchange contact and reply codes (typically 1–2
+                round-trips depending on peer roles). In password-protected rooms, encrypted codes
+                expire after 15 minutes — use <strong>Refresh</strong> to generate a fresh code for
+                new peers without leaving the room.
               </p>
               <div class="manual-step">
                 <div class="field-row">
@@ -505,6 +507,14 @@
                     1. Share your contact code
                     <textarea id="contact" readonly></textarea>
                   </label>
+                  <button
+                    type="button"
+                    id="refreshContact"
+                    class="ghost"
+                    title="Generate a fresh contact code (valid for 15 minutes in protected rooms)"
+                  >
+                    Refresh
+                  </button>
                   <button type="button" id="copyContact" class="secondary copy-btn">
                     <span class="copy-label-default">Copy</span>
                     <span class="copy-label-feedback" aria-hidden="true">Copied!</span>

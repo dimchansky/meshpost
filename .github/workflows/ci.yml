@@ -14,7 +14,8 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  test:
+  test-chromium:
+    name: Test (Chromium full)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -29,3 +30,33 @@ jobs:
       - run: npm run check:pkg
       - run: npx playwright install --with-deps chromium
       - run: npm test
+
+  test-firefox:
+    name: Test (Firefox security & manual)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run demo
+      - run: npx playwright install --with-deps firefox
+      - run: npx playwright test tests/security-e2e.spec.mjs tests/manual.spec.mjs --browser=firefox
+
+  test-webkit:
+    name: Test (WebKit security & manual)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run demo
+      - run: npx playwright install --with-deps webkit
+      - run: npx playwright test tests/security-e2e.spec.mjs tests/manual.spec.mjs --browser=webkit

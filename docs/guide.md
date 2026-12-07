@@ -13,12 +13,15 @@ A progressive walkthrough of `@dimchansky/meshpost`, from a 15-line peer-to-peer
 `joinRoom()` creates a hostless WebRTC mesh room and starts discovering peers immediately. Multiplexed channels (`createCodecChannel`) let you send typed messages without opening extra `RTCDataChannel`s.
 
 ```ts
-import { joinRoom } from '@dimchansky/meshpost/room'
+import { generateRoomSecret, joinRoom } from '@dimchansky/meshpost/room'
 import { publicSignaling } from '@dimchansky/meshpost/public'
 import { createCodecChannel, textCodec } from '@dimchansky/meshpost/channel'
 
+// Create a random 128-bit secret (22 base64url chars) and share it with peers via a #hash invite or secure chat
+const roomSecret = generateRoomSecret()
+
 const room = joinRoom('team-standup', {
-  password: 'shared-room-secret',
+  password: roomSecret,
   signaling: publicSignaling()
 })
 
@@ -325,7 +328,7 @@ const identity = await identityStore.load()
 console.log('My verified userId:', identityStore.current?.userId)
 
 const room = joinRoom('guild-chat', {
-  password: 'guild-secret',
+  password: roomSecret, // 128-bit secret from generateRoomSecret() shared among guild members
   identity,
   signaling: publicSignaling()
 })
@@ -341,6 +344,8 @@ room.onPeerJoin((peerId) => {
   }
 })
 ```
+
+> **Room password vs. `createIdentity()` vs. allowlists:** `password` controls who can join the room and receive **broadcast** data/media. `createIdentity()` proves who owns a `userId` (sender attribution), not whether that peer may enter the room. If you enforce a `userId` allowlist in your app, send restricted data and media explicitly with `{ to: peerId }` after checking `room.peerUserId(peerId)` instead of broadcasting to all peers in the room.
 
 ### Stronger XSS isolation (non-extractable keys)
 

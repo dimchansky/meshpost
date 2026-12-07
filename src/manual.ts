@@ -11,6 +11,8 @@ import { isSignal, isUuid, type Discovery, type Signal, type Signaling } from '.
 
 const maxConnectionTextChars = 128 * 1024
 const maxEncryptQueueDepth = 128
+const maxDecryptQueueDepth = 64
+const maxKnownPeers = 256
 /** Human-friendly 15-minute freshness window for copy-paste / QR manual signaling. */
 export const manualReplayWindowMs = 15 * 60_000
 const manualMidTtlMs = manualReplayWindowMs * 2
@@ -54,6 +56,7 @@ interface ManualSessionState {
   suppressNeedFor: string | undefined
   msgSeq: number
   pendingSendCount: number
+  pendingAcceptCount: number
   sendChain: Promise<void>
   readonly known: Set<string>
   readonly lastNeed: Map<string, string>
@@ -90,6 +93,9 @@ export function manualSignaling(outgoing: (to: string, text: string) => void): M
   const applyAcceptedMessage = (session: ManualSessionState, from: string, signal?: Signal) => {
     const d = session.discovery
     if (!session.known.has(from)) {
+      if (session.known.size >= maxKnownPeers) {
+        throw new Error('Too many manual contacts in room')
+      }
       session.known.add(from)
       if (signal?.kind === 'offer') {
         session.suppressNeedFor = from
@@ -120,6 +126,7 @@ export function manualSignaling(outgoing: (to: string, text: string) => void): M
       suppressNeedFor: undefined,
       msgSeq: 0,
       pendingSendCount: 0,
+      pendingAcceptCount: 0,
       sendChain: Promise.resolve(),
       known: new Set<string>(),
       lastNeed: new Map<string, string>()
@@ -133,20 +140,26 @@ export function manualSignaling(outgoing: (to: string, text: string) => void): M
     return {
       send(to, signal) {
         if (session.closed || activeSession !== session) return false
-        if (signal.kind === 'need') {
-          const needKey = String(signal.previous)
-          if (session.suppressNeedFor === to || session.lastNeed.get(to) === needKey) return true
-          session.lastNeed.set(to, needKey)
-        } else {
-          session.lastNeed.delete(to)
+        const isNeed = signal.kind === 'need'
+        const needKey = isNeed ? String(signal.previous) : undefined
+        if (isNeed && (session.suppressNeedFor === to || session.lastNeed.get(to) === needKey)) {
+          return true
         }
 
         if (!session.keyPromise) {
+          if (isNeed) session.lastNeed.set(to, needKey!)
+          else session.lastNeed.delete(to)
           outgoing(to, encodePlain(d, { to, signal }))
           return true
         }
 
+        // Check queue depth BEFORE mutating lastNeed so rejected sends never suppress future retries.
         if (session.pendingSendCount >= maxEncryptQueueDepth) return false
+        const hadPrevNeed = session.lastNeed.has(to)
+        const prevNeed = session.lastNeed.get(to)
+        if (isNeed) session.lastNeed.set(to, needKey!)
+        else session.lastNeed.delete(to)
+
         session.pendingSendCount++
         const kp = session.keyPromise
         session.sendChain = session.sendChain
@@ -157,6 +170,11 @@ export function manualSignaling(outgoing: (to: string, text: string) => void): M
             outgoing(to, text)
           })
           .catch(() => {
+            // Roll back lastNeed if this specific need failed to encrypt/emit so retries are not suppressed.
+            if (isNeed && session.lastNeed.get(to) === needKey) {
+              if (hadPrevNeed && prevNeed !== undefined) session.lastNeed.set(to, prevNeed)
+              else session.lastNeed.delete(to)
+            }
             if (!session.closed && activeSession === session) {
               d.error?.('signaling-error', 'Failed to encrypt manual signaling message')
             }
@@ -231,11 +249,20 @@ export function manualSignaling(outgoing: (to: string, text: string) => void): M
       if (!boxed) {
         throw new Error('Invalid encrypted connection text')
       }
-      const key = await session.keyPromise
-      if (session.closed || activeSession !== session) {
-        throw new Error('Room closed while verifying connection text')
+      if (session.pendingAcceptCount >= maxDecryptQueueDepth) {
+        throw new Error('Too many pending verification requests')
       }
-      const env = await openEnvelope(key, boxed, buildManualAad(d))
+      session.pendingAcceptCount++
+      let env: Record<string, unknown> | null
+      try {
+        const key = await session.keyPromise
+        if (session.closed || activeSession !== session) {
+          throw new Error('Room closed while verifying connection text')
+        }
+        env = await openEnvelope(key, boxed, buildManualAad(d))
+      } finally {
+        session.pendingAcceptCount--
+      }
       if (session.closed || activeSession !== session) {
         throw new Error('Room closed while verifying connection text')
       }

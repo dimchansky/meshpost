@@ -532,6 +532,53 @@ test('playground fail-closed UX: rejects corrupted #c= invite and blocks passwor
     await expect(p1.locator('#setupCard')).toBeVisible()
     await expect(p1.locator('#session')).toBeHidden()
 
+    // 1c. privateTopic preference lifecycle:
+    //     temporary password clear & manual toggle restore checked default; explicit uncheck is preserved!
+    await p1.goto('about:blank')
+    await p1.goto(origin + '/')
+    await p1.locator('#advancedSummary').click()
+    await expect(p1.locator('#privateTopic')).toBeChecked()
+    // Clear password -> temporarily disabled & unchecked; regenerate -> restored to checked!
+    await p1.locator('#password').fill('')
+    await expect(p1.locator('#privateTopic')).toBeDisabled()
+    await expect(p1.locator('#privateTopic')).not.toBeChecked()
+    await p1.locator('#regenPassword').click()
+    await expect(p1.locator('#privateTopic')).toBeEnabled()
+    await expect(p1.locator('#privateTopic')).toBeChecked()
+    // Toggle automatic -> manual -> automatic -> still checked!
+    await p1.locator('#modeToggle').click()
+    await p1.locator('#modeToggle').click()
+    await expect(p1.locator('#privateTopic')).toBeChecked()
+    // Explicit user opt-out (uncheck) is preserved across password clear & re-entry!
+    await p1.locator('#privateTopic').uncheck()
+    await p1.locator('#password').fill('')
+    await p1.locator('#password').fill('reentered-secret')
+    await expect(p1.locator('#privateTopic')).not.toBeChecked()
+
+    // 1d. Exact whitespace-padded password in #c= is preserved verbatim (matches joinRoom semantics)
+    const paddedHash =
+      'c=' +
+      Buffer.from(JSON.stringify({ r: 'padded-room', p: ' edge-pass ', pt: 1 })).toString(
+        'base64url'
+      )
+    await p1.goto('about:blank')
+    await p1.goto(origin + '/#' + paddedHash)
+    await expect(p1.locator('#password')).toHaveValue(' edge-pass ')
+
+    // 1e. Manual mode Refresh button generates a fresh encrypted contact card without leaving the room
+    await p1.goto('about:blank')
+    await p1.goto(origin + '/#mode=manual')
+    await p1.locator('#password').fill('manual-refresh-secret')
+    await p1.locator('#joinBtn').click()
+    await expect(p1.locator('#contact')).not.toHaveValue('')
+    const firstCard = await p1.locator('#contact').inputValue()
+    expect(JSON.parse(firstCard).v).toBe(2)
+    await p1.locator('#refreshContact').click()
+    await expect(p1.locator('#manualHint')).toContainText('Fresh contact code generated')
+    const secondCard = await p1.locator('#contact').inputValue()
+    expect(secondCard).not.toBe(firstCard)
+    expect(JSON.parse(secondCard).v).toBe(2)
+
     // 2. Password-protected #c= invite on simulated non-secure context (no crypto.subtle) blocks join fail-closed
     const p2 = await ctx.newPage()
     await p2.addInitScript(() => {
@@ -782,7 +829,7 @@ test('real browser WebRTC: authorized password-room peers receive real RTP audio
   await pB.evaluate(() => window.__room.leave())
 })
 
-test('real browser WebRTC MITM: active splicing across two independent DTLS connections fails auth on both honest peers with ZERO media/data leakage', async ({
+test('real browser WebRTC MITM: active splicing across two established DTLS connections is rejected by DTLS fingerprint binding with ZERO live or post-reject media/data leakage', async ({
   context
 }) => {
   const page = await context.newPage()
@@ -790,6 +837,11 @@ test('real browser WebRTC MITM: active splicing across two independent DTLS conn
   await page.addScriptTag({ content: library })
 
   const result = await page.evaluate(async () => {
+    const { createRoomCrypto, verifyPeerAuthMac } = await import('/dist/crypto.js')
+    const { decodeCanonicalBase64Url, extractUniqueDtlsFingerprint } = await import(
+      '/dist/identity.js'
+    )
+
     // Synthesize live audio + video stream on Alice
     const audioCtx = new AudioContext()
     const osc = audioCtx.createOscillator()
@@ -806,7 +858,7 @@ test('real browser WebRTC MITM: active splicing across two independent DTLS conn
     ])
 
     // Malloy sits in the middle with TWO independent real browser RTCPeerConnections
-    // (mitmToA <-> Alice, mitmToB <-> Bob) and splices all DataChannel frames verbatim!
+    // (mitmToA <-> Alice, mitmToB <-> Bob) and does NOT know the room password.
     const mitmToA = new RTCPeerConnection({ iceServers: [] })
     const mitmToB = new RTCPeerConnection({ iceServers: [] })
     const makePair = (pc) => ({
@@ -827,21 +879,59 @@ test('real browser WebRTC MITM: active splicing across two independent DTLS conn
     const chA = makePair(mitmToA)
     const chB = makePair(mitmToB)
 
+    let legAOpened = false
+    let legBOpened = false
     let mitmTracks = 0
+    let forwardedInits = 0
+    let forwardedProofs = 0
+    let liveMitmRtpBytes = 0
+    let sampledLiveStats = false
     const mitmObservedA = []
     const mitmObservedB = []
     const qToB = []
     const qToA = []
-    const flush = (dc, q) => {
-      while (dc.readyState === 'open' && q.length > 0) dc.send(q.shift())
+
+    const sampleMitmRtp = async () => {
+      let total = 0
+      for (const pc of [mitmToA, mitmToB]) {
+        const stats = await pc.getStats()
+        for (const report of stats.values()) {
+          if (report.type === 'inbound-rtp') total += report.bytesReceived ?? 0
+        }
+      }
+      return total
     }
-    chB.r.onopen = () => flush(chB.r, qToB)
-    chA.r.onopen = () => flush(chA.r, qToA)
+
+    const flush = (dc, q) => {
+      while (dc.readyState === 'open' && q.length > 0) {
+        const frame = q.shift()
+        if (typeof frame === 'string' && frame.startsWith('meshpost/2/auth-init:')) {
+          forwardedInits++
+        } else if (typeof frame === 'string' && frame.startsWith('meshpost/2/auth-proof:')) {
+          forwardedProofs++
+        }
+        dc.send(frame)
+      }
+    }
+    chA.r.onopen = () => {
+      legAOpened = true
+      flush(chA.r, qToA)
+    }
+    chB.r.onopen = () => {
+      legBOpened = true
+      flush(chB.r, qToB)
+    }
     mitmToA.ontrack = () => mitmTracks++
     mitmToB.ontrack = () => mitmTracks++
 
     chA.r.onmessage = ({ data }) => {
       mitmObservedA.push(typeof data === 'string' ? data : 'BIN')
+      if (!sampledLiveStats && legAOpened && legBOpened) {
+        sampledLiveStats = true
+        void sampleMitmRtp().then((b) => {
+          liveMitmRtpBytes += b
+        })
+      }
       qToB.push(data)
       flush(chB.r, qToB)
     }
@@ -928,15 +1018,16 @@ test('real browser WebRTC MITM: active splicing across two independent DTLS conn
       }
     }
 
+    const roomSecret = 'shared-mitm-room-secret'
     const roomA = Meshpost.joinRoom('mitm-room', {
       appId: 'mitm-app',
-      password: 'shared-mitm-room-secret',
+      password: roomSecret,
       rtcConfig: { iceServers: [] },
       signaling: makeSplicedAdapter('A')
     })
     const roomB = Meshpost.joinRoom('mitm-room', {
       appId: 'mitm-app',
-      password: 'shared-mitm-room-secret',
+      password: roomSecret,
       rtcConfig: { iceServers: [] },
       signaling: makeSplicedAdapter('B')
     })
@@ -945,8 +1036,6 @@ test('real browser WebRTC MITM: active splicing across two independent DTLS conn
     roomA.onError((e) => errorsA.push(e))
     roomB.onError((e) => errorsB.push(e))
 
-    // Announce each other; the lexicographically smaller peer becomes offerer to its MITM leg,
-    // and Malloy initiates an offer on the OTHER MITM leg to the answerer peer!
     const answererIsB = idA < idB
     dA.roster([idB])
     dB.roster([idA])
@@ -976,14 +1065,90 @@ test('real browser WebRTC MITM: active splicing across two independent DTLS conn
     }
     await new Promise((r) => setTimeout(r, 250))
 
-    let mitmRtpBytes = 0
-    for (const pc of [mitmToA, mitmToB]) {
-      const stats = await pc.getStats()
-      for (const report of stats.values()) {
-        if (report.type === 'inbound-rtp') mitmRtpBytes += report.bytesReceived ?? 0
+    // Capture the 4 independent DTLS fingerprints & cryptographically prove the spliced auth-proof
+    // WAS valid for (Alice, mitmToA) yet INVALID for (Alice, Bob)!
+    const fpAlice = extractUniqueDtlsFingerprint(mitmToA.remoteDescription?.sdp)
+    const fpMitmA = extractUniqueDtlsFingerprint(mitmToA.localDescription?.sdp)
+    const fpBob = extractUniqueDtlsFingerprint(mitmToB.remoteDescription?.sdp)
+    const fpMitmB = extractUniqueDtlsFingerprint(mitmToB.localDescription?.sdp)
+    const distinctFps = new Set([fpAlice, fpMitmA, fpBob, fpMitmB].filter(Boolean)).size
+
+    const initA = mitmObservedA.find((f) => f.startsWith('meshpost/2/auth-init:'))
+    const initB = mitmObservedB.find((f) => f.startsWith('meshpost/2/auth-init:'))
+    const proofA = mitmObservedA.find((f) => f.startsWith('meshpost/2/auth-proof:'))
+    const proofB = mitmObservedB.find((f) => f.startsWith('meshpost/2/auth-proof:'))
+    let proofValidForAliceMitmLeg = false
+    let proofValidForDirectAliceBob = false
+    if (initA && initB && (proofA || proofB)) {
+      const rc = createRoomCrypto(roomSecret, 'mitm-app', 'mitm-room')
+      const key = await rc.derivePeerAuthKey()
+      const nonceA = decodeCanonicalBase64Url(
+        JSON.parse(initA.slice('meshpost/2/auth-init:'.length)).n,
+        22,
+        16
+      )
+      const nonceB = decodeCanonicalBase64Url(
+        JSON.parse(initB.slice('meshpost/2/auth-init:'.length)).n,
+        22,
+        16
+      )
+      if (proofA) {
+        const macA = decodeCanonicalBase64Url(
+          JSON.parse(proofA.slice('meshpost/2/auth-proof:'.length)).mac,
+          43,
+          32
+        )
+        proofValidForAliceMitmLeg = await verifyPeerAuthMac(key, macA, {
+          appId: 'mitm-app',
+          room: 'mitm-room',
+          proverId: idA,
+          verifierId: idB,
+          proverFp: fpAlice,
+          verifierFp: fpMitmA,
+          proverNonce: nonceA,
+          verifierNonce: nonceB
+        })
+        proofValidForDirectAliceBob = await verifyPeerAuthMac(key, macA, {
+          appId: 'mitm-app',
+          room: 'mitm-room',
+          proverId: idA,
+          verifierId: idB,
+          proverFp: fpAlice,
+          verifierFp: fpBob,
+          proverNonce: nonceA,
+          verifierNonce: nonceB
+        })
+      } else if (proofB) {
+        const macB = decodeCanonicalBase64Url(
+          JSON.parse(proofB.slice('meshpost/2/auth-proof:'.length)).mac,
+          43,
+          32
+        )
+        proofValidForAliceMitmLeg = await verifyPeerAuthMac(key, macB, {
+          appId: 'mitm-app',
+          room: 'mitm-room',
+          proverId: idB,
+          verifierId: idA,
+          proverFp: fpBob,
+          verifierFp: fpMitmB,
+          proverNonce: nonceB,
+          verifierNonce: nonceA
+        })
+        proofValidForDirectAliceBob = await verifyPeerAuthMac(key, macB, {
+          appId: 'mitm-app',
+          room: 'mitm-room',
+          proverId: idB,
+          verifierId: idA,
+          proverFp: fpBob,
+          verifierFp: fpAlice,
+          proverNonce: nonceB,
+          verifierNonce: nonceA
+        })
       }
+      rc.dispose()
     }
 
+    const finalMitmRtpBytes = await sampleMitmRtp()
     const peersA = [...roomA.peers]
     const peersB = [...roomB.peers]
     roomA.leave()
@@ -994,12 +1159,20 @@ test('real browser WebRTC MITM: active splicing across two independent DTLS conn
     await audioCtx.close()
 
     return {
+      legAOpened,
+      legBOpened,
+      distinctFps,
+      forwardedInits,
+      forwardedProofs,
+      proofValidForAliceMitmLeg,
+      proofValidForDirectAliceBob,
       errorsA,
       errorsB,
       peersA,
       peersB,
       mitmTracks,
-      mitmRtpBytes,
+      liveMitmRtpBytes,
+      finalMitmRtpBytes,
       mitmObservedA,
       mitmObservedB,
       leakedSecret: [...mitmObservedA, ...mitmObservedB].some((f) =>
@@ -1008,14 +1181,27 @@ test('real browser WebRTC MITM: active splicing across two independent DTLS conn
     }
   })
 
+  // 1. Both independent DTLS legs genuinely established with 4 distinct DTLS certificates
+  expect(result.legAOpened).toBe(true)
+  expect(result.legBOpened).toBe(true)
+  expect(result.distinctFps).toBe(4)
+  // 2. Malloy genuinely relayed BOTH nonces and a real cryptographic auth-proof between legs
+  expect(result.forwardedInits).toBeGreaterThanOrEqual(2)
+  expect(result.forwardedProofs).toBeGreaterThanOrEqual(1)
+  // 3. Mathematical proof that rejection was caused by DTLS fingerprint binding (regression guard!)
+  expect(result.proofValidForAliceMitmLeg).toBe(true)
+  expect(result.proofValidForDirectAliceBob).toBe(false)
+  // 4. Rejection reason is cryptographic verification failure (not message-order/format glitch)
+  const allErrors = [...result.errorsA, ...result.errorsB]
   expect(
-    result.errorsA.some((e) => e.code === 'auth-failed') ||
-      result.errorsB.some((e) => e.code === 'auth-failed')
+    allErrors.some((e) => e.code === 'auth-failed' && /verification failed/i.test(e.message))
   ).toBe(true)
+  // 5. Neither peer promoted to ready; Malloy got ZERO live & final RTP bytes, ZERO tracks, ZERO app data
   expect(result.peersA).toEqual([])
   expect(result.peersB).toEqual([])
   expect(result.mitmTracks).toBe(0)
-  expect(result.mitmRtpBytes).toBe(0)
+  expect(result.liveMitmRtpBytes).toBe(0)
+  expect(result.finalMitmRtpBytes).toBe(0)
   expect(result.leakedSecret).toBe(false)
   for (const f of [...result.mitmObservedA, ...result.mitmObservedB]) {
     expect(f.startsWith('meshpost/2/auth-init:') || f.startsWith('meshpost/2/auth-proof:')).toBe(

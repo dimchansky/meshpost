@@ -23,12 +23,15 @@ Using zero-build browsers (`<script type="importmap">`) or headless Node.js / Bu
 ## Quick start
 
 ```ts
-import { joinRoom } from '@dimchansky/meshpost/room'
+import { generateRoomSecret, joinRoom } from '@dimchansky/meshpost/room'
 import { publicSignaling } from '@dimchansky/meshpost/public'
 import { createCodecChannel, textCodec } from '@dimchansky/meshpost/channel'
 
+// Generate a random 128-bit room secret once and share it out-of-band (or via a URL #hash)
+const secret = generateRoomSecret()
+
 const room = joinRoom('team-standup', {
-  password: 'shared-room-secret',
+  password: secret,
   signaling: publicSignaling()
 })
 
@@ -52,7 +55,7 @@ Every module is tree-shakeable via its own `@dimchansky/meshpost/*` subpath (or 
 
 | Capability              | Entry point                                                                                              | Highlights                                                                                                                                                                                                 |
 | ----------------------- | -------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Rooms & binary packets  | `@dimchansky/meshpost/room`                                                                              | `joinRoom()`, `'unreliable'` / `'reliable'` delivery, `onDrain` backpressure, `getStats()`, `addStream()` / `replaceStreamTrack()`                                                                         |
+| Rooms & binary packets  | `@dimchansky/meshpost/room`                                                                              | `joinRoom()`, `generateRoomSecret()`, `'unreliable'` / `'reliable'` delivery, `onDrain` backpressure, `getStats()`, `addStream()` / `replaceStreamTrack()`                                                 |
 | Named & typed channels  | `@dimchansky/meshpost/channel`                                                                           | `createChannel()`, `createCodecChannel()`, `textCodec`, `jsonCodec(guard)`, `binaryCodec`, `O(1)` routing                                                                                                  |
 | Replicated peer state   | `@dimchansky/meshpost/state`                                                                             | `createPeerState()` with RFC 1982 `u32` ordering, auto-hydration on join, `onDrain` coalescing, `reason: 'set' \| 'clear' \| 'leave'`                                                                      |
 | Request-response RPC    | `@dimchansky/meshpost/rpc`                                                                               | `createRpc()`, `RpcError`, timeouts, `AbortSignal`, disconnect cancellation, peer-scoped anti-spoofing                                                                                                     |
@@ -106,7 +109,7 @@ To use an already-installed Google Chrome instead of downloading Chromium, run `
 ## Runtime support
 
 - Modern browsers (Chrome, Firefox, Safari) with WebRTC `RTCDataChannel`, `WebSocket`, and `BroadcastChannel`, plus headless runtimes (Node.js 22+, Bun, Deno) via injected `RTCPeerConnection` (and optional `WebSocket`).
-- Password-protected rooms (`joinRoom(name, { password })`) and `createIdentity()` use Web Crypto (`crypto.subtle`), which in browsers requires `https://` or `http://localhost` (`127.0.0.1`). Open rooms (without `password`) also work over plain HTTP or `file://`.
+- Password-protected rooms (`joinRoom(name, { password })`) and `createIdentity()` use Web Crypto (`crypto.subtle`), which requires a secure context (`https://`, `http://localhost`, or `http://127.0.0.1` in browsers; `file://` availability of `crypto.subtle` is browser-dependent and not guaranteed). Open rooms (without `password`) also work over plain HTTP or `file://`.
 
 ## License
 

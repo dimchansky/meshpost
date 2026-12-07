@@ -35,7 +35,7 @@ flowchart LR
 
 - **Zero coupling:** The Cloudflare Worker never connects to your router. Both sides share `COTURN_SECRET`, so the Worker signs time-limited credentials (`<expiry>:<random>`) locally using `HMAC-SHA1` (`draft-uberti-behave-turn-rest-00`).
 - **$0/month, no card, no bandwidth caps:** Runs on Cloudflare Workers Free Plan + your own router.
-- **Minimal router load:** Meshpost sends small binary packets (<= 16 KiB, no video/audio), so CPU and bandwidth impact on a Keenetic Titan is negligible.
+- **Modest router load for typical rooms:** Direct P2P handles most links (`0` bytes via TURN); when TURN fallback is needed for chat, state, file transfers, or Opus voice calls, traffic stays modest for small groups — though high-bitrate video or large file transfers across many relayed peers can saturate a home uplink unless capped via `max-bps` and `bps-capacity`.
 
 ---
 
@@ -170,7 +170,9 @@ denied-peer-ip=::ffff:0.0.0.0-::ffff:255.255.255.255
 # --- Router Resource Limits ---
 total-quota=100
 user-quota=12
+# max-bps caps a single allocation (~500 KB/s); bps-capacity caps aggregate relay throughput across all allocations (~2 MB/s)
 max-bps=500000
+bps-capacity=2000000
 
 # --- Flash Wear Protection (essential on Internal storage) ---
 no-stdout-log
@@ -185,7 +187,7 @@ chmod 600 /opt/etc/turnserver/turnserver.conf
 - **`no-tcp-relay`:** WebRTC DataChannel TURN relays only need UDP between the relay and the remote peer; disabling TCP relay prevents attackers from abusing your router as a generic TCP port scanner.
 - **`no-loopback-peers` & `no-multicast-peers`:** Prevents relaying to localhost services or LAN multicast/mDNS.
 - **`no-cli` & `no-software-attribute`:** Disables `coturn`'s local admin console and hides server version banners.
-- **`total-quota=100`, `user-quota=12`, `max-bps=500000`:** Caps concurrent allocations and bandwidth (~500 KB/s per allocation) so relay traffic cannot saturate your home upload or router CPU.
+- **`total-quota=100`, `user-quota=12`, `max-bps=500000`, `bps-capacity=2000000`:** `max-bps` limits a **single** allocation (~500 KB/s), while `bps-capacity` caps **aggregate** throughput across all active allocations (~2 MB/s total; tune both to your ISP upload speed and expected voice/file/video concurrency). Note that `total-quota=100` multiplied by `max-bps=500000` without `bps-capacity` would allow up to 50 MB/s aggregate if abused.
 - **`log-file=/dev/null`:** Prevents continuous writes to the router's internal NAND flash. (For temporary debugging, switch to `log-file=/tmp/turn.log` in RAM, then set back to `/dev/null`.)
 
 ### Optional: Enabling TLS (`turns:5349`)
@@ -281,5 +283,5 @@ _(Generate a strong URL-safe `ACCESS_KEY` on macOS/Linux with `openssl rand -bas
 ## Honest trade-offs & maintenance
 
 - **Home IP visibility:** Anyone who receives your invite link can see your KeenDNS hostname / home IP in the `turn:` URL. Share links only with people you trust.
-- **Secret rotation:** Rotate `ACCESS_KEY` (`wrangler secret put ACCESS_KEY`) to revoke old `#c=` invite links. Rotate `COTURN_SECRET` in both `/opt/etc/turnserver/turnserver.conf` and `wrangler secret put COTURN_SECRET` if you suspect exposure.
-- **Updates:** Periodically run `opkg update && opkg upgrade` over SSH to keep `coturn` patched.
+- **Secret rotation & `#c=` link lifetime:** Sharing `ACCESS_KEY` in a `#c=` invite link lets recipients request fresh TURN credentials even after the call ends until you rotate `ACCESS_KEY` (`wrangler secret put ACCESS_KEY`). Rotate `COTURN_SECRET` in both `/opt/etc/turnserver/turnserver.conf` and `wrangler secret put COTURN_SECRET` if you suspect exposure. Never reuse your room `password` as `ACCESS_KEY` or `COTURN_SECRET`.
+- **Updates & router exposure:** Before exposing `coturn` to WAN, check the installed version (`turnserver --version` or `opkg info coturn`) to confirm it includes modern SSRF/security fixes (e.g. `>= 4.5.2`), keep router Web UI / Dropbear SSH strictly bound to LAN (never exposed on WAN), and periodically run `opkg update && opkg upgrade` over SSH to keep `coturn` patched.

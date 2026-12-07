@@ -186,8 +186,32 @@ If your app mixes untagged legacy streams with `createVoice()`, set `strictStrea
 
 ---
 
+## 7. Security model for voice & media
+
+- **End-to-end transport encryption:** WebRTC encrypts all audio and video streams with **DTLS-SRTP** and all `RTCDataChannel` traffic with **DTLS** directly between peers. A TURN relay forwards only encrypted DTLS/SRTP packets and cannot decrypt voice, video, or messages.
+- **Mandatory mutual authentication before any media flows:** In a password-protected room (`joinRoom(name, { password })`), every new `PeerLink` must complete DTLS-fingerprint-bound `HMAC-SHA256` challenge-response authentication (`meshpost/2/auth-init` + `meshpost/2/auth-proof`) before any local `MediaStream` track is attached (`0-RTT` media is disabled). Even if signaling is unencrypted or compromised, an unauthenticated peer receives zero audio/video SDP descriptions and zero RTP packets.
+- **Open rooms:** Rooms created without `password` perform no shared-secret authentication; anyone who joins can send and receive media streams.
+- **What DTLS-SRTP does not protect against:**
+  - An **authorized participant** (anyone who knows the room password) can receive and record broadcast audio/video streams. If your app restricts media to specific `createIdentity()` `userId`s, pass `{ to: peerId }` to `room.addStream()` after checking `room.peerUserId(peerId)`.
+  - `privateTopic: true` reduces topic-name correlation on relays but does **not** hide the existence of network traffic, IP addresses, or call timing.
+  - No additional application-layer media encryption (such as Insertable Streams / SFrame) is layered on top of DTLS-SRTP; the browser, OS, device hardware, and executing JavaScript remain part of the trusted computing base (TCB).
+
+### Microphone capture vs. transmission states
+
+| State / API call                                   | Hardware mic capturing?         | Sending over WebRTC?                     | Notes                                                                    |
+| -------------------------------------------------- | ------------------------------- | ---------------------------------------- | ------------------------------------------------------------------------ |
+| **Live** (`startMic()` / `setMuted(false)`)        | Yes (OS indicator on)           | Yes (live audio RTP)                     | Active voice transmission.                                               |
+| **Soft-muted** (`setMuted(true)` / `toggleMic()`)  | **Yes** (OS indicator stays on) | Silence frames (`track.enabled = false`) | Instant toggle with zero SDP renegotiation; hardware remains open.       |
+| **Detached** (`room.removeStream(stream)`)         | Depends on caller               | **No**                                   | Removes RTP senders; does **not** call `track.stop()`.                   |
+| **Released** (`voice.stopMic()` / `voice.close()`) | **No** (OS indicator off)       | **No**                                   | Detaches stream **and** calls `track.stop()`, releasing hardware access. |
+
+See [SECURITY.md](../SECURITY.md) for the complete threat model.
+
+---
+
 ## See also
 
 - [Guide](./guide.md) — core rooms, channels, state, RPC, blobs, and identity
 - [API Reference](./api.md#dimchanskymeshpostvoice) — exact `Voice`, `VoiceOptions`, and `VoiceSnapshot` types
+- [Security Policy](../SECURITY.md) — threat model, guarantees, and limitations
 - [examples/playground/voice.js](../examples/playground/voice.js) — complete working voice UI controller

@@ -7,7 +7,7 @@
 | Subpath                          | Purpose                                                                                             |
 | -------------------------------- | --------------------------------------------------------------------------------------------------- |
 | `@dimchansky/meshpost`           | Root barrel re-exporting all public symbols and types                                               |
-| `@dimchansky/meshpost/room`      | `joinRoom`, `defaultIceServers`, core `Room` types                                                  |
+| `@dimchansky/meshpost/room`      | `joinRoom`, `generateRoomSecret`, `defaultIceServers`, core `Room` types                            |
 | `@dimchansky/meshpost/channel`   | `createChannel`, `createCodecChannel`, `binaryCodec`, `textCodec`, `jsonCodec`                      |
 | `@dimchansky/meshpost/state`     | `createPeerState` (replicated per-peer state with auto-hydration & drain coalescing)                |
 | `@dimchansky/meshpost/rpc`       | `createRpc`, `RpcError` (typed request-response RPC)                                                |
@@ -29,6 +29,7 @@
 ## `@dimchansky/meshpost/room`
 
 - `joinRoom(name: string, options: RoomOptions): Room` — Joins a room and starts peer discovery immediately.
+- `generateRoomSecret(): string` — Generates a cryptographically random 128-bit room secret encoded as 22 base64url characters (`crypto.getRandomValues(new Uint8Array(16))`).
 - `defaultIceServers: readonly RTCIceServer[]` — Built-in Cloudflare and Google public STUN servers.
 
 ### `RoomOptions`

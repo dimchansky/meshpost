@@ -1,4 +1,4 @@
-import { attachRoomCrypto, createRoomCrypto } from './crypto.js'
+import { attachRoomCrypto, createRoomCrypto, toBase64Url } from './crypto.js'
 import { isValidPeerIdentity, type PeerIdentity } from './identity.js'
 import { createListeners, reportAsyncError } from './listeners.js'
 import {
@@ -312,6 +312,11 @@ function parseStreamTarget(
     ...(toOrOptions.to !== undefined ? { to: toOrOptions.to } : {}),
     ...(tag !== undefined ? { tag } : {})
   }
+}
+
+/** Generate a cryptographically random 128-bit room secret (22 base64url characters). */
+export function generateRoomSecret(): string {
+  return toBase64Url(crypto.getRandomValues(new Uint8Array(16)))
 }
 
 /** Start discovery immediately. Membership becomes observable as peer links open. */

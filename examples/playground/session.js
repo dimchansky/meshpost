@@ -265,11 +265,14 @@ export function decodeInvite(params) {
   if (!hasLegacy) return null
   if (params.has('pass') && (params.get('pass') ?? '').trim().length === 0) return null
   const rawRelay = params.get('relay') || undefined
+  const legacyPass = params.get('pass') ?? ''
+  const isManualLegacy = params.get('mode') === 'manual'
   const normalized = normalizeRoomConfig(
     {
       room: params.get('room') || '',
-      pass: params.get('pass') || '',
-      mode: params.get('mode') === 'manual' ? 'manual' : undefined,
+      pass: legacyPass,
+      privateTopic: Boolean(legacyPass && !isManualLegacy),
+      mode: isManualLegacy ? 'manual' : undefined,
       relay: rawRelay && rawRelay.length <= 256 ? rawRelay : undefined
     },
     { requireRoom: false }

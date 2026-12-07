@@ -7394,22 +7394,48 @@ test('v0.6.0 examples: minimal-chat.html zero-build importmap E2E and headless-b
   })
 
   const room = `minimal-e2e-${Date.now()}`
-  const chatUrl = `${origin}/minimal-chat.html?room=${encodeURIComponent(room)}&pass=test-secret`
-  const [tabA, tabB] = await Promise.all([context.newPage(), context.newPage()])
-  await Promise.all([tabA.goto(chatUrl), tabB.goto(chatUrl)])
+  const secret = 'AbCdEfGhIjKlMnOpQrStUA'
+
+  // 2a. Query string ?pass= must be rejected fail-closed (never silently accepted)
+  const badQueryTab = await context.newPage()
+  await badQueryTab.goto(`${origin}/minimal-chat.html?room=${encodeURIComponent(room)}&pass=leak`)
+  await expect(badQueryTab.locator('#error')).toContainText('URL query')
+  await expect(badQueryTab.locator('#chatSection')).toBeHidden()
+  await badQueryTab.close()
+
+  // 2b. Empty/whitespace #secret must be rejected fail-closed (never degrades to open room)
+  const badHashTab = await context.newPage()
+  await badHashTab.goto(
+    `${origin}/minimal-chat.html#room=${encodeURIComponent(room)}&secret=%20%20`
+  )
+  await expect(badHashTab.locator('#error')).toContainText('Invalid invite')
+  await expect(badHashTab.locator('#chatSection')).toBeHidden()
+  await badHashTab.close()
+
+  // 2c. Protected #room=...&secret=... connects two tabs with matching 128-bit secret and isolates wrong secret
+  const chatUrl = `${origin}/minimal-chat.html#room=${encodeURIComponent(room)}&secret=${secret}`
+  const wrongUrl = `${origin}/minimal-chat.html#room=${encodeURIComponent(room)}&secret=WrongSecret1234567890A`
+  const [tabA, tabB, tabWrong] = await Promise.all([
+    context.newPage(),
+    context.newPage(),
+    context.newPage()
+  ])
+  await Promise.all([tabA.goto(chatUrl), tabB.goto(chatUrl), tabWrong.goto(wrongUrl)])
 
   await expect(tabA.locator('#status')).toContainText('Peers: 1')
   await expect(tabB.locator('#status')).toContainText('Peers: 1')
 
   await tabA.locator('#input').fill('hello from tab A')
-  await tabA.locator('button[type="submit"]').click()
+  await tabA.locator('#form button[type="submit"]').click()
   await expect(tabB.locator('#log')).toContainText('hello from tab A')
+  await expect(tabWrong.locator('#log')).not.toContainText('hello from tab A')
+  await expect(tabWrong.locator('#status')).toContainText('Peers: 0')
 
   await tabB.locator('#input').fill('reply from tab B')
-  await tabB.locator('button[type="submit"]').click()
+  await tabB.locator('#form button[type="submit"]').click()
   await expect(tabA.locator('#log')).toContainText('reply from tab B')
 
-  await Promise.all([tabA.close(), tabB.close()])
+  await Promise.all([tabA.close(), tabB.close(), tabWrong.close()])
   await context.unrouteAll({ behavior: 'ignoreErrors' })
 
   // 3. Verify examples/headless-bot.mjs parses cleanly as Node ESM

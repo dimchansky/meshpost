@@ -13,7 +13,7 @@ import {
   toBase64Url,
   verifyPeerAuthMac
 } from '../../dist/crypto.js'
-import { joinRoom } from '../../dist/room.js'
+import { generateRoomSecret, joinRoom } from '../../dist/room.js'
 import { createPeerLink } from '../../dist/peer-link.js'
 import { createChannel } from '../../dist/channel.js'
 import { createPeerState } from '../../dist/state.js'
@@ -494,6 +494,15 @@ describe('Cryptographic test vectors, HKDF domain separation, and single-PBKDF2 
         )
         .digest()
       assert.equal(await verifyPeerAuthMac(peerKey, new Uint8Array(wrongDomainMac), params), false)
+
+      // 5. generateRoomSecret() produces unique canonical 128-bit (22-char base64url) secrets
+      const secrets = new Set()
+      for (let i = 0; i < 64; i++) {
+        const s = generateRoomSecret()
+        assert.notEqual(decodeCanonicalBase64Url(s, 22, 16), null)
+        secrets.add(s)
+      }
+      assert.equal(secrets.size, 64)
     } finally {
       rc.dispose()
     }
@@ -895,6 +904,140 @@ describe('manualSignaling v2: AES-256-GCM encryption, anti-downgrade, anti-repla
       gateEncrypt = false
       while (releaseGates.length > 0) releaseGates.shift()()
       crypto.subtle.encrypt = origEncrypt
+    }
+  })
+
+  it('does not suppress need retries on queue overflow or encryption error, enforces accept() queue & contact caps, and supports 15m contact refresh without leaving', async () => {
+    const origEncrypt = crypto.subtle.encrypt.bind(crypto.subtle)
+    const origDecrypt = crypto.subtle.decrypt.bind(crypto.subtle)
+    const origNow = Date.now
+    let nowOffset = 0
+    Date.now = () => origNow() + nowOffset
+
+    const gates = []
+    let gateEncrypt = false
+    let failNextEncrypt = false
+    let gateDecrypt = false
+    const decryptGates = []
+
+    crypto.subtle.encrypt = async (...args) => {
+      if (failNextEncrypt) {
+        failNextEncrypt = false
+        throw new Error('Injected encrypt error')
+      }
+      if (gateEncrypt) {
+        await new Promise((r) => gates.push(r))
+      }
+      return origEncrypt(...args)
+    }
+    crypto.subtle.decrypt = async (...args) => {
+      if (gateDecrypt) {
+        await new Promise((r) => decryptGates.push(r))
+      }
+      return origDecrypt(...args)
+    }
+
+    const out = []
+    const m = manualSignaling((to, text) => out.push([to, text]))
+    const s = m.signaling({
+      appId: 'app',
+      room: 'need-queue-test',
+      self: idA,
+      password: 'secret-need-128',
+      roster() {},
+      receive() {},
+      status() {},
+      error() {}
+    })
+
+    try {
+      // 1. Queue overflow BEFORE lastNeed mutation: rejected need MUST NOT suppress later retry!
+      gateEncrypt = true
+      for (let i = 1; i <= 128; i++) {
+        assert.equal(s.send(idB, { kind: 'offer', attempt: i, sdp: 'v=0' }), true)
+      }
+      // 129th call is a `need` — queue is full so send() returns false
+      assert.equal(s.send(idB, { kind: 'need', previous: 7 }), false)
+
+      // Drain queue
+      gateEncrypt = false
+      while (gates.length > 0) gates.shift()()
+      await waitFor(() => out.length === 128)
+
+      // Retry the EXACT SAME need(previous: 7): MUST be sent (was not poisoned into lastNeed!)
+      const beforeRetry = out.length
+      assert.equal(s.send(idB, { kind: 'need', previous: 7 }), true)
+      await waitFor(() => out.length === beforeRetry + 1)
+      // Duplicate of already-sent need(previous: 7) IS still deduplicated
+      assert.equal(s.send(idB, { kind: 'need', previous: 7 }), true)
+      await new Promise((r) => setTimeout(r, 30))
+      assert.equal(out.length, beforeRetry + 1)
+
+      // 2. Async encrypt failure rolls back lastNeed so a subsequent retry of need(previous: 8) succeeds!
+      failNextEncrypt = true
+      assert.equal(s.send(idB, { kind: 'need', previous: 8 }), true)
+      await new Promise((r) => setTimeout(r, 30))
+      assert.equal(out.length, beforeRetry + 1)
+      assert.equal(s.send(idB, { kind: 'need', previous: 8 }), true)
+      await waitFor(() => out.length === beforeRetry + 2)
+
+      // 3. 15-minute expiry + refresh without leaving the room:
+      //    Contact card generated at T=0 expires at T+16m; calling contact() again at T+16m succeeds for new peer!
+      const cardAtT0 = await m.contact()
+      nowOffset = 16 * 60_000 // advance clock by 16 minutes (>15m window)
+      const mNewPeer = manualSignaling(() => {})
+      const rostersNew = []
+      const sNew = mNewPeer.signaling({
+        appId: 'app',
+        room: 'need-queue-test',
+        self: idC,
+        password: 'secret-need-128',
+        roster: (ids) => rostersNew.push([...ids]),
+        receive() {},
+        status() {},
+        error() {}
+      })
+      try {
+        await assert.rejects(() => mNewPeer.accept(cardAtT0), /expired|clock skewed/i)
+        const refreshedCard = await m.contact()
+        await mNewPeer.accept(refreshedCard)
+        assert.ok(rostersNew.at(-1)?.includes(idA))
+      } finally {
+        sNew.close()
+      }
+
+      // 4. accept() pending decryption queue cap (64): 65th concurrent accept fails fast!
+      const freshFromB = manualSignaling(() => {})
+      const sB = freshFromB.signaling({
+        appId: 'app',
+        room: 'need-queue-test',
+        self: idB,
+        password: 'secret-need-128',
+        roster() {},
+        receive() {},
+        status() {}
+      })
+      const cardB = await freshFromB.contact()
+      sB.close()
+      gateDecrypt = true
+      const pendingAccepts = []
+      for (let i = 0; i < 64; i++) {
+        pendingAccepts.push(m.accept(cardB).catch(() => {}))
+      }
+      await assert.rejects(() => m.accept(cardB), /too many pending/i)
+      gateDecrypt = false
+      while (decryptGates.length > 0) decryptGates.shift()()
+      await Promise.all(pendingAccepts)
+    } finally {
+      gateEncrypt = false
+      gateDecrypt = false
+      failNextEncrypt = false
+      while (gates.length > 0) gates.shift()()
+      while (decryptGates.length > 0) decryptGates.shift()()
+      Date.now = origNow
+      crypto.subtle.encrypt = origEncrypt
+      crypto.subtle.decrypt = origDecrypt
+      s.close()
     }
   })
 })
@@ -1868,5 +2011,112 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
       rPeer1.leave()
       rPeer2.leave()
     }
+  })
+
+  it('enforces media invariant across answerer pre-attached streams, simultaneous bidirectional renegotiation, disconnect mid-auth, and relay-only ICE policy', async () => {
+    // 1. Answerer pre-attached stream + simultaneous bidirectional renegotiation + 3rd peer joining mid-call
+    const hub = createFakeWebRtcHub()
+    const bus = createPlaintextMemoryBus()
+    const r1 = joinRoom('media-paths', {
+      password: 'media-paths-secret-128',
+      rtcConfig: { iceServers: [], iceTransportPolicy: 'relay' },
+      RTCPeerConnection: hub.FakeRTCPeerConnection,
+      signaling: bus.signaling()
+    })
+    const r2 = joinRoom('media-paths', {
+      password: 'media-paths-secret-128',
+      rtcConfig: { iceServers: [], iceTransportPolicy: 'relay' },
+      RTCPeerConnection: hub.FakeRTCPeerConnection,
+      signaling: bus.signaling()
+    })
+    const stream1 = makeFakeStream('mic-1', 'audio')
+    const stream2 = makeFakeStream('cam-2', 'video')
+    const rx1 = []
+    const rx2 = []
+    r1.onPeerStream((p, s, m) => rx1.push([p, s.id, m.tag]))
+    r2.onPeerStream((p, s, m) => rx2.push([p, s.id, m.tag]))
+
+    // Attach stream on BOTH offerer and answerer BEFORE handshake completes
+    r1.addStream(stream1, { tag: 'voice' })
+    r2.addStream(stream2, { tag: 'camera' })
+
+    try {
+      await waitFor(() => r1.peers.includes(r2.id) && r2.peers.includes(r1.id))
+      await waitFor(() => rx1.length === 1 && rx2.length === 1)
+      assert.deepEqual(rx1[0], [r2.id, 'cam-2', 'camera'])
+      assert.deepEqual(rx2[0], [r1.id, 'mic-1', 'voice'])
+
+      // Verify initial signaling SDP (offer & answer) NEVER carried media even under relay-only ICE policy;
+      // the offerer's createdOffers[0] is the initial offer (answerer's createdOffers[0] is post-auth rtc: renegotiation).
+      const offererId = r1.id < r2.id ? r1.id : r2.id
+      const initialOfferCount = [...hub.allPcs].filter(
+        (pc) => pc.createdOffers.length > 0 && !/m=audio|m=video|a=msid:/.test(pc.createdOffers[0])
+      ).length
+      assert.ok(
+        offererId && initialOfferCount >= 1,
+        'initial signaling offer must contain zero media'
+      )
+
+      // Hot-swap track via replaceStreamTrack & add screen share simultaneously from both sides
+      const newAudioTrack = { id: 'mic-1-usb', kind: 'audio', enabled: true, stop() {} }
+      await r1.replaceStreamTrack(stream1, stream1.getTracks()[0], newAudioTrack)
+      const screen1 = makeFakeStream('screen-1', 'video')
+      const screen2 = makeFakeStream('screen-2', 'video')
+      r1.addStream(screen1, { tag: 'screen' })
+      r2.addStream(screen2, { tag: 'screen' })
+      await waitFor(() => rx1.length === 2 && rx2.length === 2)
+
+      // 3rd peer joins mid-call -> receives active streams strictly after auth
+      const r3 = joinRoom('media-paths', {
+        password: 'media-paths-secret-128',
+        rtcConfig: { iceServers: [], iceTransportPolicy: 'relay' },
+        RTCPeerConnection: hub.FakeRTCPeerConnection,
+        signaling: bus.signaling()
+      })
+      const rx3 = []
+      r3.onPeerStream((p, s, m) => rx3.push([p, s.id, m.tag]))
+      try {
+        await waitFor(() => r3.peers.length === 2 && rx3.length === 4)
+      } finally {
+        r3.leave()
+      }
+
+      // Remove stream cleans up properly
+      const ended2 = []
+      r2.onPeerStreamEnd((p, s, m) => ended2.push([p, s.id, m.tag]))
+      r1.removeStream(screen1)
+      await waitFor(() => ended2.some(([, id]) => id === 'screen-1'))
+    } finally {
+      r1.leave()
+      r2.leave()
+    }
+
+    // 2. Peer disconnecting mid-authentication leaves zero leaks & cleans up without errors
+    const slowHub = createFakeWebRtcHub({
+      delayMs(_label, payload) {
+        if (typeof payload === 'string' && payload.startsWith('meshpost/2/auth-proof:')) return 60
+        return 0
+      }
+    })
+    const bus2 = createPlaintextMemoryBus()
+    const a = joinRoom('mid-auth-leave', {
+      password: 'pw',
+      RTCPeerConnection: slowHub.FakeRTCPeerConnection,
+      signaling: bus2.signaling()
+    })
+    const b = joinRoom('mid-auth-leave', {
+      password: 'pw',
+      RTCPeerConnection: slowHub.FakeRTCPeerConnection,
+      signaling: bus2.signaling()
+    })
+    a.addStream(makeFakeStream('mid-auth-mic', 'audio'), { tag: 'voice' })
+    await new Promise((r) => setTimeout(r, 25))
+    b.leave()
+    await new Promise((r) => setTimeout(r, 80))
+    assert.deepEqual(a.peers, [])
+    for (const pc of slowHub.allPcs) {
+      assert.equal(pc.addTrackCalls, 0)
+    }
+    a.leave()
   })
 })

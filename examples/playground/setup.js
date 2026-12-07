@@ -27,10 +27,13 @@ export function createSetupController({
   let activeMode = false
   let activeRelay = null
   let blockedProtectedRoom = false
+  let privateTopicPreference = true
+  let contactCreatedAt = 0
   let inviteUrl = ''
   let leaveArmed = false
   let regenIdArmed = false
   let regenIdBusy = false
+  const manualContactAutoRefreshMs = 10 * 60_000
   const replies = new Map()
   const copyTimers = new Map()
 
@@ -81,13 +84,15 @@ export function createSetupController({
 
   function syncPrivateTopicAvailability(updateSummary = true) {
     const checkbox = el('privateTopic')
+    const rawPass = el('password').value
     const allowed =
       !activeMode &&
       canEncryptSignaling() &&
       !el('password').disabled &&
-      el('password').value.trim().length > 0
+      rawPass.length > 0 &&
+      rawPass.trim().length > 0
     checkbox.disabled = !allowed
-    if (!allowed && checkbox.checked) checkbox.checked = false
+    checkbox.checked = allowed ? privateTopicPreference : false
     const hint = el('privateTopicHint')
     if (hint) hint.hidden = allowed
     if (updateSummary) updateAdvancedSummary()
@@ -162,11 +167,12 @@ export function createSetupController({
       el('password').value = ''
     }
 
-    const defaultPrivateTopic =
-      !activeMode &&
-      el('password').value.trim().length > 0 &&
-      (config?.privateTopic !== undefined ? config.privateTopic : generateDefaultPassword)
-    el('privateTopic').checked = Boolean(defaultPrivateTopic)
+    const hasExplicitPrivateTopic = config?.privateTopic !== undefined
+    if (hasExplicitPrivateTopic && configHasPassword && !activeMode) {
+      privateTopicPreference = Boolean(config.privateTopic)
+    } else if (generateDefaultPassword || !hasExplicitPrivateTopic) {
+      privateTopicPreference = true
+    }
     el('publicTransport').value =
       !activeMode && (config?.publicTransport === 'nostr' || config?.publicTransport === 'mqtt')
         ? config.publicTransport
@@ -216,7 +222,8 @@ export function createSetupController({
         'Password cannot consist only of whitespace. Clear the field to join an open room.'
       )
     }
-    const pass = rawPass.trim()
+    // Preserve exact password string to stay 100% consistent with joinRoom({ password }).
+    const pass = rawPass
     if (pass && !canEncryptSignaling()) {
       throw new Error('Password-protected rooms require HTTPS or localhost (Web Crypto API).')
     }
@@ -411,13 +418,19 @@ export function createSetupController({
 
   function formatManualAcceptError(error) {
     const raw = error?.message || ''
+    if (/expired|clock skewed/i.test(raw)) {
+      return 'That code expired (encrypted codes stay valid for 15 minutes) or system clocks differ. Ask your friend to click Refresh and send a fresh code.'
+    }
+    if (/already used/i.test(raw)) {
+      return 'That code was already used. Ask your friend to click Refresh (or send their latest reply) and paste the new code.'
+    }
     if (/wrong room|wrong password|decrypt/i.test(raw)) {
       return raw + ' Check that both sides use the same room and password.'
     }
     if (/json|unexpected token|syntax|parse|expected/i.test(raw) || !raw) {
       return 'Could not read that code. Ask your friend to copy the full code again and paste it here.'
     }
-    return raw + ' Ask your friend to copy their code again and retry.'
+    return raw + ' Ask your friend to click Refresh and retry.'
   }
 
   el('cancelRegenIdentity')?.addEventListener('click', () => {
@@ -471,8 +484,43 @@ export function createSetupController({
     updateModeToggleHref()
   }
 
+  async function refreshContactCard(showStatus = false) {
+    const manual = getMesh()?.manual
+    if (!manual) return ''
+    const fresh = await manual.contact()
+    el('contact').value = fresh
+    contactCreatedAt = Date.now()
+    if (showStatus) {
+      el('manualHint').textContent = 'Fresh contact code generated.'
+    }
+    return fresh
+  }
+
   el('recipient').onchange = syncOutgoingField
-  el('copyContact').onclick = () => copyText(el('contact').value, 'copyContact', 'contact')
+  el('refreshContact')?.addEventListener('click', async () => {
+    const manualErr = el('manualError')
+    if (manualErr) manualErr.textContent = ''
+    try {
+      await refreshContactCard(true)
+    } catch (error) {
+      if (manualErr) manualErr.textContent = error?.message || 'Failed to refresh contact code.'
+    }
+  })
+  el('copyContact').onclick = async () => {
+    try {
+      let text = el('contact').value
+      if (
+        getMesh()?.manual &&
+        (!text || Date.now() - contactCreatedAt >= manualContactAutoRefreshMs)
+      ) {
+        text = await refreshContactCard(false)
+      }
+      await copyText(text, 'copyContact', 'contact')
+    } catch (error) {
+      const manualErr = el('manualError')
+      if (manualErr) manualErr.textContent = error?.message || 'Failed to prepare contact code.'
+    }
+  }
   el('copyOutgoing').onclick = () => copyText(el('outgoing').value, 'copyOutgoing', 'outgoing')
   el('copyInvite').onclick = () => copyText(inviteUrl, 'copyInvite')
   el('shareInvite').onclick = async () => {
@@ -579,6 +627,7 @@ export function createSetupController({
     },
     async bindManual(manual) {
       el('contact').value = manual ? await manual.contact() : ''
+      contactCreatedAt = manual ? Date.now() : 0
       el('manual').hidden = !manual
       const details = el('manualDetails')
       if (details) details.open = true
@@ -612,7 +661,12 @@ export function createSetupController({
       el('displayName').value = loadSavedName()
       el('name').addEventListener('input', updateModeToggleHref)
       el('password').addEventListener('input', () => syncPrivateTopicAvailability())
-      el('privateTopic').addEventListener('change', updateAdvancedSummary)
+      el('privateTopic').addEventListener('change', () => {
+        if (!el('privateTopic').disabled) {
+          privateTopicPreference = el('privateTopic').checked
+        }
+        updateAdvancedSummary()
+      })
       el('publicTransport').addEventListener('change', updateAdvancedSummary)
       el('turnUrl').addEventListener('input', updateAdvancedSummary)
       el('wsUrl').addEventListener('input', updateAdvancedSummary)
@@ -643,6 +697,7 @@ export function createSetupController({
     resetSessionUi() {
       disarmLeave()
       clearCopyTimers()
+      contactCreatedAt = 0
       activeRelay = null
       inviteUrl = ''
       replies.clear()

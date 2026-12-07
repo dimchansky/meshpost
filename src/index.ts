@@ -1,4 +1,4 @@
-export { defaultIceServers, joinRoom } from './room.js'
+export { defaultIceServers, generateRoomSecret, joinRoom } from './room.js'
 export {
   createIdentity,
   createIdentityStore,

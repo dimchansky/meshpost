@@ -102,6 +102,7 @@ jobs:
               'docs/signaling-and-production.md',
               'docs/voice-and-media.md',
               'README.md',
+              'SECURITY.md',
               'LICENSE'
             ])
           ];
