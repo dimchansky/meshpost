@@ -60,3 +60,43 @@ jobs:
       - run: npm run demo
       - run: npx playwright install --with-deps webkit
       - run: npx playwright test tests/security-e2e.spec.mjs tests/manual.spec.mjs --browser=webkit
+
+  test-turn-coturn:
+    name: Test (Real coturn TURN E2E)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install and start local coturn relay
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y coturn
+          turnserver \
+            --listening-ip=127.0.0.1 \
+            --relay-ip=127.0.0.1 \
+            --listening-port=3478 \
+            --min-port=49152 \
+            --max-port=49200 \
+            --no-tls \
+            --no-dtls \
+            --lt-cred-mech \
+            --use-auth-secret \
+            --static-auth-secret=ci-turn-secret-meshpost \
+            --realm=meshpost.test \
+            --allow-loopback-peers \
+            --no-cli \
+            --no-stdout-log \
+            --log-file=/dev/null \
+            --daemon
+      - run: npm ci
+      - run: npm run demo
+      - run: npx playwright install --with-deps chromium
+      - name: Run real TURN relay E2E security test
+        env:
+          MESHPOST_TURN_URL: turn:127.0.0.1:3478?transport=udp
+          MESHPOST_TURN_SECRET: ci-turn-secret-meshpost
+        run: npx playwright test

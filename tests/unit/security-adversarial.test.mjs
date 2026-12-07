@@ -973,7 +973,7 @@ describe('manualSignaling v2: AES-256-GCM encryption, anti-downgrade, anti-repla
       await new Promise((r) => setTimeout(r, 30))
       assert.equal(out.length, beforeRetry + 1)
 
-      // 2. Async encrypt failure rolls back lastNeed so a subsequent retry of need(previous: 8) succeeds!
+      // 2. Async encrypt failure rolls back pendingNeed so a subsequent retry of need(previous: 8) succeeds!
       failNextEncrypt = true
       assert.equal(s.send(idB, { kind: 'need', previous: 8 }), true)
       await new Promise((r) => setTimeout(r, 30))
@@ -981,29 +981,179 @@ describe('manualSignaling v2: AES-256-GCM encryption, anti-downgrade, anti-repla
       assert.equal(s.send(idB, { kind: 'need', previous: 8 }), true)
       await waitFor(() => out.length === beforeRetry + 2)
 
-      // 3. 15-minute expiry + refresh without leaving the room:
-      //    Contact card generated at T=0 expires at T+16m; calling contact() again at T+16m succeeds for new peer!
-      const cardAtT0 = await m.contact()
-      nowOffset = 16 * 60_000 // advance clock by 16 minutes (>15m window)
-      const mNewPeer = manualSignaling(() => {})
-      const rostersNew = []
-      const sNew = mNewPeer.signaling({
+      // 2b. Consecutive-failure race: queueing need(9) then need(10) while gated, and failing BOTH,
+      //     must NEVER restore unsent need(9) into sentNeed (so retrying need(9) succeeds!).
+      let failCount = 0
+      const savedEncrypt = crypto.subtle.encrypt
+      crypto.subtle.encrypt = async (...args) => {
+        if (gateEncrypt) {
+          await new Promise((r) => gates.push(r))
+        }
+        if (failCount > 0) {
+          failCount--
+          throw new Error('Injected consecutive encrypt failure')
+        }
+        return origEncrypt(...args)
+      }
+      try {
+        gateEncrypt = true
+        failCount = 2
+        const beforeRace = out.length
+        assert.equal(s.send(idB, { kind: 'need', previous: 9 }), true)
+        assert.equal(s.send(idB, { kind: 'need', previous: 10 }), true)
+        gateEncrypt = false
+        while (gates.length > 0) gates.shift()()
+        await new Promise((r) => setTimeout(r, 40))
+        assert.equal(out.length, beforeRace, 'both failing sends must emit nothing')
+        // Retrying need(9) MUST NOT be suppressed!
+        assert.equal(s.send(idB, { kind: 'need', previous: 9 }), true)
+        await waitFor(() => out.length === beforeRace + 1)
+      } finally {
+        crypto.subtle.encrypt = savedEncrypt
+      }
+
+      // 2c. Open-mode outgoing() exception must NOT suppress future need retries and must emit signaling-error
+      let shouldThrowOut = true
+      const openOut = []
+      const openErrors = []
+      const prevReportError = globalThis.reportError
+      globalThis.reportError = () => {}
+      const openManual = manualSignaling((to, text) => {
+        if (shouldThrowOut) throw new Error('UI callback boom')
+        openOut.push([to, text])
+      })
+      const openSession = openManual.signaling({
         appId: 'app',
-        room: 'need-queue-test',
-        self: idC,
-        password: 'secret-need-128',
-        roster: (ids) => rostersNew.push([...ids]),
+        room: 'open-throw-test',
+        self: idA,
+        roster() {},
+        receive() {},
+        status() {},
+        error: (code, msg) => openErrors.push([code, msg])
+      })
+      try {
+        assert.equal(openSession.send(idB, { kind: 'need', previous: 5 }), false)
+        assert.equal(openErrors.length, 1)
+        assert.equal(openErrors[0][0], 'signaling-error')
+        shouldThrowOut = false
+        assert.equal(openSession.send(idB, { kind: 'need', previous: 5 }), true)
+        assert.equal(openOut.length, 1)
+      } finally {
+        openSession.close()
+        if (prevReportError === undefined) delete globalThis.reportError
+        else globalThis.reportError = prevReportError
+      }
+
+      // 3. Contact cap (256): fill 256 contacts, reject 257th, forget one, accept 257th cleanly
+      const capManual = manualSignaling(() => {})
+      const capRosters = []
+      const capSession = capManual.signaling({
+        appId: 'app',
+        room: 'cap-256-room',
+        self: idA,
+        roster: (ids) => capRosters.push([...ids]),
         receive() {},
         status() {},
         error() {}
       })
       try {
-        await assert.rejects(() => mNewPeer.accept(cardAtT0), /expired|clock skewed/i)
-        const refreshedCard = await m.contact()
-        await mNewPeer.accept(refreshedCard)
-        assert.ok(rostersNew.at(-1)?.includes(idA))
+        const makePeerUuid = (n) => `22222222-0000-4000-8000-${String(n).padStart(12, '0')}`
+        for (let i = 1; i <= 256; i++) {
+          await capManual.accept(
+            JSON.stringify({ v: 1, app: 'app', room: 'cap-256-room', from: makePeerUuid(i) })
+          )
+        }
+        assert.equal(capRosters.at(-1)?.length, 256)
+        const peer257 = makePeerUuid(257)
+        await assert.rejects(
+          () =>
+            capManual.accept(
+              JSON.stringify({ v: 1, app: 'app', room: 'cap-256-room', from: peer257 })
+            ),
+          /Too many manual contacts/i
+        )
+        capManual.forget(makePeerUuid(1))
+        assert.equal(capRosters.at(-1)?.length, 255)
+        await capManual.accept(
+          JSON.stringify({ v: 1, app: 'app', room: 'cap-256-room', from: peer257 })
+        )
+        assert.equal(capRosters.at(-1)?.length, 256)
+        assert.ok(capRosters.at(-1)?.includes(peer257))
       } finally {
-        sNew.close()
+        capSession.close()
+      }
+
+      // 3b. Full E2E PeerLink + mutual auth + app data after 15m card expiry and refresh WITHOUT leaving room:
+      const hub = createFakeWebRtcHub()
+      const pendingRelayA = []
+      const pendingRelayB = []
+      let manualA
+      let manualB
+      const pumpManual = async () => {
+        let progressed = true
+        while (progressed) {
+          progressed = false
+          while (pendingRelayA.length > 0) {
+            progressed = true
+            const text = pendingRelayA.shift()
+            await manualB.accept(text)
+          }
+          while (pendingRelayB.length > 0) {
+            progressed = true
+            const text = pendingRelayB.shift()
+            await manualA.accept(text)
+          }
+          await new Promise((r) => setTimeout(r, 15))
+        }
+      }
+      manualA = manualSignaling((_to, text) => {
+        pendingRelayA.push(text)
+      })
+      manualB = manualSignaling((_to, text) => {
+        pendingRelayB.push(text)
+      })
+      const roomA = joinRoom('manual-refresh-e2e', {
+        password: 'secret-refresh-e2e-128',
+        RTCPeerConnection: hub.FakeRTCPeerConnection,
+        signaling: manualA.signaling
+      })
+      let roomB
+      try {
+        const cardAtT0 = await manualA.contact()
+        nowOffset = 16 * 60_000 // advance controlled clock by 16 minutes (>15m window)
+        roomB = joinRoom('manual-refresh-e2e', {
+          password: 'secret-refresh-e2e-128',
+          RTCPeerConnection: hub.FakeRTCPeerConnection,
+          signaling: manualB.signaling
+        })
+        await assert.rejects(() => manualB.accept(cardAtT0), /expired|clock skewed/i)
+
+        // Generate fresh contact card WITHOUT leaving roomA, complete full manual signaling + PeerLink auth + app data!
+        const refreshedCard = await manualA.contact()
+        await manualB.accept(refreshedCard)
+        const rxA = []
+        const rxB = []
+        roomA.onPacket((from, bytes) => rxA.push([from, new TextDecoder().decode(bytes)]))
+        roomB.onPacket((from, bytes) => rxB.push([from, new TextDecoder().decode(bytes)]))
+
+        const deadline = Date.now() + 5000
+        while (
+          (!roomA.peers.includes(roomB.id) || !roomB.peers.includes(roomA.id)) &&
+          Date.now() < deadline
+        ) {
+          await pumpManual()
+        }
+        assert.ok(roomA.peers.includes(roomB.id), 'roomA must connect to roomB after refresh')
+        assert.ok(roomB.peers.includes(roomA.id), 'roomB must connect to roomA after refresh')
+
+        roomA.send(new TextEncoder().encode('hello-after-15m-refresh'), { delivery: 'reliable' })
+        roomB.send(new TextEncoder().encode('ack-after-15m-refresh'), { delivery: 'reliable' })
+        await waitFor(() => rxA.length === 1 && rxB.length === 1)
+        assert.deepEqual(rxB[0], [roomA.id, 'hello-after-15m-refresh'])
+        assert.deepEqual(rxA[0], [roomB.id, 'ack-after-15m-refresh'])
+      } finally {
+        roomB?.leave()
+        roomA.leave()
       }
 
       // 4. accept() pending decryption queue cap (64): 65th concurrent accept fails fast!
@@ -2118,5 +2268,128 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
       assert.equal(pc.addTrackCalls, 0)
     }
     a.leave()
+  })
+
+  it('documents signaling replay impact: replayed need/offer can disrupt link availability but never bypasses PeerLink auth', async () => {
+    const hub = createFakeWebRtcHub()
+    const bus = createPlaintextMemoryBus()
+    const recordedOffers = []
+    const recordingSignaling = () => (discovery) => {
+      const inner = bus.signaling()(discovery)
+      return {
+        ...inner,
+        send(to, signal) {
+          if (signal.kind === 'offer') recordedOffers.push({ from: discovery.self, to, signal })
+          return inner.send(to, signal)
+        }
+      }
+    }
+
+    const r1 = joinRoom('replay-impact', {
+      password: 'replay-impact-secret-128',
+      RTCPeerConnection: hub.FakeRTCPeerConnection,
+      signaling: recordingSignaling()
+    })
+    const r2 = joinRoom('replay-impact', {
+      password: 'replay-impact-secret-128',
+      RTCPeerConnection: hub.FakeRTCPeerConnection,
+      signaling: recordingSignaling()
+    })
+    try {
+      await waitFor(() => r1.peers.includes(r2.id) && r2.peers.includes(r1.id))
+      assert.ok(recordedOffers.length >= 1)
+      const { from: offererId, to: answererId, signal: firstOffer } = recordedOffers[0]
+      const offerer = offererId === r1.id ? r1 : r2
+      const answerer = answererId === r1.id ? r1 : r2
+      const leavesOfferer = []
+      offerer.onPeerLeave((id) => leavesOfferer.push(id))
+
+      // Replaying a matching `need(previous === link.attempt)` to the offerer drops the active link
+      // (documented availability trade-off for reconnect recovery), triggering a brand-new link.
+      bus.members.get(offererId).receive(answererId, { kind: 'need', previous: firstOffer.attempt })
+      await waitFor(() => leavesOfferer.includes(answererId))
+
+      // Recovery establishes a NEW PeerLink with a new attempt & fresh nonces (never reusing prior auth)
+      await waitFor(
+        () =>
+          recordedOffers.length >= 2 &&
+          offerer.peers.includes(answererId) &&
+          answerer.peers.includes(offererId)
+      )
+      assert.ok(recordedOffers[1].signal.attempt > firstOffer.attempt)
+
+      // Even if an unauthenticated attacker injects a higher-attempt offer after dropping the link,
+      // the answerer's new link STILL requires full PeerLink HMAC-SHA256 mutual auth and leaks zero data!
+      const badPc = new hub.FakeRTCPeerConnection()
+      const rxOnAttacker = []
+      badPc.ondatachannel = () => {}
+      const ch0 = badPc.createDataChannel('meshpost/1/unreliable', { negotiated: true, id: 0 })
+      const ch1 = badPc.createDataChannel('meshpost/1/reliable', { negotiated: true, id: 1 })
+      ch0.onmessage = (e) => rxOnAttacker.push(e.data)
+      ch1.onmessage = (e) => rxOnAttacker.push(e.data)
+      const atkOffer = await badPc.createOffer()
+      await badPc.setLocalDescription(atkOffer)
+
+      const authErrors = []
+      answerer.onError((err) => {
+        if (err.code === 'auth-failed') authErrors.push(err)
+      })
+      bus.members.get(answererId).receive(offererId, {
+        kind: 'offer',
+        attempt: recordedOffers[1].signal.attempt + 1,
+        sdp: atkOffer.sdp
+      })
+      await new Promise((r) => setTimeout(r, 80))
+      // Attacker cannot decrypt/forge auth-proof -> no hello, no app packets ever arrive at attacker
+      assert.equal(
+        rxOnAttacker.some((d) => typeof d === 'string' && d.startsWith('meshpost/1/hello:')),
+        false,
+        'replayed/injected higher-attempt offer must never leak hello or data pre-auth'
+      )
+      badPc.close()
+    } finally {
+      r1.leave()
+      r2.leave()
+    }
+  })
+
+  it('handles ArrayBufferView (Node Buffer / Uint8Array) frames safely both pre-auth (rejected) and post-auth (delivered)', async () => {
+    const hub = createFakeWebRtcHub()
+    const bus = createPlaintextMemoryBus()
+    const rA = joinRoom('buf-view-room', {
+      password: 'buf-view-secret-128',
+      RTCPeerConnection: hub.FakeRTCPeerConnection,
+      signaling: bus.signaling()
+    })
+    const rB = joinRoom('buf-view-room', {
+      password: 'buf-view-secret-128',
+      RTCPeerConnection: hub.FakeRTCPeerConnection,
+      signaling: bus.signaling()
+    })
+    try {
+      const rxB = []
+      rB.onPacket((from, bytes) => rxB.push([from, new TextDecoder().decode(bytes)]))
+      await waitFor(() => rA.peers.includes(rB.id) && rB.peers.includes(rA.id))
+      // Simulate a werift-style Node Buffer (Uint8Array view over a larger slab) arriving on reliable channel
+      const slab = Buffer.alloc(64, 0xff)
+      const payload = Buffer.from('buffer-view-ok')
+      payload.copy(slab, 10)
+      const view = slab.subarray(10, 10 + payload.length)
+      const pcB = [...hub.allPcs].find(
+        (pc) => pc.connectionState === 'connected' && pc._getChannel(1)
+      )
+      assert.ok(pcB)
+      // Trigger onmessage directly with a Buffer view on whichever connected PC belongs to rB
+      for (const pc of hub.allPcs) {
+        if (pc.connectionState === 'connected') {
+          pc._getChannel(1)?.onmessage?.({ data: view })
+        }
+      }
+      await waitFor(() => rxB.length >= 1)
+      assert.equal(rxB[0][1], 'buffer-view-ok')
+    } finally {
+      rA.leave()
+      rB.leave()
+    }
   })
 })

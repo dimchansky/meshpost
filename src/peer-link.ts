@@ -1172,7 +1172,8 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
         else if (earlyRtc.length < 16 && data.length <= maxRtcControlBytes) earlyRtc.push(data)
         return
       }
-      if (!(data instanceof ArrayBuffer)) return
+      const isBufferView = ArrayBuffer.isView(data)
+      if (!(data instanceof ArrayBuffer) && !isBufferView) return
       if (requirePeerAuth && !authVerified) {
         dropInternal({
           shouldRetry: true,
@@ -1184,7 +1185,9 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
         if (delivery === 'reliable') dropInternal({ shouldRetry: true })
         return
       }
-      const bytes = new Uint8Array(data)
+      const bytes = isBufferView
+        ? new Uint8Array(data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength))
+        : new Uint8Array(data)
       if (ready) onPacket(bytes, delivery)
       else if (early.length >= 64 || earlyBytes + bytes.byteLength > 256 * 1024) {
         if (delivery === 'reliable') dropInternal({ shouldRetry: true })

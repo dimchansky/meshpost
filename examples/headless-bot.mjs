@@ -1,93 +1,177 @@
 // Headless Node.js 22+ / Bun / Deno peer using injected RTCPeerConnection (werift).
 //
-// Security note: avoid passing room secrets as CLI arguments (process.argv is visible in shell
-// history and process listings like `ps`). Prefer --password-stdin, --password-file, or
-// --generate-secret.
+// Security notes:
+// - Avoid passing room secrets as CLI arguments (process.argv is visible in shell history and
+//   process listings like `ps`). Prefer --password-stdin, --password-file, or --generate-secret.
+// - `werift@0.22.2` does NOT enforce RFC 8122 DTLS certificate fingerprint verification against SDP
+//   (see SECURITY.md). For headless peers requiring active-MitM resistance over untrusted signaling,
+//   inject a libwebrtc-based RTCPeerConnection (e.g. `@roamhq/wrtc`) instead of `werift@0.22.2`.
 //
 // Usage:
 //   npm install @dimchansky/meshpost werift
-//   # 1. Generate a fresh 128-bit room secret and print it once:
+//   # 1. Generate a fresh 128-bit room secret and print it once (caution: stdout may be logged):
 //   node examples/headless-bot.mjs my-room ws://127.0.0.1:4173/ws --generate-secret
 //   # 2. Pass an existing secret safely via stdin:
 //   printf '%s' "$ROOM_SECRET" | node examples/headless-bot.mjs my-room ws://127.0.0.1:4173/ws --password-stdin
 //   # 3. Or read from a 0600 file:
 //   node examples/headless-bot.mjs my-room ws://127.0.0.1:4173/ws --password-file ./room.secret
-//   # 4. Explicit open (unencrypted) demo room:
+//   # 4. Explicit open room (no shared-secret authentication):
 //   node examples/headless-bot.mjs my-room ws://127.0.0.1:4173/ws --open
 import { readFileSync } from 'node:fs'
-import { RTCPeerConnection } from 'werift'
 import { generateRoomSecret, joinRoom } from '@dimchansky/meshpost/room'
 import { wsSignaling } from '@dimchansky/meshpost/ws'
 import { createCodecChannel, textCodec } from '@dimchansky/meshpost/channel'
 import { createRpc } from '@dimchansky/meshpost/rpc'
 import { createIdentity } from '@dimchansky/meshpost/identity'
 
-const args = process.argv.slice(2)
-const roomName = args[0] && !args[0].startsWith('--') ? args[0] : 'meshpost-bot-demo'
-const wsUrl = args[1] && !args[1].startsWith('--') ? args[1] : 'ws://127.0.0.1:4173/ws'
+const usage = `Usage: node examples/headless-bot.mjs [roomName] [wsUrl] <auth-flag>
 
-const hasFlag = (flag) => args.includes(flag)
-const getFlagValue = (flag) => {
-  const idx = args.indexOf(flag)
-  return idx >= 0 && idx + 1 < args.length ? args[idx + 1] : undefined
+Specify exactly ONE authentication source:
+  --password-stdin          Read room secret from stdin (recommended for scripts)
+  --password-file <path>    Read room secret from a 0600 file
+  --generate-secret         Generate a 128-bit secret and print it to stdout
+  --open                    Explicitly join an open room (no shared-secret auth)
+  MESHPOST_ROOM_SECRET      Environment variable fallback (if no flag is set)
+  --help, -h                Show this help`
+
+function parseCliArgs(argv, env) {
+  const positionals = []
+  let open = false
+  let generateSecret = false
+  let passwordStdin = false
+  let passwordFile
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]
+    if (arg === '--help' || arg === '-h') {
+      return { help: true }
+    }
+    if (arg === '--open') {
+      if (open) throw new Error('Duplicate flag: --open')
+      open = true
+    } else if (arg === '--generate-secret') {
+      if (generateSecret) throw new Error('Duplicate flag: --generate-secret')
+      generateSecret = true
+    } else if (arg === '--password-stdin') {
+      if (passwordStdin) throw new Error('Duplicate flag: --password-stdin')
+      passwordStdin = true
+    } else if (arg === '--password-file') {
+      if (passwordFile !== undefined) throw new Error('Duplicate flag: --password-file')
+      const next = argv[++i]
+      if (!next || next.startsWith('-')) {
+        throw new Error('Missing path value after --password-file')
+      }
+      passwordFile = next
+    } else if (arg.startsWith('-')) {
+      throw new Error(`Unknown option: ${arg}`)
+    } else {
+      positionals.push(arg)
+    }
+  }
+
+  if (positionals.length > 2) {
+    throw new Error(`Unexpected extra positional argument: ${positionals[2]}`)
+  }
+
+  const sources = []
+  if (open) sources.push('--open')
+  if (generateSecret) sources.push('--generate-secret')
+  if (passwordStdin) sources.push('--password-stdin')
+  if (passwordFile !== undefined) sources.push('--password-file')
+  if (env.MESHPOST_ROOM_SECRET !== undefined) sources.push('MESHPOST_ROOM_SECRET')
+
+  if (sources.length === 0) {
+    throw new Error(
+      'Refusing to join an open room implicitly. Specify exactly one of: --password-stdin, --password-file <path>, --generate-secret, MESHPOST_ROOM_SECRET, or --open.'
+    )
+  }
+  if (sources.length > 1) {
+    throw new Error(
+      `Conflicting authentication sources (${sources.join(', ')}). Specify exactly one.`
+    )
+  }
+
+  return {
+    help: false,
+    roomName: positionals[0] ?? 'meshpost-bot-demo',
+    wsUrl: positionals[1] ?? 'ws://127.0.0.1:4173/ws',
+    open,
+    generateSecret,
+    passwordStdin,
+    passwordFile
+  }
 }
 
-async function resolveRoomSecret() {
-  if (hasFlag('--open')) return undefined
+async function resolveRoomSecret(parsed, env) {
+  if (parsed.open) return undefined
 
-  if (hasFlag('--generate-secret')) {
+  if (parsed.generateSecret) {
     const generated = generateRoomSecret()
+    console.error(
+      'Warning: printing generated room secret to stdout. Avoid capturing stdout in systemd, Docker, CI, or shared terminal logs.'
+    )
     console.log(`Generated 128-bit room secret (share privately with peers): ${generated}`)
     return generated
   }
 
-  if (hasFlag('--password-stdin')) {
+  if (parsed.passwordStdin) {
     const chunks = []
     for await (const chunk of process.stdin) chunks.push(chunk)
     const raw = Buffer.concat(chunks)
       .toString('utf8')
       .replace(/\r?\n$/, '')
     if (!raw || raw.trim().length === 0) {
-      throw new Error('Empty room secret received on stdin')
+      throw new Error('Empty or whitespace-only room secret received on stdin')
     }
     return raw
   }
 
-  const secretFile = getFlagValue('--password-file')
-  if (secretFile !== undefined) {
-    const raw = readFileSync(secretFile, 'utf8').replace(/\r?\n$/, '')
+  if (parsed.passwordFile !== undefined) {
+    const raw = readFileSync(parsed.passwordFile, 'utf8').replace(/\r?\n$/, '')
     if (!raw || raw.trim().length === 0) {
-      throw new Error(`Empty room secret in file: ${secretFile}`)
+      throw new Error(`Empty or whitespace-only room secret in file: ${parsed.passwordFile}`)
     }
     return raw
   }
 
-  // Env var fallback (still prefer --password-stdin or --password-file in shared environments).
-  if (process.env.MESHPOST_ROOM_SECRET !== undefined) {
-    const envSecret = process.env.MESHPOST_ROOM_SECRET
-    if (!envSecret || envSecret.trim().length === 0) {
-      throw new Error('MESHPOST_ROOM_SECRET is set but empty/whitespace')
-    }
-    return envSecret
+  const envSecret = env.MESHPOST_ROOM_SECRET
+  if (!envSecret || envSecret.trim().length === 0) {
+    throw new Error('MESHPOST_ROOM_SECRET is set but empty or whitespace-only')
   }
+  return envSecret
+}
 
-  console.error(
-    'Refusing to join an open room implicitly. Provide a secret via --password-stdin, --password-file <path>, --generate-secret, MESHPOST_ROOM_SECRET, or pass --open explicitly.'
-  )
+let parsed
+let password
+try {
+  parsed = parseCliArgs(process.argv.slice(2), process.env)
+  if (parsed.help) {
+    console.log(usage)
+    process.exit(0)
+  }
+  password = await resolveRoomSecret(parsed, process.env)
+} catch (err) {
+  console.error(err instanceof Error ? err.message : String(err))
   process.exit(1)
 }
 
-const password = await resolveRoomSecret()
+let RTCPeerConnection
+try {
+  ;({ RTCPeerConnection } = await import('werift'))
+} catch {
+  console.error('Missing peer dependency "werift". Install it with: npm install werift')
+  process.exit(1)
+}
 
 // Generate a non-extractable ECDSA P-256 identity so remote peers can verify room.peerUserId(id).
 const identity = await createIdentity({ extractable: false })
 
-const room = joinRoom(roomName, {
+const room = joinRoom(parsed.roomName, {
   ...(password !== undefined ? { password } : {}),
   identity,
   RTCPeerConnection,
   // Node.js 22+, Bun, and Deno provide global WebSocket; pass { WebSocket } on older runtimes.
-  signaling: wsSignaling(wsUrl)
+  signaling: wsSignaling(parsed.wsUrl)
 })
 
 const chat = createCodecChannel(room, 'chat', textCodec, { delivery: 'reliable' })
@@ -125,7 +209,7 @@ ping.handle((_from, payload) => ({
 }))
 
 console.log(
-  `Bot ${room.id.slice(0, 8)} (userId ${identity.userId.slice(0, 12)}…) joining "${roomName}" (${password ? 'protected' : 'open'}) via ${wsUrl}`
+  `Bot ${room.id.slice(0, 8)} (userId ${identity.userId.slice(0, 12)}…) joining "${parsed.roomName}" (${password ? 'protected' : 'open room — no shared-secret auth'}) via ${parsed.wsUrl}`
 )
 
 const shutdown = () => {

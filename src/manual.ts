@@ -55,11 +55,13 @@ interface ManualSessionState {
   closed: boolean
   suppressNeedFor: string | undefined
   msgSeq: number
+  sendOpSeq: number
   pendingSendCount: number
   pendingAcceptCount: number
   sendChain: Promise<void>
   readonly known: Set<string>
-  readonly lastNeed: Map<string, string>
+  readonly sentNeed: Map<string, string>
+  readonly pendingNeed: Map<string, { readonly key: string; readonly id: number }>
 }
 
 export function manualSignaling(outgoing: (to: string, text: string) => void): ManualSignaling {
@@ -125,11 +127,13 @@ export function manualSignaling(outgoing: (to: string, text: string) => void): M
       closed: false,
       suppressNeedFor: undefined,
       msgSeq: 0,
+      sendOpSeq: 0,
       pendingSendCount: 0,
       pendingAcceptCount: 0,
       sendChain: Promise.resolve(),
       known: new Set<string>(),
-      lastNeed: new Map<string, string>()
+      sentNeed: new Map<string, string>(),
+      pendingNeed: new Map<string, { readonly key: string; readonly id: number }>()
     }
     activeSession = session
 
@@ -142,23 +146,38 @@ export function manualSignaling(outgoing: (to: string, text: string) => void): M
         if (session.closed || activeSession !== session) return false
         const isNeed = signal.kind === 'need'
         const needKey = isNeed ? String(signal.previous) : undefined
-        if (isNeed && (session.suppressNeedFor === to || session.lastNeed.get(to) === needKey)) {
+        const pending = session.pendingNeed.get(to)
+        const alreadyHandled = pending
+          ? pending.key === needKey
+          : session.sentNeed.get(to) === needKey
+        if (isNeed && (session.suppressNeedFor === to || alreadyHandled)) {
           return true
         }
 
         if (!session.keyPromise) {
-          if (isNeed) session.lastNeed.set(to, needKey!)
-          else session.lastNeed.delete(to)
-          outgoing(to, encodePlain(d, { to, signal }))
+          const text = encodePlain(d, { to, signal })
+          try {
+            outgoing(to, text)
+          } catch (err) {
+            if (typeof reportError === 'function') reportError(err)
+            if (!session.closed && activeSession === session) {
+              d.error?.('signaling-error', 'Failed to emit manual signaling message')
+            }
+            return false
+          }
+          if (isNeed) session.sentNeed.set(to, needKey!)
+          else session.sentNeed.delete(to)
           return true
         }
 
-        // Check queue depth BEFORE mutating lastNeed so rejected sends never suppress future retries.
+        // Check queue depth BEFORE mutating pendingNeed so rejected sends never suppress future retries.
         if (session.pendingSendCount >= maxEncryptQueueDepth) return false
-        const hadPrevNeed = session.lastNeed.has(to)
-        const prevNeed = session.lastNeed.get(to)
-        if (isNeed) session.lastNeed.set(to, needKey!)
-        else session.lastNeed.delete(to)
+        const opId = ++session.sendOpSeq
+        if (isNeed) session.pendingNeed.set(to, { key: needKey!, id: opId })
+        else {
+          session.pendingNeed.delete(to)
+          session.sentNeed.delete(to)
+        }
 
         session.pendingSendCount++
         const kp = session.keyPromise
@@ -168,12 +187,17 @@ export function manualSignaling(outgoing: (to: string, text: string) => void): M
             const text = await encodeEncrypted(session, kp, { kind: 'signal', to, signal })
             if (session.closed || activeSession !== session) return
             outgoing(to, text)
+            if (isNeed) {
+              session.sentNeed.set(to, needKey!)
+              if (session.pendingNeed.get(to)?.id === opId) session.pendingNeed.delete(to)
+            } else {
+              session.sentNeed.delete(to)
+            }
           })
           .catch(() => {
-            // Roll back lastNeed if this specific need failed to encrypt/emit so retries are not suppressed.
-            if (isNeed && session.lastNeed.get(to) === needKey) {
-              if (hadPrevNeed && prevNeed !== undefined) session.lastNeed.set(to, prevNeed)
-              else session.lastNeed.delete(to)
+            // Only clear this pending op; never restore an unsent previous need into sentNeed.
+            if (isNeed && session.pendingNeed.get(to)?.id === opId) {
+              session.pendingNeed.delete(to)
             }
             if (!session.closed && activeSession === session) {
               d.error?.('signaling-error', 'Failed to encrypt manual signaling message')
@@ -190,7 +214,8 @@ export function manualSignaling(outgoing: (to: string, text: string) => void): M
         if (activeSession === session) activeSession = undefined
         session.suppressNeedFor = undefined
         session.known.clear()
-        session.lastNeed.clear()
+        session.sentNeed.clear()
+        session.pendingNeed.clear()
       }
     }
   }
@@ -310,7 +335,8 @@ export function manualSignaling(outgoing: (to: string, text: string) => void): M
     forget(peer: string): void {
       const session = activeSession
       if (!session || session.closed) return
-      session.lastNeed.delete(peer)
+      session.sentNeed.delete(peer)
+      session.pendingNeed.delete(peer)
       if (session.known.delete(peer)) session.discovery.roster([...session.known])
     }
   }

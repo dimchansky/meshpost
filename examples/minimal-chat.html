@@ -10,11 +10,13 @@
       or point these URLs at a CDN such as https://esm.sh/@dimchansky/meshpost/room.
 
       Security practices demonstrated:
-      - Generates a random 128-bit room secret with generateRoomSecret() for private rooms.
+      - Generates a random 128-bit room secret with generateRoomSecret() for protected rooms.
+      - Separates protected-room join from explicit open-room join (never downgrades silently when
+        crypto.subtle is unavailable or the secret field is empty).
       - Shares room invites exclusively via the URL fragment (#room=...&secret=...), never query
-        parameters (?pass=...), because URL fragments are not sent to HTTP servers or access logs.
-      - Fails closed on whitespace/empty secrets, secrets passed via ?query, or missing crypto.subtle.
-      - Explicitly distinguishes protected rooms from open rooms (#room=my-room&open=1).
+        parameters (?pass=...), and clears the fragment via history.replaceState() after joining.
+      - Fails closed on contradictory (#secret + #open), incomplete (#room only), whitespace/empty
+        secrets, ?query secrets, or missing crypto.subtle.
     -->
     <script type="importmap">
       {
@@ -84,12 +86,13 @@
         <input id="roomInput" pattern="[a-zA-Z0-9_-]{1,64}" required autocomplete="off" />
       </label>
       <label>
-        Room secret (128-bit random; leave empty for an open unencrypted room)
+        Room secret (128-bit random; required for protected rooms)
         <input id="secretInput" autocomplete="off" />
       </label>
       <div class="row">
-        <button id="joinBtn" type="submit">Join room</button>
+        <button id="joinBtn" type="submit">Join protected room</button>
         <button id="regenBtn" type="button">New 128-bit secret</button>
+        <button id="joinOpenBtn" type="button">Join open room (no auth)</button>
       </div>
     </form>
 
@@ -115,6 +118,7 @@
       const roomInput = document.getElementById('roomInput')
       const secretInput = document.getElementById('secretInput')
       const regenBtn = document.getElementById('regenBtn')
+      const joinOpenBtn = document.getElementById('joinOpenBtn')
       const chatSection = document.getElementById('chatSection')
       const statusEl = document.getElementById('status')
       const copyInviteBtn = document.getElementById('copyInvite')
@@ -140,34 +144,48 @@
       let chat = null
       let currentInvite = ''
 
-      function startRoom(roomName, secret) {
+      function startRoom(roomName, mode, secret) {
         showError('')
         if (!/^[a-zA-Z0-9_-]{1,64}$/.test(roomName)) {
           showError('Room name must be 1–64 letters, numbers, "-" or "_".')
           return
         }
-        if (secret.length > 0 && secret.trim().length === 0) {
-          showError('Room secret cannot consist only of whitespace. Clear it for an open room.')
-          return
-        }
-        if (secret.length > 0 && !hasWebCrypto()) {
-          showError(
-            'Protected rooms require Web Crypto (crypto.subtle) in a secure context (HTTPS or localhost).'
-          )
-          return
+        if (mode === 'protected') {
+          if (typeof secret !== 'string' || secret.trim().length === 0) {
+            showError(
+              'A non-empty room secret is required for a protected room. Use "Join open room (no auth)" to join an open room explicitly.'
+            )
+            return
+          }
+          if (!hasWebCrypto()) {
+            showError(
+              'Protected rooms require Web Crypto (crypto.subtle) in a secure context (HTTPS or localhost). Use "Join open room (no auth)" only if you intentionally want an unauthenticated open room.'
+            )
+            return
+          }
         }
 
-        const modeLabel = secret ? 'Protected (E2E + mutual auth)' : 'Open (unencrypted)'
+        const isProtected = mode === 'protected'
+        const modeLabel = isProtected
+          ? 'Protected (E2E signaling + mutual auth)'
+          : 'Open room — no shared-secret authentication'
         room = joinRoom(roomName, {
-          ...(secret ? { password: secret } : {}),
+          ...(isProtected ? { password: secret } : {}),
           signaling: publicSignaling()
         })
         chat = createCodecChannel(room, 'chat', textCodec, { delivery: 'reliable' })
 
         const inviteParams = new URLSearchParams({ room: roomName })
-        if (secret) inviteParams.set('secret', secret)
+        if (isProtected) inviteParams.set('secret', secret)
         else inviteParams.set('open', '1')
         currentInvite = `${location.origin}${location.pathname}#${inviteParams.toString()}`
+
+        // Clear the invite fragment from the address bar after joining (Copy invite link still works).
+        if (location.hash) {
+          try {
+            history.replaceState(null, '', `${location.pathname}${location.search}`)
+          } catch {}
+        }
 
         document.getElementById('title').textContent = `Room: ${roomName} · ${modeLabel}`
         setupForm.hidden = true
@@ -216,37 +234,56 @@
 
       setupForm.addEventListener('submit', (event) => {
         event.preventDefault()
-        startRoom(roomInput.value.trim(), secretInput.value)
+        startRoom(roomInput.value.trim(), 'protected', secretInput.value)
+      })
+
+      joinOpenBtn.addEventListener('click', () => {
+        startRoom(roomInput.value.trim(), 'open', '')
       })
 
       // Reject secrets passed in query parameters (?pass= or ?secret=): never accept them silently.
       const queryParams = new URLSearchParams(location.search)
-      const hashParams = new URLSearchParams(location.hash.replace(/^#/, ''))
+      const rawHash = location.hash.replace(/^#/, '')
+      const hashParams = new URLSearchParams(rawHash)
 
       roomInput.value = `chat-${generateRoomSecret().slice(0, 6)}`
-      secretInput.value = hasWebCrypto() ? generateRoomSecret() : ''
+      // Always pre-fill a 128-bit secret; missing crypto.subtle must never silently select an open room.
+      secretInput.value = generateRoomSecret()
 
       if (queryParams.has('pass') || queryParams.has('secret')) {
         showError(
           'Refusing secret in URL query (?pass= / ?secret=). Share secrets only via the URL hash (#room=...&secret=...).'
         )
-      } else if (hashParams.has('room')) {
+      } else if (rawHash.length > 0) {
         const hashRoom = (hashParams.get('room') ?? '').trim()
         const hasSecretKey = hashParams.has('secret')
         const hashSecret = hashParams.get('secret') ?? ''
-        const isExplicitOpen = hashParams.get('open') === '1'
-        roomInput.value = hashRoom || roomInput.value
+        const hasOpenKey = hashParams.has('open')
+        const openValue = hashParams.get('open')
+        if (hashRoom) roomInput.value = hashRoom
 
-        if (hasSecretKey) {
+        if (!hashParams.has('room') || !/^[a-zA-Z0-9_-]{1,64}$/.test(hashRoom)) {
+          showError('Invalid invite: missing or invalid #room parameter.')
+        } else if (hasSecretKey && hasOpenKey) {
+          showError('Invalid invite: contradictory #secret and #open parameters.')
+        } else if (hasSecretKey) {
           if (hashSecret.trim().length === 0) {
             showError('Invalid invite: empty or whitespace-only #secret parameter.')
           } else {
             secretInput.value = hashSecret
-            startRoom(hashRoom, hashSecret)
+            startRoom(hashRoom, 'protected', hashSecret)
           }
-        } else if (isExplicitOpen) {
-          secretInput.value = ''
-          startRoom(hashRoom, '')
+        } else if (hasOpenKey) {
+          if (openValue !== '1') {
+            showError('Invalid invite: #open parameter must be "1".')
+          } else {
+            secretInput.value = ''
+            startRoom(hashRoom, 'open', '')
+          }
+        } else {
+          showError(
+            'Incomplete invite: include #secret=... for a protected room or #open=1 for an open room.'
+          )
         }
       }
 

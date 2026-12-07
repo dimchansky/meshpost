@@ -1,7 +1,9 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { spawnSync } from 'node:child_process'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
 
 const repoRoot = resolve(import.meta.dirname, '..', '..')
 const read = (rel) => readFileSync(resolve(repoRoot, rel), 'utf8')
@@ -56,5 +58,83 @@ describe('release & specification hygiene', () => {
     const wsReadme = read('examples/ws-worker/README.md')
     assert.match(wsReadme, /'p2_'/, 'examples/ws-worker/README.md must document p2_ prefix')
     assert.equal(wsReadme.includes("'p_' + privateId"), false)
+  })
+})
+
+describe('examples/headless-bot.mjs CLI validation', () => {
+  const botPath = resolve(repoRoot, 'examples/headless-bot.mjs')
+  const runBot = (args, { input, env } = {}) => {
+    const cleanEnv = { ...process.env }
+    delete cleanEnv.MESHPOST_ROOM_SECRET
+    return spawnSync(process.execPath, [botPath, ...args], {
+      cwd: repoRoot,
+      encoding: 'utf8',
+      input,
+      env: { ...cleanEnv, ...env }
+    })
+  }
+
+  it('prints help cleanly and refuses implicit open join or conflicting/invalid CLI arguments', () => {
+    const help = runBot(['--help'])
+    assert.equal(help.status, 0, help.stderr)
+    assert.match(help.stdout, /--password-stdin/)
+
+    const cases = [
+      [[], {}, /Refusing to join an open room implicitly/i],
+      [['r', 'ws://127.0.0.1:1/ws', '--open', '--password-stdin'], {}, /Conflicting/i],
+      [['r', 'ws://127.0.0.1:1/ws', '--open', '--password-file', '/tmp/x'], {}, /Conflicting/i],
+      [['r', 'ws://127.0.0.1:1/ws', '--open', '--generate-secret'], {}, /Conflicting/i],
+      [
+        ['r', 'ws://127.0.0.1:1/ws', '--password-stdin', '--password-file', '/tmp/x'],
+        {},
+        /Conflicting/i
+      ],
+      [
+        ['r', 'ws://127.0.0.1:1/ws', '--open'],
+        { env: { MESHPOST_ROOM_SECRET: 's' } },
+        /Conflicting/i
+      ],
+      [['r', 'ws://127.0.0.1:1/ws', '--password-file'], {}, /Missing path value/i],
+      [['r', 'ws://127.0.0.1:1/ws', '--password-file', '--open'], {}, /Missing path value/i],
+      [['r', 'ws://127.0.0.1:1/ws', '--bogus-flag'], {}, /Unknown option/i],
+      [['r', 'ws://127.0.0.1:1/ws', 'extra-arg', '--open'], {}, /Unexpected extra positional/i],
+      [
+        ['r', 'ws://127.0.0.1:1/ws', '--password-stdin'],
+        { input: '   \n' },
+        /Empty or whitespace-only/i
+      ],
+      [
+        ['r', 'ws://127.0.0.1:1/ws'],
+        { env: { MESHPOST_ROOM_SECRET: '   ' } },
+        /empty or whitespace-only/i
+      ]
+    ]
+
+    for (const [args, opts, expected] of cases) {
+      const res = runBot(args, opts)
+      assert.equal(res.status, 1, `Expected exit 1 for ${JSON.stringify(args)}, got ${res.status}`)
+      assert.match(
+        res.stderr,
+        expected,
+        `stderr mismatch for ${JSON.stringify(args)}: ${res.stderr}`
+      )
+    }
+
+    // Empty secret file must fail closed
+    const dir = mkdtempSync(join(tmpdir(), 'meshpost-bot-cli-'))
+    try {
+      const emptyFile = join(dir, 'empty.secret')
+      writeFileSync(emptyFile, '   \n', 'utf8')
+      const res = runBot(['r', 'ws://127.0.0.1:1/ws', '--password-file', emptyFile])
+      assert.equal(res.status, 1)
+      assert.match(res.stderr, /Empty or whitespace-only/)
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+
+    // --generate-secret emits a 128-bit secret and logs a stdout-logging warning to stderr
+    const gen = runBot(['r', 'ws://127.0.0.1:1/ws', '--generate-secret'])
+    assert.match(gen.stderr, /Warning: printing generated room secret to stdout/i)
+    assert.match(gen.stdout, /Generated 128-bit room secret.*: [A-Za-z0-9_-]{22}/)
   })
 })

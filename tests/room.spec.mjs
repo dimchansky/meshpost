@@ -7403,16 +7403,40 @@ test('v0.6.0 examples: minimal-chat.html zero-build importmap E2E and headless-b
   await expect(badQueryTab.locator('#chatSection')).toBeHidden()
   await badQueryTab.close()
 
-  // 2b. Empty/whitespace #secret must be rejected fail-closed (never degrades to open room)
-  const badHashTab = await context.newPage()
-  await badHashTab.goto(
-    `${origin}/minimal-chat.html#room=${encodeURIComponent(room)}&secret=%20%20`
-  )
-  await expect(badHashTab.locator('#error')).toContainText('Invalid invite')
-  await expect(badHashTab.locator('#chatSection')).toBeHidden()
-  await badHashTab.close()
+  // 2b. Malformed, contradictory, incomplete, and whitespace invites must all fail closed
+  for (const [hash, expectedText] of [
+    [`room=${encodeURIComponent(room)}&secret=%20%20`, 'empty or whitespace-only'],
+    [`room=${encodeURIComponent(room)}&secret=${secret}&open=1`, 'contradictory'],
+    [`room=${encodeURIComponent(room)}`, 'Incomplete invite'],
+    [`room=${encodeURIComponent(room)}&open=0`, 'must be "1"'],
+    ['broken=1', 'missing or invalid #room']
+  ]) {
+    const badTab = await context.newPage()
+    await badTab.goto(`${origin}/minimal-chat.html#${hash}`)
+    await expect(badTab.locator('#error')).toContainText(expectedText)
+    await expect(badTab.locator('#chatSection')).toBeHidden()
+    await badTab.close()
+  }
 
-  // 2c. Protected #room=...&secret=... connects two tabs with matching 128-bit secret and isolates wrong secret
+  // 2c. Without crypto.subtle, default Join protected room must NOT silently downgrade to an open room
+  const noCryptoTab = await context.newPage()
+  await noCryptoTab.addInitScript(() => {
+    Object.defineProperty(globalThis.crypto, 'subtle', { value: undefined, configurable: true })
+  })
+  await noCryptoTab.goto(`${origin}/minimal-chat.html`)
+  await expect(noCryptoTab.locator('#secretInput')).not.toHaveValue('')
+  await noCryptoTab.locator('#joinBtn').click()
+  await expect(noCryptoTab.locator('#error')).toContainText('crypto.subtle')
+  await expect(noCryptoTab.locator('#chatSection')).toBeHidden()
+  // Explicit Join open room button succeeds consciously with accurate label
+  await noCryptoTab.locator('#joinOpenBtn').click()
+  await expect(noCryptoTab.locator('#chatSection')).toBeVisible()
+  await expect(noCryptoTab.locator('#title')).toContainText(
+    'Open room — no shared-secret authentication'
+  )
+  await noCryptoTab.close()
+
+  // 2d. Protected #room=...&secret=... connects two tabs, clears URL fragment via replaceState, and isolates wrong secret
   const chatUrl = `${origin}/minimal-chat.html#room=${encodeURIComponent(room)}&secret=${secret}`
   const wrongUrl = `${origin}/minimal-chat.html#room=${encodeURIComponent(room)}&secret=WrongSecret1234567890A`
   const [tabA, tabB, tabWrong] = await Promise.all([
@@ -7421,6 +7445,10 @@ test('v0.6.0 examples: minimal-chat.html zero-build importmap E2E and headless-b
     context.newPage()
   ])
   await Promise.all([tabA.goto(chatUrl), tabB.goto(chatUrl), tabWrong.goto(wrongUrl)])
+
+  // URL fragment must be cleared from address bar after joining
+  expect(await tabA.evaluate(() => location.hash)).toBe('')
+  expect(await tabB.evaluate(() => location.hash)).toBe('')
 
   await expect(tabA.locator('#status')).toContainText('Peers: 1')
   await expect(tabB.locator('#status')).toContainText('Peers: 1')

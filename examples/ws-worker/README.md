@@ -82,7 +82,7 @@ const room = joinRoom('lobby', {
   signaling: publicSignaling({
     // Pass 1 or more fast WS relays; automatically falls back to built-in MQTT + port-443 Nostr if unreachable:
     wsUrls: ['wss://meshpost-ws-relay.<your-subdomain>.workers.dev/ws']
-    // privateTopic defaults to true when password is set (hides room correlation across WS, MQTT, and Nostr via HKDF privateId)
+    // privateTopic defaults to true when password is set (derives opaque per-transport HKDF topic IDs so relays cannot compute them from (appId, room); does not prevent IP/timing/UUID correlation — see SECURITY.md)
   })
 })
 ```
