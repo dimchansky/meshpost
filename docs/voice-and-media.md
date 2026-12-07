@@ -182,7 +182,8 @@ async function swapVideoTrack(stream: MediaStream, newTrack: MediaStreamTrack) {
   oldTrack.stop() // room.replaceStreamTrack() never stops oldTrack for you
 }
 
-// Stop sharing
+// Stop sharing (for a targeted addStream(screenStream, { to: peerId }), call
+// room.removeStream(screenStream, { to: peerId }) to clear that targeted registration too)
 room.removeStream(screenStream)
 for (const track of screenStream.getTracks()) track.stop() // room.removeStream() never stops local tracks
 ```
@@ -203,12 +204,12 @@ If your app mixes untagged legacy streams with `createVoice()`, set `strictStrea
 
 ### Microphone capture vs. transmission states
 
-| State / API call                                   | Hardware mic capturing?         | Sending over WebRTC?                     | Notes                                                                    |
-| -------------------------------------------------- | ------------------------------- | ---------------------------------------- | ------------------------------------------------------------------------ |
-| **Live** (`startMic()` / `setMuted(false)`)        | Yes (OS indicator on)           | Yes (live audio RTP)                     | Active voice transmission.                                               |
-| **Soft-muted** (`setMuted(true)` / `toggleMic()`)  | **Yes** (OS indicator stays on) | Silence frames (`track.enabled = false`) | Instant toggle with zero SDP renegotiation; hardware remains open.       |
-| **Detached** (`room.removeStream(stream)`)         | Depends on caller               | **No**                                   | Removes RTP senders; does **not** call `track.stop()`.                   |
-| **Released** (`voice.stopMic()` / `voice.close()`) | **No** (OS indicator off)       | **No**                                   | Detaches stream **and** calls `track.stop()`, releasing hardware access. |
+| State / API call                                                                         | Hardware mic capturing?         | Sending over WebRTC?                                   | Notes                                                                                                                                                                                                                                                                                                                                                                                     |
+| ---------------------------------------------------------------------------------------- | ------------------------------- | ------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Live** (`startMic()` / `setMuted(false)`)                                              | Yes (OS indicator on)           | Yes (live audio RTP)                                   | Active voice transmission.                                                                                                                                                                                                                                                                                                                                                                |
+| **Soft-muted** (`setMuted(true)` / `toggleMic()`)                                        | **Yes** (OS indicator stays on) | Silence frames (`track.enabled = false`)               | Instant toggle with zero SDP renegotiation; hardware remains open.                                                                                                                                                                                                                                                                                                                        |
+| **Detached** (`room.removeStream(stream)` / `room.removeStream(stream, { to: peerId })`) | Depends on caller               | **No** (once all registrations for a peer are cleared) | Removes RTP senders once neither a broadcast nor a targeted registration keeps `stream` active for that peer. `room.removeStream(stream)` clears only the broadcast registration; if the stream was also published with `addStream(stream, { to: peerId })`, that peer keeps receiving until `room.removeStream(stream, { to: peerId })` is called too. Does **not** call `track.stop()`. |
+| **Released** (`voice.stopMic()` / `voice.close()`)                                       | **No** (OS indicator off)       | **No**                                                 | Detaches stream **and** calls `track.stop()`, releasing hardware access.                                                                                                                                                                                                                                                                                                                  |
 
 See [SECURITY.md](../SECURITY.md) for the complete threat model.
 

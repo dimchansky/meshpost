@@ -72,6 +72,7 @@ interface MeterNode {
 }
 
 interface RemoteStreamEntry {
+  readonly stream: MediaStream
   readonly audio: AudioElementLike
   blocked: boolean
   readonly meter: MeterNode | null
@@ -471,6 +472,7 @@ export function createRemoteAudio(config: RemoteAudioConfig): RemoteAudio {
       audio.srcObject = stream
 
       const entry: RemoteStreamEntry = {
+        stream,
         audio,
         blocked: false,
         meter: createMeterNode(stream)
@@ -494,7 +496,7 @@ export function createRemoteAudio(config: RemoteAudioConfig): RemoteAudio {
       if (closed) return
       const byPeer = remotePeers.get(peerId)
       const entry = byPeer?.get(stream.id)
-      if (!entry || !byPeer) return
+      if (!entry || !byPeer || entry.stream !== stream) return
 
       teardownRemoteEntry(entry)
       byPeer.delete(stream.id)

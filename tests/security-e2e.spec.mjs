@@ -3214,15 +3214,152 @@ test('real browser WebRTC: removeStream() before ready detaches immediately (bro
       const scenario1Broadcast = await runPreReadyRemoveCase(false)
       const scenario1Targeted = await runPreReadyRemoveCase(true)
 
+      // Strict public-API receiver player matching docs/voice-and-media.md:
+      // subscribes ONLY to room.onPeerStream / room.onPeerStreamEnd (no native pc.ontrack)
+      // and plays/measures exclusively the MediaStream objects delivered to the application.
+      const createPublicAppAudioProbe = (room, pcs) => {
+        const ctx = new AudioContext()
+        void ctx.resume().catch(() => {})
+        const analyser = ctx.createAnalyser()
+        analyser.fftSize = 4096
+        analyser.smoothingTimeConstant = 0
+        const zeroGain = ctx.createGain()
+        zeroGain.gain.value = 0
+        analyser.connect(zeroGain)
+        zeroGain.connect(ctx.destination)
+        const active = new Map()
+        const events = []
+
+        const unsubStart = room.onPeerStream((_peerId, stream, meta) => {
+          events.push({
+            type: 'start',
+            streamId: stream.id,
+            tag: meta?.tag ?? null,
+            tracks: stream.getTracks().length
+          })
+          const el = document.createElement('audio')
+          el.muted = true
+          el.autoplay = true
+          el.hidden = true
+          el.srcObject = stream
+          document.body.appendChild(el)
+          void el.play().catch(() => {})
+          const source = ctx.createMediaStreamSource(stream)
+          source.connect(analyser)
+          active.set(stream, { el, source, meta })
+        })
+
+        const unsubEnd = room.onPeerStreamEnd((_peerId, stream, meta) => {
+          events.push({
+            type: 'end',
+            streamId: stream.id,
+            tag: meta?.tag ?? null,
+            tracks: stream.getTracks().length
+          })
+          const entry = active.get(stream)
+          if (entry) {
+            try {
+              entry.source.disconnect()
+            } catch {}
+            entry.el.srcObject = null
+            entry.el.remove()
+            active.delete(stream)
+          }
+        })
+
+        const readStatsLevel = async () => {
+          let maxLevel = 0
+          for (const pc of pcs) {
+            if (pc.connectionState === 'closed') continue
+            for (const stat of (await pc.getStats()).values()) {
+              if (
+                stat.type === 'inbound-rtp' &&
+                (stat.kind === 'audio' || stat.mediaType === 'audio') &&
+                typeof stat.audioLevel === 'number' &&
+                stat.audioLevel > maxLevel
+              ) {
+                maxLevel = stat.audioLevel
+              }
+            }
+          }
+          return maxLevel
+        }
+
+        const measure = async (durationMs = 300) => {
+          const tb = new Float32Array(analyser.fftSize)
+          const fb = new Float32Array(analyser.frequencyBinCount)
+          let maxRms = 0
+          let maxStats = 0
+          let peakHz = 0
+          let bestDb = -Infinity
+          const end = Date.now() + durationMs
+          while (Date.now() < end) {
+            analyser.getFloatTimeDomainData(tb)
+            let sq = 0
+            for (let i = 0; i < tb.length; i++) sq += tb[i] * tb[i]
+            const rms = Math.sqrt(sq / tb.length)
+            if (rms > maxRms) {
+              maxRms = rms
+              analyser.getFloatFrequencyData(fb)
+              let mb = 0
+              let md = -Infinity
+              for (let b = 1; b < fb.length; b++) {
+                if (fb[b] > md) {
+                  md = fb[b]
+                  mb = b
+                }
+              }
+              if (md > bestDb) {
+                bestDb = md
+                peakHz = Math.round((mb * ctx.sampleRate) / analyser.fftSize)
+              }
+            }
+            const lvl = await readStatsLevel()
+            if (lvl > maxStats) maxStats = lvl
+            await new Promise((r) => setTimeout(r, 30))
+          }
+          const hasLiveAppAudio = [...active.keys()].some((s) => s.getAudioTracks().length > 0)
+          const signal = !hasLiveAppAudio ? 0 : ctx.currentTime > 0 ? maxRms : maxStats
+          return {
+            signal: Number(signal.toFixed(4)),
+            maxRms: Number(maxRms.toFixed(4)),
+            peakHz
+          }
+        }
+
+        const close = async () => {
+          unsubStart()
+          unsubEnd()
+          for (const entry of active.values()) {
+            try {
+              entry.source.disconnect()
+            } catch {}
+            entry.el.srcObject = null
+            entry.el.remove()
+          }
+          active.clear()
+          await ctx.close().catch(() => {})
+        }
+
+        return {
+          events,
+          activeCount: () => active.size,
+          activeTrackCount: () =>
+            [...active.keys()].reduce((sum, s) => sum + s.getAudioTracks().length, 0),
+          measure,
+          close
+        }
+      }
+
       // =========================================================================
-      // Scenario 2: removeStream() + addStream() on SAME PeerLink during replaceStreamTrack(A -> B)
+      // Scenario 2: Public-API receiver playback after plain removeStream()+addStream()
+      //             AND after removeStream()+addStream() during replaceStreamTrack(A -> B),
+      //             measuring strictly from onPeerStream/onPeerStreamEnd + srcObject with meta.tag
       // =========================================================================
       const bus2 = makeBus()
       const sec2 = Meshpost.generateRoomSecret()
       const s2T = makeTracker()
-      let probe2
-      const r2T = makeTracker((st) => probe2?.attach(st))
-      probe2 = createAudioProbe(r2T.pcs)
+      const r2T = makeTracker()
       const s2 = Meshpost.joinRoom('readd-during-replace', {
         appId: 'readd-rep',
         password: sec2,
@@ -3237,7 +3374,7 @@ test('real browser WebRTC: removeStream() before ready detaches immediately (bro
         RTCPeerConnection: r2T.RTCPeerConnection,
         rtcConfig: { iceServers: [] }
       })
-      rx2.onPeerStream((_p, st) => probe2.attach(st))
+      const appProbe2 = createPublicAppAudioProbe(rx2, r2T.pcs)
 
       const s2A = makeToneTrack(440)
       const s2B = makeToneTrack(660)
@@ -3249,21 +3386,62 @@ test('real browser WebRTC: removeStream() before ready detaches immediately (bro
           15_000,
           'Scenario 2 connect'
         )
-        s2.addStream(s2Stream)
+        s2.addStream(s2Stream, { tag: 'voice' })
+        let initialDecoded = { signal: 0, maxRms: 0, peakHz: 0 }
         await waitFor(
-          async () => (await probe2.measure(120)).signal > 0.02,
-          10_000,
-          'Scenario 2 initial 440 Hz audio'
+          async () => {
+            if (appProbe2.activeTrackCount() < 1) return false
+            initialDecoded = await appProbe2.measure(150)
+            if (initialDecoded.signal <= 0.02) return false
+            return (
+              !requireAudioPitch || (initialDecoded.peakHz >= 380 && initialDecoded.peakHz <= 500)
+            )
+          },
+          15_000,
+          () => `Scenario 2 initial 440 Hz public audio, last=${JSON.stringify(initialDecoded)}`
         )
 
+        // Part 2a: Plain synchronous removeStream(s2Stream) + addStream(s2Stream, { tag: 'voice' })
+        const eventsBeforePlainReadd = appProbe2.events.length
+        s2.removeStream(s2Stream)
+        s2.addStream(s2Stream, { tag: 'voice' })
+        await waitFor(
+          () =>
+            appProbe2.events.length >= eventsBeforePlainReadd + 2 &&
+            appProbe2.activeCount() === 1 &&
+            appProbe2.activeTrackCount() === 1,
+          15_000,
+          () =>
+            `Scenario 2a public onPeerStreamEnd+onPeerStream after plain remove+add, events=${JSON.stringify(appProbe2.events)}`
+        )
+        let decodedAfterPlainReadd = { signal: 0, maxRms: 0, peakHz: 0 }
+        await waitFor(
+          async () => {
+            decodedAfterPlainReadd = await appProbe2.measure(200)
+            if (decodedAfterPlainReadd.signal <= 0.02) return false
+            return (
+              !requireAudioPitch ||
+              (decodedAfterPlainReadd.peakHz >= 380 && decodedAfterPlainReadd.peakHz <= 500)
+            )
+          },
+          15_000,
+          () =>
+            `Scenario 2a receiver public audio decoding 440 Hz after plain remove+add, last=${JSON.stringify(decodedAfterPlainReadd)}`
+        )
+        const plainReaddEvents = appProbe2.events.slice(eventsBeforePlainReadd)
+
+        // Part 2b: removeStream(s2Stream) + addStream(s2Stream, { tag: 'voice' }) DURING replaceStreamTrack(A -> B)
         const senderPc = s2T.pcs.find((pc) => pc.connectionState !== 'closed')
         const origSender = senderPc.getSenders().find((s) => s.track === s2A.track)
+        if (!origSender)
+          throw new Error('Scenario 2b: active sender for A not found after plain re-add')
         const origReplace = origSender.replaceTrack.bind(origSender)
+        const eventsBeforeReplaceReadd = appProbe2.events.length
         origSender.replaceTrack = async (next) => {
           await origReplace(next)
           // Native replaceTrack succeeded; before returning to Room, remove and re-add stream on same PeerLink!
           s2.removeStream(s2Stream)
-          s2.addStream(s2Stream)
+          s2.addStream(s2Stream, { tag: 'voice' })
         }
 
         let replaceStatus = 'fulfilled'
@@ -3280,31 +3458,47 @@ test('real browser WebRTC: removeStream() before ready detaches immediately (bro
           )
           .filter(Boolean)
 
+        await waitFor(
+          () =>
+            appProbe2.events.length >= eventsBeforeReplaceReadd + 2 &&
+            appProbe2.activeCount() === 1 &&
+            appProbe2.activeTrackCount() === 1,
+          15_000,
+          () =>
+            `Scenario 2b public onPeerStreamEnd+onPeerStream after replace+readd, events=${JSON.stringify(appProbe2.events)}`
+        )
         await new Promise((r) => setTimeout(r, 450))
         let decodedAfter = { signal: 0, maxRms: 0, peakHz: 0 }
         await waitFor(
           async () => {
-            decodedAfter = await probe2.measure(200)
+            decodedAfter = await appProbe2.measure(200)
             if (decodedAfter.signal <= 0.02) return false
             return !requireAudioPitch || (decodedAfter.peakHz >= 590 && decodedAfter.peakHz <= 730)
           },
           15_000,
           () =>
-            `Scenario 2 receiver decoding 660 Hz (B) instead of 440 Hz (A), last=${JSON.stringify(decodedAfter)}`
+            `Scenario 2b receiver public audio decoding 660 Hz (B) instead of 440 Hz (A), last=${JSON.stringify(decodedAfter)}`
         )
+        const replaceReaddEvents = appProbe2.events.slice(eventsBeforeReplaceReadd)
 
         scenario2 = {
+          initialDecoded,
+          plainReaddEvents,
+          decodedAfterPlainReadd,
           replaceStatus,
+          replaceReaddEvents,
           localStreamTracks: s2Stream
             .getTracks()
             .map((t) => (t.id === s2B.track.id ? 'B' : t.id === s2A.track.id ? 'A' : t.id)),
           activeSenderTrackLabels,
+          activeAppStreams: appProbe2.activeCount(),
+          activeAppTracks: appProbe2.activeTrackCount(),
           decodedAfter
         }
       } finally {
         s2.leave()
         rx2.leave()
-        await probe2.close()
+        await appProbe2.close()
         await s2A.stop()
         await s2B.stop()
       }
@@ -3312,16 +3506,14 @@ test('real browser WebRTC: removeStream() before ready detaches immediately (bro
       // =========================================================================
       // Scenario 3: 3 peers — peer2 added during Pass 1 and fails; peer3 added while
       //             Pass 2 awaits peer2 (receiving B directly) -> rollback MUST restore
-      //             all 3 senders to [A, A, A] and peer3 decodes 440 Hz (A), NOT 660 Hz (B)
+      //             all 3 senders to [A, A, A] and peer3 decodes 440 Hz (A) via public API
       // =========================================================================
       const bus3 = makeBus()
       const sec3 = Meshpost.generateRoomSecret()
       const s3T = makeTracker()
       const p1T = makeTracker()
       const p2T = makeTracker()
-      let probe3
-      const p3T = makeTracker((st) => probe3?.attach(st))
-      probe3 = createAudioProbe(p3T.pcs)
+      const p3T = makeTracker()
       const s3 = Meshpost.joinRoom('late-rollback-3p', {
         appId: 'late-rb-3p',
         password: sec3,
@@ -3350,7 +3542,7 @@ test('real browser WebRTC: removeStream() before ready detaches immediately (bro
         RTCPeerConnection: p3T.RTCPeerConnection,
         rtcConfig: { iceServers: [] }
       })
-      p3.onPeerStream((_p, st) => probe3.attach(st))
+      const probe3 = createPublicAppAudioProbe(p3, p3T.pcs)
 
       const s3A = makeToneTrack(440)
       const s3B = makeToneTrack(660)
@@ -3452,8 +3644,39 @@ test('real browser WebRTC: removeStream() before ready detaches immediately (bro
         await s3B.stop()
       }
 
+      // =========================================================================
+      // Scenario 4: Invalid replacement track object ({ kind: 'audio' }) in solo room
+      //             rejects with TypeError and leaves original track intact in MediaStream
+      // =========================================================================
+      const bus4 = makeBus()
+      const solo = Meshpost.joinRoom('solo-invalid-arg', {
+        appId: 'solo-inv',
+        signaling: bus4.signaling(),
+        rtcConfig: { iceServers: [] }
+      })
+      const soloTone = makeToneTrack(440)
+      const soloStream = new MediaStream([soloTone.track])
+      let scenario4
+      try {
+        solo.addStream(soloStream)
+        let invalidArgErrorName = null
+        try {
+          await solo.replaceStreamTrack(soloStream, soloTone.track, { kind: 'audio' })
+        } catch (err) {
+          invalidArgErrorName = err?.name ?? String(err)
+        }
+        scenario4 = {
+          invalidArgErrorName,
+          remainingTrackIds: soloStream.getTracks().map((t) => t.id),
+          expectedTrackId: soloTone.track.id
+        }
+      } finally {
+        solo.leave()
+        await soloTone.stop()
+      }
+
       await txCtx.close().catch(() => {})
-      return { scenario1Broadcast, scenario1Targeted, scenario2, scenario3 }
+      return { scenario1Broadcast, scenario1Targeted, scenario2, scenario3, scenario4 }
     },
     { requireAudioPitch }
   )
@@ -3467,10 +3690,25 @@ test('real browser WebRTC: removeStream() before ready detaches immediately (bro
   }
   expect(result.scenario1Broadcast.positiveDecoded.signal).toBeGreaterThan(0.02)
 
-  // Scenario 2 assertions (remove + re-add on same PeerLink during replaceStreamTrack)
+  // Scenario 2 assertions (public onPeerStream/onPeerStreamEnd + srcObject playback after plain remove+add AND during replaceStreamTrack)
+  expect(result.scenario2.plainReaddEvents.map((e) => [e.type, e.tag])).toEqual([
+    ['end', 'voice'],
+    ['start', 'voice']
+  ])
+  expect(result.scenario2.decodedAfterPlainReadd.signal).toBeGreaterThan(0.02)
+  if (requireAudioPitch) {
+    expect(result.scenario2.decodedAfterPlainReadd.peakHz).toBeGreaterThanOrEqual(380)
+    expect(result.scenario2.decodedAfterPlainReadd.peakHz).toBeLessThanOrEqual(500)
+  }
   expect(result.scenario2.replaceStatus).toBe('fulfilled')
+  expect(result.scenario2.replaceReaddEvents.map((e) => [e.type, e.tag])).toEqual([
+    ['end', 'voice'],
+    ['start', 'voice']
+  ])
   expect(result.scenario2.localStreamTracks).toEqual(['B'])
   expect(result.scenario2.activeSenderTrackLabels).toEqual(['B'])
+  expect(result.scenario2.activeAppStreams).toBe(1)
+  expect(result.scenario2.activeAppTracks).toBe(1)
   expect(result.scenario2.decodedAfter.signal).toBeGreaterThan(0.02)
   if (requireAudioPitch) {
     expect(result.scenario2.decodedAfter.peakHz).toBeGreaterThanOrEqual(590)
@@ -3486,4 +3724,8 @@ test('real browser WebRTC: removeStream() before ready detaches immediately (bro
     expect(result.scenario3.peer3DecodedAfterRollback.peakHz).toBeGreaterThanOrEqual(380)
     expect(result.scenario3.peer3DecodedAfterRollback.peakHz).toBeLessThanOrEqual(500)
   }
+
+  // Scenario 4 assertions (invalid track argument leaves local MediaStream intact)
+  expect(result.scenario4.invalidArgErrorName).toBe('TypeError')
+  expect(result.scenario4.remainingTrackIds).toEqual([result.scenario4.expectedTrackId])
 })

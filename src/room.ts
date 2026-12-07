@@ -1039,7 +1039,7 @@ export function joinRoom(name: string, options: RoomOptions): Room {
       if (to === undefined) {
         if (!broadcastStreams.delete(stream)) return
         if (!isStreamRegistered(stream)) localStreamTags.delete(stream)
-        for (const peer of peers.values()) {
+        for (const peer of [...peers.values()]) {
           if (peerStreams.get(peer.id)?.has(stream)) continue
           peer.link?.detachStream(stream, true)
         }
@@ -1061,7 +1061,11 @@ export function joinRoom(name: string, options: RoomOptions): Room {
         typeof oldTrack.kind !== 'string' ||
         !newTrack ||
         typeof newTrack.kind !== 'string' ||
-        oldTrack.kind !== newTrack.kind
+        oldTrack.kind !== newTrack.kind ||
+        (typeof MediaStream === 'function' &&
+          stream instanceof MediaStream &&
+          typeof MediaStreamTrack === 'function' &&
+          (!(oldTrack instanceof MediaStreamTrack) || !(newTrack instanceof MediaStreamTrack)))
       ) {
         return Promise.reject(new TypeError('Expected matching-kind MediaStreamTrack instances'))
       }
@@ -1103,11 +1107,11 @@ export function joinRoom(name: string, options: RoomOptions): Room {
           // Restore local MediaStream synchronously first so any peer attached during rollback
           // immediately receives oldTrack instead of newTrack.
           if (restoreStream) {
-            if (stream.getTracks().includes(newTrack)) {
-              stream.removeTrack(newTrack)
-            }
             if (!stream.getTracks().includes(oldTrack)) {
               stream.addTrack(oldTrack)
+            }
+            if (stream.getTracks().includes(newTrack)) {
+              stream.removeTrack(newTrack)
             }
           }
           const rollbackFailures: unknown[] = []
@@ -1130,6 +1134,23 @@ export function joinRoom(name: string, options: RoomOptions): Room {
                 if (haltRes.error !== undefined) {
                   rollbackFailures.push(haltRes.error)
                 }
+              }
+            }
+          }
+          const remainingAfterLimit = linksWithTrack(newTrack)
+          if (remainingAfterLimit.length > 0) {
+            rollbackFailures.push(
+              new Error(
+                'Rollback did not converge within maximum passes; halted remaining unintended track transmission'
+              )
+            )
+            for (const link of remainingAfterLimit) {
+              while (link.hasTrack(stream, newTrack)) {
+                const haltRes = link.haltTrack(stream, newTrack)
+                if (haltRes.error !== undefined) {
+                  rollbackFailures.push(haltRes.error)
+                }
+                if (!haltRes.halted) break
               }
             }
           }
@@ -1180,10 +1201,36 @@ export function joinRoom(name: string, options: RoomOptions): Room {
           throwCombined([new Error('Stream is not attached to this room')], rollbackFailures)
         }
 
-        // Update local MediaStream only after active peers succeeded; then converge until no live
-        // sender on any peer (including newly added or re-added publications) still holds oldTrack.
-        if (stream.getTracks().includes(oldTrack)) stream.removeTrack(oldTrack)
-        if (!stream.getTracks().includes(newTrack)) stream.addTrack(newTrack)
+        // Update local MediaStream only after active peers succeeded. Add newTrack before
+        // removing oldTrack so a TypeError or other failure in addTrack() never leaves stream
+        // empty without oldTrack.
+        let addedNewTrack = false
+        try {
+          if (!stream.getTracks().includes(newTrack)) {
+            stream.addTrack(newTrack)
+            addedNewTrack = true
+          }
+          if (stream.getTracks().includes(oldTrack)) {
+            stream.removeTrack(oldTrack)
+          }
+        } catch (localErr) {
+          if (addedNewTrack && stream.getTracks().includes(newTrack)) {
+            try {
+              stream.removeTrack(newTrack)
+            } catch {
+              // Ignore cleanup errors on custom MediaStream implementations.
+            }
+          }
+          if (!stream.getTracks().includes(oldTrack)) {
+            try {
+              stream.addTrack(oldTrack)
+            } catch {
+              // Ignore cleanup errors on custom MediaStream implementations.
+            }
+          }
+          const rollbackFailures = await rollbackAll(false)
+          throwCombined([localErr], rollbackFailures)
+        }
 
         let converged = false
         for (let pass = 0; pass < maxConvergencePasses; pass++) {

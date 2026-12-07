@@ -223,6 +223,7 @@ function createFakeWebRtcHub(opts = {}) {
       return sender
     }
     removeTrack(sender) {
+      if (sender) sender.track = null
       const idx = this.#senders.indexOf(sender)
       if (idx >= 0) this.#senders.splice(idx, 1)
     }
@@ -2801,6 +2802,410 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
       sender.leave()
       peer1.leave()
       peer2.leave()
+    }
+  })
+
+  it('closes affected PeerLink and finishes cleanup on healthy peers when pc.removeTrack() throws or silently leaves track on removeStream() or partial addStream() rollback', async () => {
+    for (const mode of ['throws', 'silent-stuck']) {
+      // --- Part A: removeStream() across 2 peers ---
+      const hub = createFakeWebRtcHub()
+      const bus = createPlaintextMemoryBus()
+      const senderPcs = []
+      let brokenPc = null
+
+      class FlakyRemovePC extends hub.FakeRTCPeerConnection {
+        constructor(cfg) {
+          super(cfg)
+          this._senders = []
+          this._closed = false
+          senderPcs.push(this)
+        }
+        addTrack(track, stream) {
+          const s = super.addTrack(track, stream)
+          this._senders.push(s)
+          return s
+        }
+        getSenders() {
+          return [...this._senders]
+        }
+        removeTrack(sender) {
+          if (this === brokenPc) {
+            if (mode === 'throws') {
+              throw new DOMException('Simulated removeTrack throw', 'InvalidStateError')
+            }
+            // Silent no-op: returns without clearing sender.track!
+            return
+          }
+          if (sender) sender.track = null
+          return super.removeTrack(sender)
+        }
+        close() {
+          this._closed = true
+          return super.close()
+        }
+      }
+
+      const secret = `detach-guard-${mode}`
+      const errors = []
+      const sender = joinRoom(`detach-guard-${mode}`, {
+        password: secret,
+        RTCPeerConnection: FlakyRemovePC,
+        signaling: bus.signaling()
+      })
+      sender.onError((e) => errors.push(e))
+      const peer1 = joinRoom(`detach-guard-${mode}`, {
+        password: secret,
+        RTCPeerConnection: hub.FakeRTCPeerConnection,
+        signaling: bus.signaling()
+      })
+      const peer2 = joinRoom(`detach-guard-${mode}`, {
+        password: secret,
+        RTCPeerConnection: hub.FakeRTCPeerConnection,
+        signaling: bus.signaling()
+      })
+
+      try {
+        await waitFor(
+          () =>
+            sender.peers.includes(peer1.id) &&
+            sender.peers.includes(peer2.id) &&
+            peer1.peers.includes(sender.id) &&
+            peer2.peers.includes(sender.id)
+        )
+        const stream = makeFakeStream(`s-detach-${mode}`, 'audio')
+        sender.addStream(stream)
+        const pairs = senderPcs
+          .map((pc) => ({ pc, sender: pc._senders.find((s) => s.track === stream.getTracks()[0]) }))
+          .filter((x) => x.sender)
+        assert.equal(pairs.length, 2)
+
+        // Break removeTrack on the first PC; the second PC must still be detached cleanly
+        brokenPc = pairs[0].pc
+        sender.removeStream(stream)
+
+        assert.equal(
+          pairs[0].pc._closed,
+          true,
+          `[${mode}] affected PC must close when removeTrack fails during removeStream()`
+        )
+        assert.equal(
+          pairs[1].pc._closed,
+          false,
+          `[${mode}] healthy peer PC must remain open during removeStream()`
+        )
+        assert.equal(
+          pairs[1].sender.track,
+          null,
+          `[${mode}] healthy peer sender must be detached cleanly`
+        )
+        assert.ok(
+          errors.some((e) => e.code === 'media-error'),
+          `[${mode}] must emit media-error when closing affected PeerLink`
+        )
+      } finally {
+        sender.leave()
+        peer1.leave()
+        peer2.leave()
+      }
+
+      // --- Part B: partial addStream() rollback across 3 peers ---
+      const hub2 = createFakeWebRtcHub()
+      const bus2 = createPlaintextMemoryBus()
+      const attachOrder = []
+
+      class FlakyRollbackPC extends hub2.FakeRTCPeerConnection {
+        constructor(cfg) {
+          super(cfg)
+          this._senders = []
+          this._closed = false
+        }
+        addTrack(track, stream) {
+          attachOrder.push(this)
+          if (attachOrder.length === 3) {
+            throw new DOMException('Simulated addTrack failure on 3rd peer', 'InvalidAccessError')
+          }
+          const s = super.addTrack(track, stream)
+          this._senders.push(s)
+          return s
+        }
+        getSenders() {
+          return [...this._senders]
+        }
+        removeTrack(sender) {
+          if (this === attachOrder[0]) {
+            if (mode === 'throws') {
+              throw new DOMException('Simulated rollback removeTrack throw', 'InvalidStateError')
+            }
+            return
+          }
+          if (sender) sender.track = null
+          return super.removeTrack(sender)
+        }
+        close() {
+          this._closed = true
+          return super.close()
+        }
+      }
+
+      const secret2 = `rb-guard-${mode}`
+      const sender2 = joinRoom(`rb-guard-${mode}`, {
+        password: secret2,
+        RTCPeerConnection: FlakyRollbackPC,
+        signaling: bus2.signaling()
+      })
+      const p1 = joinRoom(`rb-guard-${mode}`, {
+        password: secret2,
+        RTCPeerConnection: hub2.FakeRTCPeerConnection,
+        signaling: bus2.signaling()
+      })
+      const p2 = joinRoom(`rb-guard-${mode}`, {
+        password: secret2,
+        RTCPeerConnection: hub2.FakeRTCPeerConnection,
+        signaling: bus2.signaling()
+      })
+      const p3 = joinRoom(`rb-guard-${mode}`, {
+        password: secret2,
+        RTCPeerConnection: hub2.FakeRTCPeerConnection,
+        signaling: bus2.signaling()
+      })
+
+      try {
+        await waitFor(
+          () =>
+            sender2.peers.includes(p1.id) &&
+            sender2.peers.includes(p2.id) &&
+            sender2.peers.includes(p3.id) &&
+            p1.peers.includes(sender2.id) &&
+            p2.peers.includes(sender2.id) &&
+            p3.peers.includes(sender2.id)
+        )
+
+        const stream2 = makeFakeStream(`s-rb-${mode}`, 'audio')
+        assert.throws(() => sender2.addStream(stream2), /Simulated addTrack failure/)
+        assert.equal(attachOrder.length, 3)
+
+        assert.equal(
+          attachOrder[0]._closed,
+          true,
+          `[${mode}] first peer PC must close when rollback removeTrack fails`
+        )
+        assert.equal(
+          attachOrder[1]._closed,
+          false,
+          `[${mode}] second healthy peer PC must stay open after rollback`
+        )
+        assert.ok(
+          attachOrder[1]._senders.every((s) => s.track === null),
+          `[${mode}] second healthy peer must finish rollback cleanly`
+        )
+      } finally {
+        sender2.leave()
+        p1.leave()
+        p2.leave()
+        p3.leave()
+      }
+
+      // --- Part C: single-peer multi-track partial addStream() rollback failure ---
+      const hub3 = createFakeWebRtcHub()
+      const bus3 = createPlaintextMemoryBus()
+      const pcs3 = []
+      class FlakySingleRollbackPC extends hub3.FakeRTCPeerConnection {
+        constructor(cfg) {
+          super(cfg)
+          this._senders = []
+          this._closed = false
+          pcs3.push(this)
+        }
+        addTrack(track, stream) {
+          if (this._senders.length === 1) {
+            throw new DOMException('Simulated 2nd-track addTrack failure', 'InvalidAccessError')
+          }
+          const s = super.addTrack(track, stream)
+          this._senders.push(s)
+          return s
+        }
+        getSenders() {
+          return [...this._senders]
+        }
+        removeTrack(sender) {
+          if (mode === 'throws') {
+            throw new DOMException('Simulated single-peer rollback throw', 'InvalidStateError')
+          }
+          return
+        }
+        close() {
+          this._closed = true
+          return super.close()
+        }
+      }
+      const secret3 = `rb-single-${mode}`
+      const sender3 = joinRoom(`rb-single-${mode}`, {
+        password: secret3,
+        RTCPeerConnection: FlakySingleRollbackPC,
+        signaling: bus3.signaling()
+      })
+      const pSingle = joinRoom(`rb-single-${mode}`, {
+        password: secret3,
+        RTCPeerConnection: hub3.FakeRTCPeerConnection,
+        signaling: bus3.signaling()
+      })
+      try {
+        await waitFor(
+          () => sender3.peers.includes(pSingle.id) && pSingle.peers.includes(sender3.id)
+        )
+        const t1 = { id: `m1-${mode}`, kind: 'audio', stop() {} }
+        const t2 = { id: `m2-${mode}`, kind: 'video', stop() {} }
+        const multiStream = { id: `s-multi-${mode}`, getTracks: () => [t1, t2] }
+        assert.throws(() => sender3.addStream(multiStream), /Simulated 2nd-track addTrack failure/)
+        const livePc = pcs3.find((pc) => pc._senders.length === 1)
+        assert.ok(livePc, `[${mode}] expected PC that attached first track`)
+        assert.equal(
+          livePc._closed,
+          true,
+          `[${mode}] PC must close when rolling back track 1 fails after track 2 throws`
+        )
+      } finally {
+        sender3.leave()
+        pSingle.leave()
+      }
+    }
+  })
+
+  it('halts remaining unintended track after rollbackAll exhausts maxConvergencePasses and keeps stream intact when replaceStreamTrack addTrack() throws', async () => {
+    // --- Part A: rollbackAll hits 16-pass limit because non-standard replaceTrack() resolves without updating sender.track ---
+    const hub = createFakeWebRtcHub()
+    const bus = createPlaintextMemoryBus()
+    const senderPcs = []
+
+    class TrackedPC extends hub.FakeRTCPeerConnection {
+      constructor(cfg) {
+        super(cfg)
+        this._senders = []
+        senderPcs.push(this)
+      }
+      addTrack(track, stream) {
+        const s = super.addTrack(track, stream)
+        this._senders.push(s)
+        return s
+      }
+      getSenders() {
+        return [...this._senders]
+      }
+      removeTrack(sender) {
+        if (sender) sender.track = null
+        return super.removeTrack(sender)
+      }
+    }
+
+    const secret = 'rb-limit-secret'
+    const sender = joinRoom('rb-limit-room', {
+      password: secret,
+      RTCPeerConnection: TrackedPC,
+      signaling: bus.signaling()
+    })
+    const peer1 = joinRoom('rb-limit-room', {
+      password: secret,
+      RTCPeerConnection: hub.FakeRTCPeerConnection,
+      signaling: bus.signaling()
+    })
+    const peer2 = joinRoom('rb-limit-room', {
+      password: secret,
+      RTCPeerConnection: hub.FakeRTCPeerConnection,
+      signaling: bus.signaling()
+    })
+
+    try {
+      await waitFor(
+        () =>
+          sender.peers.includes(peer1.id) &&
+          sender.peers.includes(peer2.id) &&
+          peer1.peers.includes(sender.id) &&
+          peer2.peers.includes(sender.id)
+      )
+      const tA = { id: 'lim-A', kind: 'audio', stop() {} }
+      const tB = { id: 'lim-B', kind: 'audio', stop() {} }
+      const stream = makeFakeStream('s-limit', 'audio')
+      stream.removeTrack(stream.getTracks()[0])
+      stream.addTrack(tA)
+      sender.addStream(stream)
+
+      const senders = senderPcs.map((pc) => pc._senders.find((s) => s.track === tA)).filter(Boolean)
+      assert.equal(senders.length, 2)
+
+      // Sender 0 swaps A -> B, then on rollback B -> A resolves silently WITHOUT restoring sender.track!
+      const orig0 = senders[0].replaceTrack.bind(senders[0])
+      let rollbackCalls = 0
+      senders[0].replaceTrack = async (next) => {
+        if (next === tA) {
+          rollbackCalls++
+          return // silently leaves sender.track === tB!
+        }
+        return orig0(next)
+      }
+      // Sender 1 fails A -> B
+      senders[1].replaceTrack = async () => {
+        throw new DOMException('Peer 2 failed A -> B', 'InvalidModificationError')
+      }
+
+      let caught = null
+      try {
+        await sender.replaceStreamTrack(stream, tA, tB)
+      } catch (err) {
+        caught = err
+      }
+      assert.equal(rollbackCalls, 16, 'rollback must run up to maxConvergencePasses')
+      assert.ok(caught instanceof AggregateError, 'exhausted rollback must reject AggregateError')
+      assert.equal(
+        senders[0].track,
+        null,
+        'post-limit sweep must halt any sender still holding newTrack before Promise settles'
+      )
+      assert.equal(senders[1].track, tA, 'unaffected peer stays on oldTrack')
+      assert.deepEqual(stream.getTracks(), [tA], 'local stream stays on oldTrack')
+    } finally {
+      sender.leave()
+      peer1.leave()
+      peer2.leave()
+    }
+
+    // --- Part B: invalid replacement track / throwing stream.addTrack() never empties local MediaStream ---
+    const soloBus = createPlaintextMemoryBus()
+    const solo = joinRoom('solo-invalid-track', {
+      password: 'solo-secret',
+      RTCPeerConnection: hub.FakeRTCPeerConnection,
+      signaling: soloBus.signaling()
+    })
+    try {
+      const realTrack = { id: 'real-audio', kind: 'audio', _validTrack: true, stop() {} }
+      const tracks = [realTrack]
+      const strictStream = {
+        id: 'strict-stream',
+        getTracks: () => [...tracks],
+        addTrack(t) {
+          if (!t?._validTrack) {
+            throw new TypeError(
+              "Failed to execute 'addTrack' on 'MediaStream': parameter 1 is not of type 'MediaStreamTrack'."
+            )
+          }
+          if (!tracks.includes(t)) tracks.push(t)
+        },
+        removeTrack(t) {
+          const i = tracks.indexOf(t)
+          if (i >= 0) tracks.splice(i, 1)
+        }
+      }
+      solo.addStream(strictStream)
+      await assert.rejects(
+        () => solo.replaceStreamTrack(strictStream, realTrack, { kind: 'audio' }),
+        TypeError
+      )
+      assert.deepEqual(
+        strictStream.getTracks(),
+        [realTrack],
+        'failed replaceStreamTrack must leave original track intact in local stream'
+      )
+    } finally {
+      solo.leave()
     }
   })
 })
