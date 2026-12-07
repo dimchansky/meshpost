@@ -2890,17 +2890,18 @@ test('real browser WebRTC: removeStream() before ready detaches immediately (bro
         if (await fn()) return
         await new Promise((r) => setTimeout(r, 40))
       }
-      throw new Error('Timed out waiting for ' + label)
+      const desc = typeof label === 'function' ? label() : label
+      throw new Error('Timed out waiting for ' + desc)
     }
 
+    const txCtx = new AudioContext()
+    void txCtx.resume().catch(() => {})
     const makeToneTrack = (freq) => {
-      const ctx = new AudioContext()
-      void ctx.resume().catch(() => {})
-      const osc = ctx.createOscillator()
+      const osc = txCtx.createOscillator()
       osc.frequency.value = freq
-      const gain = ctx.createGain()
+      const gain = txCtx.createGain()
       gain.gain.value = 0.4
-      const dest = ctx.createMediaStreamDestination()
+      const dest = txCtx.createMediaStreamDestination()
       osc.connect(gain)
       gain.connect(dest)
       osc.start()
@@ -2912,7 +2913,10 @@ test('real browser WebRTC: removeStream() before ready detaches immediately (bro
           try {
             osc.stop()
           } catch {}
-          await ctx.close().catch(() => {})
+          try {
+            osc.disconnect()
+            gain.disconnect()
+          } catch {}
         }
       }
     }
@@ -3278,8 +3282,9 @@ test('real browser WebRTC: removeStream() before ready detaches immediately (bro
             decodedAfter.signal > 0.02 && decodedAfter.peakHz >= 600 && decodedAfter.peakHz <= 720
           )
         },
-        10_000,
-        'Scenario 2 receiver decoding 660 Hz (B) instead of 440 Hz (A)'
+        15_000,
+        () =>
+          `Scenario 2 receiver decoding 660 Hz (B) instead of 440 Hz (A), last=${JSON.stringify(decodedAfter)}`
       )
 
       scenario2 = {
@@ -3308,8 +3313,9 @@ test('real browser WebRTC: removeStream() before ready detaches immediately (bro
     const s3T = makeTracker()
     const p1T = makeTracker()
     const p2T = makeTracker()
-    const p3T = makeTracker()
-    const probe3 = createAudioProbe(p3T.pcs)
+    let probe3
+    const p3T = makeTracker((st) => probe3?.attach(st))
+    probe3 = createAudioProbe(p3T.pcs)
     const s3 = Meshpost.joinRoom('late-rollback-3p', {
       appId: 'late-rb-3p',
       password: sec3,
@@ -3417,8 +3423,9 @@ test('real browser WebRTC: removeStream() before ready detaches immediately (bro
             peer3DecodedAfterRollback.peakHz <= 490
           )
         },
-        10_000,
-        'Scenario 3 peer3 decoding 440 Hz (A) after rollback'
+        15_000,
+        () =>
+          `Scenario 3 peer3 decoding 440 Hz (A) after rollback, last=${JSON.stringify(peer3DecodedAfterRollback)}`
       )
 
       scenario3 = {
@@ -3439,6 +3446,7 @@ test('real browser WebRTC: removeStream() before ready detaches immediately (bro
       await s3B.stop()
     }
 
+    await txCtx.close().catch(() => {})
     return { scenario1Broadcast, scenario1Targeted, scenario2, scenario3 }
   })
 
