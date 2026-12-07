@@ -2566,4 +2566,127 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
       sender.leave()
     }
   })
+
+  it('serializes concurrent replaceStreamTrack(), rejects stale oldTrack, and halts unintended track with AggregateError when rollback fails', async () => {
+    const hub = createFakeWebRtcHub()
+    const bus = createPlaintextMemoryBus()
+    const senderPcs = []
+    class TrackedFakePC extends hub.FakeRTCPeerConnection {
+      constructor(cfg) {
+        super(cfg)
+        this._senders = []
+        senderPcs.push(this)
+      }
+      addTrack(track, stream) {
+        const s = super.addTrack(track, stream)
+        this._senders.push(s)
+        return s
+      }
+      removeTrack(sender) {
+        if (sender) sender.track = null
+        return super.removeTrack(sender)
+      }
+    }
+
+    const secret = 'replace-edge-unit-secret'
+    const sender = joinRoom('replace-edge-unit', {
+      password: secret,
+      RTCPeerConnection: TrackedFakePC,
+      signaling: bus.signaling()
+    })
+    const peer1 = joinRoom('replace-edge-unit', {
+      password: secret,
+      RTCPeerConnection: hub.FakeRTCPeerConnection,
+      signaling: bus.signaling()
+    })
+    const peer2 = joinRoom('replace-edge-unit', {
+      password: secret,
+      RTCPeerConnection: hub.FakeRTCPeerConnection,
+      signaling: bus.signaling()
+    })
+
+    try {
+      await waitFor(
+        () =>
+          sender.peers.includes(peer1.id) &&
+          sender.peers.includes(peer2.id) &&
+          peer1.peers.includes(sender.id) &&
+          peer2.peers.includes(sender.id)
+      )
+
+      const tA = { id: 'tA', kind: 'audio', stop() {} }
+      const tB = { id: 'tB', kind: 'audio', stop() {} }
+      const tC = { id: 'tC', kind: 'audio', stop() {} }
+      const tD = { id: 'tD', kind: 'audio', stop() {} }
+      const stream = makeFakeStream('s-main', 'audio')
+      stream.removeTrack(stream.getTracks()[0])
+      stream.addTrack(tA)
+
+      sender.addStream(stream)
+      const activeSenders = senderPcs.flatMap((pc) => pc._senders.filter((s) => s.track === tA))
+      assert.equal(activeSenders.length, 2)
+
+      // 1. Concurrent A -> B and A -> C: first resolves, second rejects with stale-track error
+      const [resAB, resAC] = await Promise.allSettled([
+        sender.replaceStreamTrack(stream, tA, tB),
+        sender.replaceStreamTrack(stream, tA, tC)
+      ])
+      assert.equal(resAB.status, 'fulfilled')
+      assert.equal(resAC.status, 'rejected')
+      assert.match(String(resAC.reason), /not present in this stream/i)
+      assert.deepEqual(stream.getTracks(), [tB])
+      assert.deepEqual(
+        activeSenders.map((s) => s.track),
+        [tB, tB]
+      )
+
+      // 2. Sequential stale A -> C also rejects cleanly
+      await assert.rejects(
+        () => sender.replaceStreamTrack(stream, tA, tC),
+        /not present in this stream/i
+      )
+      assert.deepEqual(stream.getTracks(), [tB])
+
+      // 3. Double failure (B -> D): sender[0] succeeds then fails rollback D -> B; sender[1] fails B -> D
+      const orig0 = activeSenders[0].replaceTrack.bind(activeSenders[0])
+      const orig1 = activeSenders[1].replaceTrack.bind(activeSenders[1])
+      activeSenders[0].replaceTrack = async (next) => {
+        if (next === tB) {
+          throw new DOMException('Rollback failed on peer 1', 'InvalidStateError')
+        }
+        return orig0(next)
+      }
+      activeSenders[1].replaceTrack = async (next) => {
+        if (next === tD) {
+          throw new DOMException('Initial replace failed on peer 2', 'InvalidModificationError')
+        }
+        return orig1(next)
+      }
+
+      let caught = null
+      try {
+        await sender.replaceStreamTrack(stream, tB, tD)
+      } catch (err) {
+        caught = err
+      }
+      assert.ok(caught instanceof AggregateError, 'double failure must throw AggregateError')
+      assert.equal(caught.errors.length, 2)
+      assert.deepEqual(caught.errors.map((e) => e.name).sort(), [
+        'InvalidModificationError',
+        'InvalidStateError'
+      ])
+      // Local stream stays on tB; sender[0] halted (null, NOT tD!); sender[1] stays on tB
+      assert.deepEqual(stream.getTracks(), [tB])
+      assert.equal(
+        activeSenders[0].track,
+        null,
+        'failed rollback sender must be halted (not left on tD)'
+      )
+      assert.equal(activeSenders[1].track, tB, 'other peer sender must remain on tB')
+    } finally {
+      sender.leave()
+      peer1.leave()
+      peer2.leave()
+    }
+  })
 })

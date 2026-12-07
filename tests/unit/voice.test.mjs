@@ -317,6 +317,71 @@ describe('LocalMic: fallback, coalescing, iOS audioSession, and switchDevice rac
     assert.equal(analyserRebinds.length, rebindsBefore, 'analyser must not rebind to failed track')
     mic.close(false)
   })
+
+  it('applies setMuted(true) and setMuted(false) immediately to in-flight switchDevice() replacement tracks', async () => {
+    const { room } = makeRoomWithMedia()
+    const t0 = makeFakeTrack('t0', 'mic-0')
+    const t1 = makeFakeTrack('t1', 'mic-1')
+    const t2 = makeFakeTrack('t2', 'mic-2')
+    let releaseSwap = null
+    let swapEntered = null
+
+    room.replaceStreamTrack = async (stream, oldTrack, newTrack) => {
+      swapEntered?.()
+      await new Promise((r) => (releaseSwap = r))
+      stream.removeTrack(oldTrack)
+      stream.addTrack(newTrack)
+    }
+
+    const mic = createLocalMic({
+      room,
+      baseConstraints: defaultAudioConstraints,
+      initialDeviceId: 'mic-0',
+      initialDeviceExact: true,
+      fallbackToDefaultOnNotFound: false,
+      targetPeer: undefined,
+      streamTag: 'voice',
+      audio: {
+        async getUserMedia(c) {
+          const id = c.audio?.deviceId?.exact
+          if (id === 'mic-1') return makeFakeStream('s-1', t1)
+          if (id === 'mic-2') return makeFakeStream('s-2', t2)
+          return makeFakeStream('s-0', t0)
+        },
+        getAudioSession: () => null
+      },
+      onLocalStream() {},
+      onChange() {}
+    })
+
+    // 1. Mute during in-flight live switchDevice('mic-1')
+    assert.equal(await mic.startMic(), 'live')
+    let enteredP = new Promise((r) => (swapEntered = r))
+    const pMuteSwap = mic.switchDevice('mic-1')
+    await enteredP
+    assert.equal(t1.enabled, true)
+    mic.setMuted(true)
+    assert.equal(t0.enabled, false, 'outgoing track must be muted immediately')
+    assert.equal(t1.enabled, false, 'in-flight replacement track must be muted immediately')
+    releaseSwap()
+    assert.equal(await pMuteSwap, 'muted')
+    assert.equal(mic.status, 'muted')
+    assert.equal(t1.enabled, false, 'new track must remain muted after switchDevice completes')
+
+    // 2. Reverse race: unmute during in-flight muted switchDevice('mic-2')
+    enteredP = new Promise((r) => (swapEntered = r))
+    const pUnmuteSwap = mic.switchDevice('mic-2')
+    await enteredP
+    assert.equal(t2.enabled, false)
+    mic.setMuted(false)
+    assert.equal(t1.enabled, true, 'outgoing track must be unmuted immediately')
+    assert.equal(t2.enabled, true, 'in-flight replacement track must be unmuted immediately')
+    releaseSwap()
+    assert.equal(await pUnmuteSwap, 'live')
+    assert.equal(mic.status, 'live')
+    assert.equal(t2.enabled, true, 'new track must remain enabled after switchDevice completes')
+    mic.close(false)
+  })
 })
 
 describe('RemoteAudio: tag filtering, autoplay unlock, per-peer mixer, and speaking meter', () => {

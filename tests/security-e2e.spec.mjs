@@ -2208,3 +2208,625 @@ test('real browser WebRTC: addStream() ignores empty MediaStreams for both broad
   expect(result.senderTracksAfterExplicitAdd).toEqual([result.broadcastTrackId])
   expect(result.lateAudioBytesAfterExplicitAdd).toBeGreaterThan(0)
 })
+
+test('real browser WebRTC: voice.setMuted(true/false) during in-flight switchDevice() mutes/unmutes the new source immediately (verified on decoded remote audio)', async ({
+  context
+}) => {
+  const page = await context.newPage()
+  await page.goto(origin)
+  await page.addScriptTag({ content: library })
+
+  const result = await page.evaluate(async () => {
+    const waitFor = async (fn, ms = 15_000, label = 'condition') => {
+      const deadline = Date.now() + ms
+      while (Date.now() < deadline) {
+        if (await fn()) return
+        await new Promise((r) => setTimeout(r, 40))
+      }
+      throw new Error('Timed out waiting for ' + label)
+    }
+
+    const members = new Map()
+    const broadcast = () => {
+      const ids = [...members.keys()]
+      for (const [self, d] of members) d.roster(ids.filter((id) => id !== self))
+    }
+    const sig = () => (d) => {
+      members.set(d.self, d)
+      queueMicrotask(() => {
+        if (!members.has(d.self)) return
+        d.status('online')
+        broadcast()
+      })
+      return {
+        trickle: true,
+        send(to, s) {
+          members.get(to)?.receive(d.self, s)
+          return true
+        },
+        close() {
+          members.delete(d.self)
+          broadcast()
+        }
+      }
+    }
+
+    const makeToneStream = (freq) => {
+      const ctx = new AudioContext()
+      void ctx.resume().catch(() => {})
+      const osc = ctx.createOscillator()
+      osc.frequency.value = freq
+      const gain = ctx.createGain()
+      gain.gain.value = 0.4
+      const dest = ctx.createMediaStreamDestination()
+      osc.connect(gain)
+      gain.connect(dest)
+      osc.start()
+      const track = dest.stream.getAudioTracks()[0]
+      return {
+        stream: dest.stream,
+        track,
+        stop: async () => {
+          track.stop()
+          try {
+            osc.stop()
+          } catch {}
+          await ctx.close().catch(() => {})
+        }
+      }
+    }
+
+    const senderPcs = []
+    class TrackedPC extends RTCPeerConnection {
+      constructor(cfg) {
+        super(cfg)
+        senderPcs.push(this)
+      }
+    }
+
+    const secret = Meshpost.generateRoomSecret()
+    const senderRoom = Meshpost.joinRoom('voice-mute-race', {
+      appId: 'voice-mute-race-app',
+      password: secret,
+      signaling: sig(),
+      RTCPeerConnection: TrackedPC,
+      rtcConfig: { iceServers: [] }
+    })
+    const receiverRoom = Meshpost.joinRoom('voice-mute-race', {
+      appId: 'voice-mute-race-app',
+      password: secret,
+      signaling: sig(),
+      rtcConfig: { iceServers: [] }
+    })
+
+    // Decode incoming WebRTC audio on receiver via AudioContext + AnalyserNode (+ muted <audio> sink for Chromium)
+    const rxAudioCtx = new AudioContext()
+    void rxAudioCtx.resume().catch(() => {})
+    const analyser = rxAudioCtx.createAnalyser()
+    analyser.fftSize = 4096
+    const rxAudioEl = document.createElement('audio')
+    rxAudioEl.muted = true
+    rxAudioEl.autoplay = true
+    rxAudioEl.hidden = true
+    document.body.appendChild(rxAudioEl)
+
+    let rxConnected = false
+    receiverRoom.onPeerStream((_peerId, stream) => {
+      if (rxConnected || stream.getAudioTracks().length === 0) return
+      rxConnected = true
+      rxAudioEl.srcObject = stream
+      void rxAudioEl.play().catch(() => {})
+      const src = rxAudioCtx.createMediaStreamSource(stream)
+      src.connect(analyser)
+    })
+
+    const measureDecodedAudio = async (durationMs = 300) => {
+      const timeBuf = new Float32Array(analyser.fftSize)
+      const freqBuf = new Float32Array(analyser.frequencyBinCount)
+      let maxRms = 0
+      let bestPeakHz = 0
+      let bestPeakDb = -Infinity
+      const end = Date.now() + durationMs
+      while (Date.now() < end) {
+        analyser.getFloatTimeDomainData(timeBuf)
+        let sumSq = 0
+        for (let i = 0; i < timeBuf.length; i++) sumSq += timeBuf[i] * timeBuf[i]
+        const rms = Math.sqrt(sumSq / timeBuf.length)
+        if (rms > maxRms) {
+          maxRms = rms
+          analyser.getFloatFrequencyData(freqBuf)
+          let maxBin = 0
+          let maxDb = -Infinity
+          for (let b = 1; b < freqBuf.length; b++) {
+            if (freqBuf[b] > maxDb) {
+              maxDb = freqBuf[b]
+              maxBin = b
+            }
+          }
+          if (maxDb > bestPeakDb) {
+            bestPeakDb = maxDb
+            bestPeakHz = Math.round((maxBin * rxAudioCtx.sampleRate) / analyser.fftSize)
+          }
+        }
+        await new Promise((r) => setTimeout(r, 30))
+      }
+      return { maxRms: Number(maxRms.toFixed(4)), peakHz: bestPeakHz }
+    }
+
+    const tones = {
+      'mic-440': makeToneStream(440),
+      'mic-660': makeToneStream(660),
+      'mic-880': makeToneStream(880)
+    }
+
+    const origMediaDevices = navigator.mediaDevices
+    const origGetUserMedia = origMediaDevices?.getUserMedia?.bind(origMediaDevices)
+    const fakeGetUserMedia = async (constraints) => {
+      const devId =
+        constraints?.audio?.deviceId?.exact ?? constraints?.audio?.deviceId?.ideal ?? 'mic-440'
+      const entry = tones[devId] ?? tones['mic-440']
+      return entry.stream
+    }
+    if (origMediaDevices) {
+      Object.defineProperty(origMediaDevices, 'getUserMedia', {
+        configurable: true,
+        writable: true,
+        value: fakeGetUserMedia
+      })
+    } else {
+      Object.defineProperty(navigator, 'mediaDevices', {
+        configurable: true,
+        value: { getUserMedia: fakeGetUserMedia }
+      })
+    }
+
+    const voice = Meshpost.createVoice(senderRoom, {
+      deviceId: 'mic-440',
+      speakingDetection: false,
+      autoUnlock: false
+    })
+
+    try {
+      await waitFor(
+        () =>
+          senderRoom.peers.includes(receiverRoom.id) && receiverRoom.peers.includes(senderRoom.id),
+        15_000,
+        'voice-mute-race connect'
+      )
+
+      await voice.startMic()
+      await waitFor(() => rxConnected, 15_000, 'receiver audio stream')
+
+      // Wait until initial 440 Hz tone is decoded on receiver
+      let initialAudio = { maxRms: 0, peakHz: 0 }
+      await waitFor(
+        async () => {
+          initialAudio = await measureDecodedAudio(120)
+          return initialAudio.maxRms > 0.02
+        },
+        10_000,
+        'initial 440 Hz decoded audio'
+      )
+
+      // Gate active audio sender's replaceTrack to hit the switchDevice() race window deterministically
+      const audioSender = senderPcs
+        .filter((pc) => pc.connectionState !== 'closed')
+        .flatMap((pc) => pc.getSenders())
+        .find((s) => s.track === tones['mic-440'].track)
+      if (!audioSender) throw new Error('Active audio sender not found')
+      const origReplaceTrack = audioSender.replaceTrack.bind(audioSender)
+      let gateActive = false
+      let notifyGateHit = null
+      let releaseGate = null
+      audioSender.replaceTrack = async (nextTrack) => {
+        if (gateActive) {
+          gateActive = false
+          notifyGateHit?.()
+          await new Promise((r) => (releaseGate = r))
+        }
+        return origReplaceTrack(nextTrack)
+      }
+
+      // --- Race 1: setMuted(true) DURING in-flight switchDevice('mic-660') ---
+      gateActive = true
+      let gateHitP = new Promise((r) => (notifyGateHit = r))
+      const muteSwapP = voice.switchDevice('mic-660')
+      await gateHitP
+      voice.setMuted(true)
+      const track660EnabledDuringSwap = tones['mic-660'].track.enabled
+      releaseGate()
+      const statusAfterMuteSwap = await muteSwapP
+      const snapshotAfterMuteSwap = voice.getSnapshot()
+      const senderTrackAfterMuteSwap = audioSender.track === tones['mic-660'].track
+      const senderEnabledAfterMuteSwap = audioSender.track?.enabled ?? null
+
+      // Drain audio pipeline, then verify receiver decodes SILENCE (zero 660 Hz leakage)
+      await new Promise((r) => setTimeout(r, 450))
+      const mutedDecoded = await measureDecodedAudio(350)
+
+      // --- Positive control: unmuting the EXACT same 660 Hz track produces audible 660 Hz tone ---
+      voice.setMuted(false)
+      let unmutedControlDecoded = { maxRms: 0, peakHz: 0 }
+      await waitFor(
+        async () => {
+          unmutedControlDecoded = await measureDecodedAudio(150)
+          return unmutedControlDecoded.maxRms > 0.02
+        },
+        10_000,
+        'positive control 660 Hz decoded audio'
+      )
+
+      // --- Race 2 (reverse): start muted, call setMuted(false) DURING in-flight switchDevice('mic-880') ---
+      voice.setMuted(true)
+      await new Promise((r) => setTimeout(r, 350))
+      gateActive = true
+      gateHitP = new Promise((r) => (notifyGateHit = r))
+      const unmuteSwapP = voice.switchDevice('mic-880')
+      await gateHitP
+      voice.setMuted(false)
+      const track880EnabledDuringSwap = tones['mic-880'].track.enabled
+      releaseGate()
+      const statusAfterUnmuteSwap = await unmuteSwapP
+      const snapshotAfterUnmuteSwap = voice.getSnapshot()
+      const senderTrackAfterUnmuteSwap = audioSender.track === tones['mic-880'].track
+      const senderEnabledAfterUnmuteSwap = audioSender.track?.enabled ?? null
+
+      let reverseUnmuteDecoded = { maxRms: 0, peakHz: 0 }
+      await waitFor(
+        async () => {
+          reverseUnmuteDecoded = await measureDecodedAudio(150)
+          return reverseUnmuteDecoded.maxRms > 0.02
+        },
+        10_000,
+        'reverse unmute 880 Hz decoded audio'
+      )
+
+      return {
+        initialAudio,
+        muteRace: {
+          track660EnabledDuringSwap,
+          statusAfterMuteSwap,
+          snapshotMicStatus: snapshotAfterMuteSwap.micStatus,
+          senderTrackAfterMuteSwap,
+          senderEnabledAfterMuteSwap,
+          mutedDecoded
+        },
+        positiveControl660: unmutedControlDecoded,
+        unmuteRace: {
+          track880EnabledDuringSwap,
+          statusAfterUnmuteSwap,
+          snapshotMicStatus: snapshotAfterUnmuteSwap.micStatus,
+          senderTrackAfterUnmuteSwap,
+          senderEnabledAfterUnmuteSwap,
+          reverseUnmuteDecoded
+        }
+      }
+    } finally {
+      voice.close()
+      senderRoom.leave()
+      receiverRoom.leave()
+      rxAudioEl.remove()
+      await rxAudioCtx.close().catch(() => {})
+      for (const t of Object.values(tones)) await t.stop()
+      if (origMediaDevices && origGetUserMedia) {
+        Object.defineProperty(origMediaDevices, 'getUserMedia', {
+          configurable: true,
+          writable: true,
+          value: origGetUserMedia
+        })
+      }
+    }
+  })
+
+  // Initial audible 440 Hz check
+  expect(result.initialAudio.maxRms).toBeGreaterThan(0.02)
+  // Race 1: mute during switchDevice -> new track immediately muted, receiver hears silence
+  expect(result.muteRace.track660EnabledDuringSwap).toBe(false)
+  expect(result.muteRace.statusAfterMuteSwap).toBe('muted')
+  expect(result.muteRace.snapshotMicStatus).toBe('muted')
+  expect(result.muteRace.senderTrackAfterMuteSwap).toBe(true)
+  expect(result.muteRace.senderEnabledAfterMuteSwap).toBe(false)
+  expect(result.muteRace.mutedDecoded.maxRms).toBeLessThan(0.005)
+  // Positive control: unmuting that exact 660 Hz track produces audible tone on receiver
+  expect(result.positiveControl660.maxRms).toBeGreaterThan(0.02)
+  // Race 2: unmute during muted switchDevice -> new track immediately enabled, receiver hears 880 Hz
+  expect(result.unmuteRace.track880EnabledDuringSwap).toBe(true)
+  expect(result.unmuteRace.statusAfterUnmuteSwap).toBe('live')
+  expect(result.unmuteRace.snapshotMicStatus).toBe('live')
+  expect(result.unmuteRace.senderTrackAfterUnmuteSwap).toBe(true)
+  expect(result.unmuteRace.senderEnabledAfterUnmuteSwap).toBe(true)
+  expect(result.unmuteRace.reverseUnmuteDecoded.maxRms).toBeGreaterThan(0.02)
+})
+
+test('real browser WebRTC: concurrent/stale replaceStreamTrack() never publishes two sources, and double failure halts unintended track with AggregateError', async ({
+  context
+}) => {
+  const page = await context.newPage()
+  await page.goto(origin)
+  await page.addScriptTag({ content: library })
+
+  const result = await page.evaluate(async () => {
+    const waitFor = async (fn, ms = 15_000, label = 'condition') => {
+      const deadline = Date.now() + ms
+      while (Date.now() < deadline) {
+        if (await fn()) return
+        await new Promise((r) => setTimeout(r, 40))
+      }
+      throw new Error('Timed out waiting for ' + label)
+    }
+
+    const members = new Map()
+    const broadcast = () => {
+      const ids = [...members.keys()]
+      for (const [self, d] of members) d.roster(ids.filter((id) => id !== self))
+    }
+    const sig = () => (d) => {
+      members.set(d.self, d)
+      queueMicrotask(() => {
+        if (!members.has(d.self)) return
+        d.status('online')
+        broadcast()
+      })
+      return {
+        trickle: true,
+        send(to, s) {
+          members.get(to)?.receive(d.self, s)
+          return true
+        },
+        close() {
+          members.delete(d.self)
+          broadcast()
+        }
+      }
+    }
+
+    const makeAudioTrack = (freq) => {
+      const ctx = new AudioContext()
+      void ctx.resume().catch(() => {})
+      const osc = ctx.createOscillator()
+      osc.frequency.value = freq
+      const dest = ctx.createMediaStreamDestination()
+      osc.connect(dest)
+      osc.start()
+      const track = dest.stream.getAudioTracks()[0]
+      return {
+        track,
+        stop: async () => {
+          track.stop()
+          try {
+            osc.stop()
+          } catch {}
+          await ctx.close().catch(() => {})
+        }
+      }
+    }
+
+    const sumInboundAudioBytes = async (pcs) => {
+      let total = 0
+      for (const pc of pcs) {
+        if (pc.connectionState === 'closed') continue
+        for (const stat of (await pc.getStats()).values()) {
+          if (
+            stat.type === 'inbound-rtp' &&
+            (stat.kind === 'audio' || stat.mediaType === 'audio')
+          ) {
+            total += stat.bytesReceived ?? 0
+          }
+        }
+      }
+      return total
+    }
+
+    const makeTracker = () => {
+      const pcs = []
+      class TrackedPC extends RTCPeerConnection {
+        constructor(cfg) {
+          super(cfg)
+          pcs.push(this)
+        }
+      }
+      return { pcs, RTCPeerConnection: TrackedPC }
+    }
+
+    // --- Part 1: Concurrent A -> B + A -> C and sequential stale A -> C ---
+    const secret1 = Meshpost.generateRoomSecret()
+    const sTracker = makeTracker()
+    const p1Tracker = makeTracker()
+    const sender = Meshpost.joinRoom('replace-concurrent-room', {
+      appId: 'replace-conc',
+      password: secret1,
+      signaling: sig(),
+      RTCPeerConnection: sTracker.RTCPeerConnection,
+      rtcConfig: { iceServers: [] }
+    })
+    const existingPeer = Meshpost.joinRoom('replace-concurrent-room', {
+      appId: 'replace-conc',
+      password: secret1,
+      signaling: sig(),
+      RTCPeerConnection: p1Tracker.RTCPeerConnection,
+      rtcConfig: { iceServers: [] }
+    })
+
+    const existingStreams = []
+    existingPeer.onPeerStream((_p, s) => existingStreams.push(s))
+
+    const tA = makeAudioTrack(330)
+    const tB = makeAudioTrack(440)
+    const tC = makeAudioTrack(550)
+    const tD = makeAudioTrack(660)
+    const stream = new MediaStream([tA.track])
+    const labelOf = (id) =>
+      id === tA.track.id
+        ? 'A'
+        : id === tB.track.id
+          ? 'B'
+          : id === tC.track.id
+            ? 'C'
+            : id === tD.track.id
+              ? 'D'
+              : id
+
+    let latePeer = null
+    try {
+      await waitFor(
+        () => sender.peers.includes(existingPeer.id) && existingPeer.peers.includes(sender.id),
+        15_000,
+        'concurrent test connect'
+      )
+      sender.addStream(stream)
+      await waitFor(
+        async () => existingStreams.length > 0 && (await sumInboundAudioBytes(p1Tracker.pcs)) > 0,
+        15_000,
+        'existingPeer initial A RTP'
+      )
+
+      // Launch concurrent A -> B and A -> C
+      const [concAB, concAC] = await Promise.allSettled([
+        sender.replaceStreamTrack(stream, tA.track, tB.track),
+        sender.replaceStreamTrack(stream, tA.track, tC.track)
+      ])
+
+      // Also attempt sequential stale A -> C
+      let seqStaleError = null
+      try {
+        await sender.replaceStreamTrack(stream, tA.track, tC.track)
+      } catch (err) {
+        seqStaleError = err?.message ?? String(err)
+      }
+
+      const existingPc = sTracker.pcs.find((pc) => pc.connectionState !== 'closed')
+      const existingSendersAfter = existingPc
+        .getSenders()
+        .map((s) => labelOf(s.track?.id ?? null))
+        .filter(Boolean)
+
+      // Join latePeer and verify it gets the EXACT same single source [B] (never [B, C])
+      const lateTracker = makeTracker()
+      latePeer = Meshpost.joinRoom('replace-concurrent-room', {
+        appId: 'replace-conc',
+        password: secret1,
+        signaling: sig(),
+        RTCPeerConnection: lateTracker.RTCPeerConnection,
+        rtcConfig: { iceServers: [] }
+      })
+      const lateStreams = []
+      latePeer.onPeerStream((_p, s) => lateStreams.push(s))
+      await waitFor(
+        async () =>
+          sender.peers.includes(latePeer.id) &&
+          latePeer.peers.includes(sender.id) &&
+          lateStreams.length > 0 &&
+          (await sumInboundAudioBytes(lateTracker.pcs)) > 0,
+        15_000,
+        'latePeer connect and audio RTP'
+      )
+
+      const latePcOnSender = sTracker.pcs.find(
+        (pc) => pc !== existingPc && pc.connectionState !== 'closed'
+      )
+      const lateSendersOnSender = latePcOnSender
+        .getSenders()
+        .map((s) => labelOf(s.track?.id ?? null))
+        .filter(Boolean)
+
+      const concurrencyRes = {
+        promiseAB: concAB.status,
+        promiseAC:
+          concAC.status === 'rejected' ? `rejected: ${concAC.reason?.message}` : 'fulfilled',
+        sequentialStaleAC: seqStaleError,
+        localStreamTracks: stream.getTracks().map((t) => labelOf(t.id)),
+        existingPeerSenders: existingSendersAfter,
+        latePeerSendersOnSender: lateSendersOnSender,
+        latePeerReceivedAudioTracks: lateStreams.flatMap((s) => s.getAudioTracks()).length
+      }
+
+      // --- Part 2: Double failure (B -> D): existingPc succeeds then fails rollback D -> B; latePc fails B -> D ---
+      const sender1 = existingPc.getSenders().find((s) => s.track === tB.track)
+      const sender2 = latePcOnSender.getSenders().find((s) => s.track === tB.track)
+      if (!sender1 || !sender2) throw new Error('Expected active B senders on both peers')
+
+      const orig1 = sender1.replaceTrack.bind(sender1)
+      const orig2 = sender2.replaceTrack.bind(sender2)
+      sender1.replaceTrack = async (next) => {
+        if (next === tB.track) {
+          throw new DOMException('Simulated rollback failure on peer1', 'InvalidStateError')
+        }
+        return orig1(next)
+      }
+      sender2.replaceTrack = async (next) => {
+        if (next === tD.track) {
+          throw new DOMException('Simulated replace failure on peer2', 'InvalidModificationError')
+        }
+        return orig2(next)
+      }
+
+      let doubleFailInfo = null
+      try {
+        await sender.replaceStreamTrack(stream, tB.track, tD.track)
+      } catch (err) {
+        doubleFailInfo = {
+          isAggregateError: err instanceof AggregateError,
+          errorNames:
+            err instanceof AggregateError
+              ? err.errors.map((e) => e?.name ?? String(e))
+              : [err?.name]
+        }
+      }
+
+      const sender1TrackAfter = labelOf(sender1.track?.id ?? null)
+      const sender2TrackAfter = labelOf(sender2.track?.id ?? null)
+      const peer2BytesBefore = await sumInboundAudioBytes(lateTracker.pcs)
+      await waitFor(
+        async () => (await sumInboundAudioBytes(lateTracker.pcs)) > peer2BytesBefore,
+        10_000,
+        'peer2 continuing on kept track B'
+      )
+      const peer2BytesAfter = await sumInboundAudioBytes(lateTracker.pcs)
+
+      const doubleFailRes = {
+        doubleFailInfo,
+        localStreamTracks: stream.getTracks().map((t) => labelOf(t.id)),
+        sender1TrackAfter,
+        sender2TrackAfter,
+        keptTrackReadyState: tB.track.readyState,
+        unintendedTrackReadyState: tD.track.readyState,
+        peer2BytesBefore,
+        peer2BytesAfter
+      }
+
+      return { concurrencyRes, doubleFailRes }
+    } finally {
+      latePeer?.leave()
+      sender.leave()
+      existingPeer.leave()
+      await tA.stop()
+      await tB.stop()
+      await tC.stop()
+      await tD.stop()
+    }
+  })
+
+  // Part 1: Concurrent/stale replaceStreamTrack
+  expect(result.concurrencyRes.promiseAB).toBe('fulfilled')
+  expect(result.concurrencyRes.promiseAC).toMatch(/rejected:.*not present in this stream/i)
+  expect(result.concurrencyRes.sequentialStaleAC).toMatch(/not present in this stream/i)
+  expect(result.concurrencyRes.localStreamTracks).toEqual(['B'])
+  expect(result.concurrencyRes.existingPeerSenders).toEqual(['B'])
+  expect(result.concurrencyRes.latePeerSendersOnSender).toEqual(['B'])
+  expect(result.concurrencyRes.latePeerReceivedAudioTracks).toBe(1)
+
+  // Part 2: Double failure (replace + rollback fail -> halt unintended track & AggregateError with both errors)
+  expect(result.doubleFailRes.doubleFailInfo?.isAggregateError).toBe(true)
+  expect([...result.doubleFailRes.doubleFailInfo.errorNames].sort()).toEqual([
+    'InvalidModificationError',
+    'InvalidStateError'
+  ])
+  expect(result.doubleFailRes.localStreamTracks).toEqual(['B'])
+  expect(result.doubleFailRes.sender1TrackAfter).toBe(null)
+  expect(result.doubleFailRes.sender2TrackAfter).toBe('B')
+  expect(result.doubleFailRes.keptTrackReadyState).toBe('live')
+  expect(result.doubleFailRes.unintendedTrackReadyState).toBe('live')
+  expect(result.doubleFailRes.peer2BytesAfter).toBeGreaterThan(
+    result.doubleFailRes.peer2BytesBefore
+  )
+})

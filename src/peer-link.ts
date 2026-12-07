@@ -219,6 +219,7 @@ export interface PeerLink {
     newTrack: MediaStreamTrack,
     options?: { readonly silentError?: boolean }
   ): Promise<boolean>
+  haltTrack(stream: MediaStream, track: MediaStreamTrack): boolean
   getRemoteStreams(): Array<[MediaStream, PeerStreamMeta]>
   close(options?: {
     readonly flushLeave?: boolean
@@ -1480,11 +1481,7 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
     async replaceTrack(stream, oldTrack, newTrack, options) {
       const senderList = senders.get(stream)
       if (closed || (requirePeerAuth && !authVerified) || !senderList) return false
-      let targetSender = senderList.find((s) => s.track === oldTrack)
-      if (!targetSender && !senderList.some((s) => s.track === newTrack)) {
-        const sameKind = senderList.filter((s) => s.track?.kind === newTrack.kind)
-        if (sameKind.length === 1) targetSender = sameKind[0]
-      }
+      const targetSender = senderList.find((s) => s.track === oldTrack)
       if (!targetSender) return false
       try {
         await targetSender.replaceTrack(newTrack)
@@ -1494,6 +1491,29 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
         if (!options?.silentError && ready) onMediaError('Failed to replace media track')
         throw error
       }
+    },
+    haltTrack(stream, track) {
+      if (closed) return false
+      const senderList = senders.get(stream)
+      if (!senderList) return false
+      const idx = senderList.findIndex((s) => s.track === track)
+      if (idx < 0) return false
+      const [stuckSender] = senderList.splice(idx, 1)
+      if (senderList.length === 0) {
+        senders.delete(stream)
+        uncommittedAttach.delete(stream)
+        pendingStreamEnds.add(stream.id)
+      }
+      try {
+        pc.removeTrack(stuckSender!)
+      } catch {
+        // Ignore if connection is closing.
+      }
+      if (ready) enqueueRenegotiate()
+      if (ready) {
+        onMediaError('Failed to roll back media track; halted unintended track transmission')
+      }
+      return true
     },
     getRemoteStreams() {
       if (closed || !ready) return []

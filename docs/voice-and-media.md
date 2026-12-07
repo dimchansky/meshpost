@@ -109,9 +109,14 @@ voice.onChange(
 
 micSelect.addEventListener('change', async () => {
   const nextId = micSelect.value || null
-  localStorage.setItem('preferred-mic', nextId ?? '')
   // When 'live' or 'muted', swaps the track via room.replaceStreamTrack() with zero SDP renegotiation.
   await voice.switchDevice(nextId)
+  if (voice.micError) {
+    // Switch failed — restore the selector to the active device and do not overwrite saved preference.
+    micSelect.value = voice.deviceId ?? ''
+    return
+  }
+  localStorage.setItem('preferred-mic', nextId ?? '')
 })
 ```
 

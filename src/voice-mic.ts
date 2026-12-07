@@ -159,6 +159,7 @@ export function createLocalMic(config: LocalMicConfig): LocalMic {
 
   let localStream: MediaStream | null = null
   let localTrackCleanups: Array<() => void> = []
+  const pendingSwapTracks = new Set<MediaStreamTrack>()
   let micEpoch = 0
   let switchEpoch = 0
   let inFlightMic: Promise<MicStatus> | null = null
@@ -209,6 +210,11 @@ export function createLocalMic(config: LocalMicConfig): LocalMic {
     let changed = false
     for (const cleanup of localTrackCleanups) cleanup()
     localTrackCleanups = []
+    for (const track of pendingSwapTracks) {
+      track.enabled = false
+      track.stop()
+    }
+    pendingSwapTracks.clear()
 
     if (localStream) {
       const stream = localStream
@@ -243,6 +249,11 @@ export function createLocalMic(config: LocalMicConfig): LocalMic {
   function bindLocalTrackEnded(stream: MediaStream): void {
     for (const cleanup of localTrackCleanups) cleanup()
     localTrackCleanups = []
+    for (const track of pendingSwapTracks) {
+      track.enabled = false
+      track.stop()
+    }
+    pendingSwapTracks.clear()
     const onTrackEnded = () => {
       if (closed || localStream !== stream) return
       const changed = teardownLocalStream(true, 'ended')
@@ -269,6 +280,9 @@ export function createLocalMic(config: LocalMicConfig): LocalMic {
     const nextStatus: MicStatus = next ? 'muted' : 'live'
     if (micStatus === nextStatus) return
     for (const track of localStream.getAudioTracks()) {
+      track.enabled = !next
+    }
+    for (const track of pendingSwapTracks) {
       track.enabled = !next
     }
     micStatus = nextStatus
@@ -497,12 +511,14 @@ export function createLocalMic(config: LocalMicConfig): LocalMic {
           return
         }
         newTrack.enabled = micStatus === 'live'
+        pendingSwapTracks.add(newTrack)
         for (const cleanup of localTrackCleanups) cleanup()
         localTrackCleanups = []
 
         try {
           await room.replaceStreamTrack(targetStream, oldTrack, newTrack)
         } catch (err) {
+          pendingSwapTracks.delete(newTrack)
           if (!targetStream.getTracks().includes(oldTrack)) {
             oldTrack.stop()
           }
@@ -520,14 +536,18 @@ export function createLocalMic(config: LocalMicConfig): LocalMic {
           return
         }
 
+        pendingSwapTracks.delete(newTrack)
         // oldTrack has been removed from targetStream; always release hardware even if cancelled mid-await.
         oldTrack.stop()
 
         if (closed || epoch !== micEpoch || localStream !== targetStream) {
+          newTrack.enabled = false
           newTrack.stop()
           resultStatus = closed ? 'off' : micStatus
           return
         }
+        // Re-apply current mute state in case mute/unmute toggled concurrently with swap completion.
+        newTrack.enabled = micStatus === 'live'
         if (sEpoch !== switchEpoch) {
           // A newer switchDevice() is queued next in swapQueue and will replace newTrack!
           bindLocalTrackEnded(targetStream)
