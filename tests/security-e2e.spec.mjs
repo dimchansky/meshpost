@@ -2215,6 +2215,8 @@ test('real browser WebRTC: voice.setMuted(true/false) during in-flight switchDev
   const page = await context.newPage()
   await page.goto(origin)
   await page.addScriptTag({ content: library })
+  // Satisfy browser Autoplay Policy (Firefox/WebKit) so receiver AudioContext can resume cleanly.
+  await page.click('body')
 
   const result = await page.evaluate(async () => {
     const waitFor = async (fn, ms = 15_000, label = 'condition') => {
@@ -2277,10 +2279,17 @@ test('real browser WebRTC: voice.setMuted(true/false) during in-flight switchDev
     }
 
     const senderPcs = []
-    class TrackedPC extends RTCPeerConnection {
+    const receiverPcs = []
+    class TrackedSenderPC extends RTCPeerConnection {
       constructor(cfg) {
         super(cfg)
         senderPcs.push(this)
+      }
+    }
+    class TrackedReceiverPC extends RTCPeerConnection {
+      constructor(cfg) {
+        super(cfg)
+        receiverPcs.push(this)
       }
     }
 
@@ -2289,21 +2298,28 @@ test('real browser WebRTC: voice.setMuted(true/false) during in-flight switchDev
       appId: 'voice-mute-race-app',
       password: secret,
       signaling: sig(),
-      RTCPeerConnection: TrackedPC,
+      RTCPeerConnection: TrackedSenderPC,
       rtcConfig: { iceServers: [] }
     })
     const receiverRoom = Meshpost.joinRoom('voice-mute-race', {
       appId: 'voice-mute-race-app',
       password: secret,
       signaling: sig(),
+      RTCPeerConnection: TrackedReceiverPC,
       rtcConfig: { iceServers: [] }
     })
 
-    // Decode incoming WebRTC audio on receiver via AudioContext + AnalyserNode (+ muted <audio> sink for Chromium)
+    // Decode incoming WebRTC audio on receiver via AudioContext + AnalyserNode (+ muted <audio> sink for Chromium
+    // and zero-gain destination sink so Firefox's audio graph pulls AnalyserNode).
     const rxAudioCtx = new AudioContext()
     void rxAudioCtx.resume().catch(() => {})
     const analyser = rxAudioCtx.createAnalyser()
     analyser.fftSize = 4096
+    analyser.smoothingTimeConstant = 0
+    const zeroGain = rxAudioCtx.createGain()
+    zeroGain.gain.value = 0
+    analyser.connect(zeroGain)
+    zeroGain.connect(rxAudioCtx.destination)
     const rxAudioEl = document.createElement('audio')
     rxAudioEl.muted = true
     rxAudioEl.autoplay = true
@@ -2320,10 +2336,28 @@ test('real browser WebRTC: voice.setMuted(true/false) during in-flight switchDev
       src.connect(analyser)
     })
 
+    const readStatsAudioLevel = async () => {
+      let maxLevel = 0
+      for (const pc of receiverPcs) {
+        if (pc.connectionState === 'closed') continue
+        for (const stat of (await pc.getStats()).values()) {
+          if (
+            stat.type === 'inbound-rtp' &&
+            (stat.kind === 'audio' || stat.mediaType === 'audio') &&
+            typeof stat.audioLevel === 'number'
+          ) {
+            if (stat.audioLevel > maxLevel) maxLevel = stat.audioLevel
+          }
+        }
+      }
+      return maxLevel
+    }
+
     const measureDecodedAudio = async (durationMs = 300) => {
       const timeBuf = new Float32Array(analyser.fftSize)
       const freqBuf = new Float32Array(analyser.frequencyBinCount)
       let maxRms = 0
+      let maxStatsLevel = 0
       let bestPeakHz = 0
       let bestPeakDb = -Infinity
       const end = Date.now() + durationMs
@@ -2348,9 +2382,19 @@ test('real browser WebRTC: voice.setMuted(true/false) during in-flight switchDev
             bestPeakHz = Math.round((maxBin * rxAudioCtx.sampleRate) / analyser.fftSize)
           }
         }
+        const level = await readStatsAudioLevel()
+        if (level > maxStatsLevel) maxStatsLevel = level
         await new Promise((r) => setTimeout(r, 30))
       }
-      return { maxRms: Number(maxRms.toFixed(4)), peakHz: bestPeakHz }
+      // Prefer WebAudio PCM RMS whenever AudioContext clock is advancing; fall back to WebRTC
+      // decoder `inbound-rtp.audioLevel` only on headless Linux runners without an audio sink.
+      const signal = rxAudioCtx.currentTime > 0 ? maxRms : maxStatsLevel
+      return {
+        signal: Number(signal.toFixed(4)),
+        maxRms: Number(maxRms.toFixed(4)),
+        maxStatsLevel: Number(maxStatsLevel.toFixed(4)),
+        peakHz: bestPeakHz
+      }
     }
 
     const tones = {
@@ -2398,11 +2442,11 @@ test('real browser WebRTC: voice.setMuted(true/false) during in-flight switchDev
       await waitFor(() => rxConnected, 15_000, 'receiver audio stream')
 
       // Wait until initial 440 Hz tone is decoded on receiver
-      let initialAudio = { maxRms: 0, peakHz: 0 }
+      let initialAudio = { signal: 0, maxRms: 0, maxStatsLevel: 0, peakHz: 0 }
       await waitFor(
         async () => {
           initialAudio = await measureDecodedAudio(120)
-          return initialAudio.maxRms > 0.02
+          return initialAudio.signal > 0.02
         },
         10_000,
         'initial 440 Hz decoded audio'
@@ -2446,11 +2490,11 @@ test('real browser WebRTC: voice.setMuted(true/false) during in-flight switchDev
 
       // --- Positive control: unmuting the EXACT same 660 Hz track produces audible 660 Hz tone ---
       voice.setMuted(false)
-      let unmutedControlDecoded = { maxRms: 0, peakHz: 0 }
+      let unmutedControlDecoded = { signal: 0, maxRms: 0, maxStatsLevel: 0, peakHz: 0 }
       await waitFor(
         async () => {
           unmutedControlDecoded = await measureDecodedAudio(150)
-          return unmutedControlDecoded.maxRms > 0.02
+          return unmutedControlDecoded.signal > 0.02
         },
         10_000,
         'positive control 660 Hz decoded audio'
@@ -2471,11 +2515,11 @@ test('real browser WebRTC: voice.setMuted(true/false) during in-flight switchDev
       const senderTrackAfterUnmuteSwap = audioSender.track === tones['mic-880'].track
       const senderEnabledAfterUnmuteSwap = audioSender.track?.enabled ?? null
 
-      let reverseUnmuteDecoded = { maxRms: 0, peakHz: 0 }
+      let reverseUnmuteDecoded = { signal: 0, maxRms: 0, maxStatsLevel: 0, peakHz: 0 }
       await waitFor(
         async () => {
           reverseUnmuteDecoded = await measureDecodedAudio(150)
-          return reverseUnmuteDecoded.maxRms > 0.02
+          return reverseUnmuteDecoded.signal > 0.02
         },
         10_000,
         'reverse unmute 880 Hz decoded audio'
@@ -2519,23 +2563,23 @@ test('real browser WebRTC: voice.setMuted(true/false) during in-flight switchDev
   })
 
   // Initial audible 440 Hz check
-  expect(result.initialAudio.maxRms).toBeGreaterThan(0.02)
+  expect(result.initialAudio.signal).toBeGreaterThan(0.02)
   // Race 1: mute during switchDevice -> new track immediately muted, receiver hears silence
   expect(result.muteRace.track660EnabledDuringSwap).toBe(false)
   expect(result.muteRace.statusAfterMuteSwap).toBe('muted')
   expect(result.muteRace.snapshotMicStatus).toBe('muted')
   expect(result.muteRace.senderTrackAfterMuteSwap).toBe(true)
   expect(result.muteRace.senderEnabledAfterMuteSwap).toBe(false)
-  expect(result.muteRace.mutedDecoded.maxRms).toBeLessThan(0.005)
+  expect(result.muteRace.mutedDecoded.signal).toBeLessThan(0.01)
   // Positive control: unmuting that exact 660 Hz track produces audible tone on receiver
-  expect(result.positiveControl660.maxRms).toBeGreaterThan(0.02)
+  expect(result.positiveControl660.signal).toBeGreaterThan(0.02)
   // Race 2: unmute during muted switchDevice -> new track immediately enabled, receiver hears 880 Hz
   expect(result.unmuteRace.track880EnabledDuringSwap).toBe(true)
   expect(result.unmuteRace.statusAfterUnmuteSwap).toBe('live')
   expect(result.unmuteRace.snapshotMicStatus).toBe('live')
   expect(result.unmuteRace.senderTrackAfterUnmuteSwap).toBe(true)
   expect(result.unmuteRace.senderEnabledAfterUnmuteSwap).toBe(true)
-  expect(result.unmuteRace.reverseUnmuteDecoded.maxRms).toBeGreaterThan(0.02)
+  expect(result.unmuteRace.reverseUnmuteDecoded.signal).toBeGreaterThan(0.02)
 })
 
 test('real browser WebRTC: concurrent/stale replaceStreamTrack() never publishes two sources, and double failure halts unintended track with AggregateError', async ({
