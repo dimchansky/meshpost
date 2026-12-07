@@ -1041,7 +1041,7 @@ export function joinRoom(name: string, options: RoomOptions): Room {
         if (!isStreamRegistered(stream)) localStreamTags.delete(stream)
         for (const peer of peers.values()) {
           if (peerStreams.get(peer.id)?.has(stream)) continue
-          if (peer.link?.ready) peer.link.detachStream(stream, true)
+          peer.link?.detachStream(stream, true)
         }
         return
       }
@@ -1050,8 +1050,7 @@ export function joinRoom(name: string, options: RoomOptions): Room {
       if (set.size === 0) peerStreams.delete(to)
       if (!isStreamRegistered(stream)) localStreamTags.delete(stream)
       if (broadcastStreams.has(stream)) return
-      const link = peers.get(to)?.link
-      if (link?.ready) link.detachStream(stream, true)
+      peers.get(to)?.link?.detachStream(stream, true)
     },
     replaceStreamTrack(stream, oldTrack, newTrack) {
       if (stopped) return Promise.reject(new Error('Room is closed'))
@@ -1084,9 +1083,25 @@ export function joinRoom(name: string, options: RoomOptions): Room {
           throw new Error('Replacement track is already present in this stream')
         }
 
-        const succeededLinks = new Set<PeerLink>()
+        const maxConvergencePasses = 16
+
+        const linksWithTrack = (
+          track: MediaStreamTrack,
+          exclude?: ReadonlySet<PeerLink>
+        ): PeerLink[] => {
+          const out: PeerLink[] = []
+          for (const peer of peers.values()) {
+            const link = peer.link
+            if (link && !exclude?.has(link) && link.hasTrack(stream, track)) {
+              out.push(link)
+            }
+          }
+          return out
+        }
 
         const rollbackAll = async (restoreStream: boolean): Promise<unknown[]> => {
+          // Restore local MediaStream synchronously first so any peer attached during rollback
+          // immediately receives oldTrack instead of newTrack.
           if (restoreStream) {
             if (stream.getTracks().includes(newTrack)) {
               stream.removeTrack(newTrack)
@@ -1096,8 +1111,10 @@ export function joinRoom(name: string, options: RoomOptions): Room {
             }
           }
           const rollbackFailures: unknown[] = []
-          if (succeededLinks.size > 0) {
-            const links = [...succeededLinks]
+          const failedLinks = new Set<PeerLink>()
+          for (let pass = 0; pass < maxConvergencePasses; pass++) {
+            const links = linksWithTrack(newTrack, failedLinks)
+            if (links.length === 0) break
             const results = await Promise.allSettled(
               links.map((link) =>
                 link.replaceTrack(stream, newTrack, oldTrack, { silentError: true })
@@ -1105,9 +1122,14 @@ export function joinRoom(name: string, options: RoomOptions): Room {
             )
             for (let i = 0; i < results.length; i++) {
               const res = results[i]!
+              const link = links[i]!
               if (res.status === 'rejected') {
+                failedLinks.add(link)
                 rollbackFailures.push(res.reason)
-                links[i]!.haltTrack(stream, newTrack)
+                const haltRes = link.haltTrack(stream, newTrack)
+                if (haltRes.error !== undefined) {
+                  rollbackFailures.push(haltRes.error)
+                }
               }
             }
           }
@@ -1132,28 +1154,18 @@ export function joinRoom(name: string, options: RoomOptions): Room {
         const replaceOnLinks = async (links: readonly PeerLink[]): Promise<unknown[]> => {
           if (links.length === 0) return []
           const results = await Promise.allSettled(
-            links.map(async (link) => ({
-              link,
-              replaced: await link.replaceTrack(stream, oldTrack, newTrack)
-            }))
+            links.map((link) => link.replaceTrack(stream, oldTrack, newTrack))
           )
           const failures: unknown[] = []
           for (const res of results) {
-            if (res.status === 'fulfilled') {
-              if (res.value.replaced) succeededLinks.add(res.value.link)
-            } else {
+            if (res.status === 'rejected') {
               failures.push(res.reason)
             }
           }
           return failures
         }
 
-        const initialLinks: PeerLink[] = []
-        for (const peer of peers.values()) {
-          if (peer.link) initialLinks.push(peer.link)
-        }
-
-        const initialFailures = await replaceOnLinks(initialLinks)
+        const initialFailures = await replaceOnLinks(linksWithTrack(oldTrack))
         if (initialFailures.length > 0) {
           const rollbackFailures = await rollbackAll(false)
           throwCombined(initialFailures, rollbackFailures)
@@ -1168,19 +1180,42 @@ export function joinRoom(name: string, options: RoomOptions): Room {
           throwCombined([new Error('Stream is not attached to this room')], rollbackFailures)
         }
 
-        // Update local MediaStream only after active peers succeeded; then reconcile any peer link
-        // that attached oldTrack while the initial replaceTrack() promises were in flight.
+        // Update local MediaStream only after active peers succeeded; then converge until no live
+        // sender on any peer (including newly added or re-added publications) still holds oldTrack.
         if (stream.getTracks().includes(oldTrack)) stream.removeTrack(oldTrack)
         if (!stream.getTracks().includes(newTrack)) stream.addTrack(newTrack)
 
-        const lateLinks: PeerLink[] = []
-        for (const peer of peers.values()) {
-          if (peer.link && !succeededLinks.has(peer.link)) lateLinks.push(peer.link)
+        let converged = false
+        for (let pass = 0; pass < maxConvergencePasses; pass++) {
+          if (stopped) {
+            await rollbackAll(true)
+            throw new Error('Room is closed')
+          }
+          if (!isStreamRegistered(stream)) {
+            const rollbackFailures = await rollbackAll(true)
+            throwCombined([new Error('Stream is not attached to this room')], rollbackFailures)
+          }
+          const remaining = linksWithTrack(oldTrack)
+          if (remaining.length === 0) {
+            converged = true
+            break
+          }
+          const lateFailures = await replaceOnLinks(remaining)
+          if (lateFailures.length > 0) {
+            const rollbackFailures = await rollbackAll(true)
+            throwCombined(lateFailures, rollbackFailures)
+          }
         }
-        const lateFailures = await replaceOnLinks(lateLinks)
-        if (lateFailures.length > 0) {
+        if (!converged) {
           const rollbackFailures = await rollbackAll(true)
-          throwCombined(lateFailures, rollbackFailures)
+          throwCombined(
+            [
+              new Error(
+                'Stream track replacement did not converge due to concurrent stream updates'
+              )
+            ],
+            rollbackFailures
+          )
         }
       }
 

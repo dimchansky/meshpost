@@ -219,7 +219,11 @@ export interface PeerLink {
     newTrack: MediaStreamTrack,
     options?: { readonly silentError?: boolean }
   ): Promise<boolean>
-  haltTrack(stream: MediaStream, track: MediaStreamTrack): boolean
+  hasTrack(stream: MediaStream, track: MediaStreamTrack): boolean
+  haltTrack(
+    stream: MediaStream,
+    track: MediaStreamTrack
+  ): { readonly halted: boolean; readonly error?: unknown }
   getRemoteStreams(): Array<[MediaStream, PeerStreamMeta]>
   close(options?: {
     readonly flushLeave?: boolean
@@ -715,7 +719,7 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
         needsRenegotiate = true
       }
     }
-    if (needsRenegotiate) enqueueRenegotiate()
+    if (needsRenegotiate || pendingStreamEnds.size > 0) enqueueRenegotiate()
   }
 
   const tryPromoteReady = () => {
@@ -1492,28 +1496,54 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
         throw error
       }
     },
-    haltTrack(stream, track) {
+    hasTrack(stream, track) {
       if (closed) return false
       const senderList = senders.get(stream)
-      if (!senderList) return false
+      return Boolean(senderList?.some((s) => s.track === track))
+    },
+    haltTrack(stream, track) {
+      if (closed) return { halted: true }
+      const senderList = senders.get(stream)
+      if (!senderList) return { halted: true }
       const idx = senderList.findIndex((s) => s.track === track)
-      if (idx < 0) return false
-      const [stuckSender] = senderList.splice(idx, 1)
+      if (idx < 0) return { halted: true }
+      const stuckSender = senderList[idx]!
+      let removeError: unknown
+      let removeThrew = false
+      try {
+        pc.removeTrack(stuckSender)
+      } catch (err) {
+        removeThrew = true
+        removeError = err
+      }
+      const stillSending =
+        !closed &&
+        (stuckSender.track === track ||
+          (typeof pc.getSenders === 'function' &&
+            pc.getSenders().some((s) => s === stuckSender && s.track === track)))
+      if (removeThrew || stillSending) {
+        const haltError = removeThrew
+          ? removeError
+          : new Error(
+              'RTCPeerConnection.removeTrack() failed to stop unintended track transmission'
+            )
+        if (!closed) {
+          onMediaError('Closed peer link after failing to halt unintended media track')
+          dropInternal({ shouldRetry: true })
+        }
+        return { halted: false, error: haltError }
+      }
+      senderList.splice(idx, 1)
       if (senderList.length === 0) {
         senders.delete(stream)
         uncommittedAttach.delete(stream)
         pendingStreamEnds.add(stream.id)
       }
-      try {
-        pc.removeTrack(stuckSender!)
-      } catch {
-        // Ignore if connection is closing.
-      }
-      if (ready) enqueueRenegotiate()
       if (ready) {
+        enqueueRenegotiate()
         onMediaError('Failed to roll back media track; halted unintended track transmission')
       }
-      return true
+      return { halted: true }
     },
     getRemoteStreams() {
       if (closed || !ready) return []

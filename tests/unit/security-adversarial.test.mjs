@@ -2689,4 +2689,118 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
       peer2.leave()
     }
   })
+
+  it('closes affected PeerLink and preserves halt error when pc.removeTrack() fails during rollback halt', async () => {
+    const hub = createFakeWebRtcHub()
+    const bus = createPlaintextMemoryBus()
+    const senderPcs = []
+    let failRemoveTrackOnPc = null
+
+    class BrokenRemovePC extends hub.FakeRTCPeerConnection {
+      constructor(cfg) {
+        super(cfg)
+        this._senders = []
+        this._closed = false
+        senderPcs.push(this)
+      }
+      addTrack(track, stream) {
+        const s = super.addTrack(track, stream)
+        this._senders.push(s)
+        return s
+      }
+      removeTrack(sender) {
+        if (this === failRemoveTrackOnPc) {
+          throw new DOMException('Simulated removeTrack failure', 'InvalidAccessError')
+        }
+        if (sender) sender.track = null
+        return super.removeTrack(sender)
+      }
+      close() {
+        this._closed = true
+        return super.close()
+      }
+    }
+
+    const secret = 'halt-close-unit-secret'
+    const sender = joinRoom('halt-close-unit', {
+      password: secret,
+      RTCPeerConnection: BrokenRemovePC,
+      signaling: bus.signaling()
+    })
+    const peer1 = joinRoom('halt-close-unit', {
+      password: secret,
+      RTCPeerConnection: hub.FakeRTCPeerConnection,
+      signaling: bus.signaling()
+    })
+    const peer2 = joinRoom('halt-close-unit', {
+      password: secret,
+      RTCPeerConnection: hub.FakeRTCPeerConnection,
+      signaling: bus.signaling()
+    })
+
+    try {
+      await waitFor(
+        () =>
+          sender.peers.includes(peer1.id) &&
+          sender.peers.includes(peer2.id) &&
+          peer1.peers.includes(sender.id) &&
+          peer2.peers.includes(sender.id)
+      )
+
+      const tA = { id: 'tA', kind: 'audio', stop() {} }
+      const tB = { id: 'tB', kind: 'audio', stop() {} }
+      const stream = makeFakeStream('s-halt', 'audio')
+      stream.removeTrack(stream.getTracks()[0])
+      stream.addTrack(tA)
+      sender.addStream(stream)
+
+      const activePairs = senderPcs
+        .map((pc) => ({ pc, sender: pc._senders.find((s) => s.track === tA) }))
+        .filter((x) => x.sender)
+      assert.equal(activePairs.length, 2)
+
+      // Pair 0 succeeds A -> B, fails rollback B -> A, AND fails pc.removeTrack(); Pair 1 fails A -> B
+      failRemoveTrackOnPc = activePairs[0].pc
+      const orig0 = activePairs[0].sender.replaceTrack.bind(activePairs[0].sender)
+      const orig1 = activePairs[1].sender.replaceTrack.bind(activePairs[1].sender)
+      activePairs[0].sender.replaceTrack = async (next) => {
+        if (next === tA) throw new DOMException('Rollback failed', 'InvalidStateError')
+        return orig0(next)
+      }
+      activePairs[1].sender.replaceTrack = async (next) => {
+        if (next === tB) throw new DOMException('Replace failed', 'InvalidModificationError')
+        return orig1(next)
+      }
+
+      let caught = null
+      try {
+        await sender.replaceStreamTrack(stream, tA, tB)
+      } catch (err) {
+        caught = err
+      }
+      assert.ok(caught instanceof AggregateError, 'must throw AggregateError with all failures')
+      assert.equal(
+        caught.errors.length,
+        3,
+        'must preserve replace, rollback, and removeTrack errors'
+      )
+      assert.deepEqual(caught.errors.map((e) => e.name).sort(), [
+        'InvalidAccessError',
+        'InvalidModificationError',
+        'InvalidStateError'
+      ])
+      assert.equal(
+        activePairs[0].pc._closed,
+        true,
+        'affected PeerLink must be closed when pc.removeTrack() cannot halt unintended track'
+      )
+      assert.equal(activePairs[1].pc._closed, false, 'unaffected peer link must remain open')
+      assert.equal(activePairs[1].sender.track, tA, 'unaffected peer must remain on tA')
+      assert.deepEqual(stream.getTracks(), [tA])
+    } finally {
+      sender.leave()
+      peer1.leave()
+      peer2.leave()
+    }
+  })
 })
