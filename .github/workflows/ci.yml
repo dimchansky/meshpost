@@ -44,6 +44,11 @@ jobs:
       - run: npm ci
       - run: npm run demo
       - run: npx playwright install --with-deps firefox
+      - name: Start virtual PulseAudio sink for headless Firefox WebAudio
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends pulseaudio pulseaudio-utils
+          pulseaudio --start --exit-idle-time=-1
+          pactl load-module module-null-sink sink_name=meshpost_null || true
       - run: npx playwright test tests/security-e2e.spec.mjs tests/manual.spec.mjs --browser=firefox
 
   test-webkit:
