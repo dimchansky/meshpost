@@ -2876,579 +2876,587 @@ test('real browser WebRTC: concurrent/stale replaceStreamTrack() never publishes
 })
 
 test('real browser WebRTC: removeStream() before ready detaches immediately (broadcast & targeted), and replaceStreamTrack() converges across mid-flight remove/re-add and 3-peer late attach rollback', async ({
-  context
+  context,
+  browserName
 }) => {
   const page = await context.newPage()
   await page.goto(origin)
   await page.addScriptTag({ content: library })
   await page.click('body')
 
-  const result = await page.evaluate(async () => {
-    const waitFor = async (fn, ms = 15_000, label = 'condition') => {
-      const deadline = Date.now() + ms
-      while (Date.now() < deadline) {
-        if (await fn()) return
-        await new Promise((r) => setTimeout(r, 40))
-      }
-      const desc = typeof label === 'function' ? label() : label
-      throw new Error('Timed out waiting for ' + desc)
-    }
+  // Headless Linux Playwright WebKit (WPE/WebKitGTK without a paced audio sink) exhibits
+  // GStreamer MediaStreamAudioSourceNode resampling/aliasing artifacts in AnalyserNode FFT
+  // while Chromium, Firefox (with virtual PulseAudio), and macOS WebKit decode exact tone pitch.
+  const requireAudioPitch = !(browserName === 'webkit' && process.platform === 'linux')
 
-    const txCtx = new AudioContext()
-    void txCtx.resume().catch(() => {})
-    const makeToneTrack = (freq) => {
-      const osc = txCtx.createOscillator()
-      osc.frequency.value = freq
-      const gain = txCtx.createGain()
-      gain.gain.value = 0.4
-      const dest = txCtx.createMediaStreamDestination()
-      osc.connect(gain)
-      gain.connect(dest)
-      osc.start()
-      const track = dest.stream.getAudioTracks()[0]
-      return {
-        track,
-        stop: async () => {
-          track.stop()
-          try {
-            osc.stop()
-          } catch {}
-          try {
-            osc.disconnect()
-            gain.disconnect()
-          } catch {}
+  const result = await page.evaluate(
+    async ({ requireAudioPitch }) => {
+      const waitFor = async (fn, ms = 15_000, label = 'condition') => {
+        const deadline = Date.now() + ms
+        while (Date.now() < deadline) {
+          if (await fn()) return
+          await new Promise((r) => setTimeout(r, 40))
         }
+        const desc = typeof label === 'function' ? label() : label
+        throw new Error('Timed out waiting for ' + desc)
       }
-    }
 
-    const createAudioProbe = (pcs) => {
-      const ctx = new AudioContext()
-      void ctx.resume().catch(() => {})
-      const analyser = ctx.createAnalyser()
-      analyser.fftSize = 4096
-      analyser.smoothingTimeConstant = 0
-      const zeroGain = ctx.createGain()
-      zeroGain.gain.value = 0
-      analyser.connect(zeroGain)
-      zeroGain.connect(ctx.destination)
-      const els = []
-      const attachedTrackIds = new Set()
-      const attachTrack = (track) => {
-        if (!track || track.kind !== 'audio' || attachedTrackIds.has(track.id)) return
-        attachedTrackIds.add(track.id)
-        const single = new MediaStream([track])
-        const el = document.createElement('audio')
-        el.muted = true
-        el.autoplay = true
-        el.hidden = true
-        el.srcObject = single
-        document.body.appendChild(el)
-        void el.play().catch(() => {})
-        els.push(el)
-        ctx.createMediaStreamSource(single).connect(analyser)
-      }
-      const attach = (stream) => {
-        if (!stream) return
-        for (const track of stream.getAudioTracks()) attachTrack(track)
-        stream.addEventListener?.('addtrack', (ev) => attachTrack(ev.track))
-      }
-      const readStatsLevel = async () => {
-        let maxLevel = 0
-        for (const pc of pcs) {
-          if (pc.connectionState === 'closed') continue
-          for (const stat of (await pc.getStats()).values()) {
-            if (
-              stat.type === 'inbound-rtp' &&
-              (stat.kind === 'audio' || stat.mediaType === 'audio') &&
-              typeof stat.audioLevel === 'number' &&
-              stat.audioLevel > maxLevel
-            ) {
-              maxLevel = stat.audioLevel
-            }
+      const txCtx = new AudioContext()
+      void txCtx.resume().catch(() => {})
+      const makeToneTrack = (freq) => {
+        const osc = txCtx.createOscillator()
+        osc.frequency.value = freq
+        const gain = txCtx.createGain()
+        gain.gain.value = 0.4
+        const dest = txCtx.createMediaStreamDestination()
+        osc.connect(gain)
+        gain.connect(dest)
+        osc.start()
+        const track = dest.stream.getAudioTracks()[0]
+        return {
+          track,
+          stop: async () => {
+            track.stop()
+            try {
+              osc.stop()
+            } catch {}
+            try {
+              osc.disconnect()
+              gain.disconnect()
+            } catch {}
           }
         }
-        return maxLevel
       }
-      const measure = async (durationMs = 300) => {
-        const tb = new Float32Array(analyser.fftSize)
-        const fb = new Float32Array(analyser.frequencyBinCount)
-        let maxRms = 0
-        let maxStats = 0
-        let peakHz = 0
-        let bestDb = -Infinity
-        const end = Date.now() + durationMs
-        while (Date.now() < end) {
-          analyser.getFloatTimeDomainData(tb)
-          let sq = 0
-          for (let i = 0; i < tb.length; i++) sq += tb[i] * tb[i]
-          const rms = Math.sqrt(sq / tb.length)
-          if (rms > maxRms) {
-            maxRms = rms
-            analyser.getFloatFrequencyData(fb)
-            let mb = 0
-            let md = -Infinity
-            for (let b = 1; b < fb.length; b++) {
-              if (fb[b] > md) {
-                md = fb[b]
-                mb = b
+
+      const createAudioProbe = (pcs) => {
+        const ctx = new AudioContext()
+        void ctx.resume().catch(() => {})
+        const analyser = ctx.createAnalyser()
+        analyser.fftSize = 4096
+        analyser.smoothingTimeConstant = 0
+        const zeroGain = ctx.createGain()
+        zeroGain.gain.value = 0
+        analyser.connect(zeroGain)
+        zeroGain.connect(ctx.destination)
+        const els = []
+        const attachedTrackIds = new Set()
+        const attachTrack = (track) => {
+          if (!track || track.kind !== 'audio' || attachedTrackIds.has(track.id)) return
+          attachedTrackIds.add(track.id)
+          const single = new MediaStream([track])
+          const el = document.createElement('audio')
+          el.muted = true
+          el.autoplay = true
+          el.hidden = true
+          el.srcObject = single
+          document.body.appendChild(el)
+          void el.play().catch(() => {})
+          els.push(el)
+          ctx.createMediaStreamSource(single).connect(analyser)
+        }
+        const attach = (stream) => {
+          if (!stream) return
+          for (const track of stream.getAudioTracks()) attachTrack(track)
+          stream.addEventListener?.('addtrack', (ev) => attachTrack(ev.track))
+        }
+        const readStatsLevel = async () => {
+          let maxLevel = 0
+          for (const pc of pcs) {
+            if (pc.connectionState === 'closed') continue
+            for (const stat of (await pc.getStats()).values()) {
+              if (
+                stat.type === 'inbound-rtp' &&
+                (stat.kind === 'audio' || stat.mediaType === 'audio') &&
+                typeof stat.audioLevel === 'number' &&
+                stat.audioLevel > maxLevel
+              ) {
+                maxLevel = stat.audioLevel
               }
             }
-            if (md > bestDb) {
-              bestDb = md
-              peakHz = Math.round((mb * ctx.sampleRate) / analyser.fftSize)
+          }
+          return maxLevel
+        }
+        const measure = async (durationMs = 300) => {
+          const tb = new Float32Array(analyser.fftSize)
+          const fb = new Float32Array(analyser.frequencyBinCount)
+          let maxRms = 0
+          let maxStats = 0
+          let peakHz = 0
+          let bestDb = -Infinity
+          const end = Date.now() + durationMs
+          while (Date.now() < end) {
+            analyser.getFloatTimeDomainData(tb)
+            let sq = 0
+            for (let i = 0; i < tb.length; i++) sq += tb[i] * tb[i]
+            const rms = Math.sqrt(sq / tb.length)
+            if (rms > maxRms) {
+              maxRms = rms
+              analyser.getFloatFrequencyData(fb)
+              let mb = 0
+              let md = -Infinity
+              for (let b = 1; b < fb.length; b++) {
+                if (fb[b] > md) {
+                  md = fb[b]
+                  mb = b
+                }
+              }
+              if (md > bestDb) {
+                bestDb = md
+                peakHz = Math.round((mb * ctx.sampleRate) / analyser.fftSize)
+              }
             }
+            const lvl = await readStatsLevel()
+            if (lvl > maxStats) maxStats = lvl
+            await new Promise((r) => setTimeout(r, 30))
           }
-          const lvl = await readStatsLevel()
-          if (lvl > maxStats) maxStats = lvl
-          await new Promise((r) => setTimeout(r, 30))
-        }
-        const signal = ctx.currentTime > 0 ? maxRms : maxStats
-        return {
-          signal: Number(signal.toFixed(4)),
-          maxRms: Number(maxRms.toFixed(4)),
-          peakHz
-        }
-      }
-      const close = async () => {
-        for (const el of els) el.remove()
-        await ctx.close().catch(() => {})
-      }
-      return { attach, attachTrack, measure, close }
-    }
-
-    const makeTracker = (onTrackCb) => {
-      const pcs = []
-      class TrackedPC extends RTCPeerConnection {
-        constructor(cfg) {
-          super(cfg)
-          pcs.push(this)
-          if (onTrackCb) {
-            this.addEventListener('track', (ev) => {
-              onTrackCb(ev.streams[0] ?? new MediaStream([ev.track]))
-            })
-          }
-        }
-      }
-      return { pcs, RTCPeerConnection: TrackedPC }
-    }
-
-    const makeBus = ({ holdAnswers = false } = {}) => {
-      const members = new Map()
-      const held = []
-      let answersOpen = !holdAnswers
-      const broadcast = () => {
-        const ids = [...members.keys()]
-        for (const [self, d] of members) d.roster(ids.filter((id) => id !== self))
-      }
-      return {
-        releaseAnswers() {
-          answersOpen = true
-          while (held.length) {
-            const [to, from, sig] = held.shift()
-            members.get(to)?.receive(from, sig)
-          }
-        },
-        signaling: () => (d) => {
-          members.set(d.self, d)
-          queueMicrotask(() => {
-            if (!members.has(d.self)) return
-            d.status('online')
-            broadcast()
-          })
+          const signal = ctx.currentTime > 0 ? maxRms : maxStats
           return {
-            trickle: true,
-            send(to, sig) {
-              if (!answersOpen && sig.kind === 'answer') {
-                held.push([to, d.self, sig])
-                return true
-              }
-              members.get(to)?.receive(d.self, sig)
-              return true
-            },
-            close() {
-              members.delete(d.self)
+            signal: Number(signal.toFixed(4)),
+            maxRms: Number(maxRms.toFixed(4)),
+            peakHz
+          }
+        }
+        const close = async () => {
+          for (const el of els) el.remove()
+          await ctx.close().catch(() => {})
+        }
+        return { attach, attachTrack, measure, close }
+      }
+
+      const makeTracker = (onTrackCb) => {
+        const pcs = []
+        class TrackedPC extends RTCPeerConnection {
+          constructor(cfg) {
+            super(cfg)
+            pcs.push(this)
+            if (onTrackCb) {
+              this.addEventListener('track', (ev) => {
+                onTrackCb(ev.streams[0] ?? new MediaStream([ev.track]))
+              })
+            }
+          }
+        }
+        return { pcs, RTCPeerConnection: TrackedPC }
+      }
+
+      const makeBus = ({ holdAnswers = false } = {}) => {
+        const members = new Map()
+        const held = []
+        let answersOpen = !holdAnswers
+        const broadcast = () => {
+          const ids = [...members.keys()]
+          for (const [self, d] of members) d.roster(ids.filter((id) => id !== self))
+        }
+        return {
+          releaseAnswers() {
+            answersOpen = true
+            while (held.length) {
+              const [to, from, sig] = held.shift()
+              members.get(to)?.receive(from, sig)
+            }
+          },
+          signaling: () => (d) => {
+            members.set(d.self, d)
+            queueMicrotask(() => {
+              if (!members.has(d.self)) return
+              d.status('online')
               broadcast()
+            })
+            return {
+              trickle: true,
+              send(to, sig) {
+                if (!answersOpen && sig.kind === 'answer') {
+                  held.push([to, d.self, sig])
+                  return true
+                }
+                members.get(to)?.receive(d.self, sig)
+                return true
+              },
+              close() {
+                members.delete(d.self)
+                broadcast()
+              }
             }
           }
         }
       }
-    }
 
-    // =========================================================================
-    // Scenario 1: removeStream() before ready in open room with delayed identity
-    //             (both broadcast and targeted forms + positive audio control)
-    // =========================================================================
-    const runPreReadyRemoveCase = async (targeted) => {
-      const origSign = crypto.subtle.sign.bind(crypto.subtle)
-      let signGateOpen = false
-      const signWaiters = []
-      crypto.subtle.sign = async (...args) => {
-        if (!signGateOpen) {
-          await new Promise((r) => signWaiters.push(r))
+      // =========================================================================
+      // Scenario 1: removeStream() before ready in open room with delayed identity
+      //             (both broadcast and targeted forms + positive audio control)
+      // =========================================================================
+      const runPreReadyRemoveCase = async (targeted) => {
+        const origSign = crypto.subtle.sign.bind(crypto.subtle)
+        let signGateOpen = false
+        const signWaiters = []
+        crypto.subtle.sign = async (...args) => {
+          if (!signGateOpen) {
+            await new Promise((r) => signWaiters.push(r))
+          }
+          return origSign(...args)
         }
-        return origSign(...args)
+
+        const bus = makeBus({ holdAnswers: true })
+        const probePcs = []
+        const probe = createAudioProbe(probePcs)
+        const t1 = makeTracker((st) => probe.attach(st))
+        const t2 = makeTracker((st) => probe.attach(st))
+        const id1 = await Meshpost.createIdentity({ extractable: false })
+        const id2 = await Meshpost.createIdentity({ extractable: false })
+        const r1 = Meshpost.joinRoom('pre-ready-rem-' + (targeted ? 't' : 'b'), {
+          appId: 'pre-ready-rem',
+          identity: id1,
+          signaling: bus.signaling(),
+          RTCPeerConnection: t1.RTCPeerConnection,
+          rtcConfig: { iceServers: [] }
+        })
+        const r2 = Meshpost.joinRoom('pre-ready-rem-' + (targeted ? 't' : 'b'), {
+          appId: 'pre-ready-rem',
+          identity: id2,
+          signaling: bus.signaling(),
+          RTCPeerConnection: t2.RTCPeerConnection,
+          rtcConfig: { iceServers: [] }
+        })
+
+        const offerer = r1.id < r2.id ? r1 : r2
+        const answerer = r1.id < r2.id ? r2 : r1
+        const offererT = r1.id < r2.id ? t1 : t2
+        const answererT = r1.id < r2.id ? t2 : t1
+        probePcs.push(...answererT.pcs)
+
+        const toneRemoved = makeToneTrack(440)
+        const toneAllowed = makeToneTrack(660)
+        const removedStream = new MediaStream([toneRemoved.track])
+        const allowedStream = new MediaStream([toneAllowed.track])
+
+        try {
+          if (targeted) {
+            offerer.addStream(removedStream, { to: answerer.id })
+          } else {
+            offerer.addStream(removedStream)
+          }
+          await waitFor(
+            () =>
+              offererT.pcs.some((pc) =>
+                pc.getSenders().some((s) => s.track?.id === toneRemoved.track.id)
+              ),
+            10_000,
+            'pre-ready attach before removeStream'
+          )
+          const peersBeforeRemove = offerer.peers.length
+
+          // Call removeStream() BEFORE ready
+          if (targeted) {
+            offerer.removeStream(removedStream, { to: answerer.id })
+          } else {
+            offerer.removeStream(removedStream)
+          }
+          const senderTracksImmediatelyAfterRemove = offererT.pcs.flatMap((pc) =>
+            pc.getSenders().map((s) => s.track?.id ?? null)
+          )
+
+          // Deliver SDP answer while identity signing still delays transition to ready
+          bus.releaseAnswers()
+          await waitFor(
+            () => answererT.pcs.some((pc) => pc.connectionState === 'connected'),
+            10_000,
+            'DTLS connected while identity sign delayed'
+          )
+          probePcs.length = 0
+          probePcs.push(...answererT.pcs)
+          const peersWhileHandshakeDelayed = offerer.peers.length
+          await new Promise((r) => setTimeout(r, 450))
+          const decodedWhilePreReady = await probe.measure(350)
+
+          // Release identity signing -> rooms become ready
+          signGateOpen = true
+          while (signWaiters.length) signWaiters.shift()()
+          await waitFor(
+            () => offerer.peers.includes(answerer.id) && answerer.peers.includes(offerer.id),
+            15_000,
+            'ready after releasing identity sign'
+          )
+
+          // Positive control: explicitly add allowedStream (660 Hz) and verify receiver decodes it
+          let positiveDecoded = { signal: 0, maxRms: 0, peakHz: 0 }
+          if (!targeted) {
+            offerer.addStream(allowedStream)
+            await waitFor(
+              async () => {
+                positiveDecoded = await probe.measure(150)
+                return positiveDecoded.signal > 0.02
+              },
+              10_000,
+              'positive control 660 Hz decoded audio'
+            )
+          }
+
+          return {
+            peersBeforeRemove,
+            peersWhileHandshakeDelayed,
+            removedTrackId: toneRemoved.track.id,
+            senderTracksImmediatelyAfterRemove,
+            decodedWhilePreReady,
+            positiveDecoded
+          }
+        } finally {
+          signGateOpen = true
+          while (signWaiters.length) signWaiters.shift()()
+          crypto.subtle.sign = origSign
+          r1.leave()
+          r2.leave()
+          await probe.close()
+          await toneRemoved.stop()
+          await toneAllowed.stop()
+        }
       }
 
-      const bus = makeBus({ holdAnswers: true })
-      const probePcs = []
-      const probe = createAudioProbe(probePcs)
-      const t1 = makeTracker((st) => probe.attach(st))
-      const t2 = makeTracker((st) => probe.attach(st))
-      const id1 = await Meshpost.createIdentity({ extractable: false })
-      const id2 = await Meshpost.createIdentity({ extractable: false })
-      const r1 = Meshpost.joinRoom('pre-ready-rem-' + (targeted ? 't' : 'b'), {
-        appId: 'pre-ready-rem',
-        identity: id1,
-        signaling: bus.signaling(),
-        RTCPeerConnection: t1.RTCPeerConnection,
+      const scenario1Broadcast = await runPreReadyRemoveCase(false)
+      const scenario1Targeted = await runPreReadyRemoveCase(true)
+
+      // =========================================================================
+      // Scenario 2: removeStream() + addStream() on SAME PeerLink during replaceStreamTrack(A -> B)
+      // =========================================================================
+      const bus2 = makeBus()
+      const sec2 = Meshpost.generateRoomSecret()
+      const s2T = makeTracker()
+      let probe2
+      const r2T = makeTracker((st) => probe2?.attach(st))
+      probe2 = createAudioProbe(r2T.pcs)
+      const s2 = Meshpost.joinRoom('readd-during-replace', {
+        appId: 'readd-rep',
+        password: sec2,
+        signaling: bus2.signaling(),
+        RTCPeerConnection: s2T.RTCPeerConnection,
         rtcConfig: { iceServers: [] }
       })
-      const r2 = Meshpost.joinRoom('pre-ready-rem-' + (targeted ? 't' : 'b'), {
-        appId: 'pre-ready-rem',
-        identity: id2,
-        signaling: bus.signaling(),
-        RTCPeerConnection: t2.RTCPeerConnection,
+      const rx2 = Meshpost.joinRoom('readd-during-replace', {
+        appId: 'readd-rep',
+        password: sec2,
+        signaling: bus2.signaling(),
+        RTCPeerConnection: r2T.RTCPeerConnection,
         rtcConfig: { iceServers: [] }
       })
+      rx2.onPeerStream((_p, st) => probe2.attach(st))
 
-      const offerer = r1.id < r2.id ? r1 : r2
-      const answerer = r1.id < r2.id ? r2 : r1
-      const offererT = r1.id < r2.id ? t1 : t2
-      const answererT = r1.id < r2.id ? t2 : t1
-      probePcs.push(...answererT.pcs)
-
-      const toneRemoved = makeToneTrack(440)
-      const toneAllowed = makeToneTrack(660)
-      const removedStream = new MediaStream([toneRemoved.track])
-      const allowedStream = new MediaStream([toneAllowed.track])
-
+      const s2A = makeToneTrack(440)
+      const s2B = makeToneTrack(660)
+      const s2Stream = new MediaStream([s2A.track])
+      let scenario2
       try {
-        if (targeted) {
-          offerer.addStream(removedStream, { to: answerer.id })
-        } else {
-          offerer.addStream(removedStream)
-        }
         await waitFor(
-          () =>
-            offererT.pcs.some((pc) =>
-              pc.getSenders().some((s) => s.track?.id === toneRemoved.track.id)
-            ),
-          10_000,
-          'pre-ready attach before removeStream'
-        )
-        const peersBeforeRemove = offerer.peers.length
-
-        // Call removeStream() BEFORE ready
-        if (targeted) {
-          offerer.removeStream(removedStream, { to: answerer.id })
-        } else {
-          offerer.removeStream(removedStream)
-        }
-        const senderTracksImmediatelyAfterRemove = offererT.pcs.flatMap((pc) =>
-          pc.getSenders().map((s) => s.track?.id ?? null)
-        )
-
-        // Deliver SDP answer while identity signing still delays transition to ready
-        bus.releaseAnswers()
-        await waitFor(
-          () => answererT.pcs.some((pc) => pc.connectionState === 'connected'),
-          10_000,
-          'DTLS connected while identity sign delayed'
-        )
-        probePcs.length = 0
-        probePcs.push(...answererT.pcs)
-        const peersWhileHandshakeDelayed = offerer.peers.length
-        await new Promise((r) => setTimeout(r, 450))
-        const decodedWhilePreReady = await probe.measure(350)
-
-        // Release identity signing -> rooms become ready
-        signGateOpen = true
-        while (signWaiters.length) signWaiters.shift()()
-        await waitFor(
-          () => offerer.peers.includes(answerer.id) && answerer.peers.includes(offerer.id),
+          () => s2.peers.includes(rx2.id) && rx2.peers.includes(s2.id),
           15_000,
-          'ready after releasing identity sign'
+          'Scenario 2 connect'
+        )
+        s2.addStream(s2Stream)
+        await waitFor(
+          async () => (await probe2.measure(120)).signal > 0.02,
+          10_000,
+          'Scenario 2 initial 440 Hz audio'
         )
 
-        // Positive control: explicitly add allowedStream (660 Hz) and verify receiver decodes it
-        let positiveDecoded = { signal: 0, maxRms: 0, peakHz: 0 }
-        if (!targeted) {
-          offerer.addStream(allowedStream)
-          await waitFor(
-            async () => {
-              positiveDecoded = await probe.measure(150)
-              return positiveDecoded.signal > 0.02
-            },
-            10_000,
-            'positive control 660 Hz decoded audio'
-          )
+        const senderPc = s2T.pcs.find((pc) => pc.connectionState !== 'closed')
+        const origSender = senderPc.getSenders().find((s) => s.track === s2A.track)
+        const origReplace = origSender.replaceTrack.bind(origSender)
+        origSender.replaceTrack = async (next) => {
+          await origReplace(next)
+          // Native replaceTrack succeeded; before returning to Room, remove and re-add stream on same PeerLink!
+          s2.removeStream(s2Stream)
+          s2.addStream(s2Stream)
         }
 
-        return {
-          peersBeforeRemove,
-          peersWhileHandshakeDelayed,
-          removedTrackId: toneRemoved.track.id,
-          senderTracksImmediatelyAfterRemove,
-          decodedWhilePreReady,
-          positiveDecoded
+        let replaceStatus = 'fulfilled'
+        try {
+          await s2.replaceStreamTrack(s2Stream, s2A.track, s2B.track)
+        } catch (err) {
+          replaceStatus = `rejected: ${err?.message ?? err}`
+        }
+
+        const activeSenderTrackLabels = senderPc
+          .getSenders()
+          .map((s) =>
+            s.track?.id === s2B.track.id ? 'B' : s.track?.id === s2A.track.id ? 'A' : null
+          )
+          .filter(Boolean)
+
+        await new Promise((r) => setTimeout(r, 450))
+        let decodedAfter = { signal: 0, maxRms: 0, peakHz: 0 }
+        await waitFor(
+          async () => {
+            decodedAfter = await probe2.measure(200)
+            if (decodedAfter.signal <= 0.02) return false
+            return !requireAudioPitch || (decodedAfter.peakHz >= 590 && decodedAfter.peakHz <= 730)
+          },
+          15_000,
+          () =>
+            `Scenario 2 receiver decoding 660 Hz (B) instead of 440 Hz (A), last=${JSON.stringify(decodedAfter)}`
+        )
+
+        scenario2 = {
+          replaceStatus,
+          localStreamTracks: s2Stream
+            .getTracks()
+            .map((t) => (t.id === s2B.track.id ? 'B' : t.id === s2A.track.id ? 'A' : t.id)),
+          activeSenderTrackLabels,
+          decodedAfter
         }
       } finally {
-        signGateOpen = true
-        while (signWaiters.length) signWaiters.shift()()
-        crypto.subtle.sign = origSign
-        r1.leave()
-        r2.leave()
-        await probe.close()
-        await toneRemoved.stop()
-        await toneAllowed.stop()
-      }
-    }
-
-    const scenario1Broadcast = await runPreReadyRemoveCase(false)
-    const scenario1Targeted = await runPreReadyRemoveCase(true)
-
-    // =========================================================================
-    // Scenario 2: removeStream() + addStream() on SAME PeerLink during replaceStreamTrack(A -> B)
-    // =========================================================================
-    const bus2 = makeBus()
-    const sec2 = Meshpost.generateRoomSecret()
-    const s2T = makeTracker()
-    let probe2
-    const r2T = makeTracker((st) => probe2?.attach(st))
-    probe2 = createAudioProbe(r2T.pcs)
-    const s2 = Meshpost.joinRoom('readd-during-replace', {
-      appId: 'readd-rep',
-      password: sec2,
-      signaling: bus2.signaling(),
-      RTCPeerConnection: s2T.RTCPeerConnection,
-      rtcConfig: { iceServers: [] }
-    })
-    const rx2 = Meshpost.joinRoom('readd-during-replace', {
-      appId: 'readd-rep',
-      password: sec2,
-      signaling: bus2.signaling(),
-      RTCPeerConnection: r2T.RTCPeerConnection,
-      rtcConfig: { iceServers: [] }
-    })
-    rx2.onPeerStream((_p, st) => probe2.attach(st))
-
-    const s2A = makeToneTrack(440)
-    const s2B = makeToneTrack(660)
-    const s2Stream = new MediaStream([s2A.track])
-    let scenario2
-    try {
-      await waitFor(
-        () => s2.peers.includes(rx2.id) && rx2.peers.includes(s2.id),
-        15_000,
-        'Scenario 2 connect'
-      )
-      s2.addStream(s2Stream)
-      await waitFor(
-        async () => (await probe2.measure(120)).signal > 0.02,
-        10_000,
-        'Scenario 2 initial 440 Hz audio'
-      )
-
-      const senderPc = s2T.pcs.find((pc) => pc.connectionState !== 'closed')
-      const origSender = senderPc.getSenders().find((s) => s.track === s2A.track)
-      const origReplace = origSender.replaceTrack.bind(origSender)
-      origSender.replaceTrack = async (next) => {
-        await origReplace(next)
-        // Native replaceTrack succeeded; before returning to Room, remove and re-add stream on same PeerLink!
-        s2.removeStream(s2Stream)
-        s2.addStream(s2Stream)
+        s2.leave()
+        rx2.leave()
+        await probe2.close()
+        await s2A.stop()
+        await s2B.stop()
       }
 
-      let replaceStatus = 'fulfilled'
+      // =========================================================================
+      // Scenario 3: 3 peers — peer2 added during Pass 1 and fails; peer3 added while
+      //             Pass 2 awaits peer2 (receiving B directly) -> rollback MUST restore
+      //             all 3 senders to [A, A, A] and peer3 decodes 440 Hz (A), NOT 660 Hz (B)
+      // =========================================================================
+      const bus3 = makeBus()
+      const sec3 = Meshpost.generateRoomSecret()
+      const s3T = makeTracker()
+      const p1T = makeTracker()
+      const p2T = makeTracker()
+      let probe3
+      const p3T = makeTracker((st) => probe3?.attach(st))
+      probe3 = createAudioProbe(p3T.pcs)
+      const s3 = Meshpost.joinRoom('late-rollback-3p', {
+        appId: 'late-rb-3p',
+        password: sec3,
+        signaling: bus3.signaling(),
+        RTCPeerConnection: s3T.RTCPeerConnection,
+        rtcConfig: { iceServers: [] }
+      })
+      const p1 = Meshpost.joinRoom('late-rollback-3p', {
+        appId: 'late-rb-3p',
+        password: sec3,
+        signaling: bus3.signaling(),
+        RTCPeerConnection: p1T.RTCPeerConnection,
+        rtcConfig: { iceServers: [] }
+      })
+      const p2 = Meshpost.joinRoom('late-rollback-3p', {
+        appId: 'late-rb-3p',
+        password: sec3,
+        signaling: bus3.signaling(),
+        RTCPeerConnection: p2T.RTCPeerConnection,
+        rtcConfig: { iceServers: [] }
+      })
+      const p3 = Meshpost.joinRoom('late-rollback-3p', {
+        appId: 'late-rb-3p',
+        password: sec3,
+        signaling: bus3.signaling(),
+        RTCPeerConnection: p3T.RTCPeerConnection,
+        rtcConfig: { iceServers: [] }
+      })
+      p3.onPeerStream((_p, st) => probe3.attach(st))
+
+      const s3A = makeToneTrack(440)
+      const s3B = makeToneTrack(660)
+      const s3Stream = new MediaStream([s3A.track])
+      let scenario3
       try {
-        await s2.replaceStreamTrack(s2Stream, s2A.track, s2B.track)
-      } catch (err) {
-        replaceStatus = `rejected: ${err?.message ?? err}`
-      }
-
-      const activeSenderTrackLabels = senderPc
-        .getSenders()
-        .map((s) =>
-          s.track?.id === s2B.track.id ? 'B' : s.track?.id === s2A.track.id ? 'A' : null
+        await waitFor(
+          () =>
+            s3.peers.includes(p1.id) &&
+            s3.peers.includes(p2.id) &&
+            s3.peers.includes(p3.id) &&
+            p1.peers.includes(s3.id) &&
+            p2.peers.includes(s3.id) &&
+            p3.peers.includes(s3.id),
+          15_000,
+          'Scenario 3 4-peer connect'
         )
-        .filter(Boolean)
 
-      await new Promise((r) => setTimeout(r, 450))
-      let decodedAfter = { signal: 0, maxRms: 0, peakHz: 0 }
-      await waitFor(
-        async () => {
-          decodedAfter = await probe2.measure(200)
-          return (
-            decodedAfter.signal > 0.02 && decodedAfter.peakHz >= 560 && decodedAfter.peakHz <= 740
-          )
-        },
-        15_000,
-        () =>
-          `Scenario 2 receiver decoding 660 Hz (B) instead of 440 Hz (A), last=${JSON.stringify(decodedAfter)}`
-      )
+        // Start with stream published ONLY to peer1
+        s3.addStream(s3Stream, { to: p1.id })
+        const p1Sender = s3T.pcs.flatMap((pc) => pc.getSenders()).find((s) => s.track === s3A.track)
+        if (!p1Sender) throw new Error('Scenario 3: p1 sender not found')
 
-      scenario2 = {
-        replaceStatus,
-        localStreamTracks: s2Stream
-          .getTracks()
-          .map((t) => (t.id === s2B.track.id ? 'B' : t.id === s2A.track.id ? 'A' : t.id)),
-        activeSenderTrackLabels,
-        decodedAfter
-      }
-    } finally {
-      s2.leave()
-      rx2.leave()
-      await probe2.close()
-      await s2A.stop()
-      await s2B.stop()
-    }
-
-    // =========================================================================
-    // Scenario 3: 3 peers — peer2 added during Pass 1 and fails; peer3 added while
-    //             Pass 2 awaits peer2 (receiving B directly) -> rollback MUST restore
-    //             all 3 senders to [A, A, A] and peer3 decodes 440 Hz (A), NOT 660 Hz (B)
-    // =========================================================================
-    const bus3 = makeBus()
-    const sec3 = Meshpost.generateRoomSecret()
-    const s3T = makeTracker()
-    const p1T = makeTracker()
-    const p2T = makeTracker()
-    let probe3
-    const p3T = makeTracker((st) => probe3?.attach(st))
-    probe3 = createAudioProbe(p3T.pcs)
-    const s3 = Meshpost.joinRoom('late-rollback-3p', {
-      appId: 'late-rb-3p',
-      password: sec3,
-      signaling: bus3.signaling(),
-      RTCPeerConnection: s3T.RTCPeerConnection,
-      rtcConfig: { iceServers: [] }
-    })
-    const p1 = Meshpost.joinRoom('late-rollback-3p', {
-      appId: 'late-rb-3p',
-      password: sec3,
-      signaling: bus3.signaling(),
-      RTCPeerConnection: p1T.RTCPeerConnection,
-      rtcConfig: { iceServers: [] }
-    })
-    const p2 = Meshpost.joinRoom('late-rollback-3p', {
-      appId: 'late-rb-3p',
-      password: sec3,
-      signaling: bus3.signaling(),
-      RTCPeerConnection: p2T.RTCPeerConnection,
-      rtcConfig: { iceServers: [] }
-    })
-    const p3 = Meshpost.joinRoom('late-rollback-3p', {
-      appId: 'late-rb-3p',
-      password: sec3,
-      signaling: bus3.signaling(),
-      RTCPeerConnection: p3T.RTCPeerConnection,
-      rtcConfig: { iceServers: [] }
-    })
-    p3.onPeerStream((_p, st) => probe3.attach(st))
-
-    const s3A = makeToneTrack(440)
-    const s3B = makeToneTrack(660)
-    const s3Stream = new MediaStream([s3A.track])
-    let scenario3
-    try {
-      await waitFor(
-        () =>
-          s3.peers.includes(p1.id) &&
-          s3.peers.includes(p2.id) &&
-          s3.peers.includes(p3.id) &&
-          p1.peers.includes(s3.id) &&
-          p2.peers.includes(s3.id) &&
-          p3.peers.includes(s3.id),
-        15_000,
-        'Scenario 3 4-peer connect'
-      )
-
-      // Start with stream published ONLY to peer1
-      s3.addStream(s3Stream, { to: p1.id })
-      const p1Sender = s3T.pcs.flatMap((pc) => pc.getSenders()).find((s) => s.track === s3A.track)
-      if (!p1Sender) throw new Error('Scenario 3: p1 sender not found')
-
-      const origP1Replace = p1Sender.replaceTrack.bind(p1Sender)
-      let p1Hooked = true
-      p1Sender.replaceTrack = async (next) => {
-        const res = await origP1Replace(next)
-        if (p1Hooked && next === s3B.track) {
-          p1Hooked = false
-          // While Pass 1 finishes on peer1, attach stream (still A) to peer2 and make peer2 fail Pass 2
-          s3.addStream(s3Stream, { to: p2.id })
-          const p2Sender = s3T.pcs
-            .flatMap((pc) => pc.getSenders())
-            .find((s) => s !== p1Sender && s.track === s3A.track)
-          if (!p2Sender) throw new Error('Scenario 3: p2 sender not found')
-          const origP2Replace = p2Sender.replaceTrack.bind(p2Sender)
-          p2Sender.replaceTrack = async (n2) => {
-            if (n2 === s3B.track) {
-              // At this exact moment local s3Stream already holds B! Attach it to peer3 -> peer3 gets B directly!
-              s3.addStream(s3Stream, { to: p3.id })
-              throw new DOMException('Simulated peer2 failure', 'InvalidModificationError')
+        const origP1Replace = p1Sender.replaceTrack.bind(p1Sender)
+        let p1Hooked = true
+        p1Sender.replaceTrack = async (next) => {
+          const res = await origP1Replace(next)
+          if (p1Hooked && next === s3B.track) {
+            p1Hooked = false
+            // While Pass 1 finishes on peer1, attach stream (still A) to peer2 and make peer2 fail Pass 2
+            s3.addStream(s3Stream, { to: p2.id })
+            const p2Sender = s3T.pcs
+              .flatMap((pc) => pc.getSenders())
+              .find((s) => s !== p1Sender && s.track === s3A.track)
+            if (!p2Sender) throw new Error('Scenario 3: p2 sender not found')
+            const origP2Replace = p2Sender.replaceTrack.bind(p2Sender)
+            p2Sender.replaceTrack = async (n2) => {
+              if (n2 === s3B.track) {
+                // At this exact moment local s3Stream already holds B! Attach it to peer3 -> peer3 gets B directly!
+                s3.addStream(s3Stream, { to: p3.id })
+                throw new DOMException('Simulated peer2 failure', 'InvalidModificationError')
+              }
+              return origP2Replace(n2)
             }
-            return origP2Replace(n2)
           }
+          return res
         }
-        return res
-      }
 
-      let replaceErrorName = null
-      try {
-        await s3.replaceStreamTrack(s3Stream, s3A.track, s3B.track)
-      } catch (err) {
-        replaceErrorName = err?.name ?? String(err)
-      }
+        let replaceErrorName = null
+        try {
+          await s3.replaceStreamTrack(s3Stream, s3A.track, s3B.track)
+        } catch (err) {
+          replaceErrorName = err?.name ?? String(err)
+        }
 
-      const allFinalSenders = s3T.pcs
-        .filter((pc) => pc.connectionState !== 'closed')
-        .flatMap((pc) =>
-          pc
-            .getSenders()
-            .map((s) =>
-              s.track?.id === s3A.track.id ? 'A' : s.track?.id === s3B.track.id ? 'B' : null
+        const allFinalSenders = s3T.pcs
+          .filter((pc) => pc.connectionState !== 'closed')
+          .flatMap((pc) =>
+            pc
+              .getSenders()
+              .map((s) =>
+                s.track?.id === s3A.track.id ? 'A' : s.track?.id === s3B.track.id ? 'B' : null
+              )
+              .filter(Boolean)
+          )
+
+        // Verify peer3 decodes 440 Hz (A), NOT 660 Hz (B), after rollback completed
+        await new Promise((r) => setTimeout(r, 450))
+        let peer3DecodedAfterRollback = { signal: 0, maxRms: 0, peakHz: 0 }
+        await waitFor(
+          async () => {
+            peer3DecodedAfterRollback = await probe3.measure(200)
+            if (peer3DecodedAfterRollback.signal <= 0.02) return false
+            return (
+              !requireAudioPitch ||
+              (peer3DecodedAfterRollback.peakHz >= 380 && peer3DecodedAfterRollback.peakHz <= 500)
             )
-            .filter(Boolean)
+          },
+          15_000,
+          () =>
+            `Scenario 3 peer3 decoding 440 Hz (A) after rollback, last=${JSON.stringify(peer3DecodedAfterRollback)}`
         )
 
-      // Verify peer3 decodes 440 Hz (A), NOT 660 Hz (B), after rollback completed
-      await new Promise((r) => setTimeout(r, 450))
-      let peer3DecodedAfterRollback = { signal: 0, maxRms: 0, peakHz: 0 }
-      await waitFor(
-        async () => {
-          peer3DecodedAfterRollback = await probe3.measure(200)
-          return (
-            peer3DecodedAfterRollback.signal > 0.02 &&
-            peer3DecodedAfterRollback.peakHz >= 360 &&
-            peer3DecodedAfterRollback.peakHz <= 510
-          )
-        },
-        15_000,
-        () =>
-          `Scenario 3 peer3 decoding 440 Hz (A) after rollback, last=${JSON.stringify(peer3DecodedAfterRollback)}`
-      )
-
-      scenario3 = {
-        replaceErrorName,
-        localStreamTracks: s3Stream
-          .getTracks()
-          .map((t) => (t.id === s3A.track.id ? 'A' : t.id === s3B.track.id ? 'B' : t.id)),
-        allFinalSenders,
-        peer3DecodedAfterRollback
+        scenario3 = {
+          replaceErrorName,
+          localStreamTracks: s3Stream
+            .getTracks()
+            .map((t) => (t.id === s3A.track.id ? 'A' : t.id === s3B.track.id ? 'B' : t.id)),
+          allFinalSenders,
+          peer3DecodedAfterRollback
+        }
+      } finally {
+        s3.leave()
+        p1.leave()
+        p2.leave()
+        p3.leave()
+        await probe3.close()
+        await s3A.stop()
+        await s3B.stop()
       }
-    } finally {
-      s3.leave()
-      p1.leave()
-      p2.leave()
-      p3.leave()
-      await probe3.close()
-      await s3A.stop()
-      await s3B.stop()
-    }
 
-    await txCtx.close().catch(() => {})
-    return { scenario1Broadcast, scenario1Targeted, scenario2, scenario3 }
-  })
+      await txCtx.close().catch(() => {})
+      return { scenario1Broadcast, scenario1Targeted, scenario2, scenario3 }
+    },
+    { requireAudioPitch }
+  )
 
   // Scenario 1 assertions (broadcast & targeted pre-ready removeStream)
   for (const s1 of [result.scenario1Broadcast, result.scenario1Targeted]) {
@@ -3464,14 +3472,18 @@ test('real browser WebRTC: removeStream() before ready detaches immediately (bro
   expect(result.scenario2.localStreamTracks).toEqual(['B'])
   expect(result.scenario2.activeSenderTrackLabels).toEqual(['B'])
   expect(result.scenario2.decodedAfter.signal).toBeGreaterThan(0.02)
-  expect(result.scenario2.decodedAfter.peakHz).toBeGreaterThanOrEqual(560)
-  expect(result.scenario2.decodedAfter.peakHz).toBeLessThanOrEqual(740)
+  if (requireAudioPitch) {
+    expect(result.scenario2.decodedAfter.peakHz).toBeGreaterThanOrEqual(590)
+    expect(result.scenario2.decodedAfter.peakHz).toBeLessThanOrEqual(730)
+  }
 
   // Scenario 3 assertions (3-peer late attach during failing Pass 2 rolls back ALL 3 senders to A)
   expect(result.scenario3.replaceErrorName).toBe('InvalidModificationError')
   expect(result.scenario3.localStreamTracks).toEqual(['A'])
   expect(result.scenario3.allFinalSenders).toEqual(['A', 'A', 'A'])
   expect(result.scenario3.peer3DecodedAfterRollback.signal).toBeGreaterThan(0.02)
-  expect(result.scenario3.peer3DecodedAfterRollback.peakHz).toBeGreaterThanOrEqual(360)
-  expect(result.scenario3.peer3DecodedAfterRollback.peakHz).toBeLessThanOrEqual(510)
+  if (requireAudioPitch) {
+    expect(result.scenario3.peer3DecodedAfterRollback.peakHz).toBeGreaterThanOrEqual(380)
+    expect(result.scenario3.peer3DecodedAfterRollback.peakHz).toBeLessThanOrEqual(500)
+  }
 })
