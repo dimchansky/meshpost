@@ -109,3 +109,20 @@ jobs:
           MESHPOST_TURN_URL: turn:${{ env.HOST_IP }}:3479?transport=udp
           MESHPOST_TURN_SECRET: ci-turn-secret-meshpost
         run: npx playwright test
+
+  test-headless-werift:
+    name: Test (Headless werift@0.29.3)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - name: Run pinned werift@0.29.3 RFC 8122, MITM, and official headless-bot E2E suite
+        env:
+          WERIFT_VERSION: '0.29.3'
+        run: node scripts/test-werift.mjs --with-browser --require-rfc8122

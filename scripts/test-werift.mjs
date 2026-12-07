@@ -1,4 +1,4 @@
-// Reproducible headless Node.js integration & strict RFC 8122 security test against a pinned `werift` version.
+// Reproducible headless Node.js integration & strict security test against a pinned `werift` version.
 //
 // Why this is a standalone script:
 //   `@dimchansky/meshpost` has zero runtime dependencies and does not bundle a userland WebRTC stack.
@@ -7,18 +7,28 @@
 //     1. Protected `werift <-> werift` room (mutual PeerLink auth, Verified ID, chat, RPC)
 //     2. Negative security cases: wrong password (`auth-failed`, zero data) & open-vs-protected downgrade
 //     3. Positive open `werift <-> werift` room
-//     4. Strict RFC 8122 DTLS certificate fingerprint verification in BOTH DTLS roles (client & server)
-//        and BOTH directions (tampered offer & tampered answer), with positive control, explicit ICE
-//        connection check, explicit DTLS failure observation, and three-state verdict:
-//          PASS | FAIL | INCONCLUSIVE (both FAIL and INCONCLUSIVE exit non-zero under --require-rfc8122)
-//     5. Optional `Browser <-> werift` interop over `wsSignaling` (`--with-browser` flag)
+//     4. Strict RFC 8122 DTLS certificate fingerprint verification:
+//          - Two separate positive controls (answer=active client & answer=passive server)
+//          - Actual negotiated DTLS roles verified on `pc.sctp.transport.role`
+//          - Four negative cases (tampered offer & answer across both DTLS roles)
+//          - Requires explicit `fingerprint-failure` on the exact verifying peer (generic `failed`
+//            without certificate-verification evidence is classified as `INCONCLUSIVE`, never `PASS`)
+//          - Three-state verdict: PASS | FAIL | INCONCLUSIVE (FAIL & INCONCLUSIVE exit non-zero under --require-rfc8122)
+//     5. Reproducible active MITM regression test (separate Worker thread for distinct MitM DTLS cert):
+//          - Mode A (spoofed SDP fingerprints): blocked by RFC 8122 on werift@0.29.3
+//          - Mode B (honest MitM fingerprints -> two real open DTLS legs): MitM forwards auth-init &
+//            auth-proof across legs; PeerLink DTLS-fingerprint binding rejects (`auth-failed`, 0 leaked secrets)
+//     6. Official `examples/headless-bot.mjs` E2E test over `examples/serve.mjs` (`--password-stdin`,
+//        werift version-check, chat echo, RPC `ping`, clean SIGTERM shutdown; also tested with Chromium
+//        when `--with-browser` is passed)
 //
 // Usage:
 //   node scripts/test-werift.mjs --require-rfc8122
 //   WERIFT_VERSION=0.29.3 node scripts/test-werift.mjs --with-browser --require-rfc8122
 //   WERIFT_VERSION=0.22.2 node scripts/test-werift.mjs --require-rfc8122   # demonstrates FAIL on vulnerable werift
+import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
@@ -71,9 +81,127 @@ try {
     cwd: workDir
   })
 
-  // 3. Write and run the werift <-> werift security & strict RFC 8122 DTLS verification suite
+  // Copy official headless-bot.mjs into workDir so it resolves the installed tarball + werift
+  copyFileSync(join(repoRoot, 'examples/headless-bot.mjs'), join(workDir, 'headless-bot.mjs'))
+
+  // 3. Write and run Tests 1..6 (functional, negative, strict RFC 8122, and active MITM splicing)
+  const mitmWorkerScript = `
+import { parentPort, workerData } from 'node:worker_threads'
+import { RTCPeerConnection } from 'werift'
+
+// Separate Worker thread guarantees a distinct module-level DTLS certificate for the MitM legs.
+const fpOf = (sdp) => sdp.match(/a=fingerprint:sha-256 [0-9A-Fa-f:]+/)?.[0]
+const replaceFp = (sdp, fp) => sdp.replace(/a=fingerprint:sha-256 [0-9A-Fa-f:]+/, fp)
+
+const { mode } = workerData // 'spoof-both' | 'honest-fp'
+const mitmToOfferer = new RTCPeerConnection({ iceServers: [] })
+const mitmToAnswerer = new RTCPeerConnection({ iceServers: [] })
+const chO = {
+  0: mitmToOfferer.createDataChannel('meshpost/1/unreliable', { negotiated: true, id: 0 }),
+  1: mitmToOfferer.createDataChannel('meshpost/1/reliable', { negotiated: true, id: 1 })
+}
+const chA = {
+  0: mitmToAnswerer.createDataChannel('meshpost/1/unreliable', { negotiated: true, id: 0 }),
+  1: mitmToAnswerer.createDataChannel('meshpost/1/reliable', { negotiated: true, id: 1 })
+}
+
+let legOffererOpened = false
+let legAnswererOpened = false
+let forwardedAuthInit = 0
+let forwardedAuthProof = 0
+const interceptedSecrets = []
+const pendingToOfferer = []
+const pendingToAnswerer = []
+
+const flush = (ch, queue) => {
+  while (ch.readyState === 'open' && queue.length > 0) {
+    try { ch.send(queue.shift()) } catch { break }
+  }
+}
+
+chO[1].onopen = () => { legOffererOpened = true; flush(chO[1], pendingToOfferer) }
+chA[1].onopen = () => { legAnswererOpened = true; flush(chA[1], pendingToAnswerer) }
+
+const wire = (src, dst, dstQueue) => {
+  src.onmessage = ({ data }) => {
+    if (typeof data === 'string') {
+      if (data.startsWith('meshpost/2/auth-init:')) forwardedAuthInit++
+      if (data.startsWith('meshpost/2/auth-proof:')) forwardedAuthProof++
+    } else {
+      const bytes = ArrayBuffer.isView(data)
+        ? Buffer.from(data.buffer, data.byteOffset, data.byteLength)
+        : Buffer.from(data)
+      const text = bytes.toString('utf8')
+      if (text.includes('TOP-SECRET')) interceptedSecrets.push(text)
+    }
+    if (dst.readyState === 'open') {
+      try { dst.send(data) } catch {}
+    } else {
+      dstQueue.push(data)
+    }
+  }
+}
+wire(chO[0], chA[0], [])
+wire(chA[0], chO[0], [])
+wire(chO[1], chA[1], pendingToAnswerer)
+wire(chA[1], chO[1], pendingToOfferer)
+
+parentPort.on('message', async (msg) => {
+  try {
+    if (msg.type === 'offer') {
+      const offererRealFp = fpOf(msg.sdp)
+      await mitmToOfferer.setRemoteDescription({ type: 'offer', sdp: msg.sdp })
+      const ansToOfferer = await mitmToOfferer.createAnswer()
+      await mitmToOfferer.setLocalDescription(ansToOfferer)
+      await new Promise((r) => setTimeout(r, 180))
+
+      const offerToAnswerer = await mitmToAnswerer.createOffer()
+      await mitmToAnswerer.setLocalDescription(offerToAnswerer)
+      await new Promise((r) => setTimeout(r, 180))
+
+      const rawOffer = mitmToAnswerer.localDescription.sdp
+      const mitmFp = fpOf(rawOffer)
+      const sdpToAnswerer = mode === 'spoof-both' ? replaceFp(rawOffer, offererRealFp) : rawOffer
+      parentPort.postMessage({
+        type: 'spliced-offer',
+        sdp: sdpToAnswerer,
+        offererRealFp,
+        mitmFp
+      })
+    } else if (msg.type === 'answer') {
+      const answererRealFp = fpOf(msg.sdp)
+      await mitmToAnswerer.setRemoteDescription({ type: 'answer', sdp: msg.sdp })
+      const rawAns = mitmToOfferer.localDescription.sdp
+      const sdpToOfferer = mode === 'spoof-both' ? replaceFp(rawAns, answererRealFp) : rawAns
+      parentPort.postMessage({
+        type: 'spliced-answer',
+        sdp: sdpToOfferer,
+        answererRealFp
+      })
+    } else if (msg.type === 'summary') {
+      parentPort.postMessage({
+        type: 'summary-res',
+        legOffererOpened,
+        legAnswererOpened,
+        forwardedAuthInit,
+        forwardedAuthProof,
+        interceptedSecrets
+      })
+    } else if (msg.type === 'close') {
+      await mitmToOfferer.close().catch(() => {})
+      await mitmToAnswerer.close().catch(() => {})
+      process.exit(0)
+    }
+  } catch (err) {
+    parentPort.postMessage({ type: 'error', message: String(err) })
+  }
+})
+`
+  writeFileSync(join(workDir, 'mitm-worker.mjs'), mitmWorkerScript, 'utf8')
+
   const suiteScript = `
 import assert from 'node:assert/strict'
+import { Worker } from 'node:worker_threads'
 import { RTCPeerConnection } from 'werift'
 import { generateRoomSecret, joinRoom } from '@dimchansky/meshpost/room'
 import { createCodecChannel, textCodec } from '@dimchansky/meshpost/channel'
@@ -257,10 +385,11 @@ function createMemorySignaling() {
 }
 
 // Test 5: Strict RFC 8122 DTLS certificate fingerprint verification probe (PASS / FAIL / INCONCLUSIVE)
-// - Positive control MUST connect ICE, DTLS, DataChannel, and deliver a message.
-// - Four negative cases cover BOTH DTLS roles (answerer=active client & answerer=passive server)
-//   and BOTH tampered offer & tampered answer fingerprints.
-// - Simple timeout NEVER counts as PASS; requires confirmed ICE connectivity AND observed DTLS failure.
+// - Two separate positive controls (answer=active AND answer=passive) verify actual DTLS roles & message flow.
+// - Four negative cases check BOTH DTLS roles & BOTH directions (tampered offer & tampered answer).
+// - Requires BOTH confirmed ICE connectivity AND explicit certificate verification error
+//   (\`fingerprint-failure\`) on the EXACT verifying side; generic \`failed\` without certificate
+//   evidence is classified as \`INCONCLUSIVE\` (never false \`PASS\`).
 {
   const mutateFp = (sdp) => {
     const out = sdp.replace(
@@ -271,7 +400,13 @@ function createMemorySignaling() {
     return out
   }
 
-  async function probeCase(name, { tamperOffer = false, tamperAnswer = false, forceAnswerRole = null } = {}) {
+  async function probeCase(name, {
+    tamperOffer = false,
+    tamperAnswer = false,
+    forceAnswerRole,
+    expectedRoles,
+    expectedVerifier = null
+  }) {
     const pc1 = new RTCPeerConnection({ iceServers: [] })
     const pc2 = new RTCPeerConnection({ iceServers: [] })
     const ice1 = []
@@ -284,6 +419,8 @@ function createMemorySignaling() {
     let dc1Open = false
     let dc2Open = false
     let msgOk = false
+    let actualRole1 = null
+    let actualRole2 = null
     try {
       const dc1 = pc1.createDataChannel('rfc8122', { negotiated: true, id: 1 })
       const dc2 = pc2.createDataChannel('rfc8122', { negotiated: true, id: 1 })
@@ -311,12 +448,10 @@ function createMemorySignaling() {
         sdp: tamperOffer ? mutateFp(offer.sdp) : offer.sdp
       })
 
-      let answer = await pc2.createAnswer()
-      if (forceAnswerRole) {
-        answer = {
-          type: 'answer',
-          sdp: answer.sdp.replace(/a=setup:\\S+/g, 'a=setup:' + forceAnswerRole)
-        }
+      const rawAnswer = await pc2.createAnswer()
+      const answer = {
+        type: 'answer',
+        sdp: rawAnswer.sdp.replace(/a=setup:\\S+/g, 'a=setup:' + forceAnswerRole)
       }
       await pc2.setLocalDescription(answer)
       await pc1.setRemoteDescription({
@@ -331,7 +466,11 @@ function createMemorySignaling() {
           dtls.onstatechange = () => bucket.push(dtls.state)
           dtls.onerror = (ev) => {
             const err = ev?.error ?? ev
-            dtlsErrors.push(label + ':' + (err?.errorDetail ?? err?.message ?? String(err)))
+            dtlsErrors.push({
+              side: label,
+              detail: err?.errorDetail ?? null,
+              message: err?.message ?? String(err)
+            })
           }
         }
       }
@@ -339,6 +478,8 @@ function createMemorySignaling() {
       const deadline = Date.now() + 4000
       const isNegative = tamperOffer || tamperAnswer
       while (Date.now() < deadline) {
+        actualRole1 = pc1.sctp?.transport?.role ?? actualRole1
+        actualRole2 = pc2.sctp?.transport?.role ?? actualRole2
         if (!isNegative && msgOk && dc1Open && dc2Open) break
         if (isNegative && (dc1Open || dc2Open)) break
         if (isNegative && (dtls1.includes('failed') || dtls2.includes('failed') || conn1.includes('failed') || conn2.includes('failed'))) {
@@ -347,36 +488,64 @@ function createMemorySignaling() {
         }
         await new Promise((r) => setTimeout(r, 30))
       }
+      actualRole1 = pc1.sctp?.transport?.role ?? actualRole1
+      actualRole2 = pc2.sctp?.transport?.role ?? actualRole2
 
       const iceConnected =
         ice1.some((s) => s === 'connected' || s === 'completed') &&
         ice2.some((s) => s === 'connected' || s === 'completed')
+      const rolesMatched =
+        actualRole1 === expectedRoles[0] && actualRole2 === expectedRoles[1]
       const dtlsFailed =
         dtls1.includes('failed') ||
         dtls2.includes('failed') ||
         conn1.includes('failed') ||
         conn2.includes('failed')
+      const verifierSawFingerprintFailure = dtlsErrors.some(
+        (e) =>
+          e.side === expectedVerifier &&
+          (e.detail === 'fingerprint-failure' || /fingerprint/i.test(e.message))
+      )
+
+      const errSummary = dtlsErrors.map((e) => e.side + ':' + (e.detail ?? e.message)).join(', ')
 
       if (!isNegative) {
-        const ok = iceConnected && dc1Open && dc2Open && msgOk
-        return { name, verdict: ok ? 'PASS' : 'INCONCLUSIVE', iceConnected, dc1Open, dc2Open, msgOk, dtlsErrors }
+        const ok = iceConnected && rolesMatched && dc1Open && dc2Open && msgOk
+        return {
+          name,
+          verdict: ok ? 'PASS' : 'INCONCLUSIVE',
+          reason: ok
+            ? null
+            : 'control failed (ice=' + iceConnected + ', roles=' + actualRole1 + '/' + actualRole2 + ', msg=' + msgOk + ')',
+          roles: [actualRole1, actualRole2],
+          errSummary
+        }
       }
       if (dc1Open || dc2Open) {
-        return { name, verdict: 'FAIL', reason: 'DataChannel opened despite tampered SDP fingerprint', iceConnected, dtls1, dtls2, dtlsErrors }
+        return {
+          name,
+          verdict: 'FAIL',
+          reason: 'DataChannel opened despite tampered SDP fingerprint',
+          roles: [actualRole1, actualRole2],
+          errSummary
+        }
       }
-      if (iceConnected && dtlsFailed) {
-        return { name, verdict: 'PASS', iceConnected, dtls1, dtls2, conn1, conn2, dtlsErrors }
+      if (iceConnected && rolesMatched && dtlsFailed && verifierSawFingerprintFailure) {
+        return { name, verdict: 'PASS', roles: [actualRole1, actualRole2], errSummary }
       }
+      const why = !iceConnected
+        ? 'ICE did not connect'
+        : !rolesMatched
+          ? 'unexpected DTLS roles (' + actualRole1 + '/' + actualRole2 + ', expected ' + expectedRoles.join('/') + ')'
+          : !dtlsFailed
+            ? 'no DTLS failure observed before timeout'
+            : 'generic failure without explicit fingerprint-failure on verifier ' + expectedVerifier
       return {
         name,
         verdict: 'INCONCLUSIVE',
-        reason: !iceConnected ? 'ICE did not connect' : 'No explicit DTLS failure observed before timeout',
-        iceConnected,
-        dtls1,
-        dtls2,
-        conn1,
-        conn2,
-        dtlsErrors
+        reason: why,
+        roles: [actualRole1, actualRole2],
+        errSummary
       }
     } finally {
       await pc1.close().catch(() => {})
@@ -385,15 +554,47 @@ function createMemorySignaling() {
   }
 
   const results = [
-    await probeCase('control (valid fingerprints)', {}),
-    await probeCase('tamper-offer (answer=active client verifies server cert)', { tamperOffer: true, forceAnswerRole: 'active' }),
-    await probeCase('tamper-answer (offer=passive server verifies client cert)', { tamperAnswer: true, forceAnswerRole: 'active' }),
-    await probeCase('tamper-offer (answer=passive server verifies client cert)', { tamperOffer: true, forceAnswerRole: 'passive' }),
-    await probeCase('tamper-answer (offer=active client verifies server cert)', { tamperAnswer: true, forceAnswerRole: 'passive' })
+    await probeCase('control (answer=active: pc1=server, pc2=client)', {
+      forceAnswerRole: 'active',
+      expectedRoles: ['server', 'client']
+    }),
+    await probeCase('control (answer=passive: pc1=client, pc2=server)', {
+      forceAnswerRole: 'passive',
+      expectedRoles: ['client', 'server']
+    }),
+    await probeCase('tamper-offer (answer=active: pc2 client verifies pc1 server cert)', {
+      tamperOffer: true,
+      forceAnswerRole: 'active',
+      expectedRoles: ['server', 'client'],
+      expectedVerifier: 'pc2'
+    }),
+    await probeCase('tamper-answer (answer=active: pc1 server verifies pc2 client cert)', {
+      tamperAnswer: true,
+      forceAnswerRole: 'active',
+      expectedRoles: ['server', 'client'],
+      expectedVerifier: 'pc1'
+    }),
+    await probeCase('tamper-offer (answer=passive: pc2 server verifies pc1 client cert)', {
+      tamperOffer: true,
+      forceAnswerRole: 'passive',
+      expectedRoles: ['client', 'server'],
+      expectedVerifier: 'pc2'
+    }),
+    await probeCase('tamper-answer (answer=passive: pc1 client verifies pc2 server cert)', {
+      tamperAnswer: true,
+      forceAnswerRole: 'passive',
+      expectedRoles: ['client', 'server'],
+      expectedVerifier: 'pc1'
+    })
   ]
 
   for (const r of results) {
-    console.log('RFC 8122 [' + r.verdict + '] ' + r.name + (r.reason ? ' — ' + r.reason : '') + (r.dtlsErrors?.length ? ' (' + r.dtlsErrors.join(', ') + ')' : ''))
+    console.log(
+      'RFC 8122 [' + r.verdict + '] ' + r.name +
+        ' [roles=' + r.roles.join('/') + ']' +
+        (r.reason ? ' — ' + r.reason : '') +
+        (r.errSummary ? ' (' + r.errSummary + ')' : '')
+    )
   }
 
   const overall = results.some((r) => r.verdict === 'FAIL')
@@ -407,47 +608,237 @@ function createMemorySignaling() {
     throw new Error('RFC 8122 verification did not PASS (overall=' + overall + ')')
   }
 }
+
+// Test 6: Reproducible Active MITM Splicing Regression Test (independent Worker cert for MitM)
+//   - Mode A (spoof-both): MitM tries to preserve honest SDP fingerprints while substituting DTLS cert -> blocked by RFC 8122.
+//   - Mode B (honest-fp): MitM uses its own real cert fingerprints so BOTH DTLS legs genuinely open,
+//     then forwards auth-init & auth-proof across legs -> PeerLink DTLS-fingerprint binding rejects with auth-failed & 0 leaked secrets.
+async function runActiveMitm(mode) {
+  const worker = new Worker(new URL('./mitm-worker.mjs', import.meta.url), {
+    workerData: { mode }
+  })
+  const secret = generateRoomSecret()
+  const members = new Map()
+  let offererId, answererId, offerAttempt
+  let offerStarted = false
+  let distinctCertsVerified = false
+
+  const workerRpc = (payload, expectType) =>
+    new Promise((resolvePromise, rejectPromise) => {
+      const onMsg = (m) => {
+        if (m.type === 'error') {
+          worker.off('message', onMsg)
+          rejectPromise(new Error(m.message))
+        } else if (m.type === expectType) {
+          worker.off('message', onMsg)
+          resolvePromise(m)
+        }
+      }
+      worker.on('message', onMsg)
+      worker.postMessage(payload)
+    })
+
+  const broadcast = () => {
+    const ids = [...members.keys()]
+    for (const [self, d] of members) d.roster(ids.filter((id) => id !== self))
+  }
+
+  const mitmSig = () => (d) => {
+    members.set(d.self, d)
+    queueMicrotask(() => {
+      if (!members.has(d.self)) return
+      d.status('online')
+      broadcast()
+    })
+    return {
+      trickle: false,
+      send(to, sig) {
+        if (sig.kind === 'need') {
+          members.get(to)?.receive(d.self, sig)
+          return true
+        }
+        if (sig.kind === 'offer' && !offerStarted) {
+          offerStarted = true
+          offererId = d.self
+          answererId = to
+          offerAttempt = sig.attempt
+          workerRpc({ type: 'offer', sdp: sig.sdp }, 'spliced-offer')
+            .then((res) => {
+              distinctCertsVerified = Boolean(res.offererRealFp && res.mitmFp && res.offererRealFp !== res.mitmFp)
+              members.get(answererId)?.receive(offererId, {
+                kind: 'offer',
+                attempt: offerAttempt,
+                sdp: res.sdp
+              })
+            })
+            .catch(() => {})
+          return true
+        }
+        if (sig.kind === 'answer' && d.self === answererId) {
+          workerRpc({ type: 'answer', sdp: sig.sdp }, 'spliced-answer')
+            .then((res) => {
+              members.get(offererId)?.receive(answererId, {
+                kind: 'answer',
+                attempt: offerAttempt,
+                sdp: res.sdp
+              })
+            })
+            .catch(() => {})
+          return true
+        }
+        return true
+      },
+      close() { members.delete(d.self) }
+    }
+  }
+
+  const rA = joinRoom('mitm-' + mode, {
+    password: secret,
+    RTCPeerConnection,
+    rtcConfig: { iceServers: [] },
+    iceGatheringTimeoutMs: 400,
+    signaling: mitmSig()
+  })
+  const rB = joinRoom('mitm-' + mode, {
+    password: secret,
+    RTCPeerConnection,
+    rtcConfig: { iceServers: [] },
+    iceGatheringTimeoutMs: 400,
+    signaling: mitmSig()
+  })
+  const chatA = createCodecChannel(rA, 'chat', textCodec, { delivery: 'reliable' })
+  const chatB = createCodecChannel(rB, 'chat', textCodec, { delivery: 'reliable' })
+  const errorsA = []
+  const errorsB = []
+  rA.onError((e) => errorsA.push([e.code, e.message]))
+  rB.onError((e) => errorsB.push([e.code, e.message]))
+  rA.onPeerJoin(() => chatA.send('TOP-SECRET-A'))
+  rB.onPeerJoin(() => chatB.send('TOP-SECRET-B'))
+
+  try {
+    await new Promise((r) => setTimeout(r, 2200))
+    const summary = await workerRpc({ type: 'summary' }, 'summary-res')
+    assert.equal(distinctCertsVerified, true, 'MitM Worker must have distinct DTLS certificate')
+    assert.deepEqual(summary.interceptedSecrets, [], 'MitM (' + mode + ') must intercept ZERO secrets')
+    assert.equal(rA.peers.length, 0, 'rA must not accept MitM (' + mode + ')')
+    assert.equal(rB.peers.length, 0, 'rB must not accept MitM (' + mode + ')')
+    if (mode === 'honest-fp') {
+      assert.equal(summary.legOffererOpened, true, 'MitM honest-fp legOfferer must actually open')
+      assert.equal(summary.legAnswererOpened, true, 'MitM honest-fp legAnswerer must actually open')
+      assert.ok(summary.forwardedAuthInit >= 2, 'MitM must forward auth-init frames')
+      assert.ok(summary.forwardedAuthProof >= 1, 'MitM must forward auth-proof frames')
+      const allErrors = [...errorsA, ...errorsB]
+      assert.ok(
+        allErrors.some(([c, m]) => c === 'auth-failed' && /verification failed/i.test(m)),
+        'PeerLink must emit auth-failed (verification failed) on honest-fp MitM, got ' + JSON.stringify(allErrors)
+      )
+    } else {
+      assert.equal(summary.legOffererOpened, false, 'RFC 8122 must block spoofed-fp MitM legOfferer')
+      assert.equal(summary.legAnswererOpened, false, 'RFC 8122 must block spoofed-fp MitM legAnswerer')
+    }
+    console.log(
+      'PASS 6 (' + mode + '): Active MitM blocked (legs=' +
+        summary.legOffererOpened + '/' + summary.legAnswererOpened +
+        ', forwardedAuth=' + summary.forwardedAuthInit + '/' + summary.forwardedAuthProof +
+        ', leakedSecrets=0)'
+    )
+  } finally {
+    rA.leave()
+    rB.leave()
+    worker.postMessage({ type: 'close' })
+    await new Promise((r) => setTimeout(r, 150))
+    await worker.terminate().catch(() => {})
+  }
+}
+
+await runActiveMitm('spoof-both')
+await runActiveMitm('honest-fp')
 `
   writeFileSync(join(workDir, 'verify-werift.mjs'), suiteScript, 'utf8')
   run(process.execPath, [join(workDir, 'verify-werift.mjs')], { cwd: workDir })
 
-  // 4. Optional Browser <-> werift interop over examples/serve.mjs
-  if (withBrowser) {
-    run('npm', ['run', 'demo'], { cwd: repoRoot })
-    const port = String(4300 + Math.floor(Math.random() * 500))
-    const server = spawn(process.execPath, [join(repoRoot, 'examples/serve.mjs')], {
-      cwd: repoRoot,
-      env: { ...process.env, PORT: port },
-      stdio: ['ignore', 'pipe', 'pipe']
-    })
+  // 4. Test 7: Official examples/headless-bot.mjs E2E (werift peer + optional Chromium browser) over examples/serve.mjs
+  run('npm', ['run', 'demo'], { cwd: repoRoot })
+  const port = String(4300 + Math.floor(Math.random() * 500))
+  const server = spawn(process.execPath, [join(repoRoot, 'examples/serve.mjs')], {
+    cwd: repoRoot,
+    env: { ...process.env, PORT: port },
+    stdio: ['ignore', 'pipe', 'pipe']
+  })
+  try {
+    await waitForOutput(server, /http:\/\/127\.0\.0\.1/)
+
+    const roomName = 'official-bot-e2e-' + Date.now()
+    const wsUrl = `ws://127.0.0.1:${port}/ws`
+    const botSecret = 'BotE2eSecret_128bit_AA'
+
+    const bot = spawn(
+      process.execPath,
+      [join(workDir, 'headless-bot.mjs'), roomName, wsUrl, '--password-stdin'],
+      {
+        cwd: workDir,
+        env: { ...process.env, MESHPOST_ROOM_SECRET: undefined },
+        stdio: ['pipe', 'pipe', 'pipe']
+      }
+    )
+    bot.stdin.end(botSecret + '\n')
+
     try {
-      await waitForOutput(server, /http:\/\/127\.0\.0\.1/)
-      const interopScript = `
+      await waitForOutput(bot, /\[signaling\] online/)
+
+      // 7a. Verify official headless-bot.mjs works with another werift peer (chat echo + RPC ping + Verified ID)
+      const clientScript = `
 import assert from 'node:assert/strict'
-import { chromium } from ${JSON.stringify(join(repoRoot, 'node_modules/@playwright/test/index.mjs'))}
 import { RTCPeerConnection } from 'werift'
-import { generateRoomSecret, joinRoom } from '@dimchansky/meshpost/room'
+import { joinRoom } from '@dimchansky/meshpost/room'
 import { wsSignaling } from '@dimchansky/meshpost/ws'
 import { createCodecChannel, textCodec } from '@dimchansky/meshpost/channel'
+import { createRpc } from '@dimchansky/meshpost/rpc'
 import { createIdentity } from '@dimchansky/meshpost/identity'
 
-const secret = generateRoomSecret()
-const roomName = 'browser-werift-' + Date.now()
-const wsUrl = 'ws://127.0.0.1:${port}/ws'
-const botId = await createIdentity({ extractable: false })
-const botRoom = joinRoom(roomName, {
-  password: secret,
-  identity: botId,
+const identity = await createIdentity({ extractable: false })
+const room = joinRoom(${JSON.stringify(roomName)}, {
+  password: ${JSON.stringify(botSecret)},
+  identity,
   RTCPeerConnection,
   rtcConfig: { iceServers: [] },
-  signaling: wsSignaling(wsUrl)
+  signaling: wsSignaling(${JSON.stringify(wsUrl)})
 })
-const botChat = createCodecChannel(botRoom, 'chat', textCodec, { delivery: 'reliable' })
-const botRx = []
-botChat.onMessage((from, text) => {
-  botRx.push([from, text])
-  botChat.send('bot-echo:' + text, { to: from })
-})
+const chat = createCodecChannel(room, 'chat', textCodec, { delivery: 'reliable' })
+const ping = createRpc(room, 'ping')
+const rx = []
+chat.onMessage((from, text) => rx.push([from, text]))
+
+const deadline = Date.now() + 15000
+while (room.peers.length === 0 && Date.now() < deadline) {
+  await new Promise((r) => setTimeout(r, 40))
+}
+assert.equal(room.peers.length, 1, 'must connect to official headless-bot.mjs')
+const botPeerId = room.peers[0]
+const botUserId = room.peerUserId(botPeerId)
+assert.ok(botUserId && botUserId.length === 22, 'bot must present verified 22-char ECDSA userId')
+
+chat.send('hello-official-bot', { to: botPeerId })
+while (!rx.some(([, t]) => t === 'echo: hello-official-bot') && Date.now() < deadline) {
+  await new Promise((r) => setTimeout(r, 40))
+}
+assert.ok(rx.some(([, t]) => t === 'echo: hello-official-bot'), 'must receive chat echo from official bot')
+
+const pong = await ping.call(botPeerId, { check: 123 })
+assert.equal(pong.pong, true)
+assert.equal(pong.userId, botUserId)
+assert.deepEqual(pong.received, { check: 123 })
+room.leave()
+console.log('PASS 7a: official examples/headless-bot.mjs E2E (werift client: auth + Verified ID + echo + RPC ping)')
+`
+      writeFileSync(join(workDir, 'verify-official-bot.mjs'), clientScript, 'utf8')
+      run(process.execPath, [join(workDir, 'verify-official-bot.mjs')], { cwd: workDir })
+
+      // 7b. Optional Browser <-> official headless-bot.mjs interop
+      if (withBrowser) {
+        const browserInteropScript = `
+import assert from 'node:assert/strict'
+import { chromium } from ${JSON.stringify(join(repoRoot, 'node_modules/@playwright/test/index.mjs'))}
 
 const browser = await chromium.launch(
   process.env.MESHPOST_CHROME_CHANNEL ? { channel: process.env.MESHPOST_CHROME_CHANNEL } : {}
@@ -455,10 +846,11 @@ const browser = await chromium.launch(
 try {
   const page = await browser.newPage()
   await page.goto('http://127.0.0.1:${port}/')
-  const result = await page.evaluate(async ({ roomName, secret, wsUrl, expectedBotUserId }) => {
+  const result = await page.evaluate(async ({ roomName, secret, wsUrl }) => {
     const { joinRoom } = await import('/dist/room.js')
     const { wsSignaling } = await import('/dist/ws.js')
     const { createCodecChannel, textCodec } = await import('/dist/channel.js')
+    const { createRpc } = await import('/dist/rpc.js')
     const { createIdentity } = await import('/dist/identity.js')
     const browserIdentity = await createIdentity({ extractable: false })
     const room = joinRoom(roomName, {
@@ -468,6 +860,7 @@ try {
       signaling: wsSignaling(wsUrl)
     })
     const chat = createCodecChannel(room, 'chat', textCodec, { delivery: 'reliable' })
+    const ping = createRpc(room, 'ping')
     const rx = []
     chat.onMessage((from, text) => rx.push([from, text]))
     const deadline = Date.now() + 15000
@@ -475,37 +868,60 @@ try {
       await new Promise((r) => setTimeout(r, 50))
     }
     const peerId = room.peers[0]
-    const verifiedBotUserId = peerId ? room.peerUserId(peerId) : null
+    const botUserId = peerId ? room.peerUserId(peerId) : null
     if (peerId) chat.send('hello-from-browser', { to: peerId })
-    while (rx.length === 0 && Date.now() < deadline) {
+    while (!rx.some(([, t]) => t === 'echo: hello-from-browser') && Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 50))
     }
+    const pong = peerId ? await ping.call(peerId, { from: 'browser' }) : null
     const out = {
       connected: Boolean(peerId),
-      verifiedBotUserId,
-      matchesExpected: verifiedBotUserId === expectedBotUserId,
-      reply: rx[0]?.[1] ?? null,
-      browserUserId: browserIdentity.userId
+      hasVerifiedBotId: Boolean(botUserId && botUserId.length === 22),
+      echoReceived: rx.some(([, t]) => t === 'echo: hello-from-browser'),
+      rpcOk: Boolean(pong?.pong && pong?.userId === botUserId && pong?.received?.from === 'browser')
     }
     room.leave()
     return out
-  }, { roomName, secret, wsUrl, expectedBotUserId: botId.userId })
+  }, { roomName: ${JSON.stringify(roomName)}, secret: ${JSON.stringify(botSecret)}, wsUrl: ${JSON.stringify(wsUrl)} })
 
-  assert.equal(result.connected, true, 'Browser must connect to werift')
-  assert.equal(result.matchesExpected, true, 'Browser must verify werift ECDSA userId')
-  assert.equal(result.reply, 'bot-echo:hello-from-browser')
-  assert.equal(botRx[0]?.[1], 'hello-from-browser')
-  console.log('PASS 6: Browser <-> werift protected room (mutual auth + Verified ID + chat)')
+  assert.deepEqual(result, {
+    connected: true,
+    hasVerifiedBotId: true,
+    echoReceived: true,
+    rpcOk: true
+  })
+  console.log('PASS 7b: Browser <-> official examples/headless-bot.mjs (mutual auth + Verified ID + chat echo + RPC ping)')
 } finally {
   await browser.close()
-  botRoom.leave()
 }
 `
-      writeFileSync(join(workDir, 'verify-browser-werift.mjs'), interopScript, 'utf8')
-      run(process.execPath, [join(workDir, 'verify-browser-werift.mjs')], { cwd: workDir })
+        writeFileSync(join(workDir, 'verify-browser-bot.mjs'), browserInteropScript, 'utf8')
+        run(process.execPath, [join(workDir, 'verify-browser-bot.mjs')], { cwd: workDir })
+      }
+
+      // 7c. Verify clean SIGTERM shutdown of official headless-bot.mjs (exit code 0, no hang)
+      const exitCode = await new Promise((resolveExit, rejectExit) => {
+        const timer = setTimeout(
+          () => rejectExit(new Error('headless-bot.mjs hung on SIGTERM')),
+          5000
+        )
+        bot.once('exit', (code) => {
+          clearTimeout(timer)
+          resolveExit(code)
+        })
+        bot.kill('SIGTERM')
+      })
+      assert.equal(
+        exitCode,
+        0,
+        'official headless-bot.mjs must exit cleanly with code 0 on SIGTERM'
+      )
+      console.log('PASS 7c: official examples/headless-bot.mjs clean SIGTERM shutdown (exit 0)')
     } finally {
-      server.kill('SIGTERM')
+      if (bot.exitCode === null) bot.kill('SIGKILL')
     }
+  } finally {
+    server.kill('SIGTERM')
   }
 
   console.log(`ALL WERIFT CHECKS PASSED (werift@${weriftVersion}, Node ${process.version})`)

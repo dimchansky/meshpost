@@ -288,19 +288,32 @@ test('real coturn TURN relay E2E: relay-only ICE, post-auth data & audio RTP, ra
           new Promise((_, rej) => setTimeout(() => rej(new Error('raw TURN DTLS timeout')), 15_000))
         ])
 
-        // Verify raw untrusted RTCPeerConnection ACTUALLY connected over a TURN `relay` candidate pair
+        // Verify raw untrusted RTCPeerConnection ACTUALLY selected a TURN `relay` candidate pair
         const inspectStats = async () => {
           const report = await rawPc.getStats()
-          let relayPairUsed = false
-          let inboundRtpBytes = 0
+          let selectedPair = null
           for (const s of report.values()) {
-            if (s.type === 'candidate-pair' && (s.nominated || s.state === 'succeeded')) {
-              const local = report.get(s.localCandidateId)
-              const remote = report.get(s.remoteCandidateId)
-              if (local?.candidateType === 'relay' || remote?.candidateType === 'relay') {
-                relayPairUsed = true
+            if (s.type === 'transport' && s.selectedCandidatePairId) {
+              selectedPair = report.get(s.selectedCandidatePairId) ?? null
+              if (selectedPair) break
+            }
+          }
+          if (!selectedPair) {
+            for (const s of report.values()) {
+              if (s.type === 'candidate-pair' && s.nominated && s.state === 'succeeded') {
+                selectedPair = s
+                break
               }
             }
+          }
+          let relayPairUsed = false
+          if (selectedPair) {
+            const local = report.get(selectedPair.localCandidateId)
+            const remote = report.get(selectedPair.remoteCandidateId)
+            relayPairUsed = local?.candidateType === 'relay' || remote?.candidateType === 'relay'
+          }
+          let inboundRtpBytes = 0
+          for (const s of report.values()) {
             if (s.type === 'inbound-rtp') {
               inboundRtpBytes += s.bytesReceived ?? 0
             }
@@ -308,14 +321,18 @@ test('real coturn TURN relay E2E: relay-only ICE, post-auth data & audio RTP, ra
           return { relayPairUsed, inboundRtpBytes }
         }
 
-        // Hold DTLS open while Victim attempts to send chat/state/media — measure LIVE RTP & frames!
+        // Hold DTLS open while Victim attempts to send chat/state/media — verify channel stays open
+        // throughout the entire probe interval and measure LIVE RTP & frames!
+        let channelOpenThroughoutProbe = ch1.readyState === 'open'
         for (let i = 0; i < 4; i++) {
+          if (ch1.readyState !== 'open') channelOpenThroughoutProbe = false
           victimChat.send('TOP-SECRET-CHAT-' + i)
           victimState.set({ secret: 'STATE-UPDATE-' + i })
           await new Promise((r) => setTimeout(r, 60))
+          if (ch1.readyState !== 'open') channelOpenThroughoutProbe = false
         }
         const liveStats = await inspectStats()
-        const channelStillOpenDuringProbe = ch1.readyState === 'open'
+        const channelStillOpenDuringProbe = channelOpenThroughoutProbe && ch1.readyState === 'open'
 
         // Now send canonical 16-byte base64url auth-init + canonical 32-byte forged MAC auth-proof
         // so Victim executes real WebCrypto subtle.verify('HMAC', ...) and emits "verification failed".

@@ -7,7 +7,7 @@
 
 Meshpost connects peers directly over WebRTC to exchange binary packets, typed messages, RPC calls, per-peer state, large files, and voice/media with **no central backend for app traffic**.
 
-- **Direct peer-to-peer:** Browsers (and headless Node.js 22+ / Bun / Deno peers) connect directly with no host election or central data relay.
+- **Direct peer-to-peer:** Modern browsers (and headless Node.js 22+ peers via injected `RTCPeerConnection`) connect directly with no host election or central data relay.
 - **Batteries included:** Reliable and unreliable data channels, typed codecs (`createCodecChannel`), request-response RPC (`createRpc`), replicated per-peer state (`createPeerState`), chunked transfers (`createBlobChannel`), headless P2P voice (`createVoice`), and DTLS-bound `ECDSA P-256` identity (`createIdentity`).
 - **Flexible E2E-encrypted discovery & mutual peer auth:** Out-of-the-box `publicSignaling()` (public MQTT + port-443 Nostr + local tabs + optional fast-path WebSocket relays), plus standalone WebSocket, `BroadcastChannel`, and offline copy-paste adapters. When `password` is set, every built-in adapter encrypts signaling end-to-end with `AES-256-GCM` (`privateTopic: true` by default) and `PeerLink` enforces mandatory DTLS-bound mutual challenge-response authentication before any data or media flows. Connected peers keep talking even if signaling goes offline.
 - **Zero runtime dependencies:** Pure TypeScript ES modules (`"sideEffects": false`) with granular `@dimchansky/meshpost/*` subpath exports (`importmap`-ready).
@@ -91,7 +91,7 @@ When `password` is set via `joinRoom(name, { password })`, Meshpost derives per-
 ## Examples & edge templates
 
 - [examples/minimal-chat.html](https://github.com/dimchansky/meshpost/blob/main/examples/minimal-chat.html) — zero-build single-file P2P chat using `<script type="importmap">`
-- [examples/headless-bot.mjs](https://github.com/dimchansky/meshpost/blob/main/examples/headless-bot.mjs) — Node.js 22+ / Bun / Deno peer with `werift@^0.29.3`, Verified ID, chat echo, and RPC `ping`
+- [examples/headless-bot.mjs](https://github.com/dimchansky/meshpost/blob/main/examples/headless-bot.mjs) — Headless Node.js 22+ peer with pinned `werift@0.29.3`, Verified ID, chat echo, and RPC `ping`
 - [examples/playground/](https://github.com/dimchansky/meshpost/blob/main/examples/playground/README.md) — full interactive playground (start with [mesh.js](https://github.com/dimchansky/meshpost/blob/main/examples/playground/mesh.js))
 - [examples/ws-worker/](https://github.com/dimchansky/meshpost/blob/main/examples/ws-worker/README.md) — ready-to-deploy Cloudflare Worker + Durable Object (WebSocket Hibernation) signaling relay
 - [examples/turn-worker/](https://github.com/dimchansky/meshpost/blob/main/examples/turn-worker/README.md) — ready-to-deploy Cloudflare Worker short-lived TURN credential broker
@@ -109,8 +109,11 @@ To use an already-installed Google Chrome instead of downloading Chromium, run `
 
 ## Runtime support
 
-- Modern browsers (Chrome, Firefox, Safari) with WebRTC `RTCDataChannel`, `WebSocket`, and `BroadcastChannel`, plus headless runtimes (Node.js 22+, Bun, Deno) via injected `RTCPeerConnection` (and optional `WebSocket`).
-- Password-protected rooms (`joinRoom(name, { password })`) and `createIdentity()` require Web Crypto (`crypto.subtle`, available in secure contexts: `https://`, `http://localhost`, `http://127.0.0.1`, or Node.js/Bun/Deno; `file://` availability is browser-dependent) **and** a WebRTC stack that enforces RFC 8122 DTLS certificate fingerprint verification in both DTLS roles (verified in browsers and `werift@^0.29.3`; older `werift` versions such as `0.22.2` do not enforce RFC 8122 — see [SECURITY.md](https://github.com/dimchansky/meshpost/blob/main/SECURITY.md)). Open rooms (without `password`) also work over plain HTTP or `file://`.
+- **Experimentally verified protected configurations:** Modern browsers (Chrome/Chromium, Firefox, Safari/WebKit) with WebRTC `RTCDataChannel`, `WebSocket`, and `BroadcastChannel`, plus headless **Node.js 22** with injected **`werift@0.29.3`** (verified in CI via `scripts/test-werift.mjs --with-browser --require-rfc8122`). Other ES-module runtimes such as Bun and Deno are potentially compatible when supplied with a verified RFC 8122-compliant `RTCPeerConnection` (not tested in CI).
+- **Web Crypto & RFC 8122 requirements:**
+  - `createIdentity()` and password-protected rooms (`joinRoom(name, { password })`) require Web Crypto (`crypto.subtle`, available in secure contexts: `https://`, `http://localhost`, `http://127.0.0.1`, or Node.js; `file://` availability is browser-dependent).
+  - Password-protected rooms (`PeerLink` mutual authentication) and DTLS-bound `PeerIdentity` verification additionally require an underlying WebRTC stack that enforces RFC 8122 DTLS certificate fingerprint verification in both DTLS roles (verified in browsers and `werift@0.29.3`; older `werift` versions such as `0.22.2` do not enforce RFC 8122 — see [SECURITY.md](https://github.com/dimchansky/meshpost/blob/main/SECURITY.md)).
+  - Open rooms (without `password`) also work over plain HTTP or `file://`.
 
 ## License
 

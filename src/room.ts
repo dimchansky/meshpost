@@ -144,11 +144,11 @@ export interface RoomOptions {
   /** Optional persistent WebCrypto ECDSA P-256 identity proven to peers over each WebRTC link. */
   identity?: PeerIdentity
   /**
-   * Optional custom `RTCPeerConnection` constructor for headless runtimes (Node.js, Bun, Deno) or tests.
-   * Security requirement: for password-protected rooms and `PeerIdentity`, the injected WebRTC stack
-   * MUST enforce RFC 8122 DTLS certificate fingerprint verification against SDP `a=fingerprint:` in
-   * both DTLS roles (verified in browsers and `werift >= 0.29.3`; older `werift` such as `0.22.2` do
-   * not enforce RFC 8122 and are unsafe for protected rooms — see `SECURITY.md`).
+   * Optional custom `RTCPeerConnection` constructor for headless runtimes (such as Node.js 22+) or tests.
+   * Security requirement: for password-protected rooms and DTLS-bound `PeerIdentity` verification, the
+   * injected WebRTC stack MUST enforce RFC 8122 DTLS certificate fingerprint verification against SDP
+   * `a=fingerprint:` in both DTLS roles (experimentally verified in browsers and pinned `werift@0.29.3`;
+   * older `werift` versions such as `0.22.2` do not enforce RFC 8122 — see `SECURITY.md`).
    */
   RTCPeerConnection?: RTCPeerConnectionConstructor
 }

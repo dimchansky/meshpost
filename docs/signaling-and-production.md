@@ -267,12 +267,12 @@ Every subpath is shipped as standard ESM with `"sideEffects": false`, so browser
 
 See the complete runnable file in [examples/minimal-chat.html](../examples/minimal-chat.html).
 
-### Headless Node.js 22+, Bun, and Deno
+### Headless Node.js 22 (and potentially compatible runtimes)
 
-Inject an RFC 8122-compliant userland `RTCPeerConnection` (such as **`werift@^0.29.3`**) — and optionally a custom `WebSocket` constructor — without mutating `globalThis`:
+Inject an RFC 8122-verified userland `RTCPeerConnection` — specifically pinned **`werift@0.29.3`** (experimentally verified on Node.js 22 in CI) — and optionally a custom `WebSocket` constructor, without mutating `globalThis`:
 
 ```ts
-// npm install @dimchansky/meshpost werift@^0.29.3
+// npm install @dimchansky/meshpost werift@0.29.3
 import { RTCPeerConnection } from 'werift'
 import { joinRoom } from '@dimchansky/meshpost/room'
 import { wsSignaling } from '@dimchansky/meshpost/ws'
@@ -288,25 +288,25 @@ if (!roomSecret || roomSecret.trim().length === 0) {
 const room = joinRoom('game-1', {
   password: roomSecret,
   RTCPeerConnection,
-  signaling: wsSignaling('wss://relay.example/ws') // Node 22+, Bun & Deno include global WebSocket
+  signaling: wsSignaling('wss://relay.example/ws') // Node.js 22+ includes global WebSocket
 })
 ```
 
-See the complete runnable bot with `--password-stdin` / `--password-file` / `--generate-secret` / `--open`, `werift >= 0.29.3` protected-mode check, `createIdentity({ extractable: false })`, chat echo, and RPC `ping` in [examples/headless-bot.mjs](../examples/headless-bot.mjs).
+See the complete runnable bot with `--password-stdin` / `--password-file` / `--generate-secret` / `--open`, strict `werift@0.29.3` protected-mode check, `createIdentity({ extractable: false })`, chat echo, and RPC `ping` in [examples/headless-bot.mjs](../examples/headless-bot.mjs).
 
-> **Headless DTLS verification (RFC 8122):** `PeerLink` authentication and `PeerIdentity` bind their cryptographic proofs to the `a=fingerprint:` negotiated in SDP, relying on the WebRTC stack to verify the remote DTLS certificate against SDP in **both** DTLS client and server roles.
+> **Headless DTLS verification (RFC 8122) & runtime scope:** `PeerLink` authentication and DTLS-bound `PeerIdentity` verification bind their cryptographic proofs to the `a=fingerprint:` negotiated in SDP, relying on the WebRTC stack to verify the remote DTLS certificate against SDP in **both** DTLS client and server roles.
 >
-> - **Browsers (Chromium, Firefox, WebKit):** Strictly enforce RFC 8122 (verified by real-browser E2E MITM tests).
-> - **`werift@0.29.3` on Node.js 22+:** Experimentally verified (`PASS` across all 4 tampered offer/answer & client/server role cases with `RTCError("fingerprint-failure")` + fatal `bad_certificate (42)` alert, plus active MitM rejection on both `werift <-> werift` and `Chrome <-> werift`).
-> - **Older `werift` versions (such as `0.22.2`):** Do **NOT** verify DTLS certificates against SDP and are **vulnerable to active MitM** between two unpatched headless peers when signaling SDP can be modified. Never use `werift < 0.29.3` for protected rooms.
+> - **Experimentally verified protected configurations (CI):** Modern browsers (Chromium, Firefox, WebKit) and **Node.js 22** with pinned **`werift@0.29.3`** (`PASS` across two positive DTLS role controls and all 4 tampered offer/answer & client/server cases with explicit `fingerprint-failure` on the verifying peer, plus active MitM rejection in both `spoof-both` and `honest-fp` modes and official `headless-bot.mjs` E2E).
+> - **Potentially compatible runtimes:** Bun and Deno support standard ESM and Web Crypto and are potentially compatible when supplied with an RFC 8122-verified `RTCPeerConnection`, but are **not** tested in CI.
+> - **Older `werift` versions (such as `0.22.2`) and prereleases of `0.29.3`:** Do **NOT** satisfy the RFC 8122 requirement (`0.22.2` is experimentally confirmed vulnerable to active MitM between two unpatched headless peers when signaling SDP can be modified). Never use unverified or older `werift` versions for protected rooms.
 >
-> Reproduce the full `werift` security suite and strict 3-state (`PASS` / `FAIL` / `INCONCLUSIVE`) RFC 8122 verification with:
+> Reproduce the full `werift` security suite (strict 3-state `PASS` / `FAIL` / `INCONCLUSIVE` RFC 8122 probe, active MitM splicing test, and official `headless-bot.mjs` + Chromium E2E) with:
 >
 > ```sh
 > node scripts/test-werift.mjs --with-browser --require-rfc8122
 > ```
 >
-> Under `--require-rfc8122`, both `FAIL` and `INCONCLUSIVE` exit non-zero. Functional interoperability and verified RFC 8122 enforcement are distinct properties — always verify any other third-party `RTCPeerConnection` stack before using it in protected rooms.
+> Under `--require-rfc8122`, both `FAIL` and `INCONCLUSIVE` exit non-zero. Functional interoperability and verified RFC 8122 enforcement are distinct properties — always verify any newer `werift` release (`WERIFT_VERSION=<ver>`) or other third-party `RTCPeerConnection` stack before using it in protected rooms.
 
 ---
 

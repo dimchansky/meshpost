@@ -1,15 +1,16 @@
-// Headless Node.js 22+ / Bun / Deno peer using injected RTCPeerConnection (`werift@^0.29.3`).
+// Headless Node.js 22+ peer using injected RTCPeerConnection (`werift@0.29.3`).
 //
 // Security notes:
 // - Avoid passing room secrets as CLI arguments (process.argv is visible in shell history and
 //   process listings like `ps`). Prefer --password-stdin, --password-file, or --generate-secret.
 // - Protected rooms require a WebRTC stack that enforces RFC 8122 DTLS certificate fingerprint
-//   verification against SDP `a=fingerprint:`. `werift@0.29.3` has been experimentally verified
-//   to enforce RFC 8122 in both DTLS client and server roles; older versions such as `0.22.2` do
-//   NOT and are refused by this example in protected mode (see SECURITY.md).
+//   verification against SDP `a=fingerprint:` in both DTLS client and server roles.
+//   `werift@0.29.3` is the exact version experimentally verified with Meshpost; older versions
+//   (such as `0.22.2`) and prereleases of `0.29.3` are refused by this example in protected mode
+//   (see SECURITY.md).
 //
 // Usage:
-//   npm install @dimchansky/meshpost werift@^0.29.3
+//   npm install @dimchansky/meshpost werift@0.29.3
 //   # 1. Generate a fresh 128-bit room secret and print it once (caution: stdout may be logged):
 //   node examples/headless-bot.mjs my-room ws://127.0.0.1:4173/ws --generate-secret
 //   # 2. Pass an existing secret safely via stdin:
@@ -18,14 +19,16 @@
 //   node examples/headless-bot.mjs my-room ws://127.0.0.1:4173/ws --password-file ./room.secret
 //   # 4. Explicit open room (no shared-secret authentication):
 //   node examples/headless-bot.mjs my-room ws://127.0.0.1:4173/ws --open
-import { readFileSync } from 'node:fs'
-import { createRequire } from 'node:module'
+import { existsSync, readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { generateRoomSecret, joinRoom } from '@dimchansky/meshpost/room'
 import { wsSignaling } from '@dimchansky/meshpost/ws'
 import { createCodecChannel, textCodec } from '@dimchansky/meshpost/channel'
 import { createRpc } from '@dimchansky/meshpost/rpc'
 import { createIdentity } from '@dimchansky/meshpost/identity'
 
+const verifiedWeriftVersion = '0.29.3'
 const minVerifiedWerift = [0, 29, 3]
 
 const usage = `Usage: node examples/headless-bot.mjs [roomName] [wsUrl] <auth-flag>
@@ -38,16 +41,42 @@ Specify exactly ONE authentication source:
   MESHPOST_ROOM_SECRET      Environment variable fallback (if no flag is set)
   --help, -h                Show this help`
 
-function isSemverAtLeast(version, min) {
-  const parts = String(version)
-    .split('-')[0]
-    .split('.')
-    .map((n) => Number.parseInt(n, 10))
-  if (parts.length < 3 || parts.some((n) => !Number.isFinite(n))) return false
+/**
+ * Classifies a semver string relative to the minimum verified version `0.29.3`.
+ * Prereleases of `0.29.3` (e.g. `0.29.3-alpha.1`) are strictly `< 0.29.3` per SemVer 2.0.0.
+ */
+function classifyWeriftVersion(version) {
+  const m = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(String(version))
+  if (!m) return 'invalid'
+  const nums = [Number(m[1]), Number(m[2]), Number(m[3])]
+  const prerelease = m[4] ?? null
   for (let i = 0; i < 3; i++) {
-    if (parts[i] !== min[i]) return parts[i] > min[i]
+    if (nums[i] < minVerifiedWerift[i]) return 'older'
+    if (nums[i] > minVerifiedWerift[i]) return prerelease ? 'newer-prerelease' : 'newer'
   }
-  return true
+  if (prerelease) return 'older'
+  return 'verified'
+}
+
+/**
+ * Walks up from `import.meta.resolve('werift')` to read `werift`'s `package.json`,
+ * working even when `package.json` is not exposed in `werift`'s `"exports"` map.
+ */
+function readInstalledWeriftVersion(resolvedUrl) {
+  let dir = dirname(fileURLToPath(resolvedUrl))
+  for (let i = 0; i < 8; i++) {
+    const candidate = join(dir, 'package.json')
+    if (existsSync(candidate)) {
+      const pkg = JSON.parse(readFileSync(candidate, 'utf8'))
+      if (pkg && pkg.name === 'werift' && typeof pkg.version === 'string') {
+        return pkg.version
+      }
+    }
+    const parent = dirname(dir)
+    if (parent === dir) break
+    dir = parent
+  }
+  return null
 }
 
 function parseCliArgs(argv, env) {
@@ -147,7 +176,14 @@ async function resolveRoomSecret(parsed, env) {
   }
 
   if (parsed.passwordFile !== undefined) {
-    const raw = readFileSync(parsed.passwordFile, 'utf8').replace(/\r?\n$/, '')
+    let raw
+    try {
+      raw = readFileSync(parsed.passwordFile, 'utf8').replace(/\r?\n$/, '')
+    } catch (err) {
+      // Never echo the file path in stderr in case a secret was accidentally passed as the path.
+      const code = err && typeof err === 'object' && 'code' in err ? ` (${err.code})` : ''
+      throw new Error(`Unable to read room secret from --password-file${code}`)
+    }
     if (!raw || raw.trim().length === 0) {
       throw new Error('Empty or whitespace-only room secret in --password-file')
     }
@@ -175,21 +211,50 @@ try {
   process.exit(1)
 }
 
+let weriftResolvedUrl
+try {
+  weriftResolvedUrl = import.meta.resolve('werift')
+} catch {
+  console.error(
+    `Missing peer dependency "werift". Install the verified version with: npm install werift@${verifiedWeriftVersion}`
+  )
+  process.exit(1)
+}
+
+if (password !== undefined) {
+  let installedVersion = null
+  try {
+    installedVersion = readInstalledWeriftVersion(weriftResolvedUrl)
+  } catch {
+    installedVersion = null
+  }
+  if (!installedVersion) {
+    console.error(
+      `Unable to read installed "werift" version metadata; refusing protected room without verified RFC 8122 version (werift@${verifiedWeriftVersion}).`
+    )
+    process.exit(1)
+  }
+  const status = classifyWeriftVersion(installedVersion)
+  if (status === 'older' || status === 'invalid') {
+    console.error(
+      `Refusing protected room with werift@${installedVersion}: RFC 8122 DTLS certificate fingerprint verification requires verified werift@${verifiedWeriftVersion} (or a newer verified release). Install with: npm install werift@${verifiedWeriftVersion}`
+    )
+    process.exit(1)
+  }
+  if (status === 'newer' || status === 'newer-prerelease') {
+    console.error(
+      `Warning: werift@${installedVersion} is newer than the experimentally verified version (${verifiedWeriftVersion}). Verify RFC 8122 compliance with: WERIFT_VERSION=${installedVersion} node scripts/test-werift.mjs --require-rfc8122`
+    )
+  }
+}
+
 let RTCPeerConnection
 try {
-  if (password !== undefined) {
-    const require = createRequire(import.meta.url)
-    const weriftPkg = require('werift/package.json')
-    if (!isSemverAtLeast(weriftPkg.version, minVerifiedWerift)) {
-      console.error(
-        `Refusing protected room with werift@${weriftPkg.version}: RFC 8122 DTLS certificate fingerprint verification requires werift >= ${minVerifiedWerift.join('.')}. Upgrade with: npm install werift@^0.29.3`
-      )
-      process.exit(1)
-    }
-  }
-  ;({ RTCPeerConnection } = await import('werift'))
-} catch {
-  console.error('Missing peer dependency "werift". Install it with: npm install werift@^0.29.3')
+  ;({ RTCPeerConnection } = await import(weriftResolvedUrl))
+} catch (err) {
+  console.error(
+    `Failed to load installed "werift" module: ${err instanceof Error ? err.message : String(err)}`
+  )
   process.exit(1)
 }
 
@@ -200,7 +265,7 @@ const room = joinRoom(parsed.roomName, {
   ...(password !== undefined ? { password } : {}),
   identity,
   RTCPeerConnection,
-  // Node.js 22+, Bun, and Deno provide global WebSocket; pass { WebSocket } on older runtimes.
+  // Node.js 22+ includes global WebSocket; pass { WebSocket } on older runtimes.
   signaling: wsSignaling(parsed.wsUrl)
 })
 
