@@ -123,7 +123,13 @@ export interface RoomOptions {
   signaling: Signaling
   /** Application namespace isolating rooms across different apps. @default 'meshpost' */
   appId?: string
-  /** Optional non-empty shared password isolating and end-to-end encrypting room signaling. */
+  /**
+   * Optional non-empty shared room secret. Enables mandatory DTLS-fingerprint-bound `PeerLink`
+   * mutual `HMAC-SHA256` authentication before any data, state, identity, reclaim token, or media
+   * flows, plus `AES-256-GCM` encryption across all built-in signaling adapters (`privateTopic: true`
+   * by default). Requires `crypto.subtle` and an RFC 8122-compliant WebRTC stack (see `SECURITY.md`).
+   * Prefer a 128-bit random secret from `generateRoomSecret()`.
+   */
   password?: string
   /** Custom WebRTC configuration. Keeps `defaultIceServers` unless `iceServers` is specified. */
   rtcConfig?: RTCConfiguration
@@ -137,7 +143,13 @@ export interface RoomOptions {
   maxPeers?: number
   /** Optional persistent WebCrypto ECDSA P-256 identity proven to peers over each WebRTC link. */
   identity?: PeerIdentity
-  /** Optional custom `RTCPeerConnection` constructor for headless runtimes (Node.js, Bun, Deno) or tests. */
+  /**
+   * Optional custom `RTCPeerConnection` constructor for headless runtimes (Node.js, Bun, Deno) or tests.
+   * Security requirement: for password-protected rooms and `PeerIdentity`, the injected WebRTC stack
+   * MUST enforce RFC 8122 DTLS certificate fingerprint verification against SDP `a=fingerprint:` in
+   * both DTLS roles (verified in browsers and `werift >= 0.29.3`; older `werift` such as `0.22.2` do
+   * not enforce RFC 8122 and are unsafe for protected rooms — see `SECURITY.md`).
+   */
   RTCPeerConnection?: RTCPeerConnectionConstructor
 }
 

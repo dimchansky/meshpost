@@ -27,7 +27,7 @@ Open the printed URL (for example `http://127.0.0.1:4173`) and click **Join room
 npm run demo
 ```
 
-Open `dist/playground.html` directly in two browsers (`file://`), enter the same room name, and click **Join room** (Web Crypto `crypto.subtle` availability on `file://` is browser-dependent and cannot be relied on across browsers, so use `https://` or `http://localhost` for password-protected rooms and `createIdentity()`; open no-password rooms work even without `crypto.subtle`).
+Open `dist/playground.html` directly in two browsers (`file://`). Web Crypto `crypto.subtle` availability on `file://` is browser-dependent and cannot be relied on across browsers, so use `https://` or `http://localhost` for password-protected rooms and `createIdentity()`. Where `crypto.subtle` is available, each new tab pre-fills its own random 128-bit password — so to connect two peers in a protected room, share the invite link (**Copy invite link**) or enter **both** the same room name **and** the same password; for an open room (no shared-secret authentication), enter the same room name with an empty password on both sides.
 
 - By default, `dist/playground.html` uses `publicSignaling()` (public MQTT + port-443 Nostr relays, plus `withLocalTabs` on HTTP/HTTPS, plus the optional hosted Cloudflare WS fast-path on `dimchansky.github.io`).
 - For completely offline copy-paste exchange with zero network requests, open `dist/playground.html#mode=manual` (or click **Offline mode** on the join screen).

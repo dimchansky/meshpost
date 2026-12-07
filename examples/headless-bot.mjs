@@ -1,14 +1,15 @@
-// Headless Node.js 22+ / Bun / Deno peer using injected RTCPeerConnection (werift).
+// Headless Node.js 22+ / Bun / Deno peer using injected RTCPeerConnection (`werift@^0.29.3`).
 //
 // Security notes:
 // - Avoid passing room secrets as CLI arguments (process.argv is visible in shell history and
 //   process listings like `ps`). Prefer --password-stdin, --password-file, or --generate-secret.
-// - `werift@0.22.2` does NOT enforce RFC 8122 DTLS certificate fingerprint verification against SDP
-//   (see SECURITY.md). For headless peers requiring active-MitM resistance over untrusted signaling,
-//   inject a libwebrtc-based RTCPeerConnection (e.g. `@roamhq/wrtc`) instead of `werift@0.22.2`.
+// - Protected rooms require a WebRTC stack that enforces RFC 8122 DTLS certificate fingerprint
+//   verification against SDP `a=fingerprint:`. `werift@0.29.3` has been experimentally verified
+//   to enforce RFC 8122 in both DTLS client and server roles; older versions such as `0.22.2` do
+//   NOT and are refused by this example in protected mode (see SECURITY.md).
 //
 // Usage:
-//   npm install @dimchansky/meshpost werift
+//   npm install @dimchansky/meshpost werift@^0.29.3
 //   # 1. Generate a fresh 128-bit room secret and print it once (caution: stdout may be logged):
 //   node examples/headless-bot.mjs my-room ws://127.0.0.1:4173/ws --generate-secret
 //   # 2. Pass an existing secret safely via stdin:
@@ -18,11 +19,14 @@
 //   # 4. Explicit open room (no shared-secret authentication):
 //   node examples/headless-bot.mjs my-room ws://127.0.0.1:4173/ws --open
 import { readFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { generateRoomSecret, joinRoom } from '@dimchansky/meshpost/room'
 import { wsSignaling } from '@dimchansky/meshpost/ws'
 import { createCodecChannel, textCodec } from '@dimchansky/meshpost/channel'
 import { createRpc } from '@dimchansky/meshpost/rpc'
 import { createIdentity } from '@dimchansky/meshpost/identity'
+
+const minVerifiedWerift = [0, 29, 3]
 
 const usage = `Usage: node examples/headless-bot.mjs [roomName] [wsUrl] <auth-flag>
 
@@ -33,6 +37,18 @@ Specify exactly ONE authentication source:
   --open                    Explicitly join an open room (no shared-secret auth)
   MESHPOST_ROOM_SECRET      Environment variable fallback (if no flag is set)
   --help, -h                Show this help`
+
+function isSemverAtLeast(version, min) {
+  const parts = String(version)
+    .split('-')[0]
+    .split('.')
+    .map((n) => Number.parseInt(n, 10))
+  if (parts.length < 3 || parts.some((n) => !Number.isFinite(n))) return false
+  for (let i = 0; i < 3; i++) {
+    if (parts[i] !== min[i]) return parts[i] > min[i]
+  }
+  return true
+}
 
 function parseCliArgs(argv, env) {
   const positionals = []
@@ -63,14 +79,18 @@ function parseCliArgs(argv, env) {
       }
       passwordFile = next
     } else if (arg.startsWith('-')) {
-      throw new Error(`Unknown option: ${arg}`)
+      // Never echo unknown flags in stderr in case a user accidentally passed a secret with leading '-'.
+      throw new Error('Unknown CLI option. Run with --help to see supported flags.')
     } else {
       positionals.push(arg)
     }
   }
 
   if (positionals.length > 2) {
-    throw new Error(`Unexpected extra positional argument: ${positionals[2]}`)
+    // Never echo extra positional arguments: older invocations passed the room password as arg #3.
+    throw new Error(
+      'Unexpected extra positional argument. Pass room secrets via --password-stdin or --password-file <path>, never as CLI arguments.'
+    )
   }
 
   const sources = []
@@ -129,7 +149,7 @@ async function resolveRoomSecret(parsed, env) {
   if (parsed.passwordFile !== undefined) {
     const raw = readFileSync(parsed.passwordFile, 'utf8').replace(/\r?\n$/, '')
     if (!raw || raw.trim().length === 0) {
-      throw new Error(`Empty or whitespace-only room secret in file: ${parsed.passwordFile}`)
+      throw new Error('Empty or whitespace-only room secret in --password-file')
     }
     return raw
   }
@@ -157,9 +177,19 @@ try {
 
 let RTCPeerConnection
 try {
+  if (password !== undefined) {
+    const require = createRequire(import.meta.url)
+    const weriftPkg = require('werift/package.json')
+    if (!isSemverAtLeast(weriftPkg.version, minVerifiedWerift)) {
+      console.error(
+        `Refusing protected room with werift@${weriftPkg.version}: RFC 8122 DTLS certificate fingerprint verification requires werift >= ${minVerifiedWerift.join('.')}. Upgrade with: npm install werift@^0.29.3`
+      )
+      process.exit(1)
+    }
+  }
   ;({ RTCPeerConnection } = await import('werift'))
 } catch {
-  console.error('Missing peer dependency "werift". Install it with: npm install werift')
+  console.error('Missing peer dependency "werift". Install it with: npm install werift@^0.29.3')
   process.exit(1)
 }
 

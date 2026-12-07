@@ -180,7 +180,9 @@
         else inviteParams.set('open', '1')
         currentInvite = `${location.origin}${location.pathname}#${inviteParams.toString()}`
 
-        // Clear the invite fragment from the address bar after joining (Copy invite link still works).
+        // Clear the invite fragment from the address bar after joining so room secrets are not
+        // left in the URL bar (Copy invite link still works; reloading returns to the setup form
+        // intentionally, since this minimal example does not persist session config to storage).
         if (location.hash) {
           try {
             history.replaceState(null, '', `${location.pathname}${location.search}`)

@@ -74,11 +74,12 @@ describe('examples/headless-bot.mjs CLI validation', () => {
     })
   }
 
-  it('prints help cleanly and refuses implicit open join or conflicting/invalid CLI arguments', () => {
+  it('prints help cleanly, refuses conflicting/invalid CLI args without echoing secrets, and checks --generate-secret CLI output', () => {
     const help = runBot(['--help'])
     assert.equal(help.status, 0, help.stderr)
     assert.match(help.stdout, /--password-stdin/)
 
+    const secretMarker = 'SECRET_MARKER_9f8e7d6c5b4a'
     const cases = [
       [[], {}, /Refusing to join an open room implicitly/i],
       [['r', 'ws://127.0.0.1:1/ws', '--open', '--password-stdin'], {}, /Conflicting/i],
@@ -91,13 +92,14 @@ describe('examples/headless-bot.mjs CLI validation', () => {
       ],
       [
         ['r', 'ws://127.0.0.1:1/ws', '--open'],
-        { env: { MESHPOST_ROOM_SECRET: 's' } },
+        { env: { MESHPOST_ROOM_SECRET: secretMarker } },
         /Conflicting/i
       ],
       [['r', 'ws://127.0.0.1:1/ws', '--password-file'], {}, /Missing path value/i],
       [['r', 'ws://127.0.0.1:1/ws', '--password-file', '--open'], {}, /Missing path value/i],
-      [['r', 'ws://127.0.0.1:1/ws', '--bogus-flag'], {}, /Unknown option/i],
-      [['r', 'ws://127.0.0.1:1/ws', 'extra-arg', '--open'], {}, /Unexpected extra positional/i],
+      [['r', 'ws://127.0.0.1:1/ws', `--${secretMarker}`], {}, /Unknown CLI option/i],
+      [['r', 'ws://127.0.0.1:1/ws', secretMarker, '--open'], {}, /Unexpected extra positional/i],
+      [['r', 'ws://127.0.0.1:1/ws', secretMarker], {}, /Unexpected extra positional/i],
       [
         ['r', 'ws://127.0.0.1:1/ws', '--password-stdin'],
         { input: '   \n' },
@@ -118,6 +120,11 @@ describe('examples/headless-bot.mjs CLI validation', () => {
         expected,
         `stderr mismatch for ${JSON.stringify(args)}: ${res.stderr}`
       )
+      assert.equal(
+        res.stdout.includes(secretMarker) || res.stderr.includes(secretMarker),
+        false,
+        `CLI error output must NEVER echo secret marker for ${JSON.stringify(args)}`
+      )
     }
 
     // Empty secret file must fail closed
@@ -132,7 +139,8 @@ describe('examples/headless-bot.mjs CLI validation', () => {
       rmSync(dir, { recursive: true, force: true })
     }
 
-    // --generate-secret emits a 128-bit secret and logs a stdout-logging warning to stderr
+    // CLI-only check: --generate-secret prints a 128-bit secret and logs a stdout-logging warning
+    // (full bot runtime interop with werift is verified by scripts/test-werift.mjs).
     const gen = runBot(['r', 'ws://127.0.0.1:1/ws', '--generate-secret'])
     assert.match(gen.stderr, /Warning: printing generated room secret to stdout/i)
     assert.match(gen.stdout, /Generated 128-bit room secret.*: [A-Za-z0-9_-]{22}/)

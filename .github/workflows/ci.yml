@@ -77,6 +77,7 @@ jobs:
           sudo apt-get install -y coturn
           sudo systemctl stop coturn || true
           HOST_IP="$(hostname -I | awk '{print $1}')"
+          test -n "$HOST_IP"
           echo "HOST_IP=$HOST_IP" >> "$GITHUB_ENV"
           turnserver \
             -c /dev/null \
@@ -104,6 +105,7 @@ jobs:
       - run: npx playwright install --with-deps chromium
       - name: Run real TURN relay E2E security test
         env:
+          MESHPOST_REQUIRE_TURN: '1'
           MESHPOST_TURN_URL: turn:${{ env.HOST_IP }}:3479?transport=udp
           MESHPOST_TURN_SECRET: ci-turn-secret-meshpost
         run: npx playwright test

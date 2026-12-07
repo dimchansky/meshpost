@@ -113,6 +113,7 @@
     "dist/*.d.ts",
     "README.md",
     "SECURITY.md",
+    "CHANGELOG.md",
     "LICENSE",
     "docs"
   ],

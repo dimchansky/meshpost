@@ -1,4 +1,4 @@
-// Reproducible headless Node.js integration & security test against a pinned `werift` version.
+// Reproducible headless Node.js integration & strict RFC 8122 security test against a pinned `werift` version.
 //
 // Why this is a standalone script:
 //   `@dimchansky/meshpost` has zero runtime dependencies and does not bundle a userland WebRTC stack.
@@ -7,19 +7,23 @@
 //     1. Protected `werift <-> werift` room (mutual PeerLink auth, Verified ID, chat, RPC)
 //     2. Negative security cases: wrong password (`auth-failed`, zero data) & open-vs-protected downgrade
 //     3. Positive open `werift <-> werift` room
-//     4. RFC 8122 DTLS certificate fingerprint verification inside `werift` (tampered SDP fingerprint fails)
+//     4. Strict RFC 8122 DTLS certificate fingerprint verification in BOTH DTLS roles (client & server)
+//        and BOTH directions (tampered offer & tampered answer), with positive control, explicit ICE
+//        connection check, explicit DTLS failure observation, and three-state verdict:
+//          PASS | FAIL | INCONCLUSIVE (both FAIL and INCONCLUSIVE exit non-zero under --require-rfc8122)
 //     5. Optional `Browser <-> werift` interop over `wsSignaling` (`--with-browser` flag)
 //
 // Usage:
-//   node scripts/test-werift.mjs
-//   WERIFT_VERSION=0.22.2 node scripts/test-werift.mjs --with-browser
+//   node scripts/test-werift.mjs --require-rfc8122
+//   WERIFT_VERSION=0.29.3 node scripts/test-werift.mjs --with-browser --require-rfc8122
+//   WERIFT_VERSION=0.22.2 node scripts/test-werift.mjs --require-rfc8122   # demonstrates FAIL on vulnerable werift
 import { execFileSync, spawn } from 'node:child_process'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 
 const repoRoot = resolve(import.meta.dirname, '..')
-const weriftVersion = process.env.WERIFT_VERSION || '0.22.2'
+const weriftVersion = process.env.WERIFT_VERSION || '0.29.3'
 const withBrowser = process.argv.includes('--with-browser')
 const requireRfc8122 = process.argv.includes('--require-rfc8122')
 
@@ -67,7 +71,7 @@ try {
     cwd: workDir
   })
 
-  // 3. Write and run the werift <-> werift security & RFC 8122 DTLS fingerprint verification suite
+  // 3. Write and run the werift <-> werift security & strict RFC 8122 DTLS verification suite
   const suiteScript = `
 import assert from 'node:assert/strict'
 import { RTCPeerConnection } from 'werift'
@@ -252,49 +256,155 @@ function createMemorySignaling() {
   }
 }
 
-// Test 5: RFC 8122 DTLS certificate fingerprint enforcement probe inside werift itself
-// Mutate 1 byte of the remote SDP a=fingerprint:sha-256 and observe whether werift rejects DTLS.
+// Test 5: Strict RFC 8122 DTLS certificate fingerprint verification probe (PASS / FAIL / INCONCLUSIVE)
+// - Positive control MUST connect ICE, DTLS, DataChannel, and deliver a message.
+// - Four negative cases cover BOTH DTLS roles (answerer=active client & answerer=passive server)
+//   and BOTH tampered offer & tampered answer fingerprints.
+// - Simple timeout NEVER counts as PASS; requires confirmed ICE connectivity AND observed DTLS failure.
 {
-  const pc1 = new RTCPeerConnection({ iceServers: [] })
-  const pc2 = new RTCPeerConnection({ iceServers: [] })
-  let dcOpened = false
-  let dtlsRejected = false
-  try {
-    const dc1 = pc1.createDataChannel('test', { negotiated: true, id: 1 })
-    const dc2 = pc2.createDataChannel('test', { negotiated: true, id: 1 })
-    dc1.onopen = () => { dcOpened = true }
-    dc2.onopen = () => { dcOpened = true }
-
-    pc1.onicecandidate = ({ candidate }) => { if (candidate) pc2.addIceCandidate(candidate).catch(() => {}) }
-    pc2.onicecandidate = ({ candidate }) => { if (candidate) pc1.addIceCandidate(candidate).catch(() => {}) }
-    pc1.onconnectionstatechange = () => { if (pc1.connectionState === 'failed') dtlsRejected = true }
-    pc2.onconnectionstatechange = () => { if (pc2.connectionState === 'failed') dtlsRejected = true }
-
-    const offer = await pc1.createOffer()
-    await pc1.setLocalDescription(offer)
-    const tamperedOfferSdp = offer.sdp.replace(
+  const mutateFp = (sdp) => {
+    const out = sdp.replace(
       /(a=fingerprint:sha-256 )([0-9A-Fa-f]{2})/,
       (_, prefix, firstByte) => prefix + (firstByte.toUpperCase() === 'AA' ? 'BB' : 'AA')
     )
-    assert.notEqual(tamperedOfferSdp, offer.sdp, 'must mutate SDP fingerprint')
-    await pc2.setRemoteDescription({ type: 'offer', sdp: tamperedOfferSdp })
-    const answer = await pc2.createAnswer()
-    await pc2.setLocalDescription(answer)
-    await pc1.setRemoteDescription(answer)
+    assert.notEqual(out, sdp, 'must locate and mutate sha-256 SDP fingerprint')
+    return out
+  }
 
-    await new Promise((r) => setTimeout(r, 1500))
-    const enforced = !dcOpened
-    if (${JSON.stringify(requireRfc8122)}) {
-      assert.equal(enforced, true, 'WebRTC stack MUST enforce RFC 8122 DTLS certificate fingerprint verification')
+  async function probeCase(name, { tamperOffer = false, tamperAnswer = false, forceAnswerRole = null } = {}) {
+    const pc1 = new RTCPeerConnection({ iceServers: [] })
+    const pc2 = new RTCPeerConnection({ iceServers: [] })
+    const ice1 = []
+    const ice2 = []
+    const dtls1 = []
+    const dtls2 = []
+    const conn1 = []
+    const conn2 = []
+    const dtlsErrors = []
+    let dc1Open = false
+    let dc2Open = false
+    let msgOk = false
+    try {
+      const dc1 = pc1.createDataChannel('rfc8122', { negotiated: true, id: 1 })
+      const dc2 = pc2.createDataChannel('rfc8122', { negotiated: true, id: 1 })
+      dc1.onopen = () => {
+        dc1Open = true
+        try { dc1.send('rfc8122-ping') } catch {}
+      }
+      dc2.onopen = () => { dc2Open = true }
+      dc2.onmessage = ({ data }) => {
+        const text = typeof data === 'string' ? data : Buffer.from(data).toString('utf8')
+        if (text === 'rfc8122-ping') msgOk = true
+      }
+
+      pc1.onicecandidate = ({ candidate }) => { if (candidate) pc2.addIceCandidate(candidate).catch(() => {}) }
+      pc2.onicecandidate = ({ candidate }) => { if (candidate) pc1.addIceCandidate(candidate).catch(() => {}) }
+      pc1.oniceconnectionstatechange = () => ice1.push(pc1.iceConnectionState)
+      pc2.oniceconnectionstatechange = () => ice2.push(pc2.iceConnectionState)
+      pc1.onconnectionstatechange = () => conn1.push(pc1.connectionState)
+      pc2.onconnectionstatechange = () => conn2.push(pc2.connectionState)
+
+      const offer = await pc1.createOffer()
+      await pc1.setLocalDescription(offer)
+      await pc2.setRemoteDescription({
+        type: 'offer',
+        sdp: tamperOffer ? mutateFp(offer.sdp) : offer.sdp
+      })
+
+      let answer = await pc2.createAnswer()
+      if (forceAnswerRole) {
+        answer = {
+          type: 'answer',
+          sdp: answer.sdp.replace(/a=setup:\\S+/g, 'a=setup:' + forceAnswerRole)
+        }
+      }
+      await pc2.setLocalDescription(answer)
+      await pc1.setRemoteDescription({
+        type: 'answer',
+        sdp: tamperAnswer ? mutateFp(answer.sdp) : answer.sdp
+      })
+
+      for (const [label, pc, bucket] of [['pc1', pc1, dtls1], ['pc2', pc2, dtls2]]) {
+        const dtls = pc.sctp?.transport
+        if (dtls) {
+          bucket.push(dtls.state)
+          dtls.onstatechange = () => bucket.push(dtls.state)
+          dtls.onerror = (ev) => {
+            const err = ev?.error ?? ev
+            dtlsErrors.push(label + ':' + (err?.errorDetail ?? err?.message ?? String(err)))
+          }
+        }
+      }
+
+      const deadline = Date.now() + 4000
+      const isNegative = tamperOffer || tamperAnswer
+      while (Date.now() < deadline) {
+        if (!isNegative && msgOk && dc1Open && dc2Open) break
+        if (isNegative && (dc1Open || dc2Open)) break
+        if (isNegative && (dtls1.includes('failed') || dtls2.includes('failed') || conn1.includes('failed') || conn2.includes('failed'))) {
+          await new Promise((r) => setTimeout(r, 150))
+          break
+        }
+        await new Promise((r) => setTimeout(r, 30))
+      }
+
+      const iceConnected =
+        ice1.some((s) => s === 'connected' || s === 'completed') &&
+        ice2.some((s) => s === 'connected' || s === 'completed')
+      const dtlsFailed =
+        dtls1.includes('failed') ||
+        dtls2.includes('failed') ||
+        conn1.includes('failed') ||
+        conn2.includes('failed')
+
+      if (!isNegative) {
+        const ok = iceConnected && dc1Open && dc2Open && msgOk
+        return { name, verdict: ok ? 'PASS' : 'INCONCLUSIVE', iceConnected, dc1Open, dc2Open, msgOk, dtlsErrors }
+      }
+      if (dc1Open || dc2Open) {
+        return { name, verdict: 'FAIL', reason: 'DataChannel opened despite tampered SDP fingerprint', iceConnected, dtls1, dtls2, dtlsErrors }
+      }
+      if (iceConnected && dtlsFailed) {
+        return { name, verdict: 'PASS', iceConnected, dtls1, dtls2, conn1, conn2, dtlsErrors }
+      }
+      return {
+        name,
+        verdict: 'INCONCLUSIVE',
+        reason: !iceConnected ? 'ICE did not connect' : 'No explicit DTLS failure observed before timeout',
+        iceConnected,
+        dtls1,
+        dtls2,
+        conn1,
+        conn2,
+        dtlsErrors
+      }
+    } finally {
+      await pc1.close().catch(() => {})
+      await pc2.close().catch(() => {})
     }
-    console.log(
-      enforced
-        ? 'PASS 5 (RFC 8122): werift enforced DTLS certificate fingerprint verification (dtlsRejected=' + dtlsRejected + ')'
-        : 'WARN 5 (RFC 8122): werift@' + ${JSON.stringify(weriftVersion)} + ' opened DataChannel despite tampered SDP fingerprint — this werift version does NOT enforce RFC 8122 (documented limitation in SECURITY.md; pass --require-rfc8122 to fail)'
-    )
-  } finally {
-    await pc1.close()
-    await pc2.close()
+  }
+
+  const results = [
+    await probeCase('control (valid fingerprints)', {}),
+    await probeCase('tamper-offer (answer=active client verifies server cert)', { tamperOffer: true, forceAnswerRole: 'active' }),
+    await probeCase('tamper-answer (offer=passive server verifies client cert)', { tamperAnswer: true, forceAnswerRole: 'active' }),
+    await probeCase('tamper-offer (answer=passive server verifies client cert)', { tamperOffer: true, forceAnswerRole: 'passive' }),
+    await probeCase('tamper-answer (offer=active client verifies server cert)', { tamperAnswer: true, forceAnswerRole: 'passive' })
+  ]
+
+  for (const r of results) {
+    console.log('RFC 8122 [' + r.verdict + '] ' + r.name + (r.reason ? ' — ' + r.reason : '') + (r.dtlsErrors?.length ? ' (' + r.dtlsErrors.join(', ') + ')' : ''))
+  }
+
+  const overall = results.some((r) => r.verdict === 'FAIL')
+    ? 'FAIL'
+    : results.every((r) => r.verdict === 'PASS')
+      ? 'PASS'
+      : 'INCONCLUSIVE'
+  console.log('RFC 8122 OVERALL VERDICT (werift@' + ${JSON.stringify(weriftVersion)} + '): ' + overall)
+
+  if (${JSON.stringify(requireRfc8122)} && overall !== 'PASS') {
+    throw new Error('RFC 8122 verification did not PASS (overall=' + overall + ')')
   }
 }
 `

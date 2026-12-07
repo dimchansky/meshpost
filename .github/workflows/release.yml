@@ -103,6 +103,7 @@ jobs:
               'docs/voice-and-media.md',
               'README.md',
               'SECURITY.md',
+              'CHANGELOG.md',
               'LICENSE'
             ])
           ];

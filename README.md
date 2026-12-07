@@ -85,12 +85,13 @@ When `password` is set via `joinRoom(name, { password })`, Meshpost derives per-
 - [Signaling & Production](https://github.com/dimchansky/meshpost/blob/main/docs/signaling-and-production.md) — `publicSignaling()`, `observeSignaling()`, TURN, Cloudflare Workers, custom SSE adapter, `importmap`, headless Node/Bun/Deno, and production recipes
 - [API Reference](https://github.com/dimchansky/meshpost/blob/main/docs/api.md) — complete exports, signatures, and option defaults across all 17 subpaths
 - [Behavior & Security Spec](https://github.com/dimchansky/meshpost/blob/main/docs/behavior.md) — wire protocol, invariants, limits, and security specification
-- [Security Policy](https://github.com/dimchansky/meshpost/blob/main/SECURITY.md) — threat model, guarantees, residual risks, storage inventory, and `v0.7` → `v0.8` upgrade notes
+- [Security Policy](https://github.com/dimchansky/meshpost/blob/main/SECURITY.md) — threat model, preconditions, guarantees, residual risks, storage inventory, and `v0.7` → `v0.8` upgrade notes
+- [Changelog](https://github.com/dimchansky/meshpost/blob/main/CHANGELOG.md) — `v0.8.0` security summary, breaking changes, and headless compatibility notes
 
 ## Examples & edge templates
 
 - [examples/minimal-chat.html](https://github.com/dimchansky/meshpost/blob/main/examples/minimal-chat.html) — zero-build single-file P2P chat using `<script type="importmap">`
-- [examples/headless-bot.mjs](https://github.com/dimchansky/meshpost/blob/main/examples/headless-bot.mjs) — Node.js 22+ / Bun / Deno peer with `werift`, Verified ID, chat echo, and RPC `ping`
+- [examples/headless-bot.mjs](https://github.com/dimchansky/meshpost/blob/main/examples/headless-bot.mjs) — Node.js 22+ / Bun / Deno peer with `werift@^0.29.3`, Verified ID, chat echo, and RPC `ping`
 - [examples/playground/](https://github.com/dimchansky/meshpost/blob/main/examples/playground/README.md) — full interactive playground (start with [mesh.js](https://github.com/dimchansky/meshpost/blob/main/examples/playground/mesh.js))
 - [examples/ws-worker/](https://github.com/dimchansky/meshpost/blob/main/examples/ws-worker/README.md) — ready-to-deploy Cloudflare Worker + Durable Object (WebSocket Hibernation) signaling relay
 - [examples/turn-worker/](https://github.com/dimchansky/meshpost/blob/main/examples/turn-worker/README.md) — ready-to-deploy Cloudflare Worker short-lived TURN credential broker
@@ -109,7 +110,7 @@ To use an already-installed Google Chrome instead of downloading Chromium, run `
 ## Runtime support
 
 - Modern browsers (Chrome, Firefox, Safari) with WebRTC `RTCDataChannel`, `WebSocket`, and `BroadcastChannel`, plus headless runtimes (Node.js 22+, Bun, Deno) via injected `RTCPeerConnection` (and optional `WebSocket`).
-- Password-protected rooms (`joinRoom(name, { password })`) and `createIdentity()` use Web Crypto (`crypto.subtle`), which requires a secure context (`https://`, `http://localhost`, or `http://127.0.0.1` in browsers; `file://` availability of `crypto.subtle` is browser-dependent and not guaranteed). Open rooms (without `password`) also work over plain HTTP or `file://`.
+- Password-protected rooms (`joinRoom(name, { password })`) and `createIdentity()` require Web Crypto (`crypto.subtle`, available in secure contexts: `https://`, `http://localhost`, `http://127.0.0.1`, or Node.js/Bun/Deno; `file://` availability is browser-dependent) **and** a WebRTC stack that enforces RFC 8122 DTLS certificate fingerprint verification in both DTLS roles (verified in browsers and `werift@^0.29.3`; older `werift` versions such as `0.22.2` do not enforce RFC 8122 — see [SECURITY.md](https://github.com/dimchansky/meshpost/blob/main/SECURITY.md)). Open rooms (without `password`) also work over plain HTTP or `file://`.
 
 ## License
 

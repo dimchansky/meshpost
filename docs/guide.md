@@ -345,7 +345,7 @@ room.onPeerJoin((peerId) => {
 })
 ```
 
-> **Room password vs. `createIdentity()` vs. allowlists:** `password` controls who can join the room and receive **broadcast** data/media. `createIdentity()` proves who owns a `userId` (sender attribution), not whether that peer may enter the room. If you enforce a `userId` allowlist in your app, send restricted data and media explicitly with `{ to: peerId }` after checking `room.peerUserId(peerId)` instead of broadcasting to all peers in the room.
+> **Room password vs. `createIdentity()` vs. allowlists:** `password` controls who can join the room and receive **broadcast** data/media. `createIdentity()` proves who owns a `userId` (sender attribution), not whether that peer may enter the room. If you enforce a `userId` allowlist in your app, send restricted data and media explicitly with `{ to: peerId }` (`room.send()`, `createCodecChannel()`, `createRpc()`, `createBlobChannel()`, `room.addStream()`) after checking `room.peerUserId(peerId)`. Note that `createPeerState()` automatically replicates and hydrates state to **all** room peers and has no per-recipient filtering — never place subset-confidential data in `createPeerState()` (use an explicitly targeted channel, `createRpc()`, or a separate room instead).
 
 ### Stronger XSS isolation (non-extractable keys)
 

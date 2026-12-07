@@ -2,13 +2,16 @@
 // Verifies with real browser WebRTC stacks under `iceTransportPolicy: 'relay'`:
 //   1. Two authorized peers connect strictly through TURN (`stats.route === 'relay'`)
 //   2. Application data and real WebRTC audio RTP flow after mutual PeerLink auth (`inbound-rtp > 0`)
-//   3. An unauthenticated peer with a wrong password over plaintext signaling connects via TURN DTLS,
-//      is rejected with `'auth-failed'`, and receives ZERO application data and ZERO audio RTP packets.
+//   3. A raw untrusted RTCPeerConnection (NOT Meshpost!) connects to a protected Victim strictly via
+//      TURN relay (`relay` candidate pair confirmed), holds DTLS open while Victim has audio/state/chat
+//      active, sends a syntactically valid forged MAC, and receives ZERO hello/rtc/binary frames,
+//      ZERO ontrack events, and ZERO live or final inbound-rtp audio bytes before Victim emits `auth-failed`.
 import { createHmac } from 'node:crypto'
 import { test, expect } from '@playwright/test'
 
 const turnUrl = process.env.MESHPOST_TURN_URL
 const turnSecret = process.env.MESHPOST_TURN_SECRET
+const requireTurn = process.env.CI === 'true' || process.env.MESHPOST_REQUIRE_TURN === '1'
 
 function mintCoturnIceServer(urls, secret) {
   const expiry = Math.floor(Date.now() / 1000) + 600
@@ -30,35 +33,37 @@ test.use({
   }
 })
 
-test('real coturn TURN relay E2E: relay-only ICE, post-auth data & audio RTP, zero leaks to wrong-password peer', async ({
+test('real coturn TURN relay E2E: relay-only ICE, post-auth data & audio RTP, raw untrusted endpoint gets ZERO live RTP/data', async ({
   browser
 }) => {
-  test.skip(
-    !turnUrl || !turnSecret,
-    'Set MESHPOST_TURN_URL and MESHPOST_TURN_SECRET to run live TURN E2E'
-  )
+  if (!turnUrl || !turnSecret) {
+    if (requireTurn) {
+      throw new Error(
+        'MESHPOST_TURN_URL and MESHPOST_TURN_SECRET must be set when CI=true or MESHPOST_REQUIRE_TURN=1 (refusing silent skip)'
+      )
+    }
+    test.skip(true, 'Set MESHPOST_TURN_URL and MESHPOST_TURN_SECRET to run live TURN E2E')
+  }
 
   const iceServers = [mintCoturnIceServer(turnUrl, turnSecret)]
   const roomName = `turn-e2e-${Date.now()}`
   const goodSecret = 'TurnE2eSecret_128bit_AA'
-  const badSecret = 'TurnE2eWrong__128bit_BB'
 
   const ctx = await browser.newContext()
-  const [pA, pB, pWrong] = await Promise.all([ctx.newPage(), ctx.newPage(), ctx.newPage()])
+  const [pA, pB, pAtk] = await Promise.all([ctx.newPage(), ctx.newPage(), ctx.newPage()])
   const baseUrl = `http://127.0.0.1:${process.env.MESHPOST_TEST_PORT ?? '4174'}/`
 
   try {
-    await Promise.all([pA.goto(baseUrl), pB.goto(baseUrl), pWrong.goto(baseUrl)])
+    await Promise.all([pA.goto(baseUrl), pB.goto(baseUrl), pAtk.goto(baseUrl)])
 
     // 1. Authorized peers A & B connect with iceTransportPolicy: 'relay', exchange app data + real audio RTP
-    const setupAuthorized = async (page, label) =>
+    const setupAuthorized = async (page) =>
       page.evaluate(
-        async ({ roomName, password, iceServers, label }) => {
+        async ({ roomName, password, iceServers }) => {
           const { joinRoom } = await import('/dist/room.js')
           const { wsSignaling } = await import('/dist/ws.js')
           const { createCodecChannel, textCodec } = await import('/dist/channel.js')
 
-          // Capture the underlying RTCPeerConnections so we can inspect inbound-rtp stats directly
           const pcs = []
           const NativePC = window.RTCPeerConnection
           class TrackedPC extends NativePC {
@@ -98,10 +103,10 @@ test('real coturn TURN relay E2E: relay-only ICE, post-auth data & audio RTP, ze
           window.__turnTest = { room, chat, rx, remoteStreams, pcs, stream }
           return room.id
         },
-        { roomName, password: goodSecret, iceServers, label }
+        { roomName, password: goodSecret, iceServers }
       )
 
-    const [idA, idB] = await Promise.all([setupAuthorized(pA, 'A'), setupAuthorized(pB, 'B')])
+    const [idA, idB] = await Promise.all([setupAuthorized(pA), setupAuthorized(pB)])
 
     await expect
       .poll(() => pA.evaluate(() => window.__turnTest.room.peers), { timeout: 15_000 })
@@ -151,116 +156,216 @@ test('real coturn TURN relay E2E: relay-only ICE, post-auth data & audio RTP, ze
       )
       .toBeGreaterThan(0)
 
-    // 2. Wrong-password peer over plaintext signaling + TURN relay must receive ZERO data & ZERO RTP!
-    //    Use privateTopic: false so the wrong-password peer still discovers & connects over TURN DTLS
-    //    (or an unencrypted custom signaling bridge) and hits mandatory PeerLink auth directly.
-    const attackResult = await pWrong.evaluate(
-      async ({ roomName, goodSecret, badSecret, iceServers }) => {
+    // 2. Strict negative scenario: RAW untrusted RTCPeerConnection (NOT Meshpost!) connects to
+    //    protected Victim strictly via TURN relay, holds DTLS open while inspecting live RTP &
+    //    raw DataChannel frames, then sends a syntactically valid forged MAC -> Victim rejects.
+    const attackResult = await pAtk.evaluate(
+      async ({ roomName, goodSecret, iceServers }) => {
         const { joinRoom } = await import('/dist/room.js')
         const { createCodecChannel, textCodec } = await import('/dist/channel.js')
+        const { createPeerState } = await import('/dist/state.js')
 
-        const pcsVictim = []
-        const pcsAttacker = []
-        const NativePC = window.RTCPeerConnection
-        const makeTracked = (bucket) =>
-          class extends NativePC {
-            constructor(cfg) {
-              super(cfg)
-              bucket.push(this)
-            }
-          }
+        const attackerId = 'ffffffff-ffff-4fff-8fff-ffffffffffff'
+        const rawPc = new RTCPeerConnection({ iceServers, iceTransportPolicy: 'relay' })
+        const ch0 = rawPc.createDataChannel('meshpost/1/unreliable', {
+          negotiated: true,
+          id: 0,
+          ordered: false,
+          maxRetransmits: 0,
+          protocol: 'meshpost'
+        })
+        const ch1 = rawPc.createDataChannel('meshpost/1/reliable', {
+          negotiated: true,
+          id: 1,
+          ordered: true,
+          protocol: 'meshpost'
+        })
+        ch0.binaryType = 'arraybuffer'
+        ch1.binaryType = 'arraybuffer'
 
-        // Plaintext in-page signaling so both peers establish real TURN DTLS connections despite wrong password
-        const members = new Map()
-        const broadcast = () => {
-          const ids = [...members.keys()]
-          for (const [self, d] of members) d.roster(ids.filter((id) => id !== self))
+        const rawStrings = []
+        const rawBinaries = []
+        let rawTracks = 0
+        let authInitSeen = false
+        let openPromiseResolve
+        const bothChannelsOpen = new Promise((r) => {
+          openPromiseResolve = r
+        })
+        const checkOpen = () => {
+          if (ch0.readyState === 'open' && ch1.readyState === 'open') openPromiseResolve()
         }
-        const plainSig = () => (d) => {
-          members.set(d.self, d)
-          queueMicrotask(() => {
-            d.status('online')
-            broadcast()
-          })
-          return {
-            trickle: true,
-            send(to, sig) {
-              const target = members.get(to)
-              if (!target) return false
-              queueMicrotask(() => target.receive(d.self, sig))
-              return true
-            },
-            close() {
-              if (members.delete(d.self)) broadcast()
-            }
+        ch0.onopen = checkOpen
+        ch1.onopen = checkOpen
+        rawPc.ontrack = () => {
+          rawTracks++
+        }
+        const onRawMsg = ({ data }) => {
+          if (typeof data === 'string') {
+            rawStrings.push(data)
+            if (data.startsWith('meshpost/2/auth-init:')) authInitSeen = true
+          } else {
+            rawBinaries.push(data.byteLength ?? 0)
+          }
+        }
+        ch0.onmessage = onRawMsg
+        ch1.onmessage = onRawMsg
+
+        let victimDiscovery
+        let offerAttempt = null
+        const pendingVictimCandidates = []
+        let remoteDescSet = false
+
+        rawPc.onicecandidate = ({ candidate }) => {
+          if (candidate && offerAttempt !== null && victimDiscovery) {
+            victimDiscovery.receive(attackerId, {
+              kind: 'ice',
+              attempt: offerAttempt,
+              candidates: [
+                {
+                  candidate: candidate.candidate,
+                  sdpMid: candidate.sdpMid,
+                  sdpMLineIndex: candidate.sdpMLineIndex
+                }
+              ]
+            })
           }
         }
 
         const stream = await navigator.mediaDevices.getUserMedia({ audio: true })
-
-        const victim = joinRoom(roomName + '-atk', {
+        const victim = joinRoom(roomName + '-raw-atk', {
           password: goodSecret,
-          RTCPeerConnection: makeTracked(pcsVictim),
           rtcConfig: { iceServers, iceTransportPolicy: 'relay' },
-          signaling: plainSig()
-        })
-        victim.addStream(stream, { tag: 'voice' })
-
-        const attacker = joinRoom(roomName + '-atk', {
-          password: badSecret,
-          RTCPeerConnection: makeTracked(pcsAttacker),
-          rtcConfig: { iceServers, iceTransportPolicy: 'relay' },
-          signaling: plainSig()
-        })
-
-        const victimErrors = []
-        const attackerRx = []
-        const attackerStreams = []
-        victim.onError((e) => victimErrors.push(e.code))
-        attacker.onPacket((_f, b) => attackerRx.push(b.byteLength))
-        attacker.onPeerStream((_p, s) => attackerStreams.push(s.id))
-        const victimChat = createCodecChannel(victim, 'chat', textCodec, { delivery: 'reliable' })
-
-        const deadline = Date.now() + 15_000
-        while (!victimErrors.includes('auth-failed') && Date.now() < deadline) {
-          victimChat.send('TOP-SECRET-DATA')
-          await new Promise((r) => setTimeout(r, 50))
-        }
-
-        let attackerInboundRtpBytes = 0
-        for (const pc of pcsAttacker) {
-          const report = await pc.getStats()
-          for (const s of report.values()) {
-            if (s.type === 'inbound-rtp') {
-              attackerInboundRtpBytes += s.bytesReceived ?? 0
+          signaling: (d) => {
+            victimDiscovery = d
+            queueMicrotask(() => {
+              d.status('online')
+              d.roster([attackerId])
+            })
+            return {
+              trickle: true,
+              send(_to, sig) {
+                if (sig.kind === 'offer') {
+                  offerAttempt = sig.attempt
+                  ;(async () => {
+                    await rawPc.setRemoteDescription({ type: 'offer', sdp: sig.sdp })
+                    remoteDescSet = true
+                    while (pendingVictimCandidates.length > 0) {
+                      await rawPc.addIceCandidate(pendingVictimCandidates.shift()).catch(() => {})
+                    }
+                    const answer = await rawPc.createAnswer()
+                    await rawPc.setLocalDescription(answer)
+                    d.receive(attackerId, {
+                      kind: 'answer',
+                      attempt: sig.attempt,
+                      sdp: answer.sdp
+                    })
+                  })().catch(() => {})
+                } else if (sig.kind === 'ice') {
+                  for (const c of sig.candidates) {
+                    if (remoteDescSet) rawPc.addIceCandidate(c).catch(() => {})
+                    else pendingVictimCandidates.push(c)
+                  }
+                }
+                return true
+              },
+              close() {}
             }
           }
+        })
+
+        // Victim attaches real audio, PeerState, and attempts chat sends
+        victim.addStream(stream, { tag: 'voice' })
+        const victimState = createPeerState(victim, 'presence', {
+          initial: { secret: 'STATE-TOP-SECRET' }
+        })
+        const victimChat = createCodecChannel(victim, 'chat', textCodec, { delivery: 'reliable' })
+        const victimErrors = []
+        victim.onError((e) => victimErrors.push([e.code, e.message]))
+
+        // Wait for raw untrusted RTCPeerConnection DTLS + DataChannels to open via TURN relay
+        await Promise.race([
+          bothChannelsOpen,
+          new Promise((_, rej) => setTimeout(() => rej(new Error('raw TURN DTLS timeout')), 15_000))
+        ])
+
+        // Verify raw untrusted RTCPeerConnection ACTUALLY connected over a TURN `relay` candidate pair
+        const inspectStats = async () => {
+          const report = await rawPc.getStats()
+          let relayPairUsed = false
+          let inboundRtpBytes = 0
+          for (const s of report.values()) {
+            if (s.type === 'candidate-pair' && (s.nominated || s.state === 'succeeded')) {
+              const local = report.get(s.localCandidateId)
+              const remote = report.get(s.remoteCandidateId)
+              if (local?.candidateType === 'relay' || remote?.candidateType === 'relay') {
+                relayPairUsed = true
+              }
+            }
+            if (s.type === 'inbound-rtp') {
+              inboundRtpBytes += s.bytesReceived ?? 0
+            }
+          }
+          return { relayPairUsed, inboundRtpBytes }
         }
 
-        const summary = {
-          authFailed: victimErrors.includes('auth-failed'),
-          victimPeers: victim.peers.length,
-          attackerPeers: attacker.peers.length,
-          attackerRxCount: attackerRx.length,
-          attackerStreamsCount: attackerStreams.length,
-          attackerInboundRtpBytes
+        // Hold DTLS open while Victim attempts to send chat/state/media — measure LIVE RTP & frames!
+        for (let i = 0; i < 4; i++) {
+          victimChat.send('TOP-SECRET-CHAT-' + i)
+          victimState.set({ secret: 'STATE-UPDATE-' + i })
+          await new Promise((r) => setTimeout(r, 60))
         }
+        const liveStats = await inspectStats()
+        const channelStillOpenDuringProbe = ch1.readyState === 'open'
+
+        // Now send valid-format auth-init + syntactically valid 43-char forged MAC auth-proof
+        ch1.send('meshpost/2/auth-init:{"v":2,"n":"AAAAAAAAAAAAAAAAAAAAAA"}')
+        ch1.send(
+          'meshpost/2/auth-proof:{"v":2,"mac":"BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"}'
+        )
+
+        // Wait for Victim to emit `auth-failed` and tear down
+        const deadline = Date.now() + 8_000
+        while (!victimErrors.some(([c]) => c === 'auth-failed') && Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 40))
+        }
+        const finalStats = await inspectStats()
+
+        const leakedNonAuthStrings = rawStrings.filter(
+          (s) => !s.startsWith('meshpost/2/auth-init:') && !s.startsWith('meshpost/2/auth-proof:')
+        )
+        const summary = {
+          relayPairUsed: liveStats.relayPairUsed || finalStats.relayPairUsed,
+          channelStillOpenDuringProbe,
+          authInitSeen,
+          victimAuthFailed: victimErrors.some(([c]) => c === 'auth-failed'),
+          victimAuthMessage: victimErrors.find(([c]) => c === 'auth-failed')?.[1] ?? null,
+          victimPeers: victim.peers.length,
+          rawTracks,
+          rawBinaryCount: rawBinaries.length,
+          leakedNonAuthStrings,
+          liveInboundRtpBytes: liveStats.inboundRtpBytes,
+          finalInboundRtpBytes: finalStats.inboundRtpBytes
+        }
+
         victim.leave()
-        attacker.leave()
+        rawPc.close()
         for (const t of stream.getTracks()) t.stop()
         return summary
       },
-      { roomName, goodSecret, badSecret, iceServers }
+      { roomName, goodSecret, iceServers }
     )
 
-    expect(attackResult).toEqual({
-      authFailed: true,
-      victimPeers: 0,
-      attackerPeers: 0,
-      attackerRxCount: 0,
-      attackerStreamsCount: 0,
-      attackerInboundRtpBytes: 0
-    })
+    expect(attackResult.relayPairUsed).toBe(true)
+    expect(attackResult.channelStillOpenDuringProbe).toBe(true)
+    expect(attackResult.authInitSeen).toBe(true)
+    expect(attackResult.victimAuthFailed).toBe(true)
+    expect(attackResult.victimAuthMessage).toMatch(/verification failed/i)
+    expect(attackResult.victimPeers).toBe(0)
+    expect(attackResult.rawTracks).toBe(0)
+    expect(attackResult.rawBinaryCount).toBe(0)
+    expect(attackResult.leakedNonAuthStrings).toEqual([])
+    expect(attackResult.liveInboundRtpBytes).toBe(0)
+    expect(attackResult.finalInboundRtpBytes).toBe(0)
   } finally {
     await Promise.all([
       pA
