@@ -1107,27 +1107,91 @@ export function joinRoom(name: string, options: RoomOptions): Room {
           return out
         }
 
-        const rollbackAll = async (restoreStream: boolean): Promise<unknown[]> => {
-          const rollbackFailures: unknown[] = []
-          // Restore local MediaStream synchronously first so any peer attached during rollback
-          // immediately receives oldTrack instead of newTrack. Isolate throws from custom
-          // MediaStream implementations so sender rollback/halting still completes on all peers.
-          if (restoreStream) {
-            try {
-              if (!stream.getTracks().includes(oldTrack)) {
-                stream.addTrack(oldTrack)
-              }
-            } catch (err) {
-              rollbackFailures.push(err)
-            }
-            try {
-              if (stream.getTracks().includes(newTrack)) {
-                stream.removeTrack(newTrack)
-              }
-            } catch (err) {
-              rollbackFailures.push(err)
-            }
+        interface RollbackOutcome {
+          readonly peerFailures: readonly unknown[]
+          readonly localFailures: readonly unknown[]
+          readonly streamDetached: boolean
+        }
+
+        const unregisterAndDetachStream = (): void => {
+          broadcastStreams.delete(stream)
+          for (const [peerId, set] of [...peerStreams.entries()]) {
+            set.delete(stream)
+            if (set.size === 0) peerStreams.delete(peerId)
           }
+          localStreamTags.delete(stream)
+          for (const peer of [...peers.values()]) {
+            peer.link?.detachStream(stream, true)
+          }
+        }
+
+        const restoreLocalStream = (): {
+          readonly restored: boolean
+          readonly errors: unknown[]
+        } => {
+          const localErrors: unknown[] = []
+          try {
+            if (!stream.getTracks().includes(oldTrack)) {
+              stream.addTrack(oldTrack)
+            }
+          } catch (err) {
+            localErrors.push(err)
+          }
+          try {
+            if (stream.getTracks().includes(newTrack)) {
+              stream.removeTrack(newTrack)
+            }
+          } catch (err) {
+            localErrors.push(err)
+          }
+          let restored = false
+          try {
+            const finalTracks = stream.getTracks()
+            restored = finalTracks.includes(oldTrack) && !finalTracks.includes(newTrack)
+          } catch (err) {
+            localErrors.push(err)
+            restored = false
+          }
+          if (!restored && localErrors.length === 0) {
+            localErrors.push(
+              new Error(
+                'Local MediaStream could not be restored to its pre-replacement track state'
+              )
+            )
+          }
+          return { restored, errors: localErrors }
+        }
+
+        const rollbackAll = async (
+          restoreStream: boolean,
+          precollectedLocalErrors: readonly unknown[] = [],
+          alreadyCheckedRestore?: boolean
+        ): Promise<RollbackOutcome> => {
+          const localFailures: unknown[] = [...precollectedLocalErrors]
+          let streamDetached = false
+
+          // Restore local MediaStream synchronously first so any peer attached during rollback
+          // immediately receives oldTrack instead of newTrack. If local restoration fails or
+          // leaves the stream corrupted (missing oldTrack or still containing newTrack), remove
+          // all broadcast/targeted registrations and detach the stream from all current peers so
+          // late joiners and reconnects can never re-publish the corrupted stream or aborted newTrack.
+          if (restoreStream) {
+            const localOutcome = restoreLocalStream()
+            localFailures.push(...localOutcome.errors)
+            if (!localOutcome.restored) {
+              unregisterAndDetachStream()
+              streamDetached = true
+            }
+          } else if (alreadyCheckedRestore === false) {
+            unregisterAndDetachStream()
+            streamDetached = true
+          }
+
+          if (streamDetached) {
+            return { peerFailures: [], localFailures, streamDetached: true }
+          }
+
+          const peerFailures: unknown[] = []
           const failedLinks = new Set<PeerLink>()
           for (let pass = 0; pass < maxConvergencePasses; pass++) {
             const links = linksWithTrack(newTrack, failedLinks)
@@ -1142,17 +1206,17 @@ export function joinRoom(name: string, options: RoomOptions): Room {
               const link = links[i]!
               if (res.status === 'rejected') {
                 failedLinks.add(link)
-                rollbackFailures.push(res.reason)
+                peerFailures.push(res.reason)
                 const haltRes = link.haltTrack(stream, newTrack)
                 if (haltRes.error !== undefined) {
-                  rollbackFailures.push(haltRes.error)
+                  peerFailures.push(haltRes.error)
                 }
               }
             }
           }
           const remainingAfterLimit = linksWithTrack(newTrack)
           if (remainingAfterLimit.length > 0) {
-            rollbackFailures.push(
+            peerFailures.push(
               new Error(
                 'Rollback did not converge within maximum passes; halted remaining unintended track transmission'
               )
@@ -1161,28 +1225,47 @@ export function joinRoom(name: string, options: RoomOptions): Room {
               while (link.hasTrack(stream, newTrack)) {
                 const haltRes = link.haltTrack(stream, newTrack)
                 if (haltRes.error !== undefined) {
-                  rollbackFailures.push(haltRes.error)
+                  peerFailures.push(haltRes.error)
                 }
                 if (!haltRes.halted) break
               }
             }
           }
-          return rollbackFailures
+          return { peerFailures, localFailures, streamDetached: false }
         }
 
-        const throwCombined = (
-          failures: readonly unknown[],
-          rollbackFailures: readonly unknown[]
-        ): never => {
-          if (rollbackFailures.length > 0) {
+        const throwCombined = (failures: readonly unknown[], outcome: RollbackOutcome): never => {
+          const allRollbackErrors = [...outcome.localFailures, ...outcome.peerFailures]
+          if (outcome.streamDetached) {
             throw new AggregateError(
-              [...failures, ...rollbackFailures],
-              'Failed to replace media track and rollback failed on one or more peers; unintended track transmission was halted'
+              [...failures, ...allRollbackErrors],
+              'Failed to replace media track and could not restore the local MediaStream; the stream was unregistered and detached from all peers — repair the stream and call addStream() to publish it again'
+            )
+          }
+          if (outcome.peerFailures.length > 0 && outcome.localFailures.length > 0) {
+            throw new AggregateError(
+              [...failures, ...allRollbackErrors],
+              'Failed to replace media track; rollback failed on one or more peers and reported a local MediaStream error (unintended track transmission was halted; stream registration remains active)'
+            )
+          }
+          if (outcome.peerFailures.length > 0) {
+            throw new AggregateError(
+              [...failures, ...outcome.peerFailures],
+              'Failed to replace media track and peer rollback failed on one or more peers; unintended track transmission was halted while the stream registration remains active'
+            )
+          }
+          if (outcome.localFailures.length > 0) {
+            throw new AggregateError(
+              [...failures, ...outcome.localFailures],
+              'Failed to replace media track; active peers rolled back to the original track while local MediaStream cleanup reported an error (stream registration remains active)'
             )
           }
           throw failures.length === 1
             ? failures[0]
-            : new AggregateError(failures, 'Failed to replace media track on multiple peers')
+            : new AggregateError(
+                failures,
+                'Failed to replace media track on multiple peers; rolled back to the original track'
+              )
         }
 
         const replaceOnLinks = async (links: readonly PeerLink[]): Promise<unknown[]> => {
@@ -1201,22 +1284,23 @@ export function joinRoom(name: string, options: RoomOptions): Room {
 
         const initialFailures = await replaceOnLinks(linksWithTrack(oldTrack))
         if (initialFailures.length > 0) {
-          const rollbackFailures = await rollbackAll(false)
-          throwCombined(initialFailures, rollbackFailures)
+          const outcome = await rollbackAll(false)
+          throwCombined(initialFailures, outcome)
         }
 
         if (stopped) {
-          const rollbackFailures = await rollbackAll(false)
-          throwCombined([new Error('Room is closed')], rollbackFailures)
+          const outcome = await rollbackAll(false)
+          throwCombined([new Error('Room is closed')], outcome)
         }
         if (!isStreamRegistered(stream)) {
-          const rollbackFailures = await rollbackAll(false)
-          throwCombined([new Error('Stream is not attached to this room')], rollbackFailures)
+          const outcome = await rollbackAll(false)
+          throwCombined([new Error('Stream is not attached to this room')], outcome)
         }
 
         // Update local MediaStream only after active peers succeeded. Add newTrack before
         // removing oldTrack so a TypeError or other failure in addTrack() never leaves stream
-        // empty without oldTrack.
+        // empty without oldTrack. If local cleanup fails to restore [oldTrack] without newTrack,
+        // unregister and detach the corrupted stream so it can never re-publish newTrack.
         let addedNewTrack = false
         try {
           if (!stream.getTracks().includes(newTrack)) {
@@ -1227,33 +1311,51 @@ export function joinRoom(name: string, options: RoomOptions): Room {
             stream.removeTrack(oldTrack)
           }
         } catch (localErr) {
-          if (addedNewTrack && stream.getTracks().includes(newTrack)) {
+          const cleanupErrors: unknown[] = []
+          if (addedNewTrack) {
             try {
-              stream.removeTrack(newTrack)
-            } catch {
-              // Ignore cleanup errors on custom MediaStream implementations.
+              if (stream.getTracks().includes(newTrack)) {
+                stream.removeTrack(newTrack)
+              }
+            } catch (cleanupErr) {
+              cleanupErrors.push(cleanupErr)
             }
           }
-          if (!stream.getTracks().includes(oldTrack)) {
-            try {
+          try {
+            if (!stream.getTracks().includes(oldTrack)) {
               stream.addTrack(oldTrack)
-            } catch {
-              // Ignore cleanup errors on custom MediaStream implementations.
             }
+          } catch (cleanupErr) {
+            cleanupErrors.push(cleanupErr)
           }
-          const rollbackFailures = await rollbackAll(false)
-          throwCombined([localErr], rollbackFailures)
+          let restored = false
+          try {
+            const finalTracks = stream.getTracks()
+            restored = finalTracks.includes(oldTrack) && !finalTracks.includes(newTrack)
+          } catch (inspectErr) {
+            cleanupErrors.push(inspectErr)
+            restored = false
+          }
+          if (!restored && cleanupErrors.length === 0) {
+            cleanupErrors.push(
+              new Error(
+                'Local MediaStream could not be restored to its pre-replacement track state'
+              )
+            )
+          }
+          const outcome = await rollbackAll(false, cleanupErrors, restored)
+          throwCombined([localErr], outcome)
         }
 
         let converged = false
         for (let pass = 0; pass < maxConvergencePasses; pass++) {
           if (stopped) {
-            const rollbackFailures = await rollbackAll(true)
-            throwCombined([new Error('Room is closed')], rollbackFailures)
+            const outcome = await rollbackAll(true)
+            throwCombined([new Error('Room is closed')], outcome)
           }
           if (!isStreamRegistered(stream)) {
-            const rollbackFailures = await rollbackAll(true)
-            throwCombined([new Error('Stream is not attached to this room')], rollbackFailures)
+            const outcome = await rollbackAll(true)
+            throwCombined([new Error('Stream is not attached to this room')], outcome)
           }
           const remaining = linksWithTrack(oldTrack)
           if (remaining.length === 0) {
@@ -1262,19 +1364,19 @@ export function joinRoom(name: string, options: RoomOptions): Room {
           }
           const lateFailures = await replaceOnLinks(remaining)
           if (lateFailures.length > 0) {
-            const rollbackFailures = await rollbackAll(true)
-            throwCombined(lateFailures, rollbackFailures)
+            const outcome = await rollbackAll(true)
+            throwCombined(lateFailures, outcome)
           }
         }
         if (!converged) {
-          const rollbackFailures = await rollbackAll(true)
+          const outcome = await rollbackAll(true)
           throwCombined(
             [
               new Error(
                 'Stream track replacement did not converge due to concurrent stream updates'
               )
             ],
-            rollbackFailures
+            outcome
           )
         }
       }

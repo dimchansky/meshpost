@@ -3209,8 +3209,8 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
     }
   })
 
-  it('still rolls back all peer senders and aggregates errors when custom MediaStream throws during rollbackAll(true) local restore', async () => {
-    for (const failOn of ['addTrack', 'removeTrack']) {
+  it('unregisters and detaches corrupted custom MediaStream on rollbackAll(true) or local-swap cleanup failure so late/reconnected peers never receive aborted track B while other streams continue', async () => {
+    for (const failOn of ['rollback-addTrack', 'rollback-removeTrack', 'local-swap-cleanup']) {
       const hub = createFakeWebRtcHub()
       const bus = createPlaintextMemoryBus()
       const senderPcs = []
@@ -3252,6 +3252,7 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
         signaling: bus.signaling()
       })
 
+      let peer3 = null
       try {
         await waitFor(
           () =>
@@ -3261,53 +3262,71 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
             peer2.peers.includes(sender.id)
         )
 
+        // Publish an unrelated healthy broadcast stream that must keep working throughout
+        const otherStream = makeFakeStream(`s-other-${failOn}`, 'audio')
+        const otherTrack = otherStream.getTracks()[0]
+        sender.addStream(otherStream, { tag: 'other' })
+
         const tA = { id: `lt-A-${failOn}`, kind: 'audio', stop() {} }
         const tB = { id: `lt-B-${failOn}`, kind: 'audio', stop() {} }
         const tracks = [tA]
-        let armLocalRestoreFailure = false
+        let armFailure = false
         const customStream = {
           id: `s-lt-${failOn}`,
           getTracks: () => [...tracks],
           addTrack(t) {
-            if (armLocalRestoreFailure && failOn === 'addTrack' && t === tA) {
+            if (armFailure && failOn === 'rollback-addTrack' && t === tA) {
               throw new DOMException('Custom stream restore addTrack failed', 'OperationError')
             }
             if (!tracks.includes(t)) tracks.push(t)
           },
           removeTrack(t) {
-            if (armLocalRestoreFailure && failOn === 'removeTrack' && t === tB) {
+            if (armFailure && failOn === 'rollback-removeTrack' && t === tB) {
               throw new DOMException('Custom stream restore removeTrack failed', 'OperationError')
+            }
+            if (armFailure && failOn === 'local-swap-cleanup' && t === tA) {
+              throw new DOMException('Local swap removeTrack(oldTrack) failed', 'OperationError')
+            }
+            if (armFailure && failOn === 'local-swap-cleanup' && t === tB) {
+              throw new DOMException('Local cleanup removeTrack(newTrack) failed', 'AbortError')
             }
             const idx = tracks.indexOf(t)
             if (idx >= 0) tracks.splice(idx, 1)
           }
         }
 
-        // Start with customStream published only to peer1
-        sender.addStream(customStream, { to: peer1.id })
-        const p1Sender = senderPcs.flatMap((pc) => pc._senders).find((s) => s.track === tA)
-        assert.ok(p1Sender)
-
-        const origP1Replace = p1Sender.replaceTrack.bind(p1Sender)
-        let hooked = true
-        p1Sender.replaceTrack = async (next) => {
-          const res = await origP1Replace(next)
-          if (hooked && next === tB) {
-            hooked = false
-            // Attach customStream (still holding tA) to peer2 so Pass 2 fails and triggers rollbackAll(true)
-            sender.addStream(customStream, { to: peer2.id })
-            const p2Sender = senderPcs
-              .flatMap((pc) => pc._senders)
-              .find((s) => s !== p1Sender && s.track === tA)
-            assert.ok(p2Sender)
-            p2Sender.replaceTrack = async (n2) => {
-              if (n2 === tB) {
-                armLocalRestoreFailure = true
-                throw new DOMException('Peer2 Pass 2 failed', 'InvalidModificationError')
+        if (failOn === 'local-swap-cleanup') {
+          // Publish both broadcast and targeted registrations for customStream
+          sender.addStream(customStream, { tag: 'voice' })
+          sender.addStream(customStream, { to: peer1.id, tag: 'voice' })
+          armFailure = true
+        } else {
+          // Publish customStream targeted to peer1 first so Pass 1 updates peer1,
+          // then attach broadcast (bringing in peer2) so Pass 2 fails on peer2 and triggers rollbackAll(true)
+          sender.addStream(customStream, { to: peer1.id, tag: 'voice' })
+          const p1Sender = senderPcs.flatMap((pc) => pc._senders).find((s) => s.track === tA)
+          assert.ok(p1Sender)
+          const origP1Replace = p1Sender.replaceTrack.bind(p1Sender)
+          let hooked = true
+          p1Sender.replaceTrack = async (next) => {
+            const res = await origP1Replace(next)
+            if (hooked && next === tB) {
+              hooked = false
+              // Register broadcast as well (so both broadcast and targeted registrations exist!)
+              sender.addStream(customStream, { tag: 'voice' })
+              const p2Sender = senderPcs
+                .flatMap((pc) => pc._senders)
+                .find((s) => s !== p1Sender && s.track === tA)
+              assert.ok(p2Sender)
+              p2Sender.replaceTrack = async (n2) => {
+                if (n2 === tB) {
+                  armFailure = true
+                  throw new DOMException('Peer2 Pass 2 failed', 'InvalidModificationError')
+                }
               }
             }
+            return res
           }
-          return res
         }
 
         let caught = null
@@ -3318,23 +3337,102 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
         }
         assert.ok(
           caught instanceof AggregateError,
-          `[${failOn}] must reject with AggregateError combining peer and local restore errors`
+          `[${failOn}] must reject with AggregateError combining original and local cleanup errors`
         )
-        assert.deepEqual(caught.errors.map((e) => e.name).sort(), [
-          'InvalidModificationError',
-          'OperationError'
-        ])
-        assert.equal(
-          p1Sender.track,
-          tA,
-          `[${failOn}] peer1 sender must still be rolled back to oldTrack even when local restore threw`
+        assert.match(
+          caught.message,
+          /could not restore the local MediaStream; the stream was unregistered and detached/i,
+          `[${failOn}] AggregateError message must explain that stream was unregistered and detached`
         )
-        const allSenderTracks = senderPcs.flatMap((pc) => pc._senders.map((s) => s.track))
+        const expectedErrorNames =
+          failOn === 'local-swap-cleanup'
+            ? ['AbortError', 'OperationError']
+            : ['InvalidModificationError', 'OperationError']
+        assert.deepEqual(caught.errors.map((e) => e.name).sort(), expectedErrorNames)
+
+        // Every sender for customStream on current peers must be detached (null), while otherStream stays live
+        const customSenders = senderPcs.flatMap((pc) =>
+          pc._senders.filter((s) => s.stream === customStream)
+        )
         assert.ok(
-          allSenderTracks.every((t) => t === tA),
-          `[${failOn}] no sender may remain on newTrack after rollbackAll(true)`
+          customSenders.every((s) => s.track === null),
+          `[${failOn}] all senders of corrupted stream must be detached (neither B nor stale A)`
+        )
+        const otherSenders = senderPcs.flatMap((pc) =>
+          pc._senders.filter((s) => s.stream === otherStream && s.track === otherTrack)
+        )
+        assert.equal(
+          otherSenders.length,
+          2,
+          `[${failOn}] unrelated otherStream must stay live on both existing peers`
+        )
+
+        // 1) Connect a new late peer3 -> must receive otherStream, NEVER customStream or tB
+        const rx3 = []
+        peer3 = joinRoom(`rb-local-throw-${failOn}`, {
+          password: secret,
+          RTCPeerConnection: hub.FakeRTCPeerConnection,
+          signaling: bus.signaling()
+        })
+        peer3.onPeerStream((_p, st, m) =>
+          rx3.push({ id: st.id, tag: m.tag ?? null, tracks: st.getTracks().map((t) => t.id) })
+        )
+        await waitFor(
+          () =>
+            sender.peers.includes(peer3.id) &&
+            peer3.peers.includes(sender.id) &&
+            rx3.some((e) => e.id === otherStream.id)
+        )
+        await new Promise((r) => setTimeout(r, 40))
+        assert.equal(
+          rx3.some((e) => e.id === customStream.id || e.tracks.includes(tB.id)),
+          false,
+          `[${failOn}] late joiner must NEVER receive corrupted stream or aborted track B`
+        )
+
+        // 2) Reconnect targeted peer1 (drop all active sender PCs so peer1 itself reconnects under the same peer1.id)
+        const rx1AfterReconnect = []
+        peer1.onPeerStream((_p, st, m) =>
+          rx1AfterReconnect.push({
+            id: st.id,
+            tag: m.tag ?? null,
+            tracks: st.getTracks().map((t) => t.id)
+          })
+        )
+        const pcCountBeforeReconnect = senderPcs.length
+        for (const pc of [...senderPcs]) {
+          if (pc.connectionState !== 'closed') {
+            pc.close()
+          }
+        }
+        await waitFor(
+          () =>
+            senderPcs.length > pcCountBeforeReconnect &&
+            sender.peers.includes(peer1.id) &&
+            sender.peers.includes(peer2.id) &&
+            sender.peers.includes(peer3.id) &&
+            rx1AfterReconnect.some((e) => e.id === otherStream.id)
+        )
+        await new Promise((r) => setTimeout(r, 60))
+        const newlyAddedTracksOnSender = senderPcs
+          .slice(pcCountBeforeReconnect)
+          .flatMap((pc) => pc._senders.map((s) => s.track?.id))
+        assert.equal(
+          newlyAddedTracksOnSender.includes(tB.id) || newlyAddedTracksOnSender.includes(tA.id),
+          false,
+          `[${failOn}] reconnected peer must NEVER receive corrupted stream or aborted track B`
+        )
+        assert.ok(
+          newlyAddedTracksOnSender.includes(otherTrack.id),
+          `[${failOn}] reconnected peer must still receive healthy otherStream`
+        )
+        assert.equal(
+          rx1AfterReconnect.some((e) => e.id === customStream.id || e.tracks.includes(tB.id)),
+          false,
+          `[${failOn}] reconnected targeted peer1 must never see customStream or track B`
         )
       } finally {
+        peer3?.leave()
         sender.leave()
         peer1.leave()
         peer2.leave()
