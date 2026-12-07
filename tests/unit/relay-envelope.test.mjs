@@ -82,8 +82,7 @@ describe('RelayEnvelope: AEAD seal/open, replay, clock-skew, and decrypt-queue D
     const errors = []
     const envA = createRelayEnvelope({
       discovery: makeDiscovery(idA, { password: 'pw' }),
-      password: 'pw',
-      baseScope: 'app:room',
+      transport: 'mqtt',
       transportLabel: 'Test'
     })
     const envB = createRelayEnvelope({
@@ -91,8 +90,7 @@ describe('RelayEnvelope: AEAD seal/open, replay, clock-skew, and decrypt-queue D
         password: 'pw',
         error: (code, msg) => errors.push([code, msg])
       }),
-      password: 'pw',
-      baseScope: 'app:room',
+      transport: 'mqtt',
       transportLabel: 'Test'
     })
 
@@ -126,14 +124,12 @@ describe('RelayEnvelope: AEAD seal/open, replay, clock-skew, and decrypt-queue D
   it('enforces maxDecryptQueueDepth (64) against crypto-flood DoS and always runs onFinally', async () => {
     const envA = createRelayEnvelope({
       discovery: makeDiscovery(idA, { password: 'pw' }),
-      password: 'pw',
-      baseScope: 'app:flood',
+      transport: 'mqtt',
       transportLabel: 'MQTT'
     })
     const envB = createRelayEnvelope({
       discovery: makeDiscovery(idB, { password: 'pw' }),
-      password: 'pw',
-      baseScope: 'app:flood',
+      transport: 'mqtt',
       transportLabel: 'MQTT'
     })
 

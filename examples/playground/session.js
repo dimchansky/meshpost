@@ -78,7 +78,7 @@ function fromBase64Url(encoded) {
 }
 
 export function generatePassword() {
-  return bytesToBase64Url(crypto.getRandomValues(new Uint8Array(12)))
+  return bytesToBase64Url(crypto.getRandomValues(new Uint8Array(16)))
 }
 
 export function isLocalHost(host) {

@@ -59,6 +59,7 @@ export type {
 export { fetchTurnCredentials } from './turn.js'
 export type { FetchTurnOptions } from './turn.js'
 export { tabSignaling } from './tabs.js'
+export type { TabSignalingOptions } from './tabs.js'
 export { manualSignaling } from './manual.js'
 export type { ManualSignaling } from './manual.js'
 export { defaultMqttRelays, mqttSignaling } from './mqtt.js'

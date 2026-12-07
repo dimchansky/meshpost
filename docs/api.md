@@ -33,18 +33,18 @@
 
 ### `RoomOptions`
 
-| Option                  | Type                           | Default                        | Notes                                                                             |
-| ----------------------- | ------------------------------ | ------------------------------ | --------------------------------------------------------------------------------- |
-| `signaling`             | `Signaling`                    | **required**                   | Signaling adapter factory                                                         |
-| `appId`                 | `string`                       | `'meshpost'`                   | Application namespace isolating rooms across apps                                 |
-| `password`              | `string`                       | —                              | Optional non-empty shared password isolating & encrypting signaling               |
-| `rtcConfig`             | `RTCConfiguration`             | —                              | Custom WebRTC config; keeps `defaultIceServers` unless `iceServers` is set        |
-| `turnConfig`            | `readonly RTCIceServer[]`      | —                              | Extra TURN/STUN servers appended to `rtcConfig.iceServers` or `defaultIceServers` |
-| `handshakeTimeoutMs`    | `number`                       | `35000`                        | Max ms per connection attempt before retrying                                     |
-| `iceGatheringTimeoutMs` | `number`                       | `2500`                         | Soft cap ms for ICE gathering on non-trickle adapters                             |
-| `maxPeers`              | `number`                       | `32`                           | Maximum simultaneous peer connections (positive safe integer)                     |
-| `identity`              | `PeerIdentity`                 | —                              | Optional WebCrypto ECDSA P-256 identity proven over each DTLS link                |
-| `RTCPeerConnection`     | `RTCPeerConnectionConstructor` | `globalThis.RTCPeerConnection` | Custom constructor for Node.js/Bun/Deno or tests                                  |
+| Option                  | Type                           | Default                        | Notes                                                                                                                                    |
+| ----------------------- | ------------------------------ | ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------- |
+| `signaling`             | `Signaling`                    | **required**                   | Signaling adapter factory                                                                                                                |
+| `appId`                 | `string`                       | `'meshpost'`                   | Application namespace isolating rooms across apps                                                                                        |
+| `password`              | `string`                       | —                              | Optional non-empty shared password enabling mandatory `PeerLink` mutual auth & encrypted signaling (requires `crypto.subtle`)            |
+| `rtcConfig`             | `RTCConfiguration`             | —                              | Custom WebRTC config; keeps `defaultIceServers` unless `iceServers` is set                                                               |
+| `turnConfig`            | `readonly RTCIceServer[]`      | —                              | Extra TURN/STUN servers appended to `rtcConfig.iceServers` or `defaultIceServers`                                                        |
+| `handshakeTimeoutMs`    | `number`                       | `35000`                        | Max ms per connection attempt before retrying                                                                                            |
+| `iceGatheringTimeoutMs` | `number`                       | `2500`                         | Soft cap ms for ICE gathering on non-trickle adapters                                                                                    |
+| `maxPeers`              | `number`                       | `32`                           | Maximum simultaneous established (`ready`) peer connections (unauthenticated `pending` links have a separate `min(maxPeers, 32)` budget) |
+| `identity`              | `PeerIdentity`                 | —                              | Optional WebCrypto ECDSA P-256 identity proven over each DTLS link                                                                       |
+| `RTCPeerConnection`     | `RTCPeerConnectionConstructor` | `globalThis.RTCPeerConnection` | Custom constructor for Node.js/Bun/Deno or tests                                                                                         |
 
 ### `Room`
 
@@ -149,7 +149,7 @@
 ## `@dimchansky/meshpost/public`
 
 - `publicSignaling(options?: PublicSignalingOptions): Signaling`
-  - Options: `wsUrls?: string | readonly string[]` (0..8 unique `ws:`/`wss:` URLs), `mqtt?: boolean | readonly string[]` (`true`), `nostr?: boolean | readonly string[]` (`true`), `localTabs?: boolean` (`true`), `wsEncrypt?: boolean` (`true`), `privateTopic?: boolean` (`false`), `appId?: string`, `wsHandshakeTimeoutMs?: number` (`4000`), `handshakeTimeoutMs?: number` (`10000`), `WebSocket?: WebSocketConstructor`, `onTransportChange?: (event: PublicTransportEvent) => void`.
+  - Options: `wsUrls?: string | readonly string[]` (0..8 unique `ws:`/`wss:` URLs), `mqtt?: boolean | readonly string[]` (`true`), `nostr?: boolean | readonly string[]` (`true`), `localTabs?: boolean` (`true`), `privateTopic?: boolean` (`true` when `password` is set, `false` otherwise), `appId?: string`, `wsHandshakeTimeoutMs?: number` (`4000`), `handshakeTimeoutMs?: number` (`10000`), `WebSocket?: WebSocketConstructor`, `onTransportChange?: (event: PublicTransportEvent) => void`.
   - `PublicTransportKind = 'ws' | 'mqtt' | 'nostr' | 'tabs'`.
   - `PublicTransportEvent = { readonly transport: PublicTransportKind, readonly url?: string, readonly state: SignalingState, readonly reason?: string }`.
 
@@ -158,7 +158,7 @@
 ## `@dimchansky/meshpost/ws`
 
 - `wsSignaling(url: string, options?: WsSignalingOptions): Signaling`
-  - Options: `reconnect` (`true`), `handshakeTimeoutMs` (`10000`), `pingIntervalMs` (`25000`), `encrypt` (`true`), `privateTopic` (`false`), `WebSocket`.
+  - Options: `reconnect` (`true`), `handshakeTimeoutMs` (`10000`), `pingIntervalMs` (`25000`), `privateTopic` (`true` when `password` is set, `false` otherwise), `WebSocket`.
 - `optionalWsSignaling(url: string, options?: OptionalWsSignalingOptions): Signaling`
   - Opportunistic single-shot WS adapter (`reconnect: false`, `handshakeTimeoutMs: 4000` default, suppresses `'signaling-error'`).
 
@@ -167,7 +167,7 @@
 ## `@dimchansky/meshpost/mqtt`
 
 - `mqttSignaling(options?: MqttSignalingOptions): Signaling`
-  - Options: `urls` (`defaultMqttRelays`), `appId`, `password`, `privateTopic` (`false`), `handshakeTimeoutMs` (`10000`), `WebSocket`.
+  - Options: `urls` (`defaultMqttRelays`), `appId`, `privateTopic` (`true` when `password` is set, `false` otherwise), `handshakeTimeoutMs` (`10000`), `WebSocket`. Pass room password exclusively via `joinRoom(name, { password })`.
 - `defaultMqttRelays: readonly string[]`
 
 ---
@@ -175,21 +175,23 @@
 ## `@dimchansky/meshpost/nostr`
 
 - `nostrSignaling(options?: NostrSignalingOptions): Signaling`
-  - Options: `urls` (`defaultNostrRelays`), `appId`, `password`, `privateTopic` (`false`), `handshakeTimeoutMs` (`10000`), `WebSocket`.
+  - Options: `urls` (`defaultNostrRelays`), `appId`, `privateTopic` (`true` when `password` is set, `false` otherwise), `handshakeTimeoutMs` (`10000`), `WebSocket`. Pass room password exclusively via `joinRoom(name, { password })`.
 - `defaultNostrRelays: readonly string[]`
 
 ---
 
 ## `@dimchansky/meshpost/tabs`
 
-- `tabSignaling(): Signaling` — Same-origin `BroadcastChannel` signaling (zero network).
+- `tabSignaling(options?: TabSignalingOptions): Signaling` — Same-origin `BroadcastChannel` signaling (zero network; `AES-256-GCM` encrypted with replay protection when `password` is set).
+  - `TabSignalingOptions = { privateTopic?: boolean }` (`true` when `password` is set, `false` otherwise).
 
 ---
 
 ## `@dimchansky/meshpost/manual`
 
 - `manualSignaling(outgoing: (to: string, text: string) => void): ManualSignaling`
-  - `ManualSignaling = { readonly signaling: Signaling, contact(): string, accept(text: string): void, forget(peerId: string): void }`.
+  - `ManualSignaling = { readonly signaling: Signaling, contact(): Promise<string>, accept(text: string): Promise<void>, forget(peerId: string): void }`.
+  - Emits `v: 2` `AES-256-GCM` encrypted envelopes (`15 min` freshness window) when `password` is set, and `v: 1` plaintext envelopes in open rooms.
 
 ---
 
@@ -197,7 +199,7 @@
 
 - `combineSignaling(...adapters: readonly Signaling[]): Signaling`
 - `withLocalTabs(primary: Signaling, options?: WithLocalTabsOptions): Signaling`
-  - `WithLocalTabsOptions = { onTabsState?: (state: SignalingState, reason?: string) => void }`.
+  - `WithLocalTabsOptions = { onTabsState?: (state: SignalingState, reason?: string) => void, privateTopic?: boolean }`.
 
 ---
 
@@ -217,3 +219,4 @@
 - [Voice & Media](./voice-and-media.md) — voice and custom `MediaStream` guide
 - [Signaling & Production](./signaling-and-production.md) — signaling recipes, TURN, edge workers, and headless peers
 - [Behavior & Security Spec](./behavior.md) — protocol details, invariants, limits, and security model
+- [Security Policy](../SECURITY.md) — threat model, guarantees, residual risks, storage inventory, and migration notes

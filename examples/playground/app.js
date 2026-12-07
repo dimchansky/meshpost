@@ -481,16 +481,14 @@ async function connectRoom(nameOverride) {
       if (activeConfig.privateTopic) {
         lockBadge.textContent = 'E2E · Private'
         lockBadge.title = 'Signaling is E2E encrypted and room topic is cryptographically hidden'
-      } else if (!useManual && canEncryptSignaling()) {
-        lockBadge.textContent = 'E2E encrypted'
-        lockBadge.title = 'Signaling payloads are end-to-end encrypted with AES-256-GCM'
       } else {
-        lockBadge.textContent = 'Protected'
-        lockBadge.title = 'Room isolated with a shared password'
+        lockBadge.textContent = 'E2E encrypted'
+        lockBadge.title =
+          'Signaling and peer handshake are end-to-end encrypted and mutually authenticated'
       }
     }
     el('turnBadge').hidden = !turnConfig
-    setup.bindManual(mesh.manual)
+    await setup.bindManual(mesh.manual)
     activeRoomTitle = activeConfig.room
     document.title = pageTitleBase()
     el('roomTitle').textContent = activeConfig.room

@@ -13,7 +13,7 @@ npm ci
 npm run demo:tabs
 ```
 
-Open the printed URL (for example `http://127.0.0.1:4173`) and click **Join room**. New rooms pre-fill a strong random password automatically.
+Open the printed URL (for example `http://127.0.0.1:4173`) and click **Join room**. New rooms pre-fill a random 128-bit password (`privateTopic: true` by default).
 
 - To join from another tab, click **New tab**.
 - To join from **another browser** (Safari, Firefox) or another device, click **Copy invite link** and open that URL there (or enter the same room name and password).
@@ -27,7 +27,7 @@ Open the printed URL (for example `http://127.0.0.1:4173`) and click **Join room
 npm run demo
 ```
 
-Open `dist/playground.html` directly in two browsers (`file://`), enter the same room name and password, and click **Join room**.
+Open `dist/playground.html` directly in two browsers (`file://`), enter the same room name, and click **Join room** (browsers do not expose Web Crypto `crypto.subtle` on `file://`, so `file://` supports open no-password rooms; use `https://` or `http://localhost` for password-protected rooms).
 
 - By default, `dist/playground.html` uses `publicSignaling()` (public MQTT + port-443 Nostr relays, plus `withLocalTabs` on HTTP/HTTPS, plus the optional hosted Cloudflare WS fast-path on `dimchansky.github.io`).
 - For completely offline copy-paste exchange with zero network requests, open `dist/playground.html#mode=manual` (or click **Offline mode** on the join screen).
@@ -59,4 +59,4 @@ All `@dimchansky/meshpost` integration is intentionally kept clean and modular s
 - [../headless-bot.mjs](../headless-bot.mjs) — Headless Node.js 22+ peer with `werift`, Verified ID, chat echo, and RPC `ping`
 - [../ws-worker/README.md](../ws-worker/README.md) — Cloudflare Worker + Durable Object WebSocket signaling relay
 - [../turn-worker/README.md](../turn-worker/README.md) — Cloudflare Worker short-lived TURN credential broker
-- [../../README.md](../../README.md) · [../../docs/guide.md](../../docs/guide.md) · [../../docs/voice-and-media.md](../../docs/voice-and-media.md) · [../../docs/signaling-and-production.md](../../docs/signaling-and-production.md) · [../../docs/api.md](../../docs/api.md) · [../../docs/behavior.md](../../docs/behavior.md)
+- [../../README.md](../../README.md) · [../../SECURITY.md](../../SECURITY.md) · [../../docs/guide.md](../../docs/guide.md) · [../../docs/voice-and-media.md](../../docs/voice-and-media.md) · [../../docs/signaling-and-production.md](../../docs/signaling-and-production.md) · [../../docs/api.md](../../docs/api.md) · [../../docs/behavior.md](../../docs/behavior.md)

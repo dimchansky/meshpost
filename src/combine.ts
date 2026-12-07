@@ -1,4 +1,6 @@
+import { propagateRoomCrypto } from './crypto.js'
 import { createErrorThrottle } from './presence.js'
+import { validateCommonSignalingOptions } from './relay-core.js'
 import {
   observeSignaling,
   type Discovery,
@@ -165,57 +167,61 @@ function createCompositeSession(
     }
   }
 
-  const makeChildDiscovery = (index: number, child: ChildState): Discovery => ({
-    appId: discovery.appId,
-    room: discovery.room,
-    self: discovery.self,
-    ...(discovery.password !== undefined ? { password: discovery.password } : {}),
-    status(next, reason) {
-      if (closed || next === child.state) return
-      child.state = next
-      if (next === 'closed' || next === 'offline') {
-        for (const id of [...child.peers]) {
-          if (next === 'closed' || !childCanReach(child, id)) child.peers.delete(id)
+  const makeChildDiscovery = (index: number, child: ChildState): Discovery => {
+    const childDiscovery: Discovery = {
+      appId: discovery.appId,
+      room: discovery.room,
+      self: discovery.self,
+      ...(discovery.password !== undefined ? { password: discovery.password } : {}),
+      status(next, reason) {
+        if (closed || next === child.state) return
+        child.state = next
+        if (next === 'closed' || next === 'offline') {
+          for (const id of [...child.peers]) {
+            if (next === 'closed' || !childCanReach(child, id)) child.peers.delete(id)
+          }
         }
-      }
-      syncRoster()
-      if (primaryIndex === null || index === primaryIndex) {
-        syncState(reason)
-      }
-    },
-    roster(ids) {
-      if (closed) return
-      child.peers = new Set(ids)
-      syncRoster()
-    },
-    receive(from, signal) {
-      if (closed) return
-      if (!child.peers.has(from)) {
-        child.peers.add(from)
         syncRoster()
+        if (primaryIndex === null || index === primaryIndex) {
+          syncState(reason)
+        }
+      },
+      roster(ids) {
+        if (closed) return
+        child.peers = new Set(ids)
+        syncRoster()
+      },
+      receive(from, signal) {
+        if (closed) return
+        if (!child.peers.has(from)) {
+          child.peers.add(from)
+          syncRoster()
+        }
+        const deduped = dedupeIceSignal(from, signal)
+        if (!deduped) return
+        if (initializing) {
+          buffered.push({ kind: 'receive', from, signal: deduped })
+          return
+        }
+        discovery.receive(from, deduped)
+      },
+      error(code, message) {
+        if (closed) return
+        if (code === 'decrypt-failed' || code === 'clock-skew') {
+          emitThrottledError(code, message)
+          return
+        }
+        if (primaryIndex !== null && index !== primaryIndex) return
+        if (initializing) {
+          buffered.push({ kind: 'error', code, message })
+          return
+        }
+        discovery.error?.(code, message)
       }
-      const deduped = dedupeIceSignal(from, signal)
-      if (!deduped) return
-      if (initializing) {
-        buffered.push({ kind: 'receive', from, signal: deduped })
-        return
-      }
-      discovery.receive(from, deduped)
-    },
-    error(code, message) {
-      if (closed) return
-      if (primaryIndex !== null && index !== primaryIndex) return
-      if (code === 'decrypt-failed' || code === 'clock-skew') {
-        emitThrottledError(code, message)
-        return
-      }
-      if (initializing) {
-        buffered.push({ kind: 'error', code, message })
-        return
-      }
-      discovery.error?.(code, message)
     }
-  })
+    propagateRoomCrypto(childDiscovery, discovery)
+    return childDiscovery
+  }
 
   try {
     for (let i = 0; i < list.length; i++) {
@@ -311,6 +317,12 @@ export interface WithLocalTabsOptions {
    * changes `SignalingState` (skipped when `BroadcastChannel` is unavailable or blocked).
    */
   onTabsState?: (state: SignalingState, reason?: string) => void
+  /**
+   * Forwarded to the internal `tabSignaling()` adapter (`true` by default when `password` is set;
+   * pass `false` explicitly to keep a room-name-derived `BroadcastChannel` name while keeping
+   * AES-256-GCM encryption mandatory).
+   */
+  privateTopic?: boolean
 }
 
 /**
@@ -333,7 +345,11 @@ export function withLocalTabs(primary: Signaling, options?: WithLocalTabsOptions
   ) {
     throw new TypeError('Invalid withLocalTabs options')
   }
+  if (options !== undefined) {
+    validateCommonSignalingOptions(options as Record<string, unknown>)
+  }
   const onTabsState = options?.onTabsState
+  const privateTopic = options?.privateTopic
   if (onTabsState !== undefined && typeof onTabsState !== 'function') {
     throw new TypeError('Expected onTabsState to be a function')
   }
@@ -349,7 +365,7 @@ export function withLocalTabs(primary: Signaling, options?: WithLocalTabsOptions
       return primary(discovery)
     }
 
-    const baseTabs = tabSignaling()
+    const baseTabs = tabSignaling(privateTopic !== undefined ? { privateTopic } : undefined)
     const tabs = onTabsState ? observeSignaling(baseTabs, onTabsState) : baseTabs
     return createCompositeSession(discovery, [tabs, primary], 1)
   }

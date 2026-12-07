@@ -1,3 +1,4 @@
+import { attachRoomCrypto, createRoomCrypto } from './crypto.js'
 import { isValidPeerIdentity, type PeerIdentity } from './identity.js'
 import { createListeners, reportAsyncError } from './listeners.js'
 import {
@@ -12,6 +13,7 @@ import {
   isSignal,
   randomUuid,
   withLoopbackFallback,
+  type Discovery,
   type IceCandidatePayload,
   type Signal,
   type Signaling,
@@ -271,11 +273,15 @@ export interface Room {
 const establishTimeout = 35_000
 const gatherTimeoutDefault = 2_500
 const maxPeersDefault = 32
+const maxPendingPeersCap = 32
+const maxAdvertisedOverflow = 256
 type Timer = ReturnType<typeof setTimeout>
 
 interface Peer {
   readonly id: string
+  readonly addedAt: number
   advertised: boolean
+  receivedSignal: boolean
   previous: number | null
   failures: number
   iceFailedReported?: boolean
@@ -348,6 +354,12 @@ export function joinRoom(name: string, options: RoomOptions): Room {
   // Fail fast on malformed browser RTC configuration instead of retrying silently.
   new PeerConnection(rtcConfig).close()
 
+  // Fail fast in non-secure contexts when password protection is requested, and derive the
+  // room master key once for all signaling adapters and PeerLink mutual authentication.
+  const roomCrypto = password !== undefined ? createRoomCrypto(password, appId, name) : undefined
+  const peerAuthKeyPromise = roomCrypto ? roomCrypto.derivePeerAuthKey() : undefined
+  const maxPendingPeers = Math.min(maxPeers, maxPendingPeersCap)
+
   const needsRelay = rtcConfig.iceTransportPolicy === 'relay'
   const hasTurn =
     rtcConfig.iceServers?.some((server) => {
@@ -357,6 +369,7 @@ export function joinRoom(name: string, options: RoomOptions): Room {
 
   const self = randomUuid()
   const peers = new Map<string, Peer>()
+  const advertisedOverflow = new Set<string>()
   const rejectedFull = new Set<string>()
   const joins = createListeners<[string]>()
   const leaves = createListeners<[string]>()
@@ -425,6 +438,90 @@ export function joinRoom(name: string, options: RoomOptions): Room {
     return typeof signaling.canReach === 'function' ? signaling.canReach(id) : state === 'online'
   }
 
+  const countPeers = () => {
+    let readyCount = 0
+    let pendingCount = 0
+    for (const p of peers.values()) {
+      if (p.link?.ready) readyCount++
+      else pendingCount++
+    }
+    return { readyCount, pendingCount }
+  }
+
+  const queueOverflow = (id: string) => {
+    if (advertisedOverflow.has(id)) {
+      advertisedOverflow.delete(id)
+      advertisedOverflow.add(id)
+      return
+    }
+    if (advertisedOverflow.size >= maxAdvertisedOverflow) {
+      const oldest = advertisedOverflow.values().next().value
+      if (oldest !== undefined) advertisedOverflow.delete(oldest)
+    }
+    advertisedOverflow.add(id)
+  }
+
+  const findEvictablePendingPeer = (allowFailingSignaled: boolean): Peer | undefined => {
+    let bestSilent: Peer | undefined
+    let bestFailing: Peer | undefined
+    for (const p of peers.values()) {
+      if (p.link?.ready) continue
+      if (!p.receivedSignal) {
+        if (
+          !bestSilent ||
+          p.failures > bestSilent.failures ||
+          (p.failures === bestSilent.failures && p.addedAt < bestSilent.addedAt)
+        ) {
+          bestSilent = p
+        }
+      } else if (allowFailingSignaled && p.failures > 0) {
+        if (
+          !bestFailing ||
+          p.failures > bestFailing.failures ||
+          (p.failures === bestFailing.failures && p.addedAt < bestFailing.addedAt)
+        ) {
+          bestFailing = p
+        }
+      }
+    }
+    return bestSilent ?? bestFailing
+  }
+
+  const evictPendingPeer = (victim: Peer) => {
+    clearTimeout(victim.retry)
+    delete victim.retry
+    const victimLink = victim.link
+    if (victimLink) {
+      delete victim.link
+      victimLink.close({ flushLeave: false })
+    }
+    peers.delete(victim.id)
+    if (victim.advertised) queueOverflow(victim.id)
+  }
+
+  const promoteFromOverflow = () => {
+    if (stopped || advertisedOverflow.size === 0) return
+    let { readyCount, pendingCount } = countPeers()
+    if (readyCount >= maxPeers) return
+    for (const id of [...advertisedOverflow]) {
+      if (pendingCount >= maxPendingPeers) break
+      advertisedOverflow.delete(id)
+      if (id === self || peers.has(id) || reclaim.isSuperseded(id)) continue
+      rejectedFull.delete(id)
+      const peer: Peer = {
+        id,
+        addedAt: Date.now(),
+        advertised: true,
+        receivedSignal: false,
+        previous: null,
+        failures: 0
+      }
+      peers.set(id, peer)
+      pendingCount++
+      discover(peer)
+    }
+  }
+
   function retry(peer: Peer) {
     if (stopped || !canReachPeer(peer.id) || !peer.advertised || peer.retry || peer.link) return
     const base = Math.min(8000, 350 * 2 ** Math.min(peer.failures++, 5))
@@ -448,7 +545,25 @@ export function joinRoom(name: string, options: RoomOptions): Room {
       peerStreamEndListeners.fire(peer.id, stream, meta)
     }
     if (wasReady) leaves.fire(peer.id)
-    if (shouldRetry) retry(peer)
+    if (
+      !stopped &&
+      !wasReady &&
+      peer.advertised &&
+      !peer.receivedSignal &&
+      advertisedOverflow.size > 0
+    ) {
+      // Rotate out silent/unresponsive pending peers when waiting peers exist in overflow.
+      clearTimeout(peer.retry)
+      delete peer.retry
+      peers.delete(peer.id)
+      queueOverflow(peer.id)
+      promoteFromOverflow()
+    } else if (shouldRetry) {
+      retry(peer)
+    }
+    if (!stopped && (!peer.advertised || wasReady)) {
+      promoteFromOverflow()
+    }
     if (!stopped && !wasReady && error) {
       const flag = error.code === 'ice-failed' ? 'iceFailedReported' : 'authFailedReported'
       if (!peer[flag]) {
@@ -490,6 +605,7 @@ export function joinRoom(name: string, options: RoomOptions): Room {
         gatherTimeoutMs: gatherTimeout,
         extendedGatherMs: extendedGather,
         identity,
+        peerAuthKeyPromise,
         localReclaimCommitPromise: reclaim.localCommitPromise,
         getPendingReclaim: reclaim.getPendingReclaim,
         getDesiredStreams: () => desiredStreamsFor(peer.id),
@@ -515,6 +631,18 @@ export function joinRoom(name: string, options: RoomOptions): Room {
         },
         onReady() {
           if (stopped || peer.link !== link) return
+          if (countPeers().readyCount > maxPeers) {
+            drop(peer, link!, true, false)
+            if (!rejectedFull.has(peer.id)) {
+              rejectedFull.add(peer.id)
+              errors.fire({
+                code: 'room-full',
+                peerId: peer.id,
+                message: 'Room reached maxPeers limit'
+              })
+            }
+            return
+          }
           peer.failures = 0
           peer.iceFailedReported = false
           peer.authFailedReported = false
@@ -578,9 +706,32 @@ export function joinRoom(name: string, options: RoomOptions): Room {
   }
 
   function receive(id: string, signal: Signal) {
-    if (!isSignal(signal)) return
-    const peer = peers.get(id)
-    if (stopped || !peer?.advertised) return
+    if (!isSignal(signal) || stopped) return
+    let peer = peers.get(id)
+    if (!peer && advertisedOverflow.has(id) && id !== self && !reclaim.isSuperseded(id)) {
+      const { readyCount, pendingCount } = countPeers()
+      if (readyCount < maxPeers) {
+        if (pendingCount >= maxPendingPeers) {
+          const victim = findEvictablePendingPeer(true)
+          if (victim) evictPendingPeer(victim)
+        }
+        if (countPeers().pendingCount < maxPendingPeers) {
+          advertisedOverflow.delete(id)
+          rejectedFull.delete(id)
+          peer = {
+            id,
+            addedAt: Date.now(),
+            advertised: true,
+            receivedSignal: true,
+            previous: null,
+            failures: 0
+          }
+          peers.set(id, peer)
+        }
+      }
+    }
+    if (!peer?.advertised) return
+    peer.receivedSignal = true
     const link = peer.link
     if (signal.kind === 'need') {
       if (self >= id) return
@@ -629,7 +780,7 @@ export function joinRoom(name: string, options: RoomOptions): Room {
     }
   }
 
-  signaling = options.signaling({
+  const rootDiscovery: Discovery = {
     appId,
     room: name,
     self,
@@ -679,6 +830,9 @@ export function joinRoom(name: string, options: RoomOptions): Room {
       for (const id of ids) {
         if (!reclaim.isSuperseded(id)) present.add(id)
       }
+      for (const id of [...advertisedOverflow]) {
+        if (!present.has(id) || peers.has(id)) advertisedOverflow.delete(id)
+      }
       for (const id of [...rejectedFull]) {
         if (!present.has(id) || peers.has(id)) rejectedFull.delete(id)
       }
@@ -690,20 +844,31 @@ export function joinRoom(name: string, options: RoomOptions): Room {
           if (!peer.link) peers.delete(peer.id)
         }
       }
+      let { readyCount, pendingCount } = countPeers()
       const newlyRejected: string[] = []
       for (const id of present) {
         if (id === self) continue
         let peer = peers.get(id)
         if (!peer) {
-          if (peers.size >= maxPeers) {
+          if (readyCount >= maxPeers || pendingCount >= maxPendingPeers) {
+            if (readyCount < maxPeers) queueOverflow(id)
             if (!rejectedFull.has(id)) {
               rejectedFull.add(id)
               newlyRejected.push(id)
             }
             continue
           }
-          peer = { id, advertised: true, previous: null, failures: 0 }
+          advertisedOverflow.delete(id)
+          peer = {
+            id,
+            addedAt: Date.now(),
+            advertised: true,
+            receivedSignal: false,
+            previous: null,
+            failures: 0
+          }
           peers.set(id, peer)
+          pendingCount++
         }
         discover(peer)
       }
@@ -712,7 +877,14 @@ export function joinRoom(name: string, options: RoomOptions): Room {
         errors.fire({ code: 'room-full', peerId: id, message: 'Room reached maxPeers limit' })
       }
     }
-  })
+  }
+  if (roomCrypto) attachRoomCrypto(rootDiscovery, roomCrypto)
+  try {
+    signaling = options.signaling(rootDiscovery)
+  } catch (error) {
+    roomCrypto?.dispose()
+    throw error
+  }
 
   reclaim.attachWindowListeners()
 
@@ -847,6 +1019,7 @@ export function joinRoom(name: string, options: RoomOptions): Room {
         }
       }
       reclaim.cleanup()
+      roomCrypto?.dispose()
       signaling?.close()
       for (const peer of peers.values()) {
         peer.advertised = false
@@ -855,6 +1028,7 @@ export function joinRoom(name: string, options: RoomOptions): Room {
         if (peer.link) drop(peer, peer.link, true, false)
       }
       peers.clear()
+      advertisedOverflow.clear()
       rejectedFull.clear()
       broadcastStreams.clear()
       peerStreams.clear()

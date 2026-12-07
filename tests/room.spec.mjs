@@ -419,10 +419,11 @@ test('playground auto-generates password, shares display names via profile chann
   try {
     const alice = await first.newPage()
     await alice.goto(origin + '/')
-    // Fresh room on localhost pre-fills a strong password masked by default, with eye toggle.
+    // Fresh room on localhost pre-fills a 128-bit (22-char base64url) password masked by default, with eye toggle.
     await expect(alice.locator('#password')).toHaveAttribute('type', 'password')
     const generatedPass = await alice.locator('#password').inputValue()
-    expect(generatedPass.length).toBeGreaterThanOrEqual(12)
+    expect(generatedPass).toMatch(/^[A-Za-z0-9_-]{22}$/)
+    await expect(alice.locator('#privateTopic')).toBeChecked()
     await alice.locator('#togglePassword').click()
     await expect(alice.locator('#password')).toHaveAttribute('type', 'text')
     await alice.locator('#togglePassword').click()
@@ -1035,7 +1036,8 @@ test('mqttSignaling deduplicates across multiple live brokers, splits unicast to
           window.received = []
           window.lifecycle = []
           const room = (window.room = Meshpost.joinRoom(roomName, {
-            signaling: Meshpost.mqttSignaling({ urls, password }),
+            ...(password !== undefined ? { password } : {}),
+            signaling: Meshpost.mqttSignaling({ urls }),
             rtcConfig: { iceServers: [] },
             turnConfig: [{ urls: 'stun:192.0.2.1:3478' }],
             iceGatheringTimeoutMs: 500
@@ -1798,7 +1800,7 @@ test('room.onError reports room-full, ice-failed, decrypt-failed, and signaling-
         appId: 'err-app',
         password: 'correct-password',
         rtcConfig: { iceServers: [] },
-        signaling: Meshpost.mqttSignaling({ urls: [url] })
+        signaling: Meshpost.mqttSignaling({ urls: [url], privateTopic: false })
       })
       window.room.onError((e) => window.errors.push(e))
     }, broker.url)
@@ -1810,7 +1812,7 @@ test('room.onError reports room-full, ice-failed, decrypt-failed, and signaling-
         appId: 'err-app',
         password: 'wrong-password',
         rtcConfig: { iceServers: [] },
-        signaling: Meshpost.mqttSignaling({ urls: [url] })
+        signaling: Meshpost.mqttSignaling({ urls: [url], privateTopic: false })
       })
     }, broker.url)
 
@@ -3569,18 +3571,18 @@ test('Step 1: wsSignaling E2E encryption, clock-skew diagnostics (MQTT & WS), pr
     }, wsUrl)
     expect(syncErrors).toEqual([
       'TypeError:privateTopic requires a room password',
-      'Error:privateTopic requires encrypt: true',
+      'TypeError:encrypt option was removed; password-protected rooms always require encryption',
       'TypeError:privateTopic requires a room password'
     ])
 
-    // 2. wsSignaling with password encrypts SDP/ICE into opaque `box` & detects wrong password ('decrypt-failed') + anti-downgrade
+    // 2. wsSignaling with password (explicit privateTopic: false) encrypts SDP/ICE into opaque `box` & detects wrong password ('decrypt-failed') + anti-downgrade
     await pA.evaluate((url) => {
       window.errors = []
       window.room = Meshpost.joinRoom('ws-e2e-room', {
         appId: 'e2e-app',
         password: 'correct-ws-password',
         rtcConfig: { iceServers: [] },
-        signaling: Meshpost.wsSignaling(url)
+        signaling: Meshpost.wsSignaling(url, { privateTopic: false })
       })
       window.room.onError((e) => window.errors.push(e))
     }, wsUrl)
@@ -3592,7 +3594,7 @@ test('Step 1: wsSignaling E2E encryption, clock-skew diagnostics (MQTT & WS), pr
         appId: 'e2e-app',
         password: 'wrong-ws-password',
         rtcConfig: { iceServers: [] },
-        signaling: Meshpost.wsSignaling(url)
+        signaling: Meshpost.wsSignaling(url, { privateTopic: false })
       })
       window.room.onError((e) => window.errors.push(e))
     }, wsUrl)
@@ -3611,7 +3613,7 @@ test('Step 1: wsSignaling E2E encryption, clock-skew diagnostics (MQTT & WS), pr
         appId: 'e2e-app',
         password: 'correct-ws-password',
         rtcConfig: { iceServers: [] },
-        signaling: Meshpost.wsSignaling(url)
+        signaling: Meshpost.wsSignaling(url, { privateTopic: false })
       })
     }, wsUrl)
 
@@ -3765,8 +3767,13 @@ test('Step 1: wsSignaling E2E encryption, clock-skew diagnostics (MQTT & WS), pr
       await u1.locator('#name').fill('priv-demo-room')
       await u1.locator('#password').fill('top-secret-pass')
       await u1.locator('#advancedSummary').click()
-      await u1.locator('#privateTopic').check()
+      await expect(u1.locator('#privateTopic')).toBeChecked()
+      // Default privateTopic: true does NOT mark Advanced as configured; opting out (unchecking) does
+      await expect(u1.locator('#advancedSummary')).not.toContainText('configured')
+      await u1.locator('#privateTopic').uncheck()
       await expect(u1.locator('#advancedSummary')).toContainText('configured')
+      await u1.locator('#privateTopic').check()
+      await expect(u1.locator('#advancedSummary')).not.toContainText('configured')
       await u1.locator('#joinBtn').click()
 
       await expect(u1.locator('#lockBadge')).toHaveText('E2E · Private')
@@ -3775,7 +3782,7 @@ test('Step 1: wsSignaling E2E encryption, clock-skew diagnostics (MQTT & WS), pr
 
       await u2.goto(inviteHref)
       await expect(u2.locator('#privateTopic')).toBeChecked()
-      await expect(u2.locator('#advancedSummary')).toContainText('configured')
+      await expect(u2.locator('#advancedSummary')).not.toContainText('configured')
       await u2.locator('#joinBtn').click()
 
       await expect(u2.locator('#lockBadge')).toHaveText('E2E · Private')
@@ -4540,7 +4547,7 @@ test('Step 4: BIP-340 Schnorr vectors, nostrSignaling (E2E crypto, clock-skew, p
         appId: 'nostr-app',
         password: 'nostr-password',
         rtcConfig: { iceServers: [] },
-        signaling: Meshpost.nostrSignaling({ urls: [url] })
+        signaling: Meshpost.nostrSignaling({ urls: [url], privateTopic: false })
       })
       window.room.onError((e) => window.errors.push(e))
       window.room.onPacket((from, bytes) => window.received.push([from, [...bytes]]))
@@ -4553,7 +4560,7 @@ test('Step 4: BIP-340 Schnorr vectors, nostrSignaling (E2E crypto, clock-skew, p
         appId: 'nostr-app',
         password: 'wrong-password',
         rtcConfig: { iceServers: [] },
-        signaling: Meshpost.nostrSignaling({ urls: [url] })
+        signaling: Meshpost.nostrSignaling({ urls: [url], privateTopic: false })
       })
     }, relay.url)
     await expect
@@ -4572,7 +4579,7 @@ test('Step 4: BIP-340 Schnorr vectors, nostrSignaling (E2E crypto, clock-skew, p
         appId: 'nostr-app',
         password: 'nostr-password',
         rtcConfig: { iceServers: [] },
-        signaling: Meshpost.nostrSignaling({ urls: [url] })
+        signaling: Meshpost.nostrSignaling({ urls: [url], privateTopic: false })
       })
     }, relay.url)
     await expect
@@ -4590,7 +4597,7 @@ test('Step 4: BIP-340 Schnorr vectors, nostrSignaling (E2E crypto, clock-skew, p
         appId: 'nostr-app',
         password: 'nostr-password',
         rtcConfig: { iceServers: [] },
-        signaling: Meshpost.nostrSignaling({ urls: [url] })
+        signaling: Meshpost.nostrSignaling({ urls: [url], privateTopic: false })
       })
     }, relay.url)
     await expect.poll(() => pA.evaluate(() => window.room.peers.length)).toBe(1)
@@ -6031,7 +6038,8 @@ test('publicSignaling multi-wsUrls + subpath import + validation and combineSign
               wsUrls: [lWs],
               mqtt: [mUrl],
               nostr: [nUrl],
-              localTabs: false
+              localTabs: false,
+              privateTopic: false
             })
           })
           window.roomBadA.onError((e) => {
@@ -6050,7 +6058,8 @@ test('publicSignaling multi-wsUrls + subpath import + validation and combineSign
               wsUrls: [lWs],
               mqtt: [mUrl],
               nostr: [nUrl],
-              localTabs: false
+              localTabs: false,
+              privateTopic: false
             })
           })
           window.roomBadB.onError((e) => {

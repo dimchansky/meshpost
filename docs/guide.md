@@ -35,7 +35,7 @@ chat.send('Hello mesh!')
 What happens under the hood:
 
 - `publicSignaling()` connects to public MQTT + port-443 Nostr relays **and** wraps them with `withLocalTabs()` for instant same-browser tab discovery.
-- Setting `password` encrypts SDP/ICE signaling end-to-end with `AES-256-GCM` before it touches any relay; once connected, all WebRTC traffic is DTLS-encrypted directly between peers.
+- Setting `password` encrypts signaling end-to-end with `AES-256-GCM` (`privateTopic: true` by default) **and** enforces mandatory mutual DTLS-bound `PeerLink` authentication before any application data, state, reclaim token, or media track is exchanged.
 - Every browser tab gets a random `room.id` (UUID v4). A page reload gets a fresh `room.id` and automatically reclaims its previous ghost session.
 
 For a zero-build single HTML file you can open directly, see [examples/minimal-chat.html](../examples/minimal-chat.html).
@@ -402,3 +402,4 @@ room.leave() // closes room + all attached state/rpc/blob/voice helpers
 - [Signaling & Production](./signaling-and-production.md) — `publicSignaling`, custom WS/SSE relays, TURN, edge workers, importmaps, and headless peers
 - [API Reference](./api.md) — every export across all 17 subpaths
 - [Interactive Playground](../examples/playground/README.md) — full working app using every feature above
+- [Security Policy](../SECURITY.md) — threat model, cryptographic guarantees, residual risks, and storage inventory

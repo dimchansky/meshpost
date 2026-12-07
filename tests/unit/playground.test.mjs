@@ -16,6 +16,7 @@ import { createCanvasDocument } from '../../examples/playground/canvas-model.js'
 import {
   decodeInvite,
   encodeInvite,
+  generatePassword,
   normalizeRoomConfig,
   validateRelayUrl,
   validateRoomName
@@ -231,6 +232,47 @@ describe('playground/canvas-model: Lamport ordering, caps, undo/redo, and snapsh
 })
 
 describe('playground/session & relay: RoomConfig invariants, invites, and transport routing', () => {
+  it('generates 128-bit (22-char base64url) random passwords and enforces fail-closed crypto', () => {
+    const p1 = generatePassword()
+    const p2 = generatePassword()
+    assert.match(p1, /^[A-Za-z0-9_-]{22}$/)
+    assert.match(p2, /^[A-Za-z0-9_-]{22}$/)
+    assert.notEqual(p1, p2)
+    assert.equal(Buffer.from(p1, 'base64url').byteLength, 16)
+
+    assert.throws(
+      () =>
+        pickSignaling({
+          useManual: false,
+          password: 'secret-password',
+          env: {
+            origin: 'http://192.168.1.5:4173',
+            protocol: 'http:',
+            hostname: '192.168.1.5',
+            href: 'http://192.168.1.5:4173/',
+            canEncrypt: false
+          }
+        }),
+      /secure context/i
+    )
+    assert.throws(
+      () =>
+        pickSignaling({
+          useManual: true,
+          password: 'secret-password',
+          onManualOutgoing() {},
+          env: {
+            origin: 'file://',
+            protocol: 'file:',
+            hostname: '',
+            href: 'file:///playground.html',
+            canEncrypt: false
+          }
+        }),
+      /secure context/i
+    )
+  })
+
   it('normalizes RoomConfig, enforces strict room/URL bounds, and round-trips #c= & legacy invites', () => {
     assert.throws(() => validateRoomName('bad room!'), Error)
     assert.equal(validateRoomName('alpha_1-ok'), 'alpha_1-ok')

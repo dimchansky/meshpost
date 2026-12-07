@@ -30,8 +30,7 @@ const room = joinRoom('match-42', {
   signaling: publicSignaling({
     // Optional: 1..8 fast-path WS relays; rejected/unreachable URLs close silently with zero reconnect storm
     wsUrls: ['wss://meshpost-ws-relay.example.workers.dev/ws'],
-    // Hide room topic/tag correlation on shared relays (requires room password)
-    privateTopic: true,
+    // privateTopic defaults to true when password is set; set false explicitly if you want 'decrypt-failed' on wrong password
     // Observe individual transport health ('ws' | 'mqtt' | 'nostr' | 'tabs')
     onTransportChange(event) {
       // event: { transport, url?, state, reason? }
@@ -78,19 +77,20 @@ const signaling = withLocalTabs(combineSignaling(observedWs, observedNostr))
 - `withLocalTabs(primary)` keeps `room.signalingState` tied to `primary` (so losing Wi-Fi still reports `'offline'`), while `canReach(peerId)` still lets same-browser tabs connect immediately.
 - `combineSignaling(...adapters)` merges rosters, routes signals to every reachable child advertising a peer, deduplicates Trickle ICE candidates across children, and throttles cross-transport `'decrypt-failed'` / `'clock-skew'` errors.
 
-### Password encryption & `privateTopic`
+### Password authentication, signaling encryption & `privateTopic`
 
-When `joinRoom(name, { password })` is set:
+When `joinRoom(name, { password })` is set (requires `crypto.subtle`):
 
-- `mqttSignaling()`, `nostrSignaling()`, and `wsSignaling()` (unless `encrypt: false` for plain HTTP LAN testing) derive keys via `PBKDF2-HMAC-SHA256` (`100,000` iterations) + `HKDF-SHA256` and end-to-end encrypt every signaling envelope with `AES-256-GCM`, bound with transport/room/recipient AAD and `±60 s` replay protection.
-- By default (`privateTopic: false`), a peer entering the wrong password still lands on the same hashed room topic and receives an immediate `'decrypt-failed'` event via `room.onError()`.
-- With `privateTopic: true`, the MQTT topic, Nostr `#t` tag, and WS room key are derived cryptographically from `password`, hiding room activity on shared relays (wrong passwords silently land in an empty room instead of emitting `'decrypt-failed'`).
+- Meshpost derives a single per-room `RoomCrypto` context via `PBKDF2-HMAC-SHA256` (`100,000` iterations) + `HKDF-SHA256` and enforces **mandatory mutual `PeerLink` challenge-response authentication** (`HMAC-SHA256` over DTLS fingerprints + fresh 128-bit nonces) before any `hello`, application packet, or `MediaStream` track is sent (0-RTT media is disabled in password-protected rooms).
+- All five built-in signaling adapters (`wsSignaling`, `mqttSignaling`, `nostrSignaling`, `tabSignaling`, and `manualSignaling`) encrypt envelopes end-to-end with independent HKDF-derived `AES-256-GCM` keys, transport/room/recipient AAD, replay protection (`±60 s` for live adapters, `15 min` for `manualSignaling` v2), and anti-downgrade plaintext rejection.
+- **`privateTopic` defaults to `true`** whenever `password` is set: MQTT topics, Nostr `#t` tags, WS `?room=` keys, and `BroadcastChannel` names are derived cryptographically from `password` so shared relays cannot correlate traffic to `(appId, room)` (wrong passwords land in an empty topic). Pass `privateTopic: false` explicitly if you want peers entering a wrong password to land on the same hashed topic and receive `'decrypt-failed'` via `room.onError()`.
+- **Password strength:** Because `PBKDF2-HMAC-SHA256` (`100,000` iterations) is subject to offline brute-force if an adversary captures a public relay message, use randomly generated **≥128-bit secrets** (e.g. 16 random bytes encoded as 22 base64url characters) or high-entropy passphrases rather than short human passwords.
 
 ---
 
 ## 4. Offline manual exchange (`manualSignaling`)
 
-For zero-network environments, `manualSignaling(onOutgoing)` produces JSON envelopes that two users exchange over any trusted text/QR channel:
+For zero-network environments, `manualSignaling(onOutgoing)` produces JSON envelopes that two users exchange over any text/QR channel. When `password` is set, cards are encrypted with `AES-256-GCM` (`v: 2`, `15 min` freshness window, anti-downgrade rejecting `v: 1`), and `PeerLink` also authenticates the WebRTC link:
 
 ```ts
 import { joinRoom } from '@dimchansky/meshpost/room'
@@ -105,9 +105,10 @@ const room = joinRoom('offline-room', {
   signaling: manual.signaling
 })
 
-// 1. Peer A copies manual.contact() and sends it to Peer B.
-// 2. Peer B calls manual.accept(peerAContact), triggering onOutgoing with an offer/reply JSON.
-// 3. Peer A calls manual.accept(peerBReply), completing the WebRTC handshake.
+// 1. Peer A copies await manual.contact() and sends it to Peer B.
+const myCard = await manual.contact()
+// 2. Peer B calls await manual.accept(peerAContact), triggering onOutgoing with an offer/reply JSON.
+// 3. Peer A calls await manual.accept(peerBReply), completing the WebRTC handshake.
 ```
 
 ---
@@ -215,6 +216,8 @@ export function sseSignaling(baseUrl = ''): Signaling {
 
 Use `withLoopbackFallback(signal)` on incoming SDP/ICE signals when peers may be co-located on the same machine behind `.local` mDNS candidates. Never transmit the augmented signal back over the wire.
 
+> **Security note for custom adapters:** Even if a custom signaling adapter sends plaintext SDP/ICE over an untrusted server, setting `password` on `joinRoom()` still enforces mandatory `PeerLink` mutual authentication over DTLS before any application data, reclaim token, or media track is transmitted. To also protect signaling confidentiality and metadata (SDP/ICE candidates and room names), encrypt your custom transport or compose it with `wss://` + application auth.
+
 ---
 
 ## 7. Bundler-free browsers & headless runtimes
@@ -310,3 +313,4 @@ Because `room.onPeerLeave` invokes listeners in registration order, always regis
 - [Guide](./guide.md) — progressive walkthrough of rooms, channels, state, RPC, blobs, and identity
 - [API Reference](./api.md) — complete signatures and option defaults across all 17 subpaths
 - [Behavior & Security Spec](./behavior.md) — wire protocol, cryptographic details, limits, and edge cases
+- [Security Policy](../SECURITY.md) — threat model, guarantees, residual risks, and `v0.7` → `v0.8` migration notes

@@ -9,7 +9,7 @@ Meshpost connects peers directly over WebRTC to exchange binary packets, typed m
 
 - **Direct peer-to-peer:** Browsers (and headless Node.js 22+ / Bun / Deno peers) connect directly with no host election or central data relay.
 - **Batteries included:** Reliable and unreliable data channels, typed codecs (`createCodecChannel`), request-response RPC (`createRpc`), replicated per-peer state (`createPeerState`), chunked transfers (`createBlobChannel`), headless P2P voice (`createVoice`), and DTLS-bound `ECDSA P-256` identity (`createIdentity`).
-- **Flexible E2E-encrypted discovery:** Out-of-the-box `publicSignaling()` (public MQTT + port-443 Nostr + local tabs + optional fast-path WebSocket relays), plus standalone WebSocket, `BroadcastChannel`, and offline copy-paste adapters. Connected peers keep talking even if signaling goes offline.
+- **Flexible E2E-encrypted discovery & mutual peer auth:** Out-of-the-box `publicSignaling()` (public MQTT + port-443 Nostr + local tabs + optional fast-path WebSocket relays), plus standalone WebSocket, `BroadcastChannel`, and offline copy-paste adapters. When `password` is set, every built-in adapter encrypts signaling end-to-end with `AES-256-GCM` (`privateTopic: true` by default) and `PeerLink` enforces mandatory DTLS-bound mutual challenge-response authentication before any data or media flows. Connected peers keep talking even if signaling goes offline.
 - **Zero runtime dependencies:** Pure TypeScript ES modules (`"sideEffects": false`) with granular `@dimchansky/meshpost/*` subpath exports (`importmap`-ready).
 
 ## Install
@@ -43,7 +43,7 @@ chat.send('Hello mesh!')
 ```
 
 - `publicSignaling()` discovers peers across tabs (instant `BroadcastChannel`) and across devices over public MQTT + port-443 Nostr relays.
-- Setting `password` encrypts signaling envelopes end-to-end with `AES-256-GCM`; once connected, all WebRTC data and media are DTLS-encrypted directly between peers.
+- Setting `password` encrypts signaling end-to-end with `AES-256-GCM` (`privateTopic: true` by default) **and** requires mandatory mutual DTLS-bound authentication inside WebRTC (`PeerLink`) before any data, state, reclaim token, or media track is sent.
 - Call `room.leave()` on explicit exit; tab closes and `F5` reload ghost-session reclaim are handled automatically.
 
 ## Batteries included
@@ -64,16 +64,16 @@ Every module is tree-shakeable via its own `@dimchansky/meshpost/*` subpath (or 
 
 ## Signaling at a glance
 
-| Adapter                              | Best for                          | Notes                                                                                                  |
-| ------------------------------------ | --------------------------------- | ------------------------------------------------------------------------------------------------------ |
-| `publicSignaling(opts?)`             | Default internet & multi-tab apps | Combines MQTT + port-443 Nostr + `withLocalTabs`, optional fast-path `wsUrls`, and `onTransportChange` |
-| `wsSignaling(url, opts?)`            | Your own fast WebSocket relay     | Full Trickle ICE, instant roster, E2E-encrypted by default with `password`                             |
-| `mqttSignaling(opts?)`               | Zero-backend public/custom MQTT   | Parallel multi-broker redundancy over WebSocket; works even from `file://`                             |
-| `nostrSignaling(opts?)`              | Firewall-friendly port-443 relays | Ephemeral NIP-01 `kind: 25050` events over `wss://:443` (never stored by relays)                       |
-| `tabSignaling()` / `withLocalTabs()` | Same-browser tabs                 | Zero-network `BroadcastChannel` discovery (`withLocalTabs` preserves network `signalingState`)         |
-| `manualSignaling(onOut)`             | Air-gapped / offline setups       | Copy-paste JSON contact cards & replies with zero network requests                                     |
+| Adapter                                   | Best for                          | Notes                                                                                                                                   |
+| ----------------------------------------- | --------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `publicSignaling(opts?)`                  | Default internet & multi-tab apps | Combines MQTT + port-443 Nostr + `withLocalTabs`, optional fast-path `wsUrls`, and `onTransportChange`                                  |
+| `wsSignaling(url, opts?)`                 | Your own fast WebSocket relay     | Full Trickle ICE, instant roster, E2E-encrypted with `password` (`privateTopic: true` by default)                                       |
+| `mqttSignaling(opts?)`                    | Zero-backend public/custom MQTT   | Parallel multi-broker redundancy over WebSocket; works even from `file://` (open rooms)                                                 |
+| `nostrSignaling(opts?)`                   | Firewall-friendly port-443 relays | Ephemeral NIP-01 `kind: 25050` events over `wss://:443` (never stored by relays)                                                        |
+| `tabSignaling(opts?)` / `withLocalTabs()` | Same-browser tabs                 | Zero-network `BroadcastChannel` discovery (`AES-256-GCM` encrypted with `password`; `withLocalTabs` preserves network `signalingState`) |
+| `manualSignaling(onOut)`                  | Air-gapped / offline setups       | Async copy-paste JSON contact cards & replies (`AES-256-GCM` `v: 2` with `password`), zero network requests                             |
 
-When `password` is set, `mqttSignaling()`, `nostrSignaling()`, and `wsSignaling()` (unless `encrypt: false` for plain HTTP LAN testing) derive keys with `PBKDF2-HMAC-SHA256` + `HKDF-SHA256` and encrypt signaling end-to-end with `AES-256-GCM` + `±60 s` replay protection. Pass `privateTopic: true` to also hide room topic/tag correlation on shared relays.
+When `password` is set via `joinRoom(name, { password })`, Meshpost derives per-purpose keys once per room via `PBKDF2-HMAC-SHA256` (`100,000` iterations) + `HKDF-SHA256`: `PeerLink` runs mandatory mutual `HMAC-SHA256` challenge-response authentication bound to both peers' DTLS fingerprints and fresh 128-bit nonces before sending `hello`, application data, or media tracks (disabling 0-RTT media), and all five built-in signaling adapters (`ws`, `mqtt`, `nostr`, `tabs`, `manual`) encrypt envelopes with `AES-256-GCM` + replay protection. `privateTopic` defaults to `true` when `password` is set to hide room topic/tag correlation on shared relays (pass `privateTopic: false` explicitly if you want `'decrypt-failed'` wrong-password diagnostics).
 
 ## Documentation
 
@@ -81,7 +81,8 @@ When `password` is set, `mqttSignaling()`, `nostrSignaling()`, and `wsSignaling(
 - [Voice & Media](https://github.com/dimchansky/meshpost/blob/main/docs/voice-and-media.md) — `createVoice()`, mic switching, autoplay unlock, per-peer mixer, and custom video/screen `MediaStream`s
 - [Signaling & Production](https://github.com/dimchansky/meshpost/blob/main/docs/signaling-and-production.md) — `publicSignaling()`, `observeSignaling()`, TURN, Cloudflare Workers, custom SSE adapter, `importmap`, headless Node/Bun/Deno, and production recipes
 - [API Reference](https://github.com/dimchansky/meshpost/blob/main/docs/api.md) — complete exports, signatures, and option defaults across all 17 subpaths
-- [Behavior & Security Spec](https://github.com/dimchansky/meshpost/blob/main/docs/behavior.md) — wire protocol, invariants, limits, and threat model
+- [Behavior & Security Spec](https://github.com/dimchansky/meshpost/blob/main/docs/behavior.md) — wire protocol, invariants, limits, and security specification
+- [Security Policy](https://github.com/dimchansky/meshpost/blob/main/SECURITY.md) — threat model, guarantees, residual risks, storage inventory, and `v0.7` → `v0.8` upgrade notes
 
 ## Examples & edge templates
 
@@ -105,7 +106,7 @@ To use an already-installed Google Chrome instead of downloading Chromium, run `
 ## Runtime support
 
 - Modern browsers (Chrome, Firefox, Safari) with WebRTC `RTCDataChannel`, `WebSocket`, and `BroadcastChannel`, plus headless runtimes (Node.js 22+, Bun, Deno) via injected `RTCPeerConnection` (and optional `WebSocket`).
-- Password-encrypted signaling (`mqttSignaling`, `nostrSignaling`, default `wsSignaling`) and `createIdentity()` use Web Crypto (`crypto.subtle`), which in browsers requires `https://` or `http://localhost` (`127.0.0.1`).
+- Password-protected rooms (`joinRoom(name, { password })`) and `createIdentity()` use Web Crypto (`crypto.subtle`), which in browsers requires `https://` or `http://localhost` (`127.0.0.1`). Open rooms (without `password`) also work over plain HTTP or `file://`.
 
 ## License
 

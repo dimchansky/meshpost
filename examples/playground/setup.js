@@ -26,6 +26,7 @@ export function createSetupController({
 }) {
   let activeMode = false
   let activeRelay = null
+  let blockedProtectedRoom = false
   let inviteUrl = ''
   let leaveArmed = false
   let regenIdArmed = false
@@ -63,9 +64,10 @@ export function createSetupController({
 
   function updateAdvancedSummary() {
     const hasRelay = Boolean(activeRelay)
+    const privateTopicOptOut = !el('privateTopic').disabled && !el('privateTopic').checked
     const configured =
       hasRelay ||
-      el('privateTopic').checked ||
+      privateTopicOptOut ||
       el('publicTransport').value !== 'auto' ||
       el('turnUrl').value.trim().length > 0 ||
       el('wsUrl').value.trim().length > 0
@@ -108,19 +110,19 @@ export function createSetupController({
     const passHelp = el('passwordHelp')
     if (passHelp) {
       passHelp.textContent = activeMode
-        ? 'Optional shared password for offline room isolation.'
-        : 'Auto-generated for E2E encryption and included in invite links. Clear for an open room.'
+        ? 'Optional shared password for AES-256-GCM encrypted offline cards (requires HTTPS or localhost).'
+        : 'Auto-generated 128-bit secret for E2E encryption and mutual peer authentication. Clear for an open room.'
     }
   }
 
   function applyPasswordAvailability(updateSummary = true) {
-    const passwordSupported = activeMode || canEncryptSignaling()
+    const passwordSupported = canEncryptSignaling()
     el('password').disabled = !passwordSupported
     el('togglePassword').disabled = !passwordSupported
     el('regenPassword').disabled = !passwordSupported
     if (!passwordSupported) {
-      el('password').value = ''
-      el('passwordNote').textContent = 'Passwords over relays require HTTPS or localhost.'
+      el('passwordNote').textContent =
+        'Password-protected rooms require HTTPS or localhost (Web Crypto API).'
       el('passwordNote').hidden = false
     } else {
       el('passwordNote').hidden = true
@@ -135,9 +137,13 @@ export function createSetupController({
   ) {
     activeMode = config?.mode === 'manual'
     activeRelay = config?.relay || null
+    blockedProtectedRoom = false
     el('name').value = config?.room || 'room-' + randomRoomSuffix()
 
     const passwordSupported = applyPasswordAvailability(false)
+    const configHasPassword = Boolean(
+      config && typeof config.pass === 'string' && config.pass.length > 0
+    )
     if (passwordSupported) {
       if (config?.hasPass ?? (config && typeof config.pass === 'string')) {
         el('password').value = config.pass
@@ -146,11 +152,21 @@ export function createSetupController({
       } else {
         el('password').value = ''
       }
+    } else if (configHasPassword) {
+      // Fail closed: never silently strip a password from a private invite/session on plain HTTP.
+      el('password').value = config.pass
+      blockedProtectedRoom = true
+      el('error').textContent =
+        'This password-protected room requires HTTPS or localhost (Web Crypto API is unavailable). Cannot join without encryption.'
+    } else {
+      el('password').value = ''
     }
 
-    el('privateTopic').checked = Boolean(
-      config?.privateTopic && !activeMode && el('password').value.trim().length > 0
-    )
+    const defaultPrivateTopic =
+      !activeMode &&
+      el('password').value.trim().length > 0 &&
+      (config?.privateTopic !== undefined ? config.privateTopic : generateDefaultPassword)
+    el('privateTopic').checked = Boolean(defaultPrivateTopic)
     el('publicTransport').value =
       !activeMode && (config?.publicTransport === 'nostr' || config?.publicTransport === 'mqtt')
         ? config.publicTransport
@@ -188,8 +204,16 @@ export function createSetupController({
   }
 
   function readJoinRequest(roomOverride) {
+    if (blockedProtectedRoom) {
+      throw new Error(
+        'This password-protected room requires HTTPS or localhost (Web Crypto API is unavailable).'
+      )
+    }
     const room = validateRoomName((roomOverride ?? el('name').value).trim())
-    const pass = el('password').disabled ? '' : el('password').value.trim()
+    const pass = el('password').value.trim()
+    if (pass && !canEncryptSignaling()) {
+      throw new Error('Password-protected rooms require HTTPS or localhost (Web Crypto API).')
+    }
     const rawTransport = el('publicTransport').value
     const config = normalizeRoomConfig({
       room,
@@ -485,13 +509,13 @@ export function createSetupController({
     if (manualErr && manualErr.textContent) manualErr.textContent = ''
   })
 
-  el('exchange').onsubmit = (event) => {
+  el('exchange').onsubmit = async (event) => {
     event.preventDefault()
     el('error').textContent = ''
     const manualErr = el('manualError')
     if (manualErr) manualErr.textContent = ''
     try {
-      getMesh()?.manual?.accept(el('incoming').value)
+      await getMesh()?.manual?.accept(el('incoming').value)
       el('incoming').value = ''
       el('incoming').removeAttribute('aria-invalid')
     } catch (error) {
@@ -547,8 +571,8 @@ export function createSetupController({
     setInviteUrl(url) {
       inviteUrl = url
     },
-    bindManual(manual) {
-      el('contact').value = manual ? manual.contact() : ''
+    async bindManual(manual) {
+      el('contact').value = manual ? await manual.contact() : ''
       el('manual').hidden = !manual
       const details = el('manualDetails')
       if (details) details.open = true
@@ -591,6 +615,7 @@ export function createSetupController({
       })
 
       const invite = decodeInvite(query)
+      const invalidInvite = query.has('c') && !invite
       if (!invite && !query.has('c')) {
         const saved = loadSession()
         if (saved) {
@@ -603,6 +628,10 @@ export function createSetupController({
         generateDefaultPassword: !invite?.hasRoom,
         allowSavedTurnFallback: !invite?.hasTurn
       })
+      if (invalidInvite) {
+        el('error').textContent =
+          'Invalid or corrupted invite link. Check the URL or create a new room.'
+      }
       setInviteGuestMode(invite)
     },
     resetSessionUi() {

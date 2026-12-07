@@ -96,7 +96,7 @@ describe('signaling utilities: isUuid, isSignal, withLoopbackFallback, observeSi
 })
 
 describe('manualSignaling & combineSignaling', () => {
-  it('validates manual envelopes and deduplicates need retries', () => {
+  it('validates manual envelopes and deduplicates need retries', async () => {
     const sent = []
     const manual = manualSignaling((to, text) => sent.push([to, text]))
     const signals = []
@@ -109,9 +109,11 @@ describe('manualSignaling & combineSignaling', () => {
       status() {}
     })
 
-    assert.throws(() => manual.accept(JSON.stringify({ v: 1, app: 'wrong', room: 'r', from: idB })))
+    await assert.rejects(() =>
+      manual.accept(JSON.stringify({ v: 1, app: 'wrong', room: 'r', from: idB }))
+    )
     const offer = { kind: 'offer', attempt: 1, sdp: 'v=0\r\n' }
-    manual.accept(
+    await manual.accept(
       JSON.stringify({ v: 1, app: 'app', room: 'r', from: idB, to: idA, signal: offer })
     )
     assert.deepEqual(signals, [offer])

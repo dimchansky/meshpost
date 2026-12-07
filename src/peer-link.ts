@@ -1,3 +1,4 @@
+import { signPeerAuthMac, toBase64Url, verifyPeerAuthMac } from './crypto.js'
 import {
   decodeCanonicalBase64Url,
   extractUniqueDtlsFingerprint,
@@ -27,6 +28,9 @@ const trickleBatchSize = 16
 export const maxTrickleCandidates = 64
 
 const leaveNotice = 'meshpost/1/leave'
+const authInitPrefix = 'meshpost/2/auth-init:'
+const authProofPrefix = 'meshpost/2/auth-proof:'
+const maxAuthFrameBytes = 256
 const helloPrefix = 'meshpost/1/hello:'
 const maxHelloBytes = 4096
 const rtcControlPrefix = 'meshpost/1/rtc:'
@@ -170,6 +174,7 @@ export interface PeerLinkConfig {
   readonly gatherTimeoutMs: number
   readonly extendedGatherMs: number
   readonly identity: PeerIdentity | undefined
+  readonly peerAuthKeyPromise: Promise<CryptoKey> | undefined
   readonly localReclaimCommitPromise: Promise<string | null>
   readonly getPendingReclaim: () => { readonly id: string; readonly secret: string } | null
   readonly getDesiredStreams: () => ReadonlySet<MediaStream>
@@ -231,6 +236,7 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
     gatherTimeoutMs,
     extendedGatherMs,
     identity,
+    peerAuthKeyPromise,
     localReclaimCommitPromise,
     getPendingReclaim,
     getDesiredStreams,
@@ -271,8 +277,19 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
     throw error
   }
 
+  const requirePeerAuth = peerAuthKeyPromise !== undefined
+  const localNonceBytes = requirePeerAuth ? crypto.getRandomValues(new Uint8Array(16)) : null
+  const localNonceB64 = localNonceBytes ? toBase64Url(localNonceBytes) : null
+
   let closed = false
   let channelsOpen = false
+  let authInitSent = !requirePeerAuth
+  let authInitReceived = !requirePeerAuth
+  let authProofStarted = !requirePeerAuth
+  let authProofSent = !requirePeerAuth
+  let authProofReceived = !requirePeerAuth
+  let authVerified = !requirePeerAuth
+  let helloStarted = false
   let helloSent = false
   let helloReceived = false
   let helloVerified = false
@@ -286,6 +303,10 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
   let reclaimCommit: string | null = null
   let remoteReclaimCommit: string | null = null
   let pendingReclaimMatch: { readonly id: string; readonly commit: string } | null = null
+  let remoteNonceBytes: Uint8Array | null = null
+  let pendingHelloRaw: string | null = null
+  let pinnedLocalFp: string | null = null
+  let pinnedRemoteFp: string | null = null
 
   const pendingCandidates: IceCandidatePayload[] = []
   const early: [Uint8Array, Delivery][] = []
@@ -392,10 +413,47 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
     return true
   }
 
+  const readCurrentFingerprints = (): {
+    readonly localFp: string
+    readonly remoteFp: string
+  } | null => {
+    const localSdp = pc.currentLocalDescription?.sdp ?? pc.localDescription?.sdp
+    const remoteSdp = pc.currentRemoteDescription?.sdp ?? pc.remoteDescription?.sdp
+    const localFp = extractUniqueDtlsFingerprint(localSdp)
+    const remoteFp = extractUniqueDtlsFingerprint(remoteSdp)
+    if (!localFp || !remoteFp) return null
+    return { localFp, remoteFp }
+  }
+
+  const pinOrVerifyCurrentFingerprints = (): {
+    readonly localFp: string
+    readonly remoteFp: string
+  } | null => {
+    const current = readCurrentFingerprints()
+    if (!current) return null
+    if (pinnedLocalFp === null && pinnedRemoteFp === null) {
+      pinnedLocalFp = current.localFp
+      pinnedRemoteFp = current.remoteFp
+      return current
+    }
+    if (current.localFp !== pinnedLocalFp || current.remoteFp !== pinnedRemoteFp) {
+      return null
+    }
+    return current
+  }
+
   const enqueueRenegotiate = () => {
     renegotiateQueued = true
     rtcQueue = rtcQueue.then(async () => {
-      if (closed || !ready || !renegotiateQueued || channels.reliable.readyState !== 'open') return
+      if (
+        closed ||
+        !ready ||
+        !authVerified ||
+        !renegotiateQueued ||
+        channels.reliable.readyState !== 'open'
+      ) {
+        return
+      }
       if (pc.signalingState !== 'stable') return
       renegotiateQueued = false
       try {
@@ -403,6 +461,19 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
         if (closed) return
         await pc.setLocalDescription(offer)
         if (closed || !pc.localDescription) return
+        if (
+          pinnedLocalFp !== null &&
+          extractUniqueDtlsFingerprint(pc.localDescription.sdp) !== pinnedLocalFp
+        ) {
+          dropInternal({
+            shouldRetry: true,
+            error: {
+              code: 'auth-failed',
+              message: 'Local DTLS fingerprint changed during renegotiation'
+            }
+          })
+          return
+        }
         const tags = collectStreamTags()
         if (
           sendRtcControl({
@@ -463,7 +534,17 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
     rtcPending++
     rtcQueue = rtcQueue.then(async () => {
       try {
-        if (closed || !ready) return
+        if (closed || !ready || !authVerified) return
+        if (pinnedRemoteFp !== null && extractUniqueDtlsFingerprint(sdp) !== pinnedRemoteFp) {
+          dropInternal({
+            shouldRetry: true,
+            error: {
+              code: 'auth-failed',
+              message: 'Remote DTLS fingerprint changed during renegotiation'
+            }
+          })
+          return
+        }
         if (kind === 'offer') {
           const collision = pc.signalingState !== 'stable'
           if (!polite && collision) return
@@ -479,6 +560,19 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
             if (closed) return
             await pc.setLocalDescription(answer)
             if (closed || !pc.localDescription) return
+            if (
+              pinnedLocalFp !== null &&
+              extractUniqueDtlsFingerprint(pc.localDescription.sdp) !== pinnedLocalFp
+            ) {
+              dropInternal({
+                shouldRetry: true,
+                error: {
+                  code: 'auth-failed',
+                  message: 'Local DTLS fingerprint changed during renegotiation'
+                }
+              })
+              return
+            }
             const answerTags = collectStreamTags()
             sendRtcControl({
               kind: 'answer',
@@ -540,6 +634,8 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
     early.length = 0
     earlyRtc.length = 0
     earlyStreams.length = 0
+    pendingHelloRaw = null
+    remoteNonceBytes = null
     return endedStreams
   }
 
@@ -573,7 +669,17 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
   }
 
   const tryPromoteReady = () => {
-    if (closed || ready || !channelsOpen || !helloSent || !helloVerified) return
+    if (
+      closed ||
+      ready ||
+      !channelsOpen ||
+      !authProofSent ||
+      !authVerified ||
+      !helloSent ||
+      !helloVerified
+    ) {
+      return
+    }
     const reclaimMatch = pendingReclaimMatch
     pendingReclaimMatch = null
     if (reclaimMatch && !onReclaim(reclaimMatch)) return
@@ -619,20 +725,17 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
       payload.reclaim = { id: pendingReclaim.id, secret: pendingReclaim.secret }
     }
     if (identity) {
-      const localSdp = pc.currentLocalDescription?.sdp ?? pc.localDescription?.sdp
-      const remoteSdp = pc.currentRemoteDescription?.sdp ?? pc.remoteDescription?.sdp
-      const localFp = extractUniqueDtlsFingerprint(localSdp)
-      const remoteFp = extractUniqueDtlsFingerprint(remoteSdp)
-      if (!localFp || !remoteFp) {
-        throw new Error('Missing unique DTLS fingerprint for identity binding')
+      const fps = pinOrVerifyCurrentFingerprints()
+      if (!fps) {
+        throw new Error('Missing or changed unique DTLS fingerprint for identity binding')
       }
       payload.id = await signIdentityProof(identity, {
         appId,
         room: roomName,
         signerId: self,
         verifierId: peerId,
-        signerFp: localFp,
-        verifierFp: remoteFp
+        signerFp: fps.localFp,
+        verifierFp: fps.remoteFp
       })
     }
     return helloPrefix + JSON.stringify(payload)
@@ -641,14 +744,11 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
   const verifyHello = async (parsed: ParsedHello) => {
     let checkedUserId: string | null = null
     if (parsed.idProof) {
-      const localSdp = pc.currentLocalDescription?.sdp ?? pc.localDescription?.sdp
-      const remoteSdp = pc.currentRemoteDescription?.sdp ?? pc.remoteDescription?.sdp
-      const localFp = extractUniqueDtlsFingerprint(localSdp)
-      const remoteFp = extractUniqueDtlsFingerprint(remoteSdp)
-      if (!localFp || !remoteFp) {
+      const fps = pinOrVerifyCurrentFingerprints()
+      if (!fps) {
         return {
           ok: false as const,
-          error: 'Missing unique DTLS fingerprint for identity verification'
+          error: 'Missing or changed unique DTLS fingerprint for identity verification'
         }
       }
       checkedUserId = await verifyIdentityProof(parsed.idProof, {
@@ -656,8 +756,8 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
         room: roomName,
         signerId: peerId,
         verifierId: self,
-        signerFp: remoteFp,
-        verifierFp: localFp
+        signerFp: fps.remoteFp,
+        verifierFp: fps.localFp
       })
       if (!checkedUserId) {
         return { ok: false as const, error: 'Peer identity verification failed' }
@@ -676,8 +776,137 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
     return { ok: true as const, verifiedUserId: checkedUserId, reclaimMatch }
   }
 
-  // Attach active local streams before initial createOffer() on the offerer for 0-RTT media setup.
-  if (self < peerId) {
+  const trySendHello = () => {
+    if (closed || !channelsOpen || !authProofSent || !authVerified || helloStarted) return
+    helloStarted = true
+    void (async () => {
+      try {
+        if (requirePeerAuth && !pinOrVerifyCurrentFingerprints()) {
+          dropInternal({
+            shouldRetry: true,
+            error: { code: 'auth-failed', message: 'DTLS fingerprint binding changed before hello' }
+          })
+          return
+        }
+        const frame = await buildHelloFrame()
+        if (closed) return
+        if (channels.reliable.readyState !== 'open') {
+          dropInternal({ shouldRetry: true })
+          return
+        }
+        channels.reliable.send(frame)
+        helloSent = true
+        tryPromoteReady()
+      } catch {
+        if (!closed) {
+          dropInternal({
+            shouldRetry: true,
+            ...(requirePeerAuth
+              ? { error: { code: 'auth-failed', message: 'Peer handshake failed' } }
+              : {})
+          })
+        }
+      }
+    })()
+  }
+
+  const trySendAuthProof = () => {
+    if (
+      closed ||
+      !requirePeerAuth ||
+      !channelsOpen ||
+      !authInitSent ||
+      !authInitReceived ||
+      authProofStarted
+    ) {
+      return
+    }
+    authProofStarted = true
+    void (async () => {
+      try {
+        const fps = pinOrVerifyCurrentFingerprints()
+        if (!fps || !localNonceBytes || !remoteNonceBytes) {
+          dropInternal({
+            shouldRetry: true,
+            error: { code: 'auth-failed', message: 'Missing unique DTLS fingerprint for peer auth' }
+          })
+          return
+        }
+        const key = await peerAuthKeyPromise!
+        if (closed) return
+        if (!pinOrVerifyCurrentFingerprints()) {
+          dropInternal({
+            shouldRetry: true,
+            error: { code: 'auth-failed', message: 'DTLS fingerprint changed during peer auth' }
+          })
+          return
+        }
+        const mac = await signPeerAuthMac(key, {
+          appId,
+          room: roomName,
+          proverId: self,
+          verifierId: peerId,
+          proverFp: fps.localFp,
+          verifierFp: fps.remoteFp,
+          proverNonce: localNonceBytes,
+          verifierNonce: remoteNonceBytes
+        })
+        if (closed) return
+        if (channels.reliable.readyState !== 'open') {
+          dropInternal({ shouldRetry: true })
+          return
+        }
+        channels.reliable.send(authProofPrefix + JSON.stringify({ v: 2, mac }))
+        authProofSent = true
+        trySendHello()
+      } catch {
+        if (!closed) {
+          dropInternal({
+            shouldRetry: true,
+            error: { code: 'auth-failed', message: 'Peer authentication proof failed' }
+          })
+        }
+      }
+    })()
+  }
+
+  const processHelloFrame = (data: string) => {
+    if (helloReceived) {
+      dropInternal({ shouldRetry: true })
+      return
+    }
+    helloReceived = true
+    const parsedRes = parseHelloFrame(data, self, peerId)
+    if (!parsedRes.ok) {
+      dropInternal({
+        shouldRetry: true,
+        error: { code: 'auth-failed', message: parsedRes.error }
+      })
+      return
+    }
+    const { parsed } = parsedRes
+    void verifyHello(parsed).then((verified) => {
+      if (closed) return
+      if (!verified.ok) {
+        dropInternal({
+          shouldRetry: true,
+          error: { code: 'auth-failed', message: verified.error }
+        })
+        return
+      }
+      if (parsed.initialStreamTags) mergeRemoteStreamTags(parsed.initialStreamTags)
+      verifiedUserId = verified.verifiedUserId
+      remoteReclaimCommit = parsed.rc
+      pendingReclaimMatch = verified.reclaimMatch
+      helloVerified = true
+      tryPromoteReady()
+    })
+  }
+
+  // Attach active local streams before initial createOffer() ONLY in open rooms.
+  // In password-protected rooms, never attach real media before mutual PeerLink auth completes:
+  // reconcileStreams() attaches desired streams via in-band renegotiation strictly after ready.
+  if (!requirePeerAuth && self < peerId) {
     for (const stream of getDesiredStreams()) {
       attachStreamInternal(stream)
     }
@@ -685,6 +914,13 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
 
   pc.ontrack = (event) => {
     if (closed) return
+    if (requirePeerAuth && !authVerified) {
+      dropInternal({
+        shouldRetry: true,
+        error: { code: 'auth-failed', message: 'Received media track before peer authentication' }
+      })
+      return
+    }
     const stream =
       event.streams[0] ??
       (typeof MediaStream === 'function' ? new MediaStream([event.track]) : undefined)
@@ -734,21 +970,25 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
       if (closed || channelsOpen) return
       if (!Object.values(channels).every((c) => c.readyState === 'open')) return
       channelsOpen = true
-      void (async () => {
-        try {
-          const frame = await buildHelloFrame()
-          if (closed) return
-          if (channels.reliable.readyState !== 'open') {
-            dropInternal({ shouldRetry: true })
-            return
-          }
-          channels.reliable.send(frame)
-          helloSent = true
-          tryPromoteReady()
-        } catch {
-          if (!closed) dropInternal({ shouldRetry: true })
+      if (requirePeerAuth) {
+        if (!pinOrVerifyCurrentFingerprints()) {
+          dropInternal({
+            shouldRetry: true,
+            error: { code: 'auth-failed', message: 'Missing unique DTLS fingerprint for peer auth' }
+          })
+          return
         }
-      })()
+        try {
+          channels.reliable.send(authInitPrefix + JSON.stringify({ v: 2, n: localNonceB64 }))
+        } catch {
+          dropInternal({ shouldRetry: true })
+          return
+        }
+        authInitSent = true
+        trySendAuthProof()
+        return
+      }
+      trySendHello()
     }
     channel.onmessage = ({ data }) => {
       if (closed) return
@@ -756,37 +996,136 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
         dropInternal({ shouldRetry: true, remoteLeave: true })
         return
       }
-      if (typeof data === 'string' && delivery === 'reliable' && data.startsWith(helloPrefix)) {
-        if (helloReceived) {
-          dropInternal({ shouldRetry: true })
-          return
-        }
-        helloReceived = true
-        const parsedRes = parseHelloFrame(data, self, peerId)
-        if (!parsedRes.ok) {
+      if (typeof data === 'string' && delivery === 'reliable' && data.startsWith(authInitPrefix)) {
+        if (!requirePeerAuth || authInitReceived || data.length > maxAuthFrameBytes) {
           dropInternal({
             shouldRetry: true,
-            error: { code: 'auth-failed', message: parsedRes.error }
+            error: { code: 'auth-failed', message: 'Unexpected or invalid peer auth challenge' }
           })
           return
         }
-        const { parsed } = parsedRes
-        void verifyHello(parsed).then((verified) => {
-          if (closed) return
-          if (!verified.ok) {
+        let parsed: Record<string, unknown> | null = null
+        try {
+          const raw: unknown = JSON.parse(data.slice(authInitPrefix.length))
+          parsed =
+            raw && typeof raw === 'object' && !Array.isArray(raw)
+              ? (raw as Record<string, unknown>)
+              : null
+        } catch {
+          parsed = null
+        }
+        const nonceBytes =
+          parsed && parsed.v === 2 ? decodeCanonicalBase64Url(parsed.n, 22, 16) : null
+        if (!nonceBytes || parsed!.n === localNonceB64 || !pinOrVerifyCurrentFingerprints()) {
+          dropInternal({
+            shouldRetry: true,
+            error: { code: 'auth-failed', message: 'Invalid peer auth challenge' }
+          })
+          return
+        }
+        remoteNonceBytes = nonceBytes
+        authInitReceived = true
+        trySendAuthProof()
+        return
+      }
+      if (typeof data === 'string' && delivery === 'reliable' && data.startsWith(authProofPrefix)) {
+        if (
+          !requirePeerAuth ||
+          !authInitReceived ||
+          authProofReceived ||
+          data.length > maxAuthFrameBytes
+        ) {
+          dropInternal({
+            shouldRetry: true,
+            error: { code: 'auth-failed', message: 'Unexpected or invalid peer auth proof' }
+          })
+          return
+        }
+        let parsed: Record<string, unknown> | null = null
+        try {
+          const raw: unknown = JSON.parse(data.slice(authProofPrefix.length))
+          parsed =
+            raw && typeof raw === 'object' && !Array.isArray(raw)
+              ? (raw as Record<string, unknown>)
+              : null
+        } catch {
+          parsed = null
+        }
+        const macBytes =
+          parsed && parsed.v === 2 ? decodeCanonicalBase64Url(parsed.mac, 43, 32) : null
+        if (!macBytes) {
+          dropInternal({
+            shouldRetry: true,
+            error: { code: 'auth-failed', message: 'Invalid peer auth proof format' }
+          })
+          return
+        }
+        authProofReceived = true
+        const expectedRemoteNonce = remoteNonceBytes
+        void (async () => {
+          try {
+            const fps = pinOrVerifyCurrentFingerprints()
+            if (!fps || !localNonceBytes || !expectedRemoteNonce) {
+              dropInternal({
+                shouldRetry: true,
+                error: { code: 'auth-failed', message: 'DTLS fingerprint binding failed' }
+              })
+              return
+            }
+            const key = await peerAuthKeyPromise!
+            if (closed) return
+            const ok = await verifyPeerAuthMac(key, macBytes, {
+              appId,
+              room: roomName,
+              proverId: peerId,
+              verifierId: self,
+              proverFp: fps.remoteFp,
+              verifierFp: fps.localFp,
+              proverNonce: expectedRemoteNonce,
+              verifierNonce: localNonceBytes
+            })
+            if (closed) return
+            if (!ok || !pinOrVerifyCurrentFingerprints()) {
+              dropInternal({
+                shouldRetry: true,
+                error: { code: 'auth-failed', message: 'Peer room-secret verification failed' }
+              })
+              return
+            }
+            authVerified = true
+            trySendHello()
+            if (pendingHelloRaw !== null) {
+              const queuedHello = pendingHelloRaw
+              pendingHelloRaw = null
+              processHelloFrame(queuedHello)
+            }
+          } catch {
+            if (!closed) {
+              dropInternal({
+                shouldRetry: true,
+                error: { code: 'auth-failed', message: 'Peer authentication verification error' }
+              })
+            }
+          }
+        })()
+        return
+      }
+      if (typeof data === 'string' && delivery === 'reliable' && data.startsWith(helloPrefix)) {
+        if (requirePeerAuth && !authVerified) {
+          if (!authProofReceived || pendingHelloRaw !== null || data.length > maxHelloBytes) {
             dropInternal({
               shouldRetry: true,
-              error: { code: 'auth-failed', message: verified.error }
+              error: {
+                code: 'auth-failed',
+                message: 'Peer attempted handshake without room-secret authentication'
+              }
             })
             return
           }
-          if (parsed.initialStreamTags) mergeRemoteStreamTags(parsed.initialStreamTags)
-          verifiedUserId = verified.verifiedUserId
-          remoteReclaimCommit = parsed.rc
-          pendingReclaimMatch = verified.reclaimMatch
-          helloVerified = true
-          tryPromoteReady()
-        })
+          pendingHelloRaw = data
+          return
+        }
+        processHelloFrame(data)
         return
       }
       if (
@@ -794,11 +1133,25 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
         delivery === 'reliable' &&
         data.startsWith(rtcControlPrefix)
       ) {
+        if (requirePeerAuth && !authVerified) {
+          dropInternal({
+            shouldRetry: true,
+            error: { code: 'auth-failed', message: 'Received media control before authentication' }
+          })
+          return
+        }
         if (ready) handleRtcControl(data)
         else if (earlyRtc.length < 16 && data.length <= maxRtcControlBytes) earlyRtc.push(data)
         return
       }
       if (!(data instanceof ArrayBuffer)) return
+      if (requirePeerAuth && !authVerified) {
+        dropInternal({
+          shouldRetry: true,
+          error: { code: 'auth-failed', message: 'Received data before peer authentication' }
+        })
+        return
+      }
       if (data.byteLength > maxPacketBytes) {
         if (delivery === 'reliable') dropInternal({ shouldRetry: true })
         return
@@ -992,7 +1345,7 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
     },
     send(bytes, delivery) {
       const channel = channels[delivery]
-      if (closed || !ready || channel.readyState !== 'open') return 'unavailable'
+      if (closed || !ready || !authVerified || channel.readyState !== 'open') return 'unavailable'
       if (bytes.byteLength > Math.min(maxPacketBytes, pc.sctp?.maxMessageSize || Infinity)) {
         return 'too-large'
       }
@@ -1036,6 +1389,7 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
       }
     },
     attachStream(stream, renegotiate = true) {
+      if (requirePeerAuth && !authVerified) return false
       const added = attachStreamInternal(stream)
       if (added && renegotiate && ready) enqueueRenegotiate()
       return added

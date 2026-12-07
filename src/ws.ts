@@ -1,8 +1,8 @@
 import {
   createReplayGuard,
-  deriveSignalingKeys,
   fromBase64Url,
   openEnvelope,
+  resolveRoomCrypto,
   sealEnvelope,
   toBase64Url
 } from './crypto.js'
@@ -35,16 +35,10 @@ export interface WsSignalingOptions {
   /** Interval in milliseconds for client keepalive pings (`{ type: 'ping' }`). @default 25000 */
   pingIntervalMs?: number
   /**
-   * Encrypt signaling payloads end-to-end with AES-256-GCM when a room `password` is set
-   * so the WebSocket server sees only opaque `box` ciphertexts.
-   * Set `false` only for plain HTTP LAN testing where `crypto.subtle` is unavailable.
-   * @default true
-   */
-  encrypt?: boolean
-  /**
-   * Derive the WebSocket room key cryptographically from `password` so room membership is isolated on the server
-   * (disables `'decrypt-failed'` detection when a peer enters the wrong password).
-   * @default false
+   * Derive the WebSocket room key cryptographically from the room `password` so room membership is
+   * isolated on the server. Defaults to `true` when `joinRoom(..., { password })` is set, and
+   * `false` for open rooms. Set `false` explicitly to keep a room-name-derived key (enabling
+   * `'decrypt-failed'` wrong-password detection while keeping AES-256-GCM encryption mandatory).
    */
   privateTopic?: boolean
   /** Optional custom `WebSocket` constructor for headless runtimes or custom transports. */
@@ -57,16 +51,10 @@ export interface OptionalWsSignalingOptions {
   /** Interval in milliseconds for client keepalive pings (`{ type: 'ping' }`). @default 25000 */
   pingIntervalMs?: number
   /**
-   * Encrypt signaling payloads end-to-end with AES-256-GCM when a room `password` is set
-   * so the WebSocket server sees only opaque `box` ciphertexts.
-   * Set `false` only for plain HTTP LAN testing where `crypto.subtle` is unavailable.
-   * @default true
-   */
-  encrypt?: boolean
-  /**
-   * Derive the WebSocket room key cryptographically from `password` so room membership is isolated on the server
-   * (disables `'decrypt-failed'` detection when a peer enters the wrong password).
-   * @default false
+   * Derive the WebSocket room key cryptographically from the room `password` so room membership is
+   * isolated on the server. Defaults to `true` when `joinRoom(..., { password })` is set, and
+   * `false` for open rooms. Set `false` explicitly to keep a room-name-derived key (enabling
+   * `'decrypt-failed'` wrong-password detection while keeping AES-256-GCM encryption mandatory).
    */
   privateTopic?: boolean
   /** Optional custom `WebSocket` constructor for headless runtimes or custom transports. */
@@ -80,8 +68,6 @@ const maxPeers = 256
 const maxEncryptQueueDepth = 128
 const defaultHandshakeTimeoutMs = 10_000
 const defaultPingIntervalMs = 25_000
-const insecureWsMessage =
-  'Password encryption requires a secure context (crypto.subtle); pass encrypt: false for plaintext LAN testing'
 
 function createWsSignaling(url: string, options: WsSignalingOptions, optional: boolean): Signaling {
   const normalizedUrl = normalizeWsRelayUrl(
@@ -96,26 +82,17 @@ function createWsSignaling(url: string, options: WsSignalingOptions, optional: b
   validatePositiveTimeout(handshakeTimeoutMs, 'Invalid WebSocket handshake timeout')
   const pingIntervalMs = options.pingIntervalMs ?? defaultPingIntervalMs
   validatePositiveTimeout(pingIntervalMs, 'Invalid WebSocket ping interval')
-  if (options.encrypt !== undefined && typeof options.encrypt !== 'boolean') {
-    throw new TypeError('Invalid encrypt option')
-  }
   validateCommonSignalingOptions(options)
 
   return (discovery: Discovery) => {
     const WsCtor = resolveSessionWebSocket(options.WebSocket)
-    const encrypt = options.encrypt ?? true
-    const privateTopic = options.privateTopic ?? false
-    const { password, useEncryption } = resolveSessionPassword(
+    const { useEncryption, privateTopic } = resolveSessionPassword(
       discovery.password,
-      privateTopic,
-      encrypt,
-      insecureWsMessage
+      options.privateTopic
     )
 
     const baseScope = discovery.appId + ':' + discovery.room
-    let roomKey = privateTopic
-      ? ''
-      : namespaceHash(baseScope + (!useEncryption && password !== undefined ? ':' + password : ''))
+    let roomKey = privateTopic ? '' : namespaceHash(baseScope)
 
     const knownPeers = new Set<string>()
     const replayGuard = createReplayGuard()
@@ -133,10 +110,8 @@ function createWsSignaling(url: string, options: WsSignalingOptions, optional: b
     let sendChain: Promise<void> = Promise.resolve()
     let recvChain: Promise<void> = Promise.resolve()
     let resolvedKey: CryptoKey | undefined
-    const keysPromise =
-      useEncryption && password !== undefined
-        ? deriveSignalingKeys(password, baseScope, insecureWsMessage)
-        : undefined
+    const roomCrypto = useEncryption ? resolveRoomCrypto(discovery) : undefined
+    const keysPromise = roomCrypto ? roomCrypto.deriveTransportKeys('ws') : undefined
 
     let handshakeTimer: ReturnType<typeof setTimeout> | undefined
     let pingTimer: ReturnType<typeof setInterval> | undefined
@@ -339,9 +314,15 @@ function createWsSignaling(url: string, options: WsSignalingOptions, optional: b
             }
             return
           }
-          if (msg.signal !== undefined) return
+          if (msg.signal !== undefined) {
+            emitDecryptFailed('Received malformed WebSocket signaling message')
+            return
+          }
           const boxed = fromBase64Url(msg.box)
-          if (!boxed) return
+          if (!boxed) {
+            emitDecryptFailed('Failed to decode encrypted WebSocket signaling message')
+            return
+          }
           if (pendingSignalRecvCount >= maxDecryptQueueDepth) return
           const from = msg.from
           const targetSocket = socket
@@ -355,7 +336,7 @@ function createWsSignaling(url: string, options: WsSignalingOptions, optional: b
               const env = await openEnvelope(
                 key,
                 boxed,
-                'meshpost/1/ws:' + roomKey + ':' + from + ':' + discovery.self
+                'meshpost/2/ws:' + roomKey + ':' + from + ':' + discovery.self
               )
               if (closed || ws !== targetSocket) return
               if (!env) {
@@ -423,7 +404,7 @@ function createWsSignaling(url: string, options: WsSignalingOptions, optional: b
         resolvedKey = key
       },
       onPrivateKeys(keys) {
-        roomKey = 'p_' + keys.privateId
+        roomKey = 'p2_' + keys.privateId
       },
       onConnect: connect,
       onError() {
@@ -451,7 +432,7 @@ function createWsSignaling(url: string, options: WsSignalingOptions, optional: b
             const boxed = await sealEnvelope(
               key,
               { mid, ts, signal },
-              'meshpost/1/ws:' + roomKey + ':' + discovery.self + ':' + to
+              'meshpost/2/ws:' + roomKey + ':' + discovery.self + ':' + to
             )
             if (closed || ws !== targetSocket || targetSocket.readyState !== wsOpen) return
             try {

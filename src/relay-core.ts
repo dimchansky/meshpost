@@ -1,9 +1,12 @@
 import {
   createReplayGuard,
-  deriveSignalingKeys,
+  insecurePasswordMessage,
   maxMidLength,
   openPayload,
-  sealPayload
+  resolveRoomCrypto,
+  sealPayload,
+  type DerivedSignalingKeys,
+  type SignalingCryptoTransport
 } from './crypto.js'
 import { createErrorThrottle, type RelayMessage } from './presence.js'
 import {
@@ -22,7 +25,7 @@ const decoder = new TextDecoder()
 /** @internal */
 export const maxDecryptQueueDepth = 64
 
-type SignalingKeys = Awaited<ReturnType<typeof deriveSignalingKeys>>
+type SignalingKeys = DerivedSignalingKeys
 
 /** @internal */
 export function safeCloseSocket(ws: WebSocket | undefined): void {
@@ -63,14 +66,25 @@ export function normalizeWsRelayUrl(
 /** @internal */
 export function validateCommonSignalingOptions(options: {
   password?: unknown
+  encrypt?: unknown
+  wsEncrypt?: unknown
   privateTopic?: unknown
   WebSocket?: unknown
 }): void {
-  if (
-    options.password !== undefined &&
-    (typeof options.password !== 'string' || options.password.length === 0)
-  ) {
-    throw new TypeError('Invalid password')
+  if (options.password !== undefined) {
+    throw new TypeError(
+      'Adapter-level password option was removed; pass password to joinRoom(name, { password })'
+    )
+  }
+  if (options.encrypt !== undefined) {
+    throw new TypeError(
+      'encrypt option was removed; password-protected rooms always require encryption'
+    )
+  }
+  if (options.wsEncrypt !== undefined) {
+    throw new TypeError(
+      'wsEncrypt option was removed; password-protected rooms always require encryption'
+    )
   }
   if (options.privateTopic !== undefined && typeof options.privateTopic !== 'boolean') {
     throw new TypeError('Invalid privateTopic option')
@@ -92,26 +106,30 @@ export function resolveSessionWebSocket(custom?: WebSocketConstructor): WebSocke
 /** @internal */
 export function resolveSessionPassword(
   password: string | undefined,
-  privateTopic: boolean,
-  encrypt = true,
-  insecureMessage = 'Password encryption requires a secure context (crypto.subtle)'
-): { readonly password: string | undefined; readonly useEncryption: boolean } {
-  if (privateTopic && password === undefined) {
+  privateTopicOpt: boolean | undefined,
+  insecureMessage = insecurePasswordMessage
+): {
+  readonly password: string | undefined
+  readonly useEncryption: boolean
+  readonly privateTopic: boolean
+} {
+  if (privateTopicOpt === true && password === undefined) {
     throw new TypeError('privateTopic requires a room password')
   }
-  if (privateTopic && !encrypt) {
-    throw new Error('privateTopic requires encrypt: true')
-  }
-  const useEncryption = password !== undefined && encrypt
+  const useEncryption = password !== undefined
   if (password !== undefined) {
     if (typeof password !== 'string' || password.length === 0) {
       throw new TypeError('Invalid password')
     }
-    if (useEncryption && !globalThis.crypto?.subtle) {
+    if (!globalThis.crypto?.subtle) {
       throw new Error(insecureMessage)
     }
   }
-  return { password, useEncryption }
+  return {
+    password,
+    useEncryption,
+    privateTopic: privateTopicOpt ?? useEncryption
+  }
 }
 
 /** @internal */
@@ -193,14 +211,15 @@ export interface RelayEnvelope {
 /** @internal */
 export function createRelayEnvelope(options: {
   readonly discovery: Discovery
-  readonly password: string | undefined
-  readonly baseScope: string
+  readonly transport: SignalingCryptoTransport
   readonly transportLabel: string
+  readonly appId?: string
 }): RelayEnvelope {
-  const { discovery, password, baseScope, transportLabel } = options
+  const { discovery, transport, transportLabel, appId } = options
   const replayGuard = createReplayGuard()
   const emitError = createErrorThrottle((code, message) => discovery.error?.(code, message))
-  const keysPromise = password !== undefined ? deriveSignalingKeys(password, baseScope) : undefined
+  const roomCrypto = resolveRoomCrypto(discovery, appId)
+  const keysPromise = roomCrypto ? roomCrypto.deriveTransportKeys(transport) : undefined
   let resolvedKey: CryptoKey | undefined
   let msgSeq = 0
   let pendingDecryptCount = 0
@@ -376,6 +395,7 @@ export function createRelayPool(config: RelayPoolConfig): RelayPool {
   const readySockets = new Set<WebSocket>()
   const allSockets = new Set<WebSocket>()
   const reconnectTimers = new Set<ReturnType<typeof setTimeout>>()
+  const handshakeTimers = new Set<ReturnType<typeof setTimeout>>()
 
   let closed = false
   let reportedOnline = false
@@ -422,8 +442,19 @@ export function createRelayPool(config: RelayPoolConfig): RelayPool {
     const abort = () => safeCloseSocket(ws)
 
     let handshakeTimer: ReturnType<typeof setTimeout> | undefined = setTimeout(() => {
+      if (handshakeTimer !== undefined) handshakeTimers.delete(handshakeTimer)
+      handshakeTimer = undefined
       if (!ready) abort()
     }, handshakeTimeoutMs)
+    handshakeTimers.add(handshakeTimer)
+
+    const clearHandshakeTimer = () => {
+      if (handshakeTimer !== undefined) {
+        clearTimeout(handshakeTimer)
+        handshakeTimers.delete(handshakeTimer)
+        handshakeTimer = undefined
+      }
+    }
 
     const detach = config.attachSocket(ws, {
       isInitial,
@@ -431,8 +462,7 @@ export function createRelayPool(config: RelayPoolConfig): RelayPool {
       markReady() {
         if (closed || ready) return
         ready = true
-        clearTimeout(handshakeTimer)
-        handshakeTimer = undefined
+        clearHandshakeTimer()
         attempt = 0
         settleInitial()
         readySockets.add(ws)
@@ -444,8 +474,7 @@ export function createRelayPool(config: RelayPoolConfig): RelayPool {
     const cleanup = () => {
       if (cleaned) return
       cleaned = true
-      clearTimeout(handshakeTimer)
-      handshakeTimer = undefined
+      clearHandshakeTimer()
       detach()
       allSockets.delete(ws)
       const wasReady = readySockets.delete(ws)
@@ -500,6 +529,8 @@ export function createRelayPool(config: RelayPoolConfig): RelayPool {
       clearInterval(leaseTimer)
       for (const timer of reconnectTimers) clearTimeout(timer)
       reconnectTimers.clear()
+      for (const timer of handshakeTimers) clearTimeout(timer)
+      handshakeTimers.clear()
       const socketsToClose = [...allSockets]
       const readyToNotify = [...readySockets]
       allSockets.clear()

@@ -1,0 +1,1310 @@
+import { describe, it } from 'node:test'
+import assert from 'node:assert/strict'
+import { createHmac, hkdfSync, pbkdf2Sync } from 'node:crypto'
+import {
+  buildPbkdf2Salt,
+  buildPeerAuthTranscript,
+  createRoomCrypto,
+  encodeCanonicalTranscript,
+  openPayload,
+  sealPayload,
+  signPeerAuthMac,
+  toBase64Url,
+  verifyPeerAuthMac
+} from '../../dist/crypto.js'
+import { joinRoom } from '../../dist/room.js'
+import { createChannel } from '../../dist/channel.js'
+import { createPeerState } from '../../dist/state.js'
+import { createRpc } from '../../dist/rpc.js'
+import { createBlobChannel } from '../../dist/blob.js'
+import { createIdentity } from '../../dist/identity.js'
+import { tabSignaling } from '../../dist/tabs.js'
+import { manualSignaling } from '../../dist/manual.js'
+import { mqttSignaling } from '../../dist/mqtt.js'
+import { nostrSignaling } from '../../dist/nostr.js'
+import { optionalWsSignaling, wsSignaling } from '../../dist/ws.js'
+import { combineSignaling, withLocalTabs } from '../../dist/combine.js'
+import { publicSignaling } from '../../dist/public.js'
+import { computeReclaimCommit } from '../../dist/room-reclaim.js'
+
+const idA = '11111111-0000-4000-8000-000000000001'
+const idB = '22222222-0000-4000-8000-000000000002'
+const idC = '33333333-0000-4000-8000-000000000003'
+
+async function waitFor(predicate, timeoutMs = 3000) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (predicate()) return
+    await new Promise((r) => setTimeout(r, 10))
+  }
+  throw new Error('Timed out waiting for condition')
+}
+
+function createFakeBroadcastChannelEnv() {
+  const channels = new Map()
+  const posted = []
+  class FakeBroadcastChannel {
+    onmessage = null
+    closed = false
+    constructor(name) {
+      this.name = name
+      let set = channels.get(name)
+      if (!set) {
+        set = new Set()
+        channels.set(name, set)
+      }
+      set.add(this)
+    }
+    postMessage(data) {
+      if (this.closed) throw new Error('InvalidStateError')
+      posted.push({ name: this.name, from: this, data })
+      const set = channels.get(this.name)
+      if (!set) return
+      for (const peer of [...set]) {
+        if (peer === this || peer.closed) continue
+        // Simulate structured clone semantics for Uint8Array/objects
+        const cloned = structuredClone(data)
+        queueMicrotask(() => {
+          if (!peer.closed) peer.onmessage?.({ data: cloned })
+        })
+      }
+    }
+    close() {
+      this.closed = true
+      channels.get(this.name)?.delete(this)
+    }
+  }
+  return { FakeBroadcastChannel, channels, posted }
+}
+
+function createFakeWebRtcHub(opts = {}) {
+  let nextPcId = 1
+  const pcsByFp = new Map()
+  const allPcs = new Set()
+
+  class FakeDataChannel {
+    readyState = 'connecting'
+    binaryType = 'arraybuffer'
+    bufferedAmount = 0
+    bufferedAmountLowThreshold = 0
+    onopen = null
+    onclose = null
+    onerror = null
+    onmessage = null
+    onbufferedamountlow = null
+    #listeners = new Map()
+    #peer = null
+    sentFrames = []
+    constructor(label, init = {}) {
+      this.label = label
+      this.id = init.id ?? 0
+    }
+    _link(other) {
+      this.#peer = other
+    }
+    _open() {
+      if (this.readyState !== 'connecting') return
+      this.readyState = 'open'
+      this.onopen?.()
+    }
+    addEventListener(type, fn, o) {
+      const set = this.#listeners.get(type) ?? new Set()
+      set.add({ fn, once: Boolean(o?.once) })
+      this.#listeners.set(type, set)
+    }
+    #sendQueue = Promise.resolve()
+    send(data) {
+      if (this.readyState !== 'open') throw new Error('Channel not open')
+      const payload =
+        data instanceof Uint8Array
+          ? data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength)
+          : data
+      this.sentFrames.push(payload)
+      const peer = this.#peer
+      if (!peer || peer.readyState !== 'open') return
+      const deliver = () => {
+        if (peer.readyState !== 'open') return
+        if (opts.onWireMessage) {
+          const override = opts.onWireMessage(this.label, payload, peer, this)
+          if (override === false) return
+          peer.onmessage?.({ data: override !== undefined ? override : payload })
+          return
+        }
+        peer.onmessage?.({ data: payload })
+      }
+      if (opts.delayMs) {
+        const ms = opts.delayMs(this.label, payload, this)
+        if (this.id === 1) {
+          // Preserve strict SCTP ordered delivery on stream 1 (reliable).
+          this.#sendQueue = this.#sendQueue.then(
+            () =>
+              new Promise((resolve) =>
+                setTimeout(() => {
+                  deliver()
+                  resolve()
+                }, ms)
+              )
+          )
+        } else {
+          setTimeout(deliver, ms)
+        }
+      } else {
+        queueMicrotask(deliver)
+      }
+    }
+    close() {
+      if (this.readyState === 'closed') return
+      this.readyState = 'closed'
+      const set = this.#listeners.get('close')
+      if (set) {
+        for (const item of [...set]) {
+          if (item.once) set.delete(item)
+          item.fn()
+        }
+      }
+      this.onclose?.()
+      if (this.#peer && this.#peer.readyState !== 'closed') {
+        const remote = this.#peer
+        queueMicrotask(() => remote.close())
+      }
+    }
+  }
+
+  class FakeRTCPeerConnection {
+    signalingState = 'stable'
+    connectionState = 'new'
+    iceGatheringState = 'complete'
+    localDescription = null
+    remoteDescription = null
+    currentLocalDescription = null
+    currentRemoteDescription = null
+    sctp = { maxMessageSize: 262144 }
+    onicecandidate = null
+    onicegatheringstatechange = null
+    onconnectionstatechange = null
+    ontrack = null
+    #channels = new Map()
+    #senders = []
+    addTrackCalls = 0
+    createdOffers = []
+    constructor() {
+      const n = opts.nextCertIndex ? opts.nextCertIndex() : nextPcId++
+      const hex = n.toString(16).padStart(2, '0')
+      this._fp = Array.from({ length: 32 }, () => hex).join(':')
+      this._sdp = `v=0\r\na=fingerprint:sha-256 ${this._fp}\r\n`
+      pcsByFp.set(this._fp, this)
+      allPcs.add(this)
+    }
+    _getChannel(id) {
+      return this.#channels.get(id)
+    }
+    createDataChannel(label, init = {}) {
+      const ch = new FakeDataChannel(label, init)
+      this.#channels.set(init.id ?? label, ch)
+      return ch
+    }
+    addTrack(track, stream) {
+      this.addTrackCalls++
+      const sender = {
+        track,
+        stream,
+        async replaceTrack(next) {
+          this.track = next
+        }
+      }
+      this.#senders.push(sender)
+      return sender
+    }
+    removeTrack(sender) {
+      const idx = this.#senders.indexOf(sender)
+      if (idx >= 0) this.#senders.splice(idx, 1)
+    }
+    async createOffer() {
+      const streamLines = this.#senders
+        .map((s) => `m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=msid:${s.stream.id} ${s.track.id}`)
+        .join('\r\n')
+      const desc = { type: 'offer', sdp: this._sdp + (streamLines ? streamLines + '\r\n' : '') }
+      this.createdOffers.push(desc.sdp)
+      return desc
+    }
+    async createAnswer() {
+      const streamLines = this.#senders
+        .map((s) => `m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=msid:${s.stream.id} ${s.track.id}`)
+        .join('\r\n')
+      return { type: 'answer', sdp: this._sdp + (streamLines ? streamLines + '\r\n' : '') }
+    }
+    async setLocalDescription(desc) {
+      if (desc.type === 'rollback') {
+        this.signalingState = 'stable'
+        return
+      }
+      this.localDescription = desc
+      this.currentLocalDescription = desc
+      this.signalingState = desc.type === 'offer' ? 'have-local-offer' : 'stable'
+      queueMicrotask(() => this.onicecandidate?.({ candidate: null }))
+    }
+    async setRemoteDescription(desc) {
+      this.remoteDescription = desc
+      this.currentRemoteDescription = desc
+      this.signalingState = desc.type === 'offer' ? 'have-remote-offer' : 'stable'
+      const m = /a=fingerprint:sha-256 ([0-9a-f:]+)/i.exec(desc.sdp)
+      const remote = m ? pcsByFp.get(m[1]) : null
+      if (remote && remote !== this) {
+        if (desc.type === 'answer') {
+          this.connectionState = 'connected'
+          remote.connectionState = 'connected'
+          const openOrder = opts.openOrder ?? [0, 1]
+          for (const id of [0, 1]) {
+            const a = this.#channels.get(id)
+            const b = remote.#channels.get(id)
+            if (a && b) {
+              a._link(b)
+              b._link(a)
+            }
+          }
+          for (let idx = 0; idx < openOrder.length; idx++) {
+            const id = openOrder[idx]
+            const delay = opts.staggerOpenMs ? idx * opts.staggerOpenMs : 0
+            const openPair = () => {
+              const ca = this.#channels.get(id)
+              const cb = remote.#channels.get(id)
+              if (ca) ca.readyState = 'open'
+              if (cb) cb.readyState = 'open'
+              ca?.onopen?.()
+              cb?.onopen?.()
+            }
+            if (delay > 0) setTimeout(openPair, delay)
+            else queueMicrotask(openPair)
+          }
+        }
+        for (const s of remote.#senders) {
+          queueMicrotask(() => {
+            if (this.connectionState !== 'closed') {
+              this.ontrack?.({ track: s.track, streams: [s.stream] })
+            }
+          })
+        }
+      }
+    }
+    async addIceCandidate() {}
+    async getStats() {
+      return new Map()
+    }
+    close() {
+      if (this.connectionState === 'closed') return
+      this.connectionState = 'closed'
+      for (const ch of this.#channels.values()) ch.close()
+      this.onconnectionstatechange?.()
+    }
+  }
+
+  return { FakeRTCPeerConnection, allPcs }
+}
+
+function createPlaintextMemoryBus() {
+  const members = new Map()
+  const broadcastRoster = () => {
+    const ids = [...members.keys()]
+    for (const [self, d] of members) {
+      d.roster(ids.filter((id) => id !== self))
+    }
+  }
+  const signaling = () => (discovery) => {
+    members.set(discovery.self, discovery)
+    queueMicrotask(() => {
+      if (!members.has(discovery.self)) return
+      discovery.status('online')
+      broadcastRoster()
+    })
+    return {
+      trickle: true,
+      send(to, signal) {
+        const target = members.get(to)
+        if (!target) return false
+        queueMicrotask(() => {
+          if (members.has(to)) target.receive(discovery.self, signal)
+        })
+        return true
+      },
+      close() {
+        if (members.delete(discovery.self)) broadcastRoster()
+      }
+    }
+  }
+  return { signaling, members }
+}
+
+function makeFakeStream(id, kind = 'audio') {
+  const tracks = [{ id: `${id}-t1`, kind, stop() {} }]
+  return {
+    id,
+    getTracks: () => [...tracks],
+    addTrack(t) {
+      tracks.push(t)
+    },
+    removeTrack(t) {
+      const idx = tracks.indexOf(t)
+      if (idx >= 0) tracks.splice(idx, 1)
+    }
+  }
+}
+
+describe('Cryptographic test vectors, HKDF domain separation, and single-PBKDF2 RoomCrypto', () => {
+  it('matches fixed RFC 2898 PBKDF2 + RFC 5869 HKDF + RFC 2104 HMAC test vectors byte-for-byte', async () => {
+    const pw = 'correct-horse-battery-staple-128'
+    const appId = 'vec-app'
+    const room = 'vec-room'
+
+    // 1. Canonical length-prefixed salt
+    const salt = buildPbkdf2Salt(appId, room)
+    assert.equal(
+      Buffer.from(salt).toString('hex'),
+      '6d657368706f73742f322f73616c7400000000077665632d617070000000087665632d726f6f6d'
+    )
+
+    // Canonical binary encoding prevents boundary ambiguity ("ab"+"c" != "a"+"bc")
+    assert.notDeepEqual(
+      encodeCanonicalTranscript('d', ['ab', 'c']),
+      encodeCanonicalTranscript('d', ['a', 'bc'])
+    )
+
+    // 2. Independent node:crypto reference verification & fixed HKDF topic vectors
+    const expectedTopics = {
+      mqtt: '3a5d75c60e8b8e351eb9474688dfc16e',
+      nostr: 'fb706908abfda230b3204ffb55715899',
+      ws: 'c3a77f26522864b4bd0eac8cb71cbf0f',
+      tabs: '0808a67e901ddbc3ee13a62105d66d97'
+    }
+    const masterRef = pbkdf2Sync(pw, salt, 100_000, 32, 'sha256')
+    const rc = createRoomCrypto(pw, appId, room)
+    try {
+      const keysByTransport = {}
+      const uniqueIds = new Set()
+      for (const t of ['mqtt', 'nostr', 'ws', 'tabs']) {
+        const derived = await rc.deriveTransportKeys(t)
+        assert.equal(derived.privateId, expectedTopics[t])
+        const refId = Buffer.from(
+          hkdfSync('sha256', masterRef, Buffer.alloc(0), `meshpost/2/${t}/topic`, 16)
+        ).toString('hex')
+        assert.equal(derived.privateId, refId)
+        assert.equal(derived.aeadKey.extractable, false)
+        uniqueIds.add(derived.privateId)
+        keysByTransport[t] = derived.aeadKey
+      }
+      assert.equal(uniqueIds.size, 4, 'every transport must have a distinct privateId')
+
+      // 3. Cross-transport key isolation: ciphertext under one transport key fails under all others & manual
+      const manualKey = await rc.deriveManualKey()
+      assert.equal(manualKey.extractable, false)
+      const allAead = { ...keysByTransport, manual: manualKey }
+      for (const [src, srcKey] of Object.entries(allAead)) {
+        const boxed = await sealPayload(srcKey, new TextEncoder().encode('secret'), 'same-aad')
+        for (const [dst, dstKey] of Object.entries(allAead)) {
+          const opened = await openPayload(dstKey, boxed, 'same-aad')
+          if (src === dst) assert.ok(opened, `${src} should decrypt its own ciphertext`)
+          else assert.equal(opened, null, `${dst} must NOT decrypt ${src} ciphertext`)
+        }
+      }
+
+      // 4. Fixed peer-auth HMAC-SHA256 vector
+      const peerKey = await rc.derivePeerAuthKey()
+      assert.equal(peerKey.extractable, false)
+      const params = {
+        appId,
+        room,
+        proverId: idA,
+        verifierId: idB,
+        proverFp: 'sha-256 ' + Array(32).fill('AA').join(':'),
+        verifierFp: 'sha-256 ' + Array(32).fill('BB').join(':'),
+        proverNonce: Uint8Array.from({ length: 16 }, (_, i) => i + 1),
+        verifierNonce: Uint8Array.from({ length: 16 }, (_, i) => 0xf0 + i)
+      }
+      const mac = await signPeerAuthMac(peerKey, params)
+      assert.equal(mac, 'QKSVFjZtIglBnJLnO2_f9gs8TSvWz9alng3Y_fK-5Io')
+      const refPeerKey = Buffer.from(
+        hkdfSync('sha256', masterRef, Buffer.alloc(0), 'meshpost/2/peer-auth', 32)
+      )
+      const refMac = toBase64Url(
+        createHmac('sha256', refPeerKey).update(buildPeerAuthTranscript(params)).digest()
+      )
+      assert.equal(mac, refMac)
+      const macBytes = Buffer.from(mac, 'base64url')
+      assert.equal(await verifyPeerAuthMac(peerKey, macBytes, params), true)
+      // Nonce swap must fail verification
+      assert.equal(
+        await verifyPeerAuthMac(peerKey, macBytes, {
+          ...params,
+          proverNonce: params.verifierNonce,
+          verifierNonce: params.proverNonce
+        }),
+        false
+      )
+      // Prover/verifier ID swap (reflection) must fail verification
+      assert.equal(
+        await verifyPeerAuthMac(peerKey, macBytes, {
+          ...params,
+          proverId: params.verifierId,
+          verifierId: params.proverId
+        }),
+        false
+      )
+      // DTLS fingerprint swap (MitM splicing) must fail verification
+      assert.equal(
+        await verifyPeerAuthMac(peerKey, macBytes, {
+          ...params,
+          proverFp: params.verifierFp,
+          verifierFp: params.proverFp
+        }),
+        false
+      )
+    } finally {
+      rc.dispose()
+    }
+    // After dispose(), further derivations reject cleanly (no revival of closed crypto context)
+    await assert.rejects(() => rc.derivePeerAuthKey(), /closed/i)
+    await assert.rejects(() => rc.deriveTransportKeys('mqtt'), /closed/i)
+    await assert.rejects(() => rc.deriveManualKey(), /closed/i)
+  })
+
+  it('executes PBKDF2 exactly once per Room across all transports in publicSignaling + PeerLink', async () => {
+    const origDeriveBits = crypto.subtle.deriveBits.bind(crypto.subtle)
+    let pbkdf2Calls = 0
+    crypto.subtle.deriveBits = async (algo, key, len) => {
+      if (algo && algo.name === 'PBKDF2') pbkdf2Calls++
+      return origDeriveBits(algo, key, len)
+    }
+    const { FakeBroadcastChannel } = createFakeBroadcastChannelEnv()
+    const prevBC = globalThis.BroadcastChannel
+    globalThis.BroadcastChannel = FakeBroadcastChannel
+    const sockets = []
+    class DummyWs {
+      readyState = 0
+      constructor(url) {
+        this.url = url
+        sockets.push(this)
+      }
+      send() {}
+      close() {
+        this.readyState = 3
+      }
+    }
+    const hub = createFakeWebRtcHub()
+    try {
+      const room = joinRoom('single-pbkdf2', {
+        password: 'shared-128-bit-secret',
+        RTCPeerConnection: hub.FakeRTCPeerConnection,
+        signaling: publicSignaling({
+          wsUrls: 'wss://ws.example/ws',
+          mqtt: ['wss://mqtt.example/mqtt'],
+          nostr: ['wss://nostr.example'],
+          localTabs: true,
+          WebSocket: DummyWs
+        })
+      })
+      await new Promise((r) => setTimeout(r, 80))
+      assert.equal(pbkdf2Calls, 1, 'PBKDF2 must run exactly once for the whole room')
+      // Verify default privateTopic: true took effect on WS URL (p2_ prefix)
+      const wsSock = sockets.find((s) => s.url.startsWith('wss://ws.example/ws'))
+      assert.ok(wsSock, 'expected WS socket to connect after key derivation')
+      assert.match(wsSock.url, /[?&]room=p2_[0-9a-f]{32}/)
+      room.leave()
+    } finally {
+      crypto.subtle.deriveBits = origDeriveBits
+      globalThis.BroadcastChannel = prevBC
+    }
+  })
+
+  it('rejects removed unsafe options (encrypt, wsEncrypt, adapter password) at runtime', () => {
+    assert.throws(() => wsSignaling('wss://r.example/ws', { encrypt: false }), TypeError)
+    assert.throws(() => optionalWsSignaling('wss://r.example/ws', { encrypt: false }), TypeError)
+    assert.throws(() => publicSignaling({ wsEncrypt: false }), TypeError)
+    assert.throws(() => mqttSignaling({ password: 'p' }), TypeError)
+    assert.throws(() => nostrSignaling({ password: 'p' }), TypeError)
+    assert.throws(() => tabSignaling({ encrypt: false }), TypeError)
+    assert.throws(
+      () => withLocalTabs(() => ({ send: () => true, close() {} }), { encrypt: false }),
+      TypeError
+    )
+    assert.throws(() => publicSignaling({ password: 'p' }), TypeError)
+  })
+})
+
+describe('BroadcastChannel (tabSignaling): AEAD, privateTopic, anti-downgrade, anti-replay, and withLocalTabs', () => {
+  it('encrypts tabSignaling with AES-256-GCM, isolates privateTopic by default, and blocks downgrade/replay/AAD tampering', async () => {
+    const env = createFakeBroadcastChannelEnv()
+    const prevBC = globalThis.BroadcastChannel
+    globalThis.BroadcastChannel = env.FakeBroadcastChannel
+    const closables = []
+    try {
+      // 1. Default privateTopic: true isolates different passwords on different channels
+      const rostersA = []
+      const rostersB = []
+      const errorsA = []
+      const sA = tabSignaling()({
+        appId: 'app',
+        room: 'tabs-sec',
+        self: idA,
+        password: 'pw-1',
+        roster: (ids) => rostersA.push([...ids]),
+        receive() {},
+        status() {},
+        error: (c) => errorsA.push(c)
+      })
+      closables.push(sA)
+      const sWrong = tabSignaling()({
+        appId: 'app',
+        room: 'tabs-sec',
+        self: idC,
+        password: 'pw-wrong',
+        roster() {},
+        receive() {},
+        status() {},
+        error() {}
+      })
+      closables.push(sWrong)
+      const sB = tabSignaling()({
+        appId: 'app',
+        room: 'tabs-sec',
+        self: idB,
+        password: 'pw-1',
+        roster: (ids) => rostersB.push([...ids]),
+        receive() {},
+        status() {},
+        error() {}
+      })
+      closables.push(sB)
+
+      await waitFor(() => rostersA.at(-1)?.includes(idB) && rostersB.at(-1)?.includes(idA))
+      assert.equal(rostersA.at(-1)?.includes(idC), false)
+      assert.equal(errorsA.length, 0)
+      // Verify channel names are cryptographically derived (meshpost/2/tabs/p/<32hex>) & frames have no plaintext
+      const expectedKeysA = await createRoomCrypto('pw-1', 'app', 'tabs-sec').deriveTransportKeys(
+        'tabs'
+      )
+      const chNameA = 'meshpost/2/tabs/p/' + expectedKeysA.privateId
+      const aPosts = env.posted.filter((p) => p.name === chNameA)
+      assert.ok(aPosts.length >= 2)
+      for (const p of aPosts) {
+        assert.equal(p.data.v, 1)
+        assert.ok(p.data.box instanceof Uint8Array)
+        assert.equal('type' in p.data, false)
+        assert.equal('signal' in p.data, false)
+        assert.equal('from' in p.data, false)
+      }
+
+      // 2. Anti-downgrade: plaintext object injected into A's channel triggers decrypt-failed & does NOT add attacker
+      const attackerCh = new env.FakeBroadcastChannel(chNameA)
+      closables.push(attackerCh)
+      attackerCh.postMessage({ type: 'hello', from: idC })
+      await waitFor(() => errorsA.includes('decrypt-failed'))
+      assert.equal(rostersA.at(-1)?.includes(idC), false)
+
+      // 3. Replay & AAD tampering: replaying a captured broadcast frame as unicast or verbatim is ignored
+      const capturedBroadcast = aPosts.find((p) => p.data.to === undefined)
+      assert.ok(capturedBroadcast)
+      const signalsReceived = []
+      const sListener = tabSignaling()({
+        appId: 'app',
+        room: 'tabs-sec',
+        self: idC,
+        password: 'pw-1',
+        roster() {},
+        receive: (f, sig) => signalsReceived.push([f, sig]),
+        status() {},
+        error() {}
+      })
+      closables.push(sListener)
+      await new Promise((r) => setTimeout(r, 60))
+      // Tamper: add `to: idC` to broadcast box (breaks AAD binding)
+      attackerCh.postMessage({ v: 1, to: idC, box: capturedBroadcast.data.box })
+      await new Promise((r) => setTimeout(r, 30))
+      assert.equal(signalsReceived.length, 0)
+
+      // 4. Explicit privateTopic: false via withLocalTabs propagates decrypt-failed from tabs!
+      const primaryOffline = (d) => {
+        d.status('offline', 'net down')
+        return { send: () => false, close() {} }
+      }
+      const tabErrors = []
+      const w1 = withLocalTabs(primaryOffline, { privateTopic: false })({
+        appId: 'app',
+        room: 'tabs-pt-false',
+        self: idA,
+        password: 'pw-1',
+        roster() {},
+        receive() {},
+        status() {},
+        error: (c) => tabErrors.push(c)
+      })
+      closables.push(w1)
+      const w2 = withLocalTabs(primaryOffline, { privateTopic: false })({
+        appId: 'app',
+        room: 'tabs-pt-false',
+        self: idB,
+        password: 'pw-2',
+        roster() {},
+        receive() {},
+        status() {},
+        error() {}
+      })
+      closables.push(w2)
+      await waitFor(() => tabErrors.includes('decrypt-failed'))
+    } finally {
+      for (const c of closables) c.close()
+      globalThis.BroadcastChannel = prevBC
+    }
+  })
+
+  it('fails closed when crypto.subtle is unavailable for password-protected tabSignaling and joinRoom', () => {
+    const desc = Object.getOwnPropertyDescriptor(globalThis.crypto, 'subtle')
+    Object.defineProperty(globalThis.crypto, 'subtle', { value: undefined, configurable: true })
+    try {
+      assert.throws(
+        () =>
+          tabSignaling()({
+            appId: 'app',
+            room: 'no-subtle',
+            self: idA,
+            password: 'secret',
+            roster() {},
+            receive() {},
+            status() {}
+          }),
+        /secure context/i
+      )
+      const hub = createFakeWebRtcHub()
+      assert.throws(
+        () =>
+          joinRoom('no-subtle-room', {
+            password: 'secret',
+            RTCPeerConnection: hub.FakeRTCPeerConnection,
+            signaling: () => ({ send: () => true, close() {} })
+          }),
+        /secure context/i
+      )
+    } finally {
+      if (desc) Object.defineProperty(globalThis.crypto, 'subtle', desc)
+      else delete globalThis.crypto.subtle
+    }
+  })
+})
+
+describe('manualSignaling v2: AES-256-GCM encryption, anti-downgrade, anti-replay, and close/reopen safety', () => {
+  it('encrypts contact cards and replies with no static authTag, blocks v1 downgrade & replay, and handles close/reopen', async () => {
+    const outA = []
+    const outB = []
+    const mA = manualSignaling((to, text) => outA.push([to, text]))
+    const mB = manualSignaling((to, text) => outB.push([to, text]))
+    const signalsA = []
+    const signalsB = []
+
+    const sA = mA.signaling({
+      appId: 'app',
+      room: 'offline-sec',
+      self: idA,
+      password: 'manual-secret-128',
+      roster() {},
+      receive: (f, s) => signalsA.push([f, s]),
+      status() {}
+    })
+    const sB = mB.signaling({
+      appId: 'app',
+      room: 'offline-sec',
+      self: idB,
+      password: 'manual-secret-128',
+      roster() {},
+      receive: (f, s) => signalsB.push([f, s]),
+      status() {}
+    })
+
+    // Two contact() calls produce distinct randomized ciphertexts with zero plaintext fields / authTag
+    const cardA1 = await mA.contact()
+    const cardA2 = await mA.contact()
+    assert.notEqual(cardA1, cardA2)
+    const parsedCard = JSON.parse(cardA1)
+    assert.deepEqual(Object.keys(parsedCard).sort(), ['box', 'v'])
+    assert.equal(parsedCard.v, 2)
+    assert.ok(!cardA1.includes(idA))
+    assert.ok(!cardA1.includes('offline-sec'))
+
+    // Anti-downgrade: plaintext v1 rejected in password room
+    await assert.rejects(
+      () =>
+        mB.accept(
+          JSON.stringify({ v: 1, app: 'app', room: 'offline-sec', from: idA, auth: 'fake' })
+        ),
+      /unencrypted/i
+    )
+
+    // Accept valid v2 card once; replay of same card rejected
+    await mB.accept(cardA1)
+    await assert.rejects(() => mB.accept(cardA1), /already used/i)
+
+    // Encrypted signal send & accept
+    const offer = { kind: 'offer', attempt: 1, sdp: 'v=0\r\n' }
+    assert.equal(sA.send(idB, offer), true)
+    await waitFor(() => outA.length === 1)
+    const replyText = outA[0][1]
+    assert.ok(!replyText.includes('v=0'))
+    await mB.accept(replyText)
+    assert.deepEqual(signalsB, [[idA, offer]])
+    await assert.rejects(() => mB.accept(replyText), /already used/i)
+
+    // Wrong password rejected
+    const mWrong = manualSignaling(() => {})
+    const sWrong = mWrong.signaling({
+      appId: 'app',
+      room: 'offline-sec',
+      self: idC,
+      password: 'wrong-password',
+      roster() {},
+      receive() {},
+      status() {}
+    })
+    await assert.rejects(() => mWrong.accept(cardA2), /wrong room, app, or password/i)
+
+    // Closing session mid-send prevents stale outgoing messages from leaking into reopened session
+    const outBeforeClose = outA.length
+    sA.send(idB, { kind: 'need', previous: 1 })
+    sA.close()
+    await new Promise((r) => setTimeout(r, 30))
+    assert.equal(outA.length, outBeforeClose)
+
+    // Reopening works cleanly with fresh session epoch
+    const sA2 = mA.signaling({
+      appId: 'app',
+      room: 'offline-sec',
+      self: idA,
+      password: 'manual-secret-128',
+      roster() {},
+      receive() {},
+      status() {}
+    })
+    const cardAfterReopen = await mA.contact()
+    assert.equal(JSON.parse(cardAfterReopen).v, 2)
+
+    sA2.close()
+    sB.close()
+    sWrong.close()
+  })
+})
+
+describe('PeerLink adversarial security (over intentionally insecure plaintext signaling)', () => {
+  it('blocks unauthenticated peer over plaintext signaling: zero media, zero reclaim/identity/data leakage', async () => {
+    const hub = createFakeWebRtcHub()
+    const bus = createPlaintextMemoryBus()
+    const identityA = await createIdentity()
+    const streamA = makeFakeStream('mic-secret', 'audio')
+
+    // Seed F5 sessionStorage reclaim secret for honest peer A
+    const prevStorage = globalThis.sessionStorage
+    const store = new Map()
+    const oldGhostId = '99999999-0000-4000-8000-000000000009'
+    const reclaimSecret = 'reclaimSecret123456789'
+    const storageKey = 'meshpost/1/reclaim:sec-app:sec-room'
+    store.set(storageKey, JSON.stringify({ id: oldGhostId, secret: reclaimSecret, ts: Date.now() }))
+    globalThis.sessionStorage = {
+      getItem: (k) => (store.has(k) ? store.get(k) : null),
+      setItem: (k, v) => store.set(k, v),
+      removeItem: (k) => store.delete(k)
+    }
+
+    let rHonest
+    let rAttacker
+    try {
+      const honestErrors = []
+      const honestJoins = []
+      rHonest = joinRoom('sec-room', {
+        appId: 'sec-app',
+        password: 'strong-128-bit-password',
+        identity: identityA,
+        RTCPeerConnection: hub.FakeRTCPeerConnection,
+        signaling: bus.signaling()
+      })
+      rHonest.onError((e) => honestErrors.push(e))
+      rHonest.onPeerJoin((id) => honestJoins.push(id))
+
+      // Attach live media, peer state, channel, RPC, and blob BEFORE attacker joins
+      rHonest.addStream(streamA, { tag: 'voice' })
+      createPeerState(rHonest, 'profile', { initial: { secretName: 'AliceTopSecret' } })
+      const ch = createChannel(rHonest, 'chat', { delivery: 'reliable' })
+      createRpc(rHonest, 'secret-rpc').handle(() => ({ token: 'top-secret' }))
+      createBlobChannel(rHonest, 'files')
+
+      // Attacker joins over the SAME insecure plaintext signaling with WRONG password
+      const attackerErrors = []
+      const attackerJoins = []
+      const attackerPackets = []
+      const attackerStreams = []
+      rAttacker = joinRoom('sec-room', {
+        appId: 'sec-app',
+        password: 'wrong-password',
+        RTCPeerConnection: hub.FakeRTCPeerConnection,
+        signaling: bus.signaling()
+      })
+      rAttacker.onError((e) => attackerErrors.push(e))
+      rAttacker.onPeerJoin((id) => attackerJoins.push(id))
+      rAttacker.onPacket((f, b) => attackerPackets.push([f, b]))
+      rAttacker.onPeerStream((p, s) => attackerStreams.push([p, s]))
+
+      await waitFor(
+        () =>
+          honestErrors.some((e) => e.code === 'auth-failed') ||
+          attackerErrors.some((e) => e.code === 'auth-failed')
+      )
+      assert.equal(honestJoins.length, 0)
+      assert.equal(attackerJoins.length, 0)
+      assert.equal(attackerPackets.length, 0)
+      assert.equal(attackerStreams.length, 0)
+
+      // Inspect ALL PCs and wire frames sent by honest peer: ZERO media tracks, ZERO hello/reclaim/id/data!
+      for (const pc of hub.allPcs) {
+        assert.equal(pc.addTrackCalls, 0, 'addTrack must NEVER be called before auth completes')
+        for (const sdp of pc.createdOffers) {
+          assert.doesNotMatch(sdp, /m=audio|m=video|a=msid/, 'initial SDP must not contain media')
+        }
+        for (const chId of [0, 1]) {
+          const dc = pc._getChannel(chId)
+          if (!dc) continue
+          for (const frame of dc.sentFrames) {
+            assert.equal(typeof frame, 'string', 'zero binary app packets may be sent before auth')
+            assert.ok(
+              frame.startsWith('meshpost/2/auth-init:') ||
+                frame.startsWith('meshpost/2/auth-proof:'),
+              `unexpected pre-auth frame: ${frame}`
+            )
+            assert.ok(!frame.includes(reclaimSecret), 'reclaim secret must never leak pre-auth')
+            assert.ok(!frame.includes('AliceTopSecret'), 'app state must never leak pre-auth')
+            assert.ok(!frame.includes(identityA.publicKey), 'identity must never leak pre-auth')
+          }
+        }
+      }
+      assert.equal(ch.send(new Uint8Array([1, 2, 3])).size, 0)
+    } finally {
+      rHonest?.leave()
+      rAttacker?.leave()
+      if (prevStorage === undefined) delete globalThis.sessionStorage
+      else globalThis.sessionStorage = prevStorage
+    }
+  })
+
+  it('rejects legacy v0.7 hello without auth, reflection, nonce swap, replay with reused certs, and MitM splicing', async () => {
+    // 1. Legacy v0.7 peer sending hello directly as frame 1 without auth-init/auth-proof
+    {
+      let injectedLegacyHello = false
+      const hub = createFakeWebRtcHub({
+        onWireMessage(_label, payload) {
+          if (
+            !injectedLegacyHello &&
+            typeof payload === 'string' &&
+            payload.startsWith('meshpost/2/auth-init:')
+          ) {
+            injectedLegacyHello = true
+            return 'meshpost/1/hello:' + JSON.stringify({ v: 1 })
+          }
+          return undefined
+        }
+      })
+      const bus = createPlaintextMemoryBus()
+      const errors = []
+      const rSec = joinRoom('legacy-check', {
+        password: 'pw',
+        RTCPeerConnection: hub.FakeRTCPeerConnection,
+        signaling: bus.signaling()
+      })
+      const rPeer = joinRoom('legacy-check', {
+        password: 'pw',
+        RTCPeerConnection: hub.FakeRTCPeerConnection,
+        signaling: bus.signaling()
+      })
+      rSec.onError((e) => errors.push(e))
+      rPeer.onError((e) => errors.push(e))
+      try {
+        await waitFor(() => injectedLegacyHello && errors.some((e) => e.code === 'auth-failed'))
+        assert.ok(errors.some((e) => e.message.includes('without room-secret authentication')))
+      } finally {
+        rSec.leave()
+        rPeer.leave()
+      }
+    }
+
+    // 2. Reflection of auth-init AND reflection of auth-proof back to sender
+    {
+      let reflected = 0
+      const hub = createFakeWebRtcHub({
+        onWireMessage(_label, payload, _peer, sender) {
+          if (typeof payload === 'string' && payload.startsWith('meshpost/2/auth-init:')) {
+            reflected++
+            // Reflect sender's own auth-init back to sender!
+            queueMicrotask(() => sender.onmessage?.({ data: payload }))
+            return false
+          }
+          return undefined
+        }
+      })
+      const bus = createPlaintextMemoryBus()
+      const errors = []
+      const r1 = joinRoom('reflect-1', {
+        password: 'pw',
+        RTCPeerConnection: hub.FakeRTCPeerConnection,
+        signaling: bus.signaling()
+      })
+      const r2 = joinRoom('reflect-1', {
+        password: 'pw',
+        RTCPeerConnection: hub.FakeRTCPeerConnection,
+        signaling: bus.signaling()
+      })
+      r1.onError((e) => errors.push(e))
+      r2.onError((e) => errors.push(e))
+      try {
+        await waitFor(() => reflected > 0 && errors.some((e) => e.code === 'auth-failed'))
+        assert.deepEqual(r1.peers, [])
+        assert.deepEqual(r2.peers, [])
+      } finally {
+        r1.leave()
+        r2.leave()
+      }
+    }
+
+    // 3. Replay attack with REUSED DTLS certificates across two sessions and captured auth-proof
+    {
+      let capturedProof = null
+      let mode = 'capture'
+      let sessionPcSeq = 0
+      const hub = createFakeWebRtcHub({
+        // Reuse the EXACT same pair of DTLS certificates (cert 10 & cert 11) across both sessions!
+        nextCertIndex() {
+          // Skip validation PCs (first 2) and assign alternating 10 / 11 for active links
+          const idx = sessionPcSeq++
+          return 10 + (idx % 2)
+        },
+        onWireMessage(_label, payload) {
+          if (typeof payload === 'string' && payload.startsWith('meshpost/2/auth-proof:')) {
+            if (mode === 'capture' && !capturedProof) {
+              capturedProof = payload
+              return undefined
+            }
+            if (mode === 'replay' && capturedProof) {
+              // Substitute old captured auth-proof (bound to old nonces) into the new connection!
+              return capturedProof
+            }
+          }
+          return undefined
+        }
+      })
+      const bus = createPlaintextMemoryBus()
+      const r1 = joinRoom('replay-cert', {
+        password: 'pw',
+        RTCPeerConnection: hub.FakeRTCPeerConnection,
+        signaling: bus.signaling()
+      })
+      const r2 = joinRoom('replay-cert', {
+        password: 'pw',
+        RTCPeerConnection: hub.FakeRTCPeerConnection,
+        signaling: bus.signaling()
+      })
+      try {
+        await waitFor(() => r1.peers.includes(r2.id) && capturedProof !== null)
+      } finally {
+        r1.leave()
+        r2.leave()
+      }
+
+      // Now replay the captured proof into a fresh session reusing the EXACT SAME DTLS cert pair!
+      mode = 'replay'
+      sessionPcSeq = 0
+      const errors = []
+      const r3 = joinRoom('replay-cert', {
+        password: 'pw',
+        RTCPeerConnection: hub.FakeRTCPeerConnection,
+        signaling: bus.signaling()
+      })
+      const r4 = joinRoom('replay-cert', {
+        password: 'pw',
+        RTCPeerConnection: hub.FakeRTCPeerConnection,
+        signaling: bus.signaling()
+      })
+      r3.onError((e) => errors.push(e))
+      r4.onError((e) => errors.push(e))
+      try {
+        await waitFor(() => errors.some((e) => e.code === 'auth-failed'))
+        assert.deepEqual(r3.peers, [])
+        assert.deepEqual(r4.peers, [])
+      } finally {
+        r3.leave()
+        r4.leave()
+      }
+    }
+
+    // 5. MITM splicing two independent DTLS connections (Alice <-> Malloy <-> Bob) fails auth-failed
+    {
+      const hub = createFakeWebRtcHub()
+      // Malloy holds two raw PCs (legA facing Alice, legB facing Bob) and relays auth frames verbatim!
+      const legA = new hub.FakeRTCPeerConnection()
+      const legB = new hub.FakeRTCPeerConnection()
+      const dcA0 = legA.createDataChannel('meshpost/1/unreliable', { negotiated: true, id: 0 })
+      const dcA1 = legA.createDataChannel('meshpost/1/reliable', { negotiated: true, id: 1 })
+      const dcB0 = legB.createDataChannel('meshpost/1/unreliable', { negotiated: true, id: 0 })
+      const dcB1 = legB.createDataChannel('meshpost/1/reliable', { negotiated: true, id: 1 })
+      dcA1.onmessage = ({ data }) => {
+        if (dcB1.readyState === 'open') dcB1.send(data)
+      }
+      dcB1.onmessage = ({ data }) => {
+        if (dcA1.readyState === 'open') dcA1.send(data)
+      }
+      void dcA0
+      void dcB0
+
+      const errorsA = []
+      const errorsB = []
+      let dAlice
+      let dBob
+      const rAlice = joinRoom('mitm-splice', {
+        password: 'pw',
+        RTCPeerConnection: hub.FakeRTCPeerConnection,
+        signaling(d) {
+          dAlice = d
+          d.status('online')
+          return {
+            trickle: true,
+            send(_to, sig) {
+              if (sig.kind === 'offer') {
+                void (async () => {
+                  await legA.setRemoteDescription({ type: 'offer', sdp: sig.sdp })
+                  const ans = await legA.createAnswer()
+                  await legA.setLocalDescription(ans)
+                  dAlice.receive(rBob.id, { kind: 'answer', attempt: sig.attempt, sdp: ans.sdp })
+                })()
+              } else if (sig.kind === 'answer') {
+                void legA.setRemoteDescription({ type: 'answer', sdp: sig.sdp })
+              }
+              return true
+            },
+            close() {}
+          }
+        }
+      })
+      const rBob = joinRoom('mitm-splice', {
+        password: 'pw',
+        RTCPeerConnection: hub.FakeRTCPeerConnection,
+        signaling(d) {
+          dBob = d
+          d.status('online')
+          return {
+            trickle: true,
+            send(_to, sig) {
+              if (sig.kind === 'offer') {
+                void (async () => {
+                  await legB.setRemoteDescription({ type: 'offer', sdp: sig.sdp })
+                  const ans = await legB.createAnswer()
+                  await legB.setLocalDescription(ans)
+                  dBob.receive(rAlice.id, { kind: 'answer', attempt: sig.attempt, sdp: ans.sdp })
+                })()
+              } else if (sig.kind === 'answer') {
+                void legB.setRemoteDescription({ type: 'answer', sdp: sig.sdp })
+              }
+              return true
+            },
+            close() {}
+          }
+        }
+      })
+      rAlice.onError((e) => errorsA.push(e))
+      rBob.onError((e) => errorsB.push(e))
+      try {
+        dAlice.roster([rBob.id])
+        dBob.roster([rAlice.id])
+        if (rAlice.id < rBob.id) {
+          const legBOffer = await legB.createOffer()
+          await legB.setLocalDescription(legBOffer)
+          dBob.receive(rAlice.id, { kind: 'offer', attempt: 1, sdp: legBOffer.sdp })
+        } else {
+          const legAOffer = await legA.createOffer()
+          await legA.setLocalDescription(legAOffer)
+          dAlice.receive(rBob.id, { kind: 'offer', attempt: 1, sdp: legAOffer.sdp })
+        }
+        await waitFor(
+          () =>
+            errorsA.some((e) => e.code === 'auth-failed') ||
+            errorsB.some((e) => e.code === 'auth-failed')
+        )
+        assert.deepEqual(rAlice.peers, [])
+        assert.deepEqual(rBob.peers, [])
+      } finally {
+        legA.close()
+        legB.close()
+        rAlice.leave()
+        rBob.leave()
+      }
+    }
+
+    // 6. Leaving room mid-authentication tears down cleanly with zero leaked joins or rejections
+    {
+      const hub = createFakeWebRtcHub({
+        delayMs: () => 40
+      })
+      const bus = createPlaintextMemoryBus()
+      const joins = []
+      const r1 = joinRoom('leave-mid-auth', {
+        password: 'pw',
+        RTCPeerConnection: hub.FakeRTCPeerConnection,
+        signaling: bus.signaling()
+      })
+      const r2 = joinRoom('leave-mid-auth', {
+        password: 'pw',
+        RTCPeerConnection: hub.FakeRTCPeerConnection,
+        signaling: bus.signaling()
+      })
+      r1.onPeerJoin((id) => joins.push(id))
+      await new Promise((r) => setTimeout(r, 15))
+      r1.leave()
+      await new Promise((r) => setTimeout(r, 120))
+      assert.equal(joins.length, 0)
+      assert.deepEqual(r1.peers, [])
+      r2.leave()
+    }
+
+    // 4. DTLS fingerprint change during in-band rtc: renegotiation drops link with auth-failed
+    {
+      let tampered = false
+      const hub = createFakeWebRtcHub({
+        onWireMessage(_label, payload) {
+          if (
+            !tampered &&
+            typeof payload === 'string' &&
+            payload.startsWith('meshpost/1/rtc:') &&
+            payload.includes('"kind":"offer"')
+          ) {
+            tampered = true
+            const parsed = JSON.parse(payload.slice('meshpost/1/rtc:'.length))
+            const evilFp = Array(32).fill('ff').join(':')
+            parsed.sdp = parsed.sdp.replace(
+              /a=fingerprint:sha-256 [0-9a-f:]+/i,
+              `a=fingerprint:sha-256 ${evilFp}`
+            )
+            return 'meshpost/1/rtc:' + JSON.stringify(parsed)
+          }
+          return undefined
+        }
+      })
+      const bus = createPlaintextMemoryBus()
+      const r1 = joinRoom('reneg-fp', {
+        password: 'pw',
+        RTCPeerConnection: hub.FakeRTCPeerConnection,
+        signaling: bus.signaling()
+      })
+      const r2 = joinRoom('reneg-fp', {
+        password: 'pw',
+        RTCPeerConnection: hub.FakeRTCPeerConnection,
+        signaling: bus.signaling()
+      })
+      const leaves2 = []
+      r2.onPeerLeave((id) => leaves2.push(id))
+      try {
+        await waitFor(() => r1.peers.includes(r2.id) && r2.peers.includes(r1.id))
+        r1.addStream(makeFakeStream('reneg-audio', 'audio'), { tag: 'voice' })
+        await waitFor(() => tampered && leaves2.includes(r1.id))
+      } finally {
+        r1.leave()
+        r2.leave()
+      }
+    }
+  })
+
+  it('handles asymmetric crypto latency, staggered channel open, media added during auth, and F5 reclaim cleanly', async () => {
+    // Stagger channel 1 opening BEFORE channel 0 + asymmetric delay on auth-proof delivery
+    const hub = createFakeWebRtcHub({
+      openOrder: [1, 0],
+      staggerOpenMs: 25,
+      delayMs(_label, payload) {
+        if (typeof payload === 'string' && payload.startsWith('meshpost/2/auth-proof:')) return 35
+        return 0
+      }
+    })
+    const bus = createPlaintextMemoryBus()
+    const [id1, id2] = await Promise.all([createIdentity(), createIdentity()])
+    const stream1 = makeFakeStream('voice-1', 'audio')
+
+    const errors = []
+    const remoteStreams2 = []
+    const r1 = joinRoom('async-race', {
+      password: 'race-password-128',
+      identity: id1,
+      RTCPeerConnection: hub.FakeRTCPeerConnection,
+      signaling: bus.signaling()
+    })
+    const r2 = joinRoom('async-race', {
+      password: 'race-password-128',
+      identity: id2,
+      RTCPeerConnection: hub.FakeRTCPeerConnection,
+      signaling: bus.signaling()
+    })
+    r1.onError((e) => errors.push(e))
+    r2.onError((e) => errors.push(e))
+    r2.onPeerStream((p, s, m) => remoteStreams2.push([p, s.id, m.tag]))
+
+    // Add stream while handshake/auth is in progress
+    r1.addStream(stream1, { tag: 'voice' })
+
+    try {
+      await waitFor(() => r1.peers.includes(r2.id) && r2.peers.includes(r1.id))
+      await waitFor(() => remoteStreams2.length === 1)
+      assert.equal(errors.length, 0)
+      assert.equal(r1.peerUserId(r2.id), id2.userId)
+      assert.equal(r2.peerUserId(r1.id), id1.userId)
+      assert.deepEqual(remoteStreams2[0], [r1.id, 'voice-1', 'voice'])
+      // Verify deterministic reclaim commitment still works alongside peer auth
+      const commit = await computeReclaimCommit(idA, 'abcdefghijklmnopqrstuv')
+      assert.match(commit, /^[A-Za-z0-9_-]{43}$/)
+    } finally {
+      r1.leave()
+      r2.leave()
+    }
+  })
+
+  it('bounds pending slots under fake-roster flood while letting honest peers preempt silent fakes', async () => {
+    const hub = createFakeWebRtcHub()
+    const realBus = createPlaintextMemoryBus()
+
+    // Inject 100 fake UUIDs on a room with maxPeers = 2 before the honest peer joins!
+    let fakeRosterFn
+    const fakeAdapter = (d) => {
+      fakeRosterFn = d.roster
+      d.status('online')
+      return { trickle: true, send: () => true, close() {} }
+    }
+
+    const r1 = joinRoom('sybil-resilience', {
+      password: 'sybil-password',
+      maxPeers: 2,
+      RTCPeerConnection: hub.FakeRTCPeerConnection,
+      signaling: combineSignaling(fakeAdapter, realBus.signaling())
+    })
+
+    const fakeIds = Array.from(
+      { length: 100 },
+      (_, i) => `ffffffff-0000-4000-8000-${i.toString(16).padStart(12, '0')}`
+    )
+    fakeRosterFn(fakeIds)
+
+    // Verify hard pending resource cap: at most maxPeers (2) pending PCs created (not 100!)
+    const pcsAfterFlood = hub.allPcs.size
+    assert.ok(pcsAfterFlood <= 3, `expected bounded PCs (<=3), got ${pcsAfterFlood}`)
+
+    // Now an honest peer joins via realBus -> its offer/need preempts a silent fake slot and connects!
+    const rHonest = joinRoom('sybil-resilience', {
+      password: 'sybil-password',
+      maxPeers: 2,
+      RTCPeerConnection: hub.FakeRTCPeerConnection,
+      signaling: realBus.signaling()
+    })
+
+    try {
+      await waitFor(() => r1.peers.includes(rHonest.id) && rHonest.peers.includes(r1.id))
+      assert.ok(r1.peers.includes(rHonest.id))
+    } finally {
+      r1.leave()
+      rHonest.leave()
+    }
+  })
+})

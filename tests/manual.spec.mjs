@@ -19,7 +19,7 @@ test('withLoopbackFallback appends low-priority loopback candidates for .local h
   expect(withLoopbackFallback(need)).toBe(need)
 })
 
-test('manualSignaling validates envelopes, suppresses spurious need on direct offer, and deduplicates need retries', () => {
+test('manualSignaling validates envelopes, suppresses spurious need on direct offer, and deduplicates need retries', async () => {
   const local = '12345678-0000-4000-9000-000000000002'
   const remote = '12345678-0000-4000-9000-000000000001'
   const sdp = 'a=candidate:host 1 udp 100 peer.local 54123 typ host\r\n'
@@ -53,15 +53,15 @@ test('manualSignaling validates envelopes, suppresses spurious need on direct of
   })
 
   // Misaddressed, wrong-app, or wrong-room signals are rejected before modifying roster.
-  expect(() => manual.accept(JSON.stringify({ ...envelope, to: remote }))).toThrow()
-  expect(() => manual.accept(JSON.stringify({ ...envelope, app: 'other-app' }))).toThrow()
-  expect(() => manual.accept(JSON.stringify({ ...envelope, room: 'other' }))).toThrow()
-  expect(() => manual.accept(JSON.stringify({ ...envelope, from: local }))).toThrow()
-  expect(() => manual.accept('x'.repeat(128 * 1024 + 1))).toThrow()
+  await expect(manual.accept(JSON.stringify({ ...envelope, to: remote }))).rejects.toThrow()
+  await expect(manual.accept(JSON.stringify({ ...envelope, app: 'other-app' }))).rejects.toThrow()
+  await expect(manual.accept(JSON.stringify({ ...envelope, room: 'other' }))).rejects.toThrow()
+  await expect(manual.accept(JSON.stringify({ ...envelope, from: local }))).rejects.toThrow()
+  await expect(manual.accept('x'.repeat(128 * 1024 + 1))).rejects.toThrow()
   expect(rosters).toEqual([])
 
   // Accepting an offer directly from an unknown peer must NOT emit a spurious `need`.
-  manual.accept(JSON.stringify(envelope))
+  await manual.accept(JSON.stringify(envelope))
   expect(rosters).toEqual([[remote]])
   expect(signals).toEqual([{ kind: 'offer', attempt: 1, sdp }])
   expect(emitted).toEqual([])
@@ -81,5 +81,5 @@ test('manualSignaling validates envelopes, suppresses spurious need on direct of
   manual.forget(remote)
   expect(rosters).toEqual([[remote], []])
   session.close()
-  expect(() => manual.contact()).toThrow()
+  await expect(manual.contact()).rejects.toThrow()
 })
