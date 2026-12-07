@@ -130,6 +130,14 @@ export function createVoiceController({
       if (voice.micError) {
         onStatusMessage(voice.micError.message, true)
         syncMicSelectValue(voice.deviceId)
+      } else if (
+        voice.micStopReason !== null ||
+        (targetDeviceId !== null && voice.deviceId !== targetDeviceId)
+      ) {
+        if (voice.micStopReason === 'ended') {
+          onStatusMessage('Microphone ended during switch. Click Mic to start again.', true)
+        }
+        syncMicSelectValue(voice.deviceId)
       } else {
         saveMicDevice(targetDeviceId ?? '')
       }

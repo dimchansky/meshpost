@@ -3950,6 +3950,184 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
         roomEndA.leave()
         roomEndB.leave()
       }
+
+      // --- Outcome 4 & 5: Overlapping switchDevice('mic-B') + failing switchDevice('mic-C') (NotFoundError)
+      //     Case 4 (B stays live): voice.deviceId updates to 'mic-B' and preserves 'not-found' error from C
+      //     Case 5 (B ends before B's swap returns): voice transitions to 'off' / 'ended' and next startMic() re-acquires ---
+      for (const bEndsBeforeReturn of [false, true]) {
+        const busOvl = createPlaintextMemoryBus()
+        const senderPcsOvl = []
+        class TrackedPCOvl extends hub.FakeRTCPeerConnection {
+          constructor(cfg) {
+            super(cfg)
+            this._senders = []
+            senderPcsOvl.push(this)
+          }
+          addTrack(track, stream) {
+            const s = super.addTrack(track, stream)
+            this._senders.push(s)
+            return s
+          }
+        }
+        const roomOvlA = joinRoom(`voice-ovl-${bEndsBeforeReturn}`, {
+          password: `voice-ovl-secret-${bEndsBeforeReturn}`,
+          RTCPeerConnection: TrackedPCOvl,
+          signaling: busOvl.signaling()
+        })
+        const roomOvlB = joinRoom(`voice-ovl-${bEndsBeforeReturn}`, {
+          password: `voice-ovl-secret-${bEndsBeforeReturn}`,
+          RTCPeerConnection: hub.FakeRTCPeerConnection,
+          signaling: busOvl.signaling()
+        })
+        const voiceOvl = createVoice(roomOvlA, {
+          deviceId: 'mic-A',
+          speakingDetection: false,
+          autoUnlock: false
+        })
+
+        try {
+          await waitFor(
+            () => roomOvlA.peers.includes(roomOvlB.id) && roomOvlB.peers.includes(roomOvlA.id)
+          )
+          const makeOvlTrack = (id, deviceId) => {
+            const listeners = new Map()
+            return {
+              id,
+              kind: 'audio',
+              enabled: true,
+              readyState: 'live',
+              stopCalls: 0,
+              getSettings: () => ({ deviceId }),
+              addEventListener(type, fn) {
+                const set = listeners.get(type) ?? new Set()
+                set.add(fn)
+                listeners.set(type, set)
+              },
+              removeEventListener(type, fn) {
+                listeners.get(type)?.delete(fn)
+              },
+              stop() {
+                this.stopCalls++
+                this.readyState = 'ended'
+              },
+              emitHardwareEnded() {
+                this.readyState = 'ended'
+                for (const fn of [...(listeners.get('ended') ?? [])]) fn()
+              }
+            }
+          }
+          const makeOvlStream = (id, tr) => {
+            const list = [tr]
+            return {
+              id,
+              getTracks: () => [...list],
+              getAudioTracks: () => list.filter((t) => t.kind === 'audio'),
+              addTrack(t) {
+                if (!list.includes(t)) list.push(t)
+              },
+              removeTrack(t) {
+                const i = list.indexOf(t)
+                if (i >= 0) list.splice(i, 1)
+              }
+            }
+          }
+
+          const tA = makeOvlTrack(`ovl-A-${bEndsBeforeReturn}`, 'mic-A')
+          const tB = makeOvlTrack(`ovl-B-${bEndsBeforeReturn}`, 'mic-B')
+          const tD = makeOvlTrack(`ovl-D-${bEndsBeforeReturn}`, 'mic-D')
+          const sA = makeOvlStream(`s-ovl-A-${bEndsBeforeReturn}`, tA)
+          const sB = makeOvlStream(`s-ovl-B-${bEndsBeforeReturn}`, tB)
+          const sD = makeOvlStream(`s-ovl-D-${bEndsBeforeReturn}`, tD)
+
+          let gumCount = 0
+          getUserMediaImpl = async (constraints) => {
+            gumCount++
+            const req = constraints?.audio?.deviceId?.exact ?? constraints?.audio?.deviceId?.ideal
+            if (req === 'mic-A') return sA
+            if (req === 'mic-B') return sB
+            if (req === 'mic-C') {
+              throw new DOMException('Requested mic-C not found', 'NotFoundError')
+            }
+            return sD
+          }
+
+          assert.equal(await voiceOvl.startMic(), 'live')
+          assert.equal(voiceOvl.deviceId, 'mic-A')
+          assert.equal(gumCount, 1)
+
+          // Intercept roomOvlA.replaceStreamTrack so A -> B completes in Room, then pauses
+          // right before resolving back to voice-mic.ts!
+          const origReplace = roomOvlA.replaceStreamTrack.bind(roomOvlA)
+          let notifyApplied = null
+          const appliedInRoomP = new Promise((r) => (notifyApplied = r))
+          let releaseB = null
+          roomOvlA.replaceStreamTrack = async (st, oldT, newT) => {
+            await origReplace(st, oldT, newT)
+            if (newT === tB) {
+              notifyApplied()
+              await new Promise((r) => (releaseB = r))
+            }
+          }
+
+          const swapBP = voiceOvl.switchDevice('mic-B')
+          await appliedInRoomP
+
+          // While A -> B is already applied in Room (tB in sA) but its Promise hasn't returned yet,
+          // trigger overlapping switchDevice('mic-C') which fails getUserMedia() with NotFoundError!
+          await voiceOvl.switchDevice('mic-C')
+          assert.equal(voiceOvl.micError?.code, 'not-found')
+
+          if (bEndsBeforeReturn) {
+            tB.emitHardwareEnded()
+          }
+          releaseB()
+          const statusAfterB = await swapBP
+
+          const activeSenderOvl = senderPcsOvl.flatMap((pc) => pc._senders)[0]
+          if (!bEndsBeforeReturn) {
+            assert.equal(statusAfterB, 'live')
+            assert.equal(voiceOvl.micStatus, 'live')
+            assert.equal(
+              voiceOvl.deviceId,
+              'mic-B',
+              'live track B must be reflected in voice.deviceId even after overlapping C failed'
+            )
+            assert.equal(
+              voiceOvl.micError?.code,
+              'not-found',
+              'NotFoundError from failing mic-C must be preserved'
+            )
+            assert.equal(tA.stopCalls, 1)
+            assert.equal(tB.stopCalls, 0)
+            assert.equal(activeSenderOvl.track, tB)
+          } else {
+            assert.equal(statusAfterB, 'off')
+            assert.equal(voiceOvl.micStatus, 'off')
+            assert.equal(voiceOvl.micStopReason, 'ended')
+            assert.equal(tA.stopCalls, 1)
+            assert.ok(tB.stopCalls >= 1)
+            assert.equal(activeSenderOvl.track, null, 'ended track B must be detached from Room')
+
+            // Pre-selecting a device while 'off' (even right after 'ended') clears micStopReason and stores the choice
+            assert.equal(await voiceOvl.switchDevice('mic-D'), 'off')
+            assert.equal(voiceOvl.micStopReason, null)
+            assert.equal(voiceOvl.micError, null)
+            assert.equal(voiceOvl.deviceId, 'mic-D')
+
+            // Next startMic() MUST invoke getUserMedia() for mic-D and return 'live'
+            const gumBeforeRestart = gumCount
+            assert.equal(await voiceOvl.startMic(), 'live')
+            assert.equal(gumCount, gumBeforeRestart + 1)
+            assert.equal(voiceOvl.micStatus, 'live')
+            assert.equal(voiceOvl.deviceId, 'mic-D')
+            assert.equal(tD.stopCalls, 0)
+          }
+        } finally {
+          voiceOvl.close()
+          roomOvlA.leave()
+          roomOvlB.leave()
+        }
+      }
     } finally {
       if (origNavigatorDesc) {
         Object.defineProperty(globalThis, 'navigator', origNavigatorDesc)

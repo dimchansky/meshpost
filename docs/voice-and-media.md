@@ -110,10 +110,15 @@ voice.onChange(
 micSelect.addEventListener('change', async () => {
   const nextId = micSelect.value || null
   // When 'live' or 'muted', swaps the track via room.replaceStreamTrack() with zero SDP renegotiation.
+  // When 'off', updates voice.deviceId immediately (clearing any prior micStopReason) for the next startMic().
   await voice.switchDevice(nextId)
-  if (voice.micError) {
-    // Switch failed — restore the selector to voice.deviceId (the previously selected device;
-    // note that micStatus may be 'error' with no active mic if a broken stream had to be detached)
+  if (
+    voice.micError ||
+    voice.micStopReason !== null ||
+    (nextId !== null && voice.deviceId !== nextId)
+  ) {
+    // Switch did not apply (error, hardware mic ended mid-switch, or cancelled) — restore the
+    // selector to voice.deviceId (note that micStatus may be 'error' or 'off' with no active mic)
     // and do not overwrite the saved preference.
     micSelect.value = voice.deviceId ?? ''
     return

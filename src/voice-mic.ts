@@ -593,7 +593,9 @@ export function createLocalMic(config: LocalMicConfig): LocalMic {
                 newTrack.stop()
               } catch {}
               bindLocalTrackEnded(targetStream)
-              micError = classifyMicError(err)
+              if (sEpoch === switchEpoch || micError === null) {
+                micError = classifyMicError(err)
+              }
               onChange()
             }
           } else {
@@ -622,13 +624,10 @@ export function createLocalMic(config: LocalMicConfig): LocalMic {
         }
         // Re-apply current mute state in case mute/unmute toggled concurrently with swap completion.
         newTrack.enabled = micStatus === 'live'
-        if (sEpoch !== switchEpoch) {
-          // A newer switchDevice() is queued next in swapQueue and will replace newTrack!
-          bindLocalTrackEnded(targetStream)
-          resultStatus = micStatus
-          return
-        }
 
+        // Always verify newTrack is still live even when a newer switchDevice() bumped switchEpoch:
+        // that newer request may fail getUserMedia() and never enter swapQueue, so skipping this
+        // check would strand the controller in 'live' with an ended track.
         if (newTrack.readyState === 'ended') {
           teardownLocalStream(true, 'ended')
           onChange()
@@ -636,6 +635,10 @@ export function createLocalMic(config: LocalMicConfig): LocalMic {
           return
         }
 
+        // Track B is now the live track in targetStream and on the wire; always rebind listeners,
+        // update the analyser, and record its actual deviceId even if a newer switchDevice() is
+        // pending or already failed getUserMedia(). Only clear micError if no newer request exists
+        // so a newer request's getUserMedia() error (e.g. NotFoundError) is preserved.
         bindLocalTrackEnded(targetStream)
         onLocalStream(targetStream, { isLive: micStatus === 'live', rebindAnalyser: true })
 
@@ -644,7 +647,9 @@ export function createLocalMic(config: LocalMicConfig): LocalMic {
           nextDeviceId ??
           (typeof actualDeviceId === 'string' && actualDeviceId.length > 0 ? actualDeviceId : null)
         selectedDeviceExact = nextDeviceId !== null
-        micError = null
+        if (sEpoch === switchEpoch) {
+          micError = null
+        }
         onChange()
         resultStatus = micStatus
       })
