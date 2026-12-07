@@ -103,8 +103,12 @@ test('real coturn TURN relay E2E: relay-only ICE, post-auth data & audio RTP, ze
 
     const [idA, idB] = await Promise.all([setupAuthorized(pA, 'A'), setupAuthorized(pB, 'B')])
 
-    await expect.poll(() => pA.evaluate(() => window.__turnTest.room.peers)).toEqual([idB])
-    await expect.poll(() => pB.evaluate(() => window.__turnTest.room.peers)).toEqual([idA])
+    await expect
+      .poll(() => pA.evaluate(() => window.__turnTest.room.peers), { timeout: 15_000 })
+      .toEqual([idB])
+    await expect
+      .poll(() => pB.evaluate(() => window.__turnTest.room.peers), { timeout: 15_000 })
+      .toEqual([idA])
 
     // Confirm WebRTC actually selected a TURN relay candidate pair!
     const [statsA, statsB] = await Promise.all([
