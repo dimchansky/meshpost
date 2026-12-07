@@ -14,6 +14,7 @@ import {
   verifyPeerAuthMac
 } from '../../dist/crypto.js'
 import { generateRoomSecret, joinRoom } from '../../dist/room.js'
+import { createVoice } from '../../dist/voice.js'
 import { createPeerLink } from '../../dist/peer-link.js'
 import { createChannel } from '../../dist/channel.js'
 import { createPeerState } from '../../dist/state.js'
@@ -3341,8 +3342,8 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
         )
         assert.match(
           caught.message,
-          /could not restore the local MediaStream; the stream was unregistered and detached/i,
-          `[${failOn}] AggregateError message must explain that stream was unregistered and detached`
+          /could not restore the local MediaStream; all broadcast and targeted registrations.*cleared and detached.*original addStream\(\) options/i,
+          `[${failOn}] AggregateError message must explain that registrations and tag were cleared and original addStream() options are needed`
         )
         const expectedErrorNames =
           failOn === 'local-swap-cleanup'
@@ -3500,6 +3501,315 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
       sender.leave()
       peer1.leave()
       peer2.leave()
+    }
+  })
+
+  it('rejects replaceStreamTrack() when custom MediaStream addTrack() or removeTrack() silently leaves wrong tracks (no network)', async () => {
+    const hub = createFakeWebRtcHub()
+    const bus = createPlaintextMemoryBus()
+    const room = joinRoom('silent-local-swap-room', {
+      password: 'silent-local-swap-secret',
+      RTCPeerConnection: hub.FakeRTCPeerConnection,
+      signaling: bus.signaling()
+    })
+
+    try {
+      // Case 1: silent no-op addTrack(B) — must reject and preserve [A] (never empty stream!)
+      const tA1 = { id: 'noop-add-A', kind: 'audio', stop() {} }
+      const tB1 = { id: 'noop-add-B', kind: 'audio', stop() {} }
+      const tracks1 = [tA1]
+      const noopAddStream = {
+        id: 's-noop-add',
+        getTracks: () => [...tracks1],
+        addTrack() {
+          // Silent no-op: returns without adding B!
+        },
+        removeTrack(t) {
+          const i = tracks1.indexOf(t)
+          if (i >= 0) tracks1.splice(i, 1)
+        }
+      }
+      room.addStream(noopAddStream)
+      await assert.rejects(
+        () => room.replaceStreamTrack(noopAddStream, tA1, tB1),
+        /addTrack\(\) did not add the replacement track/i
+      )
+      assert.deepEqual(
+        noopAddStream.getTracks(),
+        [tA1],
+        'silent no-op addTrack(B) must leave [A] intact instead of []'
+      )
+
+      // Case 2: silent no-op removeTrack(A), while cleanup removeTrack(B) succeeds — must reject and restore [A]
+      const tA2 = { id: 'noop-rmA-A', kind: 'audio', stop() {} }
+      const tB2 = { id: 'noop-rmA-B', kind: 'audio', stop() {} }
+      const tracks2 = [tA2]
+      const noopRemoveOldStream = {
+        id: 's-noop-rm-old',
+        getTracks: () => [...tracks2],
+        addTrack(t) {
+          if (!tracks2.includes(t)) tracks2.push(t)
+        },
+        removeTrack(t) {
+          if (t === tA2) return // Silent no-op on oldTrack!
+          const i = tracks2.indexOf(t)
+          if (i >= 0) tracks2.splice(i, 1)
+        }
+      }
+      room.addStream(noopRemoveOldStream)
+      await assert.rejects(
+        () => room.replaceStreamTrack(noopRemoveOldStream, tA2, tB2),
+        /did not apply the requested track replacement/i
+      )
+      assert.deepEqual(
+        noopRemoveOldStream.getTracks(),
+        [tA2],
+        'silent no-op removeTrack(A) must roll back B and leave [A] (never [A, B])'
+      )
+
+      // Case 3: silent no-op removeTrack for BOTH A and B — cleanup cannot remove B -> unregister stream with AggregateError
+      const tA3 = { id: 'noop-rmAll-A', kind: 'audio', stop() {} }
+      const tB3 = { id: 'noop-rmAll-B', kind: 'audio', stop() {} }
+      const tracks3 = [tA3]
+      const noopRemoveAllStream = {
+        id: 's-noop-rm-all',
+        getTracks: () => [...tracks3],
+        addTrack(t) {
+          if (!tracks3.includes(t)) tracks3.push(t)
+        },
+        removeTrack() {
+          // Silent no-op for every track -> [A, B] stays corrupted!
+        }
+      }
+      room.addStream(noopRemoveAllStream)
+      let err3 = null
+      try {
+        await room.replaceStreamTrack(noopRemoveAllStream, tA3, tB3)
+      } catch (err) {
+        err3 = err
+      }
+      assert.ok(
+        err3 instanceof AggregateError,
+        'unrestorable silent no-op must throw AggregateError'
+      )
+      assert.match(err3.message, /all broadcast and targeted registrations.*cleared and detached/i)
+      await assert.rejects(
+        () => room.replaceStreamTrack(noopRemoveAllStream, tA3, tB3),
+        /Stream is not attached to this room/i
+      )
+    } finally {
+      room.leave()
+    }
+  })
+
+  it('createVoice() releases tracks and exits live when Room unregisters a corrupted stream on switchDevice(), while keeping previous mic live on normal rollback', async () => {
+    const origNavigatorDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+    const makeTrack = (id, deviceId) => {
+      const listeners = new Map()
+      return {
+        id,
+        kind: 'audio',
+        enabled: true,
+        stopCalls: 0,
+        getSettings: () => ({ deviceId }),
+        addEventListener(type, fn) {
+          const set = listeners.get(type) ?? new Set()
+          set.add(fn)
+          listeners.set(type, set)
+        },
+        removeEventListener(type, fn) {
+          listeners.get(type)?.delete(fn)
+        },
+        stop() {
+          this.stopCalls++
+        }
+      }
+    }
+
+    let getUserMediaImpl = async () => {
+      throw new Error('unconfigured')
+    }
+    const stubNavigator = {
+      mediaDevices: {
+        getUserMedia: (c) => getUserMediaImpl(c)
+      }
+    }
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      writable: true,
+      value: stubNavigator
+    })
+
+    const hub = createFakeWebRtcHub()
+    const bus = createPlaintextMemoryBus()
+
+    try {
+      // --- Outcome 1: Corrupted stream unregistered by Room during switchDevice() ---
+      const room1 = joinRoom('voice-corrupt-detach', {
+        password: 'voice-corrupt-secret',
+        RTCPeerConnection: hub.FakeRTCPeerConnection,
+        signaling: bus.signaling()
+      })
+      const voice1 = createVoice(room1, {
+        speakingDetection: false,
+        autoUnlock: false
+      })
+      try {
+        const t1 = makeTrack('v-corrupt-1', 'mic-1')
+        const t2 = makeTrack('v-corrupt-2', 'mic-2')
+        const t3 = makeTrack('v-healthy-3', 'mic-3')
+
+        const s1Tracks = [t1]
+        const brokenStream1 = {
+          id: 's-voice-broken-1',
+          getTracks: () => [...s1Tracks],
+          getAudioTracks: () => s1Tracks.filter((t) => t.kind === 'audio'),
+          addTrack(t) {
+            if (!s1Tracks.includes(t)) s1Tracks.push(t)
+          },
+          removeTrack() {
+            // Fails both swap removeTrack(t1) AND cleanup removeTrack(t2) -> Room unregisters stream!
+            throw new DOMException('Broken custom MediaStream.removeTrack()', 'OperationError')
+          }
+        }
+        const s2Tracks = [t2]
+        const stream2 = {
+          id: 's-voice-2',
+          getTracks: () => [...s2Tracks],
+          getAudioTracks: () => s2Tracks.filter((t) => t.kind === 'audio'),
+          addTrack: (t) => s2Tracks.push(t),
+          removeTrack: (t) => {
+            const i = s2Tracks.indexOf(t)
+            if (i >= 0) s2Tracks.splice(i, 1)
+          }
+        }
+        const s3Tracks = [t3]
+        const healthyStream3 = {
+          id: 's-voice-3',
+          getTracks: () => [...s3Tracks],
+          getAudioTracks: () => s3Tracks.filter((t) => t.kind === 'audio'),
+          addTrack: (t) => s3Tracks.push(t),
+          removeTrack: (t) => {
+            const i = s3Tracks.indexOf(t)
+            if (i >= 0) s3Tracks.splice(i, 1)
+          }
+        }
+
+        let callNum = 0
+        getUserMediaImpl = async () => {
+          callNum++
+          if (callNum === 1) return brokenStream1
+          if (callNum === 2) return stream2
+          return healthyStream3
+        }
+
+        assert.equal(await voice1.startMic(), 'live')
+        assert.equal(voice1.micStatus, 'live')
+
+        // switchDevice() triggers broken removeTrack() -> Room unregisters brokenStream1 ->
+        // voice1 MUST exit 'live'/'muted', report 'error', and stop BOTH captured tracks!
+        const statusAfterBrokenSwap = await voice1.switchDevice('mic-2')
+        assert.equal(statusAfterBrokenSwap, 'error')
+        assert.equal(voice1.micStatus, 'error')
+        assert.notEqual(voice1.micError, null)
+        assert.equal(t1.stopCalls, 1, 'original track must be stopped when Room unregisters stream')
+        assert.equal(t2.stopCalls, 1, 'aborted replacement track must be stopped')
+
+        // Confirm Room indeed unregistered brokenStream1
+        await assert.rejects(
+          () => room1.replaceStreamTrack(brokenStream1, t1, t3),
+          /Stream is not attached to this room/i
+        )
+
+        // Calling startMic() again MUST cleanly re-acquire and re-publish a fresh mic stream!
+        assert.equal(await voice1.startMic(), 'live')
+        assert.equal(voice1.micStatus, 'live')
+        assert.equal(voice1.micError, null)
+        assert.equal(t3.stopCalls, 0)
+      } finally {
+        voice1.close()
+        room1.leave()
+      }
+
+      // --- Outcome 2: Normal successful rollback (peer rejects replaceTrack; stream stays registered) ---
+      const bus2 = createPlaintextMemoryBus()
+      const senderPcs = []
+      class TrackedPC extends hub.FakeRTCPeerConnection {
+        constructor(cfg) {
+          super(cfg)
+          this._senders = []
+          senderPcs.push(this)
+        }
+        addTrack(track, stream) {
+          const s = super.addTrack(track, stream)
+          this._senders.push(s)
+          return s
+        }
+      }
+      const roomA = joinRoom('voice-normal-rollback', {
+        password: 'voice-normal-rb-secret',
+        RTCPeerConnection: TrackedPC,
+        signaling: bus2.signaling()
+      })
+      const roomB = joinRoom('voice-normal-rollback', {
+        password: 'voice-normal-rb-secret',
+        RTCPeerConnection: hub.FakeRTCPeerConnection,
+        signaling: bus2.signaling()
+      })
+      const voiceA = createVoice(roomA, {
+        speakingDetection: false,
+        autoUnlock: false
+      })
+      try {
+        await waitFor(() => roomA.peers.includes(roomB.id) && roomB.peers.includes(roomA.id))
+        const oldT = makeTrack('v-rb-old', 'mic-old')
+        const newT = makeTrack('v-rb-new', 'mic-new')
+        const makeHealthyStream = (id, tr) => {
+          const list = [tr]
+          return {
+            id,
+            getTracks: () => [...list],
+            getAudioTracks: () => list.filter((t) => t.kind === 'audio'),
+            addTrack(t) {
+              if (!list.includes(t)) list.push(t)
+            },
+            removeTrack(t) {
+              const i = list.indexOf(t)
+              if (i >= 0) list.splice(i, 1)
+            }
+          }
+        }
+        const sOld = makeHealthyStream('s-rb-old', oldT)
+        const sNew = makeHealthyStream('s-rb-new', newT)
+        let n = 0
+        getUserMediaImpl = async () => (++n === 1 ? sOld : sNew)
+
+        assert.equal(await voiceA.startMic(), 'live')
+        const activeSender = senderPcs.flatMap((pc) => pc._senders).find((s) => s.track === oldT)
+        assert.ok(activeSender)
+        activeSender.replaceTrack = async () => {
+          throw new DOMException('Peer rejected replaceTrack', 'InvalidModificationError')
+        }
+
+        // Normal rollback keeps sOld registered in roomA -> voiceA stays 'live' and does NOT stop oldT!
+        const statusAfterNormalRb = await voiceA.switchDevice('mic-new')
+        assert.equal(statusAfterNormalRb, 'live')
+        assert.equal(voiceA.micStatus, 'live')
+        assert.notEqual(voiceA.micError, null)
+        assert.equal(oldT.stopCalls, 0, 'original mic track must keep running on normal rollback')
+        assert.equal(newT.stopCalls, 1, 'aborted replacement track must be stopped')
+        assert.equal(activeSender.track, oldT, 'active sender must remain on original mic track')
+      } finally {
+        voiceA.close()
+        roomA.leave()
+        roomB.leave()
+      }
+    } finally {
+      if (origNavigatorDesc) {
+        Object.defineProperty(globalThis, 'navigator', origNavigatorDesc)
+      } else {
+        delete globalThis.navigator
+      }
     }
   })
 })

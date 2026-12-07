@@ -1,4 +1,4 @@
-import { isRoomClosed, type Room } from './room.js'
+import { isRoomClosed, isRoomStreamRegistered, type Room } from './room.js'
 import type { MicError, MicStatus, MicStopReason } from './voice.js'
 
 /** @internal */
@@ -226,7 +226,11 @@ export function createLocalMic(config: LocalMicConfig): LocalMic {
           // Ignore if room closed concurrently.
         }
       }
-      for (const track of stream.getTracks()) track.stop()
+      try {
+        for (const track of stream.getTracks()) track.stop()
+      } catch {
+        // Ignore broken custom MediaStream.getTracks() during teardown.
+      }
       changed = true
     }
     if (micStatus !== 'off') {
@@ -346,7 +350,11 @@ export function createLocalMic(config: LocalMicConfig): LocalMic {
       }
 
       if (closed || epoch !== micEpoch || isRoomClosed(room)) {
-        for (const track of stream.getTracks()) track.stop()
+        try {
+          for (const track of stream.getTracks()) track.stop()
+        } catch {
+          // Ignore broken custom MediaStream.getTracks() during teardown.
+        }
         if (!closed && epoch === micEpoch) {
           return failMic(Object.freeze({ code: 'room-closed', message: 'Room is closed' }))
         }
@@ -359,7 +367,11 @@ export function createLocalMic(config: LocalMicConfig): LocalMic {
           tag: streamTag
         })
       } catch {
-        for (const track of stream.getTracks()) track.stop()
+        try {
+          for (const track of stream.getTracks()) track.stop()
+        } catch {
+          // Ignore broken custom MediaStream.getTracks() during teardown.
+        }
         return failMic(Object.freeze({ code: 'room-closed', message: 'Room is closed' }))
       }
 
@@ -519,18 +531,60 @@ export function createLocalMic(config: LocalMicConfig): LocalMic {
           await room.replaceStreamTrack(targetStream, oldTrack, newTrack)
         } catch (err) {
           pendingSwapTracks.delete(newTrack)
-          if (!targetStream.getTracks().includes(oldTrack)) {
-            oldTrack.stop()
+          const stillRegistered = isRoomStreamRegistered(room, targetStream, targetPeer)
+          let hasOldTrack = false
+          let hasNewTrack = false
+          let hasAnyAudioTrack = false
+          try {
+            const tracksNow = targetStream.getTracks()
+            hasOldTrack = tracksNow.includes(oldTrack)
+            hasNewTrack = tracksNow.includes(newTrack)
+            hasAnyAudioTrack = targetStream.getAudioTracks().length > 0
+          } catch {
+            hasOldTrack = false
+            hasNewTrack = false
+            hasAnyAudioTrack = false
           }
-          newTrack.stop()
+
           if (!closed && epoch === micEpoch && localStream === targetStream) {
-            if (!targetStream.getAudioTracks().length) {
-              teardownLocalStream(true, 'ended')
+            if (!stillRegistered || !hasAnyAudioTrack) {
+              // Room unregistered the corrupted publication (or local stream lost its audio track):
+              // tear down local mic state, stop all captured tracks, and transition to 'error' so
+              // callers see the mic is no longer publishing and can call startMic() again cleanly.
+              teardownLocalStream(stillRegistered, null)
+              if (!hasOldTrack) {
+                try {
+                  oldTrack.stop()
+                } catch {}
+              }
+              if (!hasNewTrack) {
+                try {
+                  newTrack.stop()
+                } catch {}
+              }
+              failMic(classifyMicError(err))
             } else {
+              if (!hasOldTrack) {
+                try {
+                  oldTrack.stop()
+                } catch {}
+              }
+              try {
+                newTrack.stop()
+              } catch {}
               bindLocalTrackEnded(targetStream)
+              micError = classifyMicError(err)
+              onChange()
             }
-            micError = classifyMicError(err)
-            onChange()
+          } else {
+            if (!stillRegistered || !hasOldTrack) {
+              try {
+                oldTrack.stop()
+              } catch {}
+            }
+            try {
+              newTrack.stop()
+            } catch {}
           }
           resultStatus = closed ? 'off' : micStatus
           return

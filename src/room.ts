@@ -26,6 +26,7 @@ interface RoomInternals {
   isClosed(): boolean
   onClose(fn: () => void): () => void
   getRemoteStreams(): Array<[string, MediaStream, PeerStreamMeta]>
+  isLocalStreamRegistered(stream: MediaStream, to?: string): boolean
 }
 
 const roomInternals = new WeakMap<Room, RoomInternals>()
@@ -67,6 +68,12 @@ export function onRoomClose(room: Room, fn: () => void): () => void {
 /** @internal */
 export function getRoomRemoteStreams(room: Room): Array<[string, MediaStream, PeerStreamMeta]> {
   return roomInternals.get(room)?.getRemoteStreams() ?? []
+}
+
+/** @internal */
+export function isRoomStreamRegistered(room: Room, stream: MediaStream, to?: string): boolean {
+  const internal = roomInternals.get(room)
+  return internal ? internal.isLocalStreamRegistered(stream, to) : true
 }
 
 /** @internal */
@@ -1239,7 +1246,7 @@ export function joinRoom(name: string, options: RoomOptions): Room {
           if (outcome.streamDetached) {
             throw new AggregateError(
               [...failures, ...allRollbackErrors],
-              'Failed to replace media track and could not restore the local MediaStream; the stream was unregistered and detached from all peers — repair the stream and call addStream() to publish it again'
+              'Failed to replace media track and could not restore the local MediaStream; all broadcast and targeted registrations for this stream (and its tag) were cleared and detached from all peers — repair the stream and re-publish it with the original addStream() options (e.g. to/tag)'
             )
           }
           if (outcome.peerFailures.length > 0 && outcome.localFailures.length > 0) {
@@ -1307,8 +1314,15 @@ export function joinRoom(name: string, options: RoomOptions): Room {
             stream.addTrack(newTrack)
             addedNewTrack = true
           }
+          if (!stream.getTracks().includes(newTrack)) {
+            throw new Error('Local MediaStream.addTrack() did not add the replacement track')
+          }
           if (stream.getTracks().includes(oldTrack)) {
             stream.removeTrack(oldTrack)
+          }
+          const updatedTracks = stream.getTracks()
+          if (!updatedTracks.includes(newTrack) || updatedTracks.includes(oldTrack)) {
+            throw new Error('Local MediaStream did not apply the requested track replacement')
           }
         } catch (localErr) {
           const cleanupErrors: unknown[] = []
@@ -1478,6 +1492,12 @@ export function joinRoom(name: string, options: RoomOptions): Room {
         }
       }
       return out
+    },
+    isLocalStreamRegistered(stream, to) {
+      if (stopped) return false
+      return to === undefined
+        ? broadcastStreams.has(stream)
+        : (peerStreams.get(to)?.has(stream) ?? false)
     }
   })
 
