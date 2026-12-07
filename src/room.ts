@@ -990,6 +990,7 @@ export function joinRoom(name: string, options: RoomOptions): Room {
         throw new TypeError('Expected a MediaStream')
       const { to, tag } = parseStreamTarget(toOrOptions, true)
       if (to === self) return
+      if (stream.getTracks().length === 0) return
 
       const targetLinks: PeerLink[] = []
       if (to === undefined) {
@@ -1068,13 +1069,86 @@ export function joinRoom(name: string, options: RoomOptions): Room {
         throw new Error('Stream is not attached to this room')
       }
       if (oldTrack === newTrack) return
-      if (stream.getTracks().includes(oldTrack)) stream.removeTrack(oldTrack)
-      if (!stream.getTracks().includes(newTrack)) stream.addTrack(newTrack)
-      const ops: Promise<void>[] = []
-      for (const peer of peers.values()) {
-        if (peer.link) ops.push(peer.link.replaceTrack(stream, oldTrack, newTrack))
+
+      const hadOldInStream = stream.getTracks().includes(oldTrack)
+      const hadNewInStream = stream.getTracks().includes(newTrack)
+      const succeededLinks = new Set<PeerLink>()
+
+      const rollbackAll = async (restoreStream: boolean) => {
+        if (restoreStream) {
+          if (!hadNewInStream && stream.getTracks().includes(newTrack)) {
+            stream.removeTrack(newTrack)
+          }
+          if (hadOldInStream && !stream.getTracks().includes(oldTrack)) {
+            stream.addTrack(oldTrack)
+          }
+        }
+        if (succeededLinks.size > 0) {
+          await Promise.allSettled(
+            [...succeededLinks].map((link) =>
+              link.replaceTrack(stream, newTrack, oldTrack, { silentError: true })
+            )
+          )
+        }
       }
-      if (ops.length > 0) await Promise.all(ops)
+
+      const replaceOnLinks = async (links: readonly PeerLink[]): Promise<unknown[]> => {
+        if (links.length === 0) return []
+        const results = await Promise.allSettled(
+          links.map(async (link) => ({
+            link,
+            replaced: await link.replaceTrack(stream, oldTrack, newTrack)
+          }))
+        )
+        const failures: unknown[] = []
+        for (const res of results) {
+          if (res.status === 'fulfilled') {
+            if (res.value.replaced) succeededLinks.add(res.value.link)
+          } else {
+            failures.push(res.reason)
+          }
+        }
+        return failures
+      }
+
+      const initialLinks: PeerLink[] = []
+      for (const peer of peers.values()) {
+        if (peer.link) initialLinks.push(peer.link)
+      }
+
+      const initialFailures = await replaceOnLinks(initialLinks)
+      if (initialFailures.length > 0) {
+        await rollbackAll(false)
+        throw initialFailures.length === 1
+          ? initialFailures[0]
+          : new AggregateError(initialFailures, 'Failed to replace media track on multiple peers')
+      }
+
+      if (stopped) {
+        await rollbackAll(false)
+        throw new Error('Room is closed')
+      }
+      if (!isStreamRegistered(stream)) {
+        await rollbackAll(false)
+        throw new Error('Stream is not attached to this room')
+      }
+
+      // Update local MediaStream only after active peers succeeded; then reconcile any peer link
+      // that attached oldTrack while the initial replaceTrack() promises were in flight.
+      if (hadOldInStream && stream.getTracks().includes(oldTrack)) stream.removeTrack(oldTrack)
+      if (!stream.getTracks().includes(newTrack)) stream.addTrack(newTrack)
+
+      const lateLinks: PeerLink[] = []
+      for (const peer of peers.values()) {
+        if (peer.link && !succeededLinks.has(peer.link)) lateLinks.push(peer.link)
+      }
+      const lateFailures = await replaceOnLinks(lateLinks)
+      if (lateFailures.length > 0) {
+        await rollbackAll(true)
+        throw lateFailures.length === 1
+          ? lateFailures[0]
+          : new AggregateError(lateFailures, 'Failed to replace media track on multiple peers')
+      }
     },
     async getStats(peerId) {
       if (stopped || peerId === self) return null

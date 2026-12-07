@@ -1218,7 +1218,7 @@ test('real browser WebRTC: failed partial addStream() rolls back leaked audio tr
   await page.goto(origin)
   await page.addScriptTag({ content: library })
 
-  const requireVideoRtp = browserName !== 'webkit'
+  const requireVideoRtp = !(browserName === 'webkit' && process.platform === 'linux')
   const result = await page.evaluate(
     async ({ requireVideoRtp }) => {
       const waitFor = async (fn, ms = 15_000, label = 'condition') => {
@@ -1624,4 +1624,587 @@ test('real browser WebRTC: failed partial addStream() rolls back leaked audio tr
   expect(result.scenarioB.peer1InboundAudioBytes).toBe(0)
   expect(result.scenarioB.peer2InboundAudioBytes).toBe(0)
   expect(result.scenarioB.peer3ReceivedStreamCount).toBe(0)
+})
+
+test('real browser WebRTC: replaceStreamTrack() updates pre-ready open-room senders, succeeds on ready links, and rolls back atomically on partial multi-peer failure', async ({
+  context
+}) => {
+  const page = await context.newPage()
+  await page.goto(origin)
+  await page.addScriptTag({ content: library })
+
+  const result = await page.evaluate(async () => {
+    const waitFor = async (fn, ms = 15_000, label = 'condition') => {
+      const deadline = Date.now() + ms
+      while (Date.now() < deadline) {
+        if (await fn()) return
+        await new Promise((r) => setTimeout(r, 40))
+      }
+      throw new Error('Timed out waiting for ' + label)
+    }
+
+    const createMemorySignaling = ({ holdAnswers = false } = {}) => {
+      const members = new Map()
+      const heldAnswers = []
+      let answerGateOpen = !holdAnswers
+      const broadcast = () => {
+        const ids = [...members.keys()]
+        for (const [self, d] of members) d.roster(ids.filter((id) => id !== self))
+      }
+      return {
+        releaseAnswers() {
+          answerGateOpen = true
+          while (heldAnswers.length > 0) {
+            const [to, from, sig] = heldAnswers.shift()
+            members.get(to)?.receive(from, sig)
+          }
+        },
+        signaling: () => (d) => {
+          members.set(d.self, d)
+          queueMicrotask(() => {
+            if (!members.has(d.self)) return
+            d.status('online')
+            broadcast()
+          })
+          return {
+            trickle: true,
+            send(to, sig) {
+              if (!answerGateOpen && sig.kind === 'answer') {
+                heldAnswers.push([to, d.self, sig])
+                return true
+              }
+              members.get(to)?.receive(d.self, sig)
+              return true
+            },
+            close() {
+              members.delete(d.self)
+              broadcast()
+            }
+          }
+        }
+      }
+    }
+
+    const makeAudioTrack = (freq) => {
+      const audioCtx = new AudioContext()
+      void audioCtx.resume().catch(() => {})
+      const osc = audioCtx.createOscillator()
+      osc.frequency.value = freq
+      const dest = audioCtx.createMediaStreamDestination()
+      osc.connect(dest)
+      osc.start()
+      const track = dest.stream.getAudioTracks()[0]
+      return {
+        track,
+        stop: async () => {
+          track.stop()
+          try {
+            osc.stop()
+          } catch {}
+          await audioCtx.close().catch(() => {})
+        }
+      }
+    }
+
+    const sumInboundAudioBytes = async (pcs) => {
+      let total = 0
+      for (const pc of pcs) {
+        if (pc.connectionState === 'closed') continue
+        const report = await pc.getStats()
+        for (const stat of report.values()) {
+          if (
+            stat.type === 'inbound-rtp' &&
+            (stat.kind === 'audio' || stat.mediaType === 'audio')
+          ) {
+            total += stat.bytesReceived ?? 0
+          }
+        }
+      }
+      return total
+    }
+
+    const makeTracker = () => {
+      const pcs = []
+      class TrackedPC extends RTCPeerConnection {
+        constructor(cfg) {
+          super(cfg)
+          pcs.push(this)
+        }
+      }
+      return { pcs, RTCPeerConnection: TrackedPC }
+    }
+
+    // --- Case 1: Open room, replaceStreamTrack() BEFORE ready on initial offerer ---
+    const openBus = createMemorySignaling({ holdAnswers: true })
+    const openT1 = makeTracker()
+    const openT2 = makeTracker()
+    const openA = Meshpost.joinRoom('replace-open-preready', {
+      appId: 'replace-open',
+      signaling: openBus.signaling(),
+      RTCPeerConnection: openT1.RTCPeerConnection,
+      rtcConfig: { iceServers: [] }
+    })
+    const openB = Meshpost.joinRoom('replace-open-preready', {
+      appId: 'replace-open',
+      signaling: openBus.signaling(),
+      RTCPeerConnection: openT2.RTCPeerConnection,
+      rtcConfig: { iceServers: [] }
+    })
+    // Initial offerer is whichever room has the smaller UUID (self < peerId)
+    const offerer = openA.id < openB.id ? openA : openB
+    const answerer = openA.id < openB.id ? openB : openA
+    const offererTracker = openA.id < openB.id ? openT1 : openT2
+    const answererTracker = openA.id < openB.id ? openT2 : openT1
+
+    const openOld = makeAudioTrack(330)
+    const openNew = makeAudioTrack(550)
+    const openStream = new MediaStream([openOld.track])
+    const openRemoteStreams = []
+    answerer.onPeerStream((_p, s) => openRemoteStreams.push(s))
+
+    let case1
+    try {
+      // Attach stream on initial offerer before link finishes connecting
+      offerer.addStream(openStream)
+      await waitFor(
+        () =>
+          offererTracker.pcs.some((pc) =>
+            pc.getSenders().some((s) => s.track?.id === openOld.track.id)
+          ),
+        10_000,
+        'open-room initial offerer pre-ready addTrack(oldTrack)'
+      )
+      const readyBeforeReplace = offerer.peers.length > 0
+
+      let replacePromiseResolved = false
+      await offerer.replaceStreamTrack(openStream, openOld.track, openNew.track)
+      replacePromiseResolved = true
+
+      const senderTracksBeforeReady = offererTracker.pcs.flatMap((pc) =>
+        pc.getSenders().map((s) => s.track?.id ?? null)
+      )
+
+      openBus.releaseAnswers()
+      await waitFor(
+        () => offerer.peers.includes(answerer.id) && answerer.peers.includes(offerer.id),
+        15_000,
+        'open-room ready after pre-ready replaceStreamTrack'
+      )
+      await waitFor(
+        async () =>
+          openRemoteStreams.length > 0 && (await sumInboundAudioBytes(answererTracker.pcs)) > 0,
+        15_000,
+        'open-room receiver inbound audio RTP'
+      )
+
+      const senderTracksAfterReady = offererTracker.pcs.flatMap((pc) =>
+        pc.getSenders().map((s) => s.track?.id ?? null)
+      )
+      const openInboundAudioBytes = await sumInboundAudioBytes(answererTracker.pcs)
+      case1 = {
+        readyBeforeReplace,
+        replacePromiseResolved,
+        oldTrackId: openOld.track.id,
+        newTrackId: openNew.track.id,
+        oldTrackReadyState: openOld.track.readyState,
+        localStreamTrackIds: openStream.getTracks().map((t) => t.id),
+        senderTracksBeforeReady,
+        senderTracksAfterReady,
+        openRemoteAudioTracks: openRemoteStreams.flatMap((s) => s.getAudioTracks()).length,
+        openInboundAudioBytes
+      }
+    } finally {
+      openA.leave()
+      openB.leave()
+      await openOld.stop()
+      await openNew.stop()
+    }
+
+    // --- Case 2 & 3: Protected room with 2 peers (successful replace + partial failure rollback) ---
+    const protBus = createMemorySignaling()
+    const secret = Meshpost.generateRoomSecret()
+    const senderTracker = makeTracker()
+    const peer1Tracker = makeTracker()
+    const peer2Tracker = makeTracker()
+
+    const sender = Meshpost.joinRoom('replace-protected', {
+      appId: 'replace-prot',
+      password: secret,
+      signaling: protBus.signaling(),
+      RTCPeerConnection: senderTracker.RTCPeerConnection,
+      rtcConfig: { iceServers: [] }
+    })
+    const peer1 = Meshpost.joinRoom('replace-protected', {
+      appId: 'replace-prot',
+      password: secret,
+      signaling: protBus.signaling(),
+      RTCPeerConnection: peer1Tracker.RTCPeerConnection,
+      rtcConfig: { iceServers: [] }
+    })
+    const peer2 = Meshpost.joinRoom('replace-protected', {
+      appId: 'replace-prot',
+      password: secret,
+      signaling: protBus.signaling(),
+      RTCPeerConnection: peer2Tracker.RTCPeerConnection,
+      rtcConfig: { iceServers: [] }
+    })
+
+    const peer1Streams = []
+    const peer2Streams = []
+    const senderErrors = []
+    peer1.onPeerStream((_p, s) => peer1Streams.push(s))
+    peer2.onPeerStream((_p, s) => peer2Streams.push(s))
+    sender.onError((e) => senderErrors.push(e.code))
+
+    const t1 = makeAudioTrack(440)
+    const t2 = makeAudioTrack(660)
+    const t3 = makeAudioTrack(880)
+    const sharedStream = new MediaStream([t1.track])
+
+    try {
+      await waitFor(
+        () =>
+          sender.peers.includes(peer1.id) &&
+          sender.peers.includes(peer2.id) &&
+          peer1.peers.includes(sender.id) &&
+          peer2.peers.includes(sender.id),
+        15_000,
+        'protected 3-peer connect'
+      )
+
+      sender.addStream(sharedStream)
+      await waitFor(
+        async () =>
+          peer1Streams.length > 0 &&
+          peer2Streams.length > 0 &&
+          (await sumInboundAudioBytes(peer1Tracker.pcs)) > 0 &&
+          (await sumInboundAudioBytes(peer2Tracker.pcs)) > 0,
+        15_000,
+        'protected initial audio RTP on both peers'
+      )
+
+      // Case 2: Successful replaceStreamTrack(t1 -> t2) across both ready peers
+      const p1BytesBeforeSuccess = await sumInboundAudioBytes(peer1Tracker.pcs)
+      const p2BytesBeforeSuccess = await sumInboundAudioBytes(peer2Tracker.pcs)
+      let successPromiseResolved = false
+      await sender.replaceStreamTrack(sharedStream, t1.track, t2.track)
+      successPromiseResolved = true
+
+      const senderTracksAfterSuccess = senderTracker.pcs
+        .filter((pc) => pc.connectionState !== 'closed')
+        .flatMap((pc) => pc.getSenders().map((s) => s.track?.id ?? null))
+
+      await waitFor(
+        async () =>
+          (await sumInboundAudioBytes(peer1Tracker.pcs)) > p1BytesBeforeSuccess &&
+          (await sumInboundAudioBytes(peer2Tracker.pcs)) > p2BytesBeforeSuccess,
+        10_000,
+        'audio RTP continuing after successful replaceStreamTrack'
+      )
+      const p1BytesAfterSuccess = await sumInboundAudioBytes(peer1Tracker.pcs)
+      const p2BytesAfterSuccess = await sumInboundAudioBytes(peer2Tracker.pcs)
+
+      const case2 = {
+        successPromiseResolved,
+        oldTrackId: t1.track.id,
+        newTrackId: t2.track.id,
+        oldTrackReadyState: t1.track.readyState,
+        localStreamTrackIds: sharedStream.getTracks().map((t) => t.id),
+        senderTracksAfterSuccess,
+        p1BytesBeforeSuccess,
+        p1BytesAfterSuccess,
+        p2BytesBeforeSuccess,
+        p2BytesAfterSuccess
+      }
+
+      // Case 3: Partial failure with 2 peers — 1st peer succeeds, 2nd peer rejects with InvalidModificationError
+      const activeSenders = senderTracker.pcs
+        .filter((pc) => pc.connectionState !== 'closed')
+        .flatMap((pc) => pc.getSenders().filter((s) => s.track?.id === t2.track.id))
+      if (activeSenders.length !== 2) {
+        throw new Error('Expected exactly 2 active audio senders, got ' + activeSenders.length)
+      }
+      const failingSender = activeSenders[1]
+      const origReplaceTrack = failingSender.replaceTrack.bind(failingSender)
+      let failOnce = true
+      failingSender.replaceTrack = async (nextTrack) => {
+        if (failOnce && nextTrack === t3.track) {
+          failOnce = false
+          throw new DOMException(
+            'Simulated sender replaceTrack failure',
+            'InvalidModificationError'
+          )
+        }
+        return origReplaceTrack(nextTrack)
+      }
+
+      let partialErrorName = null
+      try {
+        await sender.replaceStreamTrack(sharedStream, t2.track, t3.track)
+      } catch (err) {
+        partialErrorName = err?.name ?? String(err)
+      }
+
+      const senderTracksAfterPartialFailure = activeSenders.map((s) => s.track?.id ?? null)
+      const p1BytesBeforeCheck = await sumInboundAudioBytes(peer1Tracker.pcs)
+      const p2BytesBeforeCheck = await sumInboundAudioBytes(peer2Tracker.pcs)
+      await waitFor(
+        async () =>
+          (await sumInboundAudioBytes(peer1Tracker.pcs)) > p1BytesBeforeCheck &&
+          (await sumInboundAudioBytes(peer2Tracker.pcs)) > p2BytesBeforeCheck,
+        10_000,
+        'rolled-back audio RTP continuing on both peers'
+      )
+      const p1BytesAfterRollback = await sumInboundAudioBytes(peer1Tracker.pcs)
+      const p2BytesAfterRollback = await sumInboundAudioBytes(peer2Tracker.pcs)
+
+      const case3 = {
+        partialErrorName,
+        mediaErrorEmitted: senderErrors.includes('media-error'),
+        expectedKeptTrackId: t2.track.id,
+        rejectedNewTrackId: t3.track.id,
+        oldTrackReadyState: t2.track.readyState,
+        newTrackReadyState: t3.track.readyState,
+        localStreamTrackIds: sharedStream.getTracks().map((t) => t.id),
+        senderTracksAfterPartialFailure,
+        p1BytesBeforeCheck,
+        p1BytesAfterRollback,
+        p2BytesBeforeCheck,
+        p2BytesAfterRollback
+      }
+
+      return { case1, case2, case3 }
+    } finally {
+      sender.leave()
+      peer1.leave()
+      peer2.leave()
+      await t1.stop()
+      await t2.stop()
+      await t3.stop()
+    }
+  })
+
+  // Case 1: open room pre-ready replaceStreamTrack
+  expect(result.case1.readyBeforeReplace).toBe(false)
+  expect(result.case1.replacePromiseResolved).toBe(true)
+  expect(result.case1.oldTrackReadyState).toBe('live')
+  expect(result.case1.localStreamTrackIds).toEqual([result.case1.newTrackId])
+  expect(result.case1.senderTracksBeforeReady).toContain(result.case1.newTrackId)
+  expect(result.case1.senderTracksBeforeReady).not.toContain(result.case1.oldTrackId)
+  expect(result.case1.senderTracksAfterReady).toContain(result.case1.newTrackId)
+  expect(result.case1.senderTracksAfterReady).not.toContain(result.case1.oldTrackId)
+  expect(result.case1.openRemoteAudioTracks).toBeGreaterThanOrEqual(1)
+  expect(result.case1.openInboundAudioBytes).toBeGreaterThan(0)
+
+  // Case 2: protected room successful replaceStreamTrack
+  expect(result.case2.successPromiseResolved).toBe(true)
+  expect(result.case2.oldTrackReadyState).toBe('live')
+  expect(result.case2.localStreamTrackIds).toEqual([result.case2.newTrackId])
+  expect(result.case2.senderTracksAfterSuccess).toEqual([
+    result.case2.newTrackId,
+    result.case2.newTrackId
+  ])
+  expect(result.case2.p1BytesAfterSuccess).toBeGreaterThan(result.case2.p1BytesBeforeSuccess)
+  expect(result.case2.p2BytesAfterSuccess).toBeGreaterThan(result.case2.p2BytesBeforeSuccess)
+
+  // Case 3: protected room partial failure with 2 peers rolls back cleanly and rejects
+  expect(result.case3.partialErrorName).toBe('InvalidModificationError')
+  expect(result.case3.mediaErrorEmitted).toBe(true)
+  expect(result.case3.oldTrackReadyState).toBe('live')
+  expect(result.case3.newTrackReadyState).toBe('live')
+  expect(result.case3.localStreamTrackIds).toEqual([result.case3.expectedKeptTrackId])
+  expect(result.case3.senderTracksAfterPartialFailure).toEqual([
+    result.case3.expectedKeptTrackId,
+    result.case3.expectedKeptTrackId
+  ])
+  expect(result.case3.p1BytesAfterRollback).toBeGreaterThan(result.case3.p1BytesBeforeCheck)
+  expect(result.case3.p2BytesAfterRollback).toBeGreaterThan(result.case3.p2BytesBeforeCheck)
+})
+
+test('real browser WebRTC: addStream() ignores empty MediaStreams for both broadcast and targeted peers (with positive explicit addStream control)', async ({
+  context
+}) => {
+  const page = await context.newPage()
+  await page.goto(origin)
+  await page.addScriptTag({ content: library })
+
+  const result = await page.evaluate(async () => {
+    const waitFor = async (fn, ms = 15_000, label = 'condition') => {
+      const deadline = Date.now() + ms
+      while (Date.now() < deadline) {
+        if (await fn()) return
+        await new Promise((r) => setTimeout(r, 40))
+      }
+      throw new Error('Timed out waiting for ' + label)
+    }
+
+    const members = new Map()
+    let discoveryOpen = false
+    const broadcast = () => {
+      if (!discoveryOpen) return
+      const ids = [...members.keys()]
+      for (const [self, d] of members) d.roster(ids.filter((id) => id !== self))
+    }
+    const sig = () => (d) => {
+      members.set(d.self, d)
+      queueMicrotask(() => {
+        if (!members.has(d.self)) return
+        d.status('online')
+        broadcast()
+      })
+      return {
+        trickle: true,
+        send(to, s) {
+          members.get(to)?.receive(d.self, s)
+          return true
+        },
+        close() {
+          members.delete(d.self)
+          broadcast()
+        }
+      }
+    }
+
+    const makeAudioTrack = (freq) => {
+      const audioCtx = new AudioContext()
+      void audioCtx.resume().catch(() => {})
+      const osc = audioCtx.createOscillator()
+      osc.frequency.value = freq
+      const dest = audioCtx.createMediaStreamDestination()
+      osc.connect(dest)
+      osc.start()
+      const track = dest.stream.getAudioTracks()[0]
+      return {
+        track,
+        stop: async () => {
+          track.stop()
+          try {
+            osc.stop()
+          } catch {}
+          await audioCtx.close().catch(() => {})
+        }
+      }
+    }
+
+    const sumInboundAudioBytes = async (pcs) => {
+      let total = 0
+      for (const pc of pcs) {
+        if (pc.connectionState === 'closed') continue
+        const report = await pc.getStats()
+        for (const stat of report.values()) {
+          if (
+            stat.type === 'inbound-rtp' &&
+            (stat.kind === 'audio' || stat.mediaType === 'audio')
+          ) {
+            total += stat.bytesReceived ?? 0
+          }
+        }
+      }
+      return total
+    }
+
+    const makeTracker = () => {
+      const pcs = []
+      class TrackedPC extends RTCPeerConnection {
+        constructor(cfg) {
+          super(cfg)
+          pcs.push(this)
+        }
+      }
+      return { pcs, RTCPeerConnection: TrackedPC }
+    }
+
+    const secret = Meshpost.generateRoomSecret()
+    const senderTracker = makeTracker()
+    const lateTracker = makeTracker()
+    const sender = Meshpost.joinRoom('empty-stream-room', {
+      appId: 'empty-stream-app',
+      password: secret,
+      signaling: sig(),
+      RTCPeerConnection: senderTracker.RTCPeerConnection,
+      rtcConfig: { iceServers: [] }
+    })
+    const latePeer = Meshpost.joinRoom('empty-stream-room', {
+      appId: 'empty-stream-app',
+      password: secret,
+      signaling: sig(),
+      RTCPeerConnection: lateTracker.RTCPeerConnection,
+      rtcConfig: { iceServers: [] }
+    })
+
+    const lateStreams = []
+    latePeer.onPeerStream((_p, s) => lateStreams.push(s))
+
+    const aBroadcast = makeAudioTrack(440)
+    const aTargeted = makeAudioTrack(660)
+    const emptyBroadcast = new MediaStream()
+    const emptyTargeted = new MediaStream()
+
+    try {
+      // 1. Register both empty streams (broadcast & targeted to latePeer.id) BEFORE tracks exist
+      sender.addStream(emptyBroadcast, { tag: 'empty-b' })
+      sender.addStream(emptyTargeted, { to: latePeer.id, tag: 'empty-t' })
+
+      // 2. Later mutate both streams via native MediaStream.addTrack() WITHOUT calling room.addStream() again
+      emptyBroadcast.addTrack(aBroadcast.track)
+      emptyTargeted.addTrack(aTargeted.track)
+
+      // 3. Now let latePeer discover and connect to sender
+      discoveryOpen = true
+      broadcast()
+      await waitFor(
+        () => sender.peers.includes(latePeer.id) && latePeer.peers.includes(sender.id),
+        15_000,
+        'latePeer connect'
+      )
+
+      await new Promise((r) => setTimeout(r, 800))
+      const senderTracksAfterLateJoin = senderTracker.pcs.flatMap((pc) =>
+        pc
+          .getSenders()
+          .map((s) => s.track?.id)
+          .filter(Boolean)
+      )
+      const lateStreamsBeforeExplicitAdd = lateStreams.length
+      const lateAudioBytesBeforeExplicitAdd = await sumInboundAudioBytes(lateTracker.pcs)
+
+      // 4. Positive control: explicit room.addStream() AFTER track is present MUST transmit audio
+      sender.addStream(emptyBroadcast, { tag: 'explicit-b' })
+      await waitFor(
+        async () =>
+          lateStreams.some((s) => s.id === emptyBroadcast.id) &&
+          (await sumInboundAudioBytes(lateTracker.pcs)) > 0,
+        15_000,
+        'positive control explicit addStream audio RTP'
+      )
+      const senderTracksAfterExplicitAdd = senderTracker.pcs.flatMap((pc) =>
+        pc
+          .getSenders()
+          .map((s) => s.track?.id)
+          .filter(Boolean)
+      )
+      const lateAudioBytesAfterExplicitAdd = await sumInboundAudioBytes(lateTracker.pcs)
+
+      return {
+        broadcastTrackId: aBroadcast.track.id,
+        targetedTrackId: aTargeted.track.id,
+        senderTracksAfterLateJoin,
+        lateStreamsBeforeExplicitAdd,
+        lateAudioBytesBeforeExplicitAdd,
+        senderTracksAfterExplicitAdd,
+        lateAudioBytesAfterExplicitAdd
+      }
+    } finally {
+      sender.leave()
+      latePeer.leave()
+      await aBroadcast.stop()
+      await aTargeted.stop()
+    }
+  })
+
+  expect(result.senderTracksAfterLateJoin).toEqual([])
+  expect(result.lateStreamsBeforeExplicitAdd).toBe(0)
+  expect(result.lateAudioBytesBeforeExplicitAdd).toBe(0)
+  expect(result.senderTracksAfterExplicitAdd).toEqual([result.broadcastTrackId])
+  expect(result.lateAudioBytesAfterExplicitAdd).toBeGreaterThan(0)
 })

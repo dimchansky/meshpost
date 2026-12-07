@@ -267,6 +267,56 @@ describe('LocalMic: fallback, coalescing, iOS audioSession, and switchDevice rac
     assert.equal(mic.stopReason, null)
     mic.close(false)
   })
+
+  it('does not confirm switchDevice or stop old track when room.replaceStreamTrack() rejects', async () => {
+    const { room } = makeRoomWithMedia()
+    const t0 = makeFakeTrack('t0', 'mic-0')
+    const tNew = makeFakeTrack('t-new', 'mic-new')
+    const analyserRebinds = []
+
+    room.replaceStreamTrack = async () => {
+      throw new DOMException('Simulated replaceTrack failure', 'InvalidModificationError')
+    }
+
+    const mic = createLocalMic({
+      room,
+      baseConstraints: defaultAudioConstraints,
+      initialDeviceId: 'mic-0',
+      initialDeviceExact: true,
+      fallbackToDefaultOnNotFound: false,
+      targetPeer: undefined,
+      streamTag: 'voice',
+      audio: {
+        async getUserMedia(c) {
+          const id = c.audio?.deviceId?.exact
+          if (id === 'mic-new') return makeFakeStream('s-new', tNew)
+          return makeFakeStream('s-0', t0)
+        },
+        getAudioSession: () => null
+      },
+      onLocalStream(_stream, opts) {
+        analyserRebinds.push(opts)
+      },
+      onChange() {}
+    })
+
+    assert.equal(await mic.startMic(), 'live')
+    assert.equal(mic.deviceId, 'mic-0')
+    const rebindsBefore = analyserRebinds.length
+
+    const statusAfterFail = await mic.switchDevice('mic-new')
+    assert.equal(statusAfterFail, 'live')
+    assert.equal(mic.deviceId, 'mic-0', 'deviceId must remain on previous working device')
+    assert.ok(mic.error !== null, 'micError must be populated on failed replaceStreamTrack')
+    assert.equal(t0.stopped, false, 'old track must stay live when replaceStreamTrack rolled back')
+    assert.equal(
+      tNew.stopped,
+      true,
+      'unused new track must be stopped when replaceStreamTrack fails'
+    )
+    assert.equal(analyserRebinds.length, rebindsBefore, 'analyser must not rebind to failed track')
+    mic.close(false)
+  })
 })
 
 describe('RemoteAudio: tag filtering, autoplay unlock, per-peer mixer, and speaking meter', () => {

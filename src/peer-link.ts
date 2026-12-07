@@ -216,8 +216,9 @@ export interface PeerLink {
   replaceTrack(
     stream: MediaStream,
     oldTrack: MediaStreamTrack,
-    newTrack: MediaStreamTrack
-  ): Promise<void>
+    newTrack: MediaStreamTrack,
+    options?: { readonly silentError?: boolean }
+  ): Promise<boolean>
   getRemoteStreams(): Array<[MediaStream, PeerStreamMeta]>
   close(options?: {
     readonly flushLeave?: boolean
@@ -1476,19 +1477,22 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
       if (!closed && ready) enqueueRenegotiate()
     },
     reconcileStreams,
-    async replaceTrack(stream, oldTrack, newTrack) {
+    async replaceTrack(stream, oldTrack, newTrack, options) {
       const senderList = senders.get(stream)
-      if (closed || !ready || !authVerified || !senderList) return
+      if (closed || (requirePeerAuth && !authVerified) || !senderList) return false
       let targetSender = senderList.find((s) => s.track === oldTrack)
-      if (!targetSender) {
+      if (!targetSender && !senderList.some((s) => s.track === newTrack)) {
         const sameKind = senderList.filter((s) => s.track?.kind === newTrack.kind)
         if (sameKind.length === 1) targetSender = sameKind[0]
       }
-      if (!targetSender) return
+      if (!targetSender) return false
       try {
         await targetSender.replaceTrack(newTrack)
-      } catch {
-        if (!closed && ready) onMediaError('Failed to replace media track')
+        return !closed
+      } catch (error) {
+        if (closed) return false
+        if (!options?.silentError && ready) onMediaError('Failed to replace media track')
+        throw error
       }
     },
     getRemoteStreams() {

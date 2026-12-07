@@ -734,7 +734,13 @@ async function runActiveMitm(mode) {
   let splicedAnswerDelivered = false
   let distinctCertsVerified = false
 
+  let workerExited = false
+  let workerExitCode = null
   worker.on('error', (err) => setupErrors.push('worker: ' + String(err)))
+  worker.once('exit', (code) => {
+    workerExited = true
+    workerExitCode = code
+  })
 
   const honestDtlsEvents = []
   const honestPcs = []
@@ -790,19 +796,52 @@ async function runActiveMitm(mode) {
     }
   }
 
-  const workerRpc = (payload, expectType) =>
+  const workerRpc = (payload, expectType, timeoutMs = 4000) =>
     new Promise((resolvePromise, rejectPromise) => {
+      if (workerExited) {
+        rejectPromise(new Error('MitM worker already exited (' + workerExitCode + ')'))
+        return
+      }
+      let settled = false
+      const cleanup = () => {
+        clearTimeout(timer)
+        worker.off('message', onMsg)
+        worker.off('error', onErr)
+        worker.off('exit', onExit)
+      }
+      const finish = (fn, value) => {
+        if (settled) return
+        settled = true
+        cleanup()
+        fn(value)
+      }
       const onMsg = (m) => {
         if (m.type === 'error') {
-          worker.off('message', onMsg)
-          rejectPromise(new Error(m.message))
+          finish(rejectPromise, new Error(m.message))
         } else if (m.type === expectType) {
-          worker.off('message', onMsg)
-          resolvePromise(m)
+          finish(resolvePromise, m)
         }
       }
+      const onErr = (err) => {
+        finish(rejectPromise, err instanceof Error ? err : new Error(String(err)))
+      }
+      const onExit = (code) => {
+        finish(rejectPromise, new Error('MitM worker exited (' + code + ') while waiting for ' + expectType))
+      }
+      const timer = setTimeout(() => {
+        finish(
+          rejectPromise,
+          new Error('Timed out after ' + timeoutMs + 'ms waiting for worker response ' + expectType)
+        )
+      }, Math.max(1, timeoutMs))
       worker.on('message', onMsg)
-      worker.postMessage(payload)
+      worker.on('error', onErr)
+      worker.on('exit', onExit)
+      try {
+        worker.postMessage(payload)
+      } catch (err) {
+        finish(rejectPromise, err instanceof Error ? err : new Error(String(err)))
+      }
     })
 
   const broadcast = () => {
@@ -900,7 +939,9 @@ async function runActiveMitm(mode) {
     while (Date.now() < deadline) {
       if (setupErrors.length > 0) break
       if (splicedOfferDelivered && splicedAnswerDelivered) {
-        summary = await workerRpc({ type: 'summary' }, 'summary-res')
+        const remaining = deadline - Date.now()
+        if (remaining <= 0) break
+        summary = await workerRpc({ type: 'summary' }, 'summary-res', remaining)
         if (mode === 'spoof-both') {
           const fpFailures = honestPcs.filter((p) => p.fingerprintFailure).length
           const dtlsFailures = honestPcs.filter((p) => p.dtlsFailed).length
@@ -935,7 +976,7 @@ async function runActiveMitm(mode) {
 
     // Brief settle window so any delayed leakage or unexpected channel open surfaces cleanly.
     await new Promise((r) => setTimeout(r, 200))
-    summary = await workerRpc({ type: 'summary' }, 'summary-res')
+    summary = await workerRpc({ type: 'summary' }, 'summary-res', 2000)
 
     assert.deepEqual(setupErrors, [], 'MitM (' + mode + ') setup must have zero errors')
     assert.equal(splicedOfferDelivered, true, 'MitM (' + mode + ') must deliver spliced offer')

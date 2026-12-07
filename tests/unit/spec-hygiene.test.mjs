@@ -247,6 +247,24 @@ describe('examples/headless-bot.mjs CLI validation', () => {
       )
       assert.match(resNewerPre.stderr, /WERIFT_VERSION=0\.29\.4-rc\.1/)
 
+      // 4b. Non-literal variants (0.29.3+custom build metadata & 00.29.3 leading zero) -> refused
+      for (const nonLiteral of ['0.29.3+custom', '00.29.3']) {
+        const resNonLit = runProtectedWithFakeWerift(
+          JSON.stringify({
+            name: 'werift',
+            version: nonLiteral,
+            exports: { '.': './lib/index.mjs' }
+          })
+        )
+        assert.equal(resNonLit.status, 1, `Expected ${nonLiteral} to be refused in protected mode`)
+        assert.match(
+          resNonLit.stderr,
+          new RegExp(
+            `Refusing protected room with unverified werift@${nonLiteral.replace(/[.+]/g, '\\$&')}`
+          )
+        )
+      }
+
       // 5. Corrupt/unreadable package.json metadata -> distinct error (NOT "Missing peer dependency")
       const resBadMeta = runProtectedWithFakeWerift(
         JSON.stringify({ name: 'werift', exports: { '.': './lib/index.mjs' } })
@@ -301,7 +319,7 @@ describe('examples/headless-bot.mjs CLI validation', () => {
         })
       }
 
-      for (const ver of ['0.22.2', '0.29.4', '0.29.4-rc.1']) {
+      for (const ver of ['0.22.2', '0.29.4', '0.29.4-rc.1', '0.29.3+custom', '00.29.3']) {
         const out = await runOpenWithFakeWerift(ver)
         assert.equal(
           out.code,

@@ -43,11 +43,18 @@ Specify exactly ONE authentication source:
   --help, -h                Show this help`
 
 /**
- * Classifies a semver string relative to the minimum verified version `0.29.3`.
- * Prereleases of `0.29.3` (e.g. `0.29.3-alpha.1`) are strictly `< 0.29.3` per SemVer 2.0.0.
+ * Classifies a semver string relative to the exact verified version `0.29.3`.
+ * Only the exact literal `'0.29.3'` is classified as `'verified'` (leading zeros such as
+ * `'00.29.3'` are `'invalid'` per SemVer 2.0.0, and build metadata such as `'0.29.3+custom'`
+ * is `'unverified-build'`). Prereleases of `0.29.3` (e.g. `0.29.3-alpha.1`) are `< 0.29.3`.
  */
 function classifyWeriftVersion(version) {
-  const m = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(String(version))
+  const str = String(version)
+  if (str === verifiedWeriftVersion) return 'verified'
+  const m =
+    /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z.-]+))?(?:\+([0-9A-Za-z.-]+))?$/.exec(
+      str
+    )
   if (!m) return 'invalid'
   const nums = [Number(m[1]), Number(m[2]), Number(m[3])]
   const prerelease = m[4] ?? null
@@ -56,7 +63,7 @@ function classifyWeriftVersion(version) {
     if (nums[i] > minVerifiedWerift[i]) return prerelease ? 'newer-prerelease' : 'newer'
   }
   if (prerelease) return 'older'
-  return 'verified'
+  return 'unverified-build'
 }
 
 /**
@@ -229,7 +236,7 @@ try {
   installedVersion = null
 }
 const versionStatus = installedVersion ? classifyWeriftVersion(installedVersion) : 'missing'
-const isVerifiedWerift = versionStatus === 'verified'
+const isVerifiedWerift = installedVersion === verifiedWeriftVersion
 
 if (password !== undefined) {
   if (!installedVersion) {

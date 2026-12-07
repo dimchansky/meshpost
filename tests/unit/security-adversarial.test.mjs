@@ -2505,4 +2505,65 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
       peer2.leave()
     }
   })
+
+  it('ignores empty MediaStreams in addStream() for broadcast and targeted peers until explicitly re-added with tracks', async () => {
+    const hub = createFakeWebRtcHub()
+    const bus = createPlaintextMemoryBus()
+    const secret = 'empty-stream-unit-secret'
+    const sender = joinRoom('empty-unit-room', {
+      password: secret,
+      RTCPeerConnection: hub.FakeRTCPeerConnection,
+      signaling: bus.signaling()
+    })
+    const latePeerId = '99999999-0000-4000-8000-000000000099'
+    const emptyBroadcast = makeFakeStream('empty-b', 'audio')
+    emptyBroadcast.removeTrack(emptyBroadcast.getTracks()[0])
+    const emptyTargeted = makeFakeStream('empty-t', 'audio')
+    emptyTargeted.removeTrack(emptyTargeted.getTracks()[0])
+
+    try {
+      assert.equal(emptyBroadcast.getTracks().length, 0)
+      assert.equal(emptyTargeted.getTracks().length, 0)
+
+      sender.addStream(emptyBroadcast, { tag: 'b' })
+      sender.addStream(emptyTargeted, { to: latePeerId, tag: 't' })
+
+      // Mutate empty streams after ignored addStream() calls
+      emptyBroadcast.addTrack({ id: 't-late-b', kind: 'audio', stop() {} })
+      emptyTargeted.addTrack({ id: 't-late-t', kind: 'audio', stop() {} })
+
+      // Calling replaceStreamTrack on an ignored empty stream must reject as not attached
+      await assert.rejects(
+        () =>
+          sender.replaceStreamTrack(emptyBroadcast, emptyBroadcast.getTracks()[0], {
+            id: 't-other',
+            kind: 'audio',
+            stop() {}
+          }),
+        /Stream is not attached to this room/
+      )
+
+      const peer2 = joinRoom('empty-unit-room', {
+        password: secret,
+        RTCPeerConnection: hub.FakeRTCPeerConnection,
+        signaling: bus.signaling()
+      })
+      try {
+        await waitFor(() => sender.peers.includes(peer2.id) && peer2.peers.includes(sender.id))
+        await new Promise((r) => setTimeout(r, 40))
+        // Zero addTrack calls on any connected PC because empty streams were never registered
+        const totalAddTrack = [...hub.allPcs].reduce((n, pc) => n + pc.addTrackCalls, 0)
+        assert.equal(totalAddTrack, 0)
+
+        // Positive control: explicit addStream() after track is present attaches cleanly
+        sender.addStream(emptyBroadcast, { tag: 'b-explicit' })
+        const totalAfterExplicit = [...hub.allPcs].reduce((n, pc) => n + pc.addTrackCalls, 0)
+        assert.equal(totalAfterExplicit, 1)
+      } finally {
+        peer2.leave()
+      }
+    } finally {
+      sender.leave()
+    }
+  })
 })
