@@ -317,11 +317,17 @@ test('real coturn TURN relay E2E: relay-only ICE, post-auth data & audio RTP, ra
         const liveStats = await inspectStats()
         const channelStillOpenDuringProbe = ch1.readyState === 'open'
 
-        // Now send valid-format auth-init + syntactically valid 43-char forged MAC auth-proof
-        ch1.send('meshpost/2/auth-init:{"v":2,"n":"AAAAAAAAAAAAAAAAAAAAAA"}')
-        ch1.send(
-          'meshpost/2/auth-proof:{"v":2,"mac":"BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"}'
-        )
+        // Now send canonical 16-byte base64url auth-init + canonical 32-byte forged MAC auth-proof
+        // so Victim executes real WebCrypto subtle.verify('HMAC', ...) and emits "verification failed".
+        const toB64Url = (bytes) =>
+          btoa(String.fromCharCode(...bytes))
+            .replace(/\+/g, '-')
+            .replace(/\//g, '_')
+            .replace(/=+$/, '')
+        const fakeNonce = toB64Url(new Uint8Array(16).fill(0x11))
+        const forgedMac = toB64Url(new Uint8Array(32).fill(0x42))
+        ch1.send(`meshpost/2/auth-init:${JSON.stringify({ v: 2, n: fakeNonce })}`)
+        ch1.send(`meshpost/2/auth-proof:${JSON.stringify({ v: 2, mac: forgedMac })}`)
 
         // Wait for Victim to emit `auth-failed` and tear down
         const deadline = Date.now() + 8_000
