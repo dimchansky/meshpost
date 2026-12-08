@@ -274,13 +274,13 @@ export function createLocalMic(config: LocalMicConfig): LocalMic {
     }
   }
 
-  function failMic(error: MicError): 'error' {
+  function failMic(error: MicError): MicStatus {
     restoreAudioSession()
     micStatus = 'error'
     micError = error
     micStopReason = null
     onChange()
-    return 'error'
+    return closed ? 'off' : micStatus
   }
 
   function applySoftMute(muted: boolean): void {
@@ -330,20 +330,34 @@ export function createLocalMic(config: LocalMicConfig): LocalMic {
     micStatus = 'requesting'
     micError = null
     micStopReason = null
-    onChange()
-    if (closed || epoch !== micEpoch) return Promise.resolve('off')
-
     switchAudioSessionForMic()
 
-    const promise = (async (): Promise<MicStatus> => {
+    let initialGum: Promise<MediaStream>
+    try {
+      initialGum = Promise.resolve(
+        getUserMedia({
+          audio: buildConstraints(requestedDeviceId, requestedDeviceExact)
+        })
+      )
+    } catch (err) {
+      initialGum = Promise.reject(err)
+    }
+
+    let promise!: Promise<MicStatus>
+    const clearInFlight = () => {
+      if (inFlightMic === promise) inFlightMic = null
+    }
+
+    promise = (async (): Promise<MicStatus> => {
       let stream: MediaStream
       let fellBackToDefault = false
       try {
-        stream = await getUserMedia({
-          audio: buildConstraints(requestedDeviceId, requestedDeviceExact)
-        })
+        stream = await initialGum
       } catch (err) {
-        if (closed || epoch !== micEpoch) return 'off'
+        if (closed || epoch !== micEpoch) {
+          clearInFlight()
+          return 'off'
+        }
         const classified = classifyMicError(err)
         if (
           fallbackToDefaultOnNotFound &&
@@ -354,10 +368,12 @@ export function createLocalMic(config: LocalMicConfig): LocalMic {
             stream = await getUserMedia({ audio: buildConstraints(null, false) })
             fellBackToDefault = true
           } catch (fallbackErr) {
+            clearInFlight()
             if (closed || epoch !== micEpoch) return 'off'
             return failMic(classifyMicError(fallbackErr))
           }
         } else {
+          clearInFlight()
           return failMic(classified)
         }
       }
@@ -368,6 +384,7 @@ export function createLocalMic(config: LocalMicConfig): LocalMic {
         } catch {
           // Ignore broken custom MediaStream.getTracks() during teardown.
         }
+        clearInFlight()
         if (!closed && epoch === micEpoch) {
           return failMic(Object.freeze({ code: 'room-closed', message: 'Room is closed' }))
         }
@@ -385,6 +402,7 @@ export function createLocalMic(config: LocalMicConfig): LocalMic {
         } catch {
           // Ignore broken custom MediaStream.getTracks() during teardown.
         }
+        clearInFlight()
         return failMic(Object.freeze({ code: 'room-closed', message: 'Room is closed' }))
       }
 
@@ -400,17 +418,19 @@ export function createLocalMic(config: LocalMicConfig): LocalMic {
       }
       micStatus = 'live'
       micError = null
+      clearInFlight()
 
       bindLocalTrackEnded(stream)
       onLocalStream(stream, { isLive: true, rebindAnalyser: true, unlock: true })
-      onChange()
-      return 'live'
+      if (!closed && epoch === micEpoch && localStream === stream) {
+        onChange()
+      }
+      return closed ? 'off' : micStatus
     })()
 
     inFlightMic = promise
-    void promise.finally(() => {
-      if (inFlightMic === promise) inFlightMic = null
-    })
+    void promise.finally(clearInFlight)
+    onChange()
     return promise
   }
 
@@ -441,7 +461,7 @@ export function createLocalMic(config: LocalMicConfig): LocalMic {
       if (inFlightMic) return inFlightMic
       if (localStream) {
         applySoftMute(false)
-        return Promise.resolve('live')
+        return Promise.resolve(closed ? 'off' : micStatus)
       }
       return acquireMic()
     },
@@ -502,6 +522,12 @@ export function createLocalMic(config: LocalMicConfig): LocalMic {
         closed || epoch !== micEpoch || sEpoch !== switchEpoch || isRoomClosed(room)
 
       inFlightSwitches++
+      let switchFinished = false
+      const finishSwitch = () => {
+        if (switchFinished) return
+        switchFinished = true
+        inFlightSwitches--
+      }
       try {
         let newStream: MediaStream
         try {
@@ -509,14 +535,16 @@ export function createLocalMic(config: LocalMicConfig): LocalMic {
             audio: buildConstraints(nextDeviceId, nextDeviceId !== null)
           })
         } catch (err) {
+          finishSwitch()
           if (closed) return 'off'
           if (epoch !== micEpoch || sEpoch !== switchEpoch) return micStatus
           micError = classifyMicError(err)
           onChange()
-          return micStatus
+          return closed ? 'off' : micStatus
         }
 
         if (isCancelled()) {
+          finishSwitch()
           for (const t of newStream.getTracks()) t.stop()
           return closed ? 'off' : micStatus
         }
@@ -561,6 +589,7 @@ export function createLocalMic(config: LocalMicConfig): LocalMic {
               try {
                 newTrack.stop()
               } catch {}
+              finishSwitch()
               resultStatus = failMic(classifyMicError(err))
               return
             }
@@ -575,10 +604,13 @@ export function createLocalMic(config: LocalMicConfig): LocalMic {
             micStatus = desiredMuted ? 'muted' : 'live'
             micError = null
             micStopReason = null
+            finishSwitch()
             bindLocalTrackEnded(newStream)
             onLocalStream(newStream, { isLive: !desiredMuted, rebindAnalyser: true, unlock: true })
-            onChange()
-            resultStatus = micStatus
+            if (!closed && epoch === micEpoch && localStream === newStream) {
+              onChange()
+            }
+            resultStatus = closed ? 'off' : micStatus
             return
           }
 
@@ -633,6 +665,7 @@ export function createLocalMic(config: LocalMicConfig): LocalMic {
                     newTrack.stop()
                   } catch {}
                 }
+                finishSwitch()
                 failMic(classifyMicError(err))
               } else if (hasEndedAudioTrack) {
                 // The restored original track ended while replaceStreamTrack() was in flight and
@@ -649,6 +682,7 @@ export function createLocalMic(config: LocalMicConfig): LocalMic {
                     newTrack.stop()
                   } catch {}
                 }
+                finishSwitch()
                 onChange()
               } else {
                 if (!hasOldTrack) {
@@ -663,6 +697,7 @@ export function createLocalMic(config: LocalMicConfig): LocalMic {
                 if (sEpoch === switchEpoch || micError === null) {
                   micError = classifyMicError(err)
                 }
+                finishSwitch()
                 onChange()
               }
             } else {
@@ -697,8 +732,9 @@ export function createLocalMic(config: LocalMicConfig): LocalMic {
           // check would strand the controller in 'live' with an ended track.
           if (newTrack.readyState === 'ended') {
             teardownLocalStream(true, 'ended')
+            finishSwitch()
             onChange()
-            resultStatus = 'off'
+            resultStatus = closed ? 'off' : micStatus
             return
           }
 
@@ -706,9 +742,6 @@ export function createLocalMic(config: LocalMicConfig): LocalMic {
           // update the analyser, and record its actual deviceId even if a newer switchDevice() is
           // pending or already failed getUserMedia(). Only clear micError if no newer request exists
           // so a newer request's getUserMedia() error (e.g. NotFoundError) is preserved.
-          bindLocalTrackEnded(targetStream)
-          onLocalStream(targetStream, { isLive: micStatus === 'live', rebindAnalyser: true })
-
           const actualDeviceId = newTrack.getSettings?.().deviceId
           selectedDeviceId =
             nextDeviceId ??
@@ -719,14 +752,17 @@ export function createLocalMic(config: LocalMicConfig): LocalMic {
           if (sEpoch === switchEpoch) {
             micError = null
           }
+          finishSwitch()
+          bindLocalTrackEnded(targetStream)
+          onLocalStream(targetStream, { isLive: micStatus === 'live', rebindAnalyser: true })
           onChange()
-          resultStatus = micStatus
+          resultStatus = closed ? 'off' : micStatus
         })
         swapQueue = runSwap.catch(() => {})
         await runSwap
         return resultStatus
       } finally {
-        inFlightSwitches--
+        finishSwitch()
       }
     },
     close(roomClosing: boolean) {

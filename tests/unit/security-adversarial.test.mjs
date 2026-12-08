@@ -13,7 +13,7 @@ import {
   toBase64Url,
   verifyPeerAuthMac
 } from '../../dist/crypto.js'
-import { generateRoomSecret, joinRoom } from '../../dist/room.js'
+import { generateRoomSecret, isRoomStreamRegistered, joinRoom } from '../../dist/room.js'
 import { createVoice } from '../../dist/voice.js'
 import { createPeerLink } from '../../dist/peer-link.js'
 import { createChannel } from '../../dist/channel.js'
@@ -4515,6 +4515,220 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
         assert.equal(voice.micStatus, 'live')
         assert.equal(voice.deviceId, 'mic-D')
         assert.equal(tD.stopCalls, 0)
+      } finally {
+        voice.close()
+        room.leave()
+      }
+    })
+  })
+
+  it('createVoice() hot-swaps published stream cleanly when switchDevice(B) is called synchronously inside the first live onChange() notification', async () => {
+    await withStubbedMediaDevices(async (setGetUserMedia) => {
+      const hub = createFakeWebRtcHub()
+      const bus = createPlaintextMemoryBus()
+      const room = joinRoom('voice-reentrant-live-switch', {
+        password: 'voice-reentrant-live-secret',
+        RTCPeerConnection: hub.FakeRTCPeerConnection,
+        signaling: bus.signaling()
+      })
+      const voice = createVoice(room, {
+        deviceId: 'mic-A',
+        speakingDetection: false,
+        autoUnlock: false
+      })
+
+      try {
+        const tA = makeVoiceTestTrack('re-live-A', 'mic-A')
+        const tB = makeVoiceTestTrack('re-live-B', 'mic-B')
+        const sA = makeVoiceTestStream('s-re-live-A', tA)
+        const sB = makeVoiceTestStream('s-re-live-B', tB)
+        const capturedTracks = [tA, tB]
+
+        setGetUserMedia(async (constraints) => {
+          const req = constraints?.audio?.deviceId?.exact ?? constraints?.audio?.deviceId?.ideal
+          if (req === 'mic-A') return sA
+          if (req === 'mic-B') return sB
+          throw new Error('unexpected device ' + req)
+        })
+
+        const activeVoiceStreams = new Set()
+        const addStreamCalls = []
+        const replaceCalls = []
+        const origAdd = room.addStream.bind(room)
+        const origRemove = room.removeStream.bind(room)
+        const origReplace = room.replaceStreamTrack.bind(room)
+        room.addStream = (st, opts) => {
+          addStreamCalls.push(st)
+          activeVoiceStreams.add(st)
+          return origAdd(st, opts)
+        }
+        room.removeStream = (st, to) => {
+          activeVoiceStreams.delete(st)
+          return origRemove(st, to)
+        }
+        room.replaceStreamTrack = (st, oldT, newT) => {
+          replaceCalls.push([st, oldT, newT])
+          return origReplace(st, oldT, newT)
+        }
+
+        let triggeredSwitch = false
+        let switchBP = null
+        voice.onChange((snapshot) => {
+          if (snapshot.micStatus === 'live' && !triggeredSwitch) {
+            triggeredSwitch = true
+            switchBP = voice.switchDevice('mic-B')
+          }
+        })
+
+        const startStatus = await voice.startMic()
+        assert.equal(triggeredSwitch, true, 'onChange must fire live notification')
+        assert.ok(switchBP !== null, 're-entrant switchDevice(B) must be invoked')
+        const switchStatus = await switchBP
+
+        assert.equal(startStatus, 'live')
+        assert.equal(switchStatus, 'live')
+        assert.equal(voice.micStatus, 'live')
+        assert.equal(voice.deviceId, 'mic-B')
+        assert.equal(voice.micError, null)
+        assert.equal(
+          addStreamCalls.length,
+          1,
+          're-entrant switchDevice(B) on live must hot-swap instead of publishing a second stream'
+        )
+        assert.equal(replaceCalls.length, 1, 'must replace track in-place via replaceStreamTrack()')
+        assert.equal(activeVoiceStreams.size, 1, 'exactly one voice stream must remain registered')
+        assert.equal(isRoomStreamRegistered(room, sA), true)
+        assert.equal(isRoomStreamRegistered(room, sB), false)
+        assert.deepEqual(sA.getAudioTracks(), [tB])
+        assert.equal(tA.readyState, 'ended', 'original track A must be stopped after hot-swap')
+        assert.equal(tA.stopCalls, 1)
+        assert.equal(tB.readyState, 'live')
+        assert.equal(tB.enabled, true)
+        assert.equal(tB.stopCalls, 0)
+
+        voice.stopMic()
+        assert.equal(voice.micStatus, 'off')
+        assert.equal(voice.micStopReason, 'stopped')
+        assert.equal(activeVoiceStreams.size, 0, 'no voice registration may remain after stopMic()')
+        assert.equal(isRoomStreamRegistered(room, sA), false)
+        assert.equal(isRoomStreamRegistered(room, sB), false)
+        for (const tr of capturedTracks) {
+          assert.equal(
+            tr.readyState,
+            'ended',
+            `captured track ${tr.id} must be ended after stopMic()`
+          )
+          assert.ok(tr.stopCalls >= 1, `captured track ${tr.id} must have stop() called`)
+        }
+      } finally {
+        voice.close()
+        room.leave()
+      }
+    })
+  })
+
+  it('createVoice() supersedes in-flight acquisition when switchDevice(B) is called synchronously inside the first requesting onChange() notification', async () => {
+    await withStubbedMediaDevices(async (setGetUserMedia) => {
+      const hub = createFakeWebRtcHub()
+      const bus = createPlaintextMemoryBus()
+      const room = joinRoom('voice-reentrant-req-switch', {
+        password: 'voice-reentrant-req-secret',
+        RTCPeerConnection: hub.FakeRTCPeerConnection,
+        signaling: bus.signaling()
+      })
+      const voice = createVoice(room, {
+        deviceId: 'mic-A',
+        speakingDetection: false,
+        autoUnlock: false
+      })
+
+      try {
+        const tA = makeVoiceTestTrack('re-req-A', 'mic-A')
+        const tB = makeVoiceTestTrack('re-req-B', 'mic-B')
+        const sA = makeVoiceTestStream('s-re-req-A', tA)
+        const sB = makeVoiceTestStream('s-re-req-B', tB)
+
+        const gumRequests = []
+        let releaseA = null
+        let releaseB = null
+        setGetUserMedia(async (constraints) => {
+          const req = constraints?.audio?.deviceId?.exact ?? constraints?.audio?.deviceId?.ideal
+          gumRequests.push(req)
+          if (req === 'mic-A') {
+            await new Promise((r) => (releaseA = r))
+            return sA
+          }
+          if (req === 'mic-B') {
+            await new Promise((r) => (releaseB = r))
+            return sB
+          }
+          throw new Error('unexpected device ' + req)
+        })
+
+        const publishedStreams = []
+        const activeVoiceStreams = new Set()
+        const origAdd = room.addStream.bind(room)
+        const origRemove = room.removeStream.bind(room)
+        room.addStream = (st, opts) => {
+          publishedStreams.push(st.id)
+          activeVoiceStreams.add(st)
+          return origAdd(st, opts)
+        }
+        room.removeStream = (st, to) => {
+          activeVoiceStreams.delete(st)
+          return origRemove(st, to)
+        }
+
+        let triggeredSwitch = false
+        let switchBP = null
+        voice.onChange((snapshot) => {
+          if (snapshot.micStatus === 'requesting' && !triggeredSwitch) {
+            triggeredSwitch = true
+            switchBP = voice.switchDevice('mic-B')
+          }
+        })
+
+        const startAP = voice.startMic()
+        assert.equal(triggeredSwitch, true, 'onChange must fire requesting notification')
+        assert.ok(switchBP !== null, 're-entrant switchDevice(B) must be invoked')
+        assert.equal(voice.micStatus, 'requesting')
+        assert.equal(voice.deviceId, 'mic-B')
+        assert.deepEqual(gumRequests, ['mic-A', 'mic-B'])
+
+        // Resolve B first -> B becomes live
+        releaseB()
+        const switchStatus = await switchBP
+        assert.equal(switchStatus, 'live')
+        assert.equal(voice.micStatus, 'live')
+        assert.equal(voice.deviceId, 'mic-B')
+        assert.equal(voice.micError, null)
+        assert.deepEqual(publishedStreams, [sB.id])
+        assert.equal(isRoomStreamRegistered(room, sB), true)
+        assert.equal(isRoomStreamRegistered(room, sA), false)
+        assert.equal(tB.readyState, 'live')
+        assert.equal(tB.enabled, true)
+
+        // Late resolution of superseded request A must NOT publish A or overwrite deviceId
+        releaseA()
+        const startStatus = await startAP
+        assert.equal(startStatus, 'off')
+        assert.deepEqual(publishedStreams, [sB.id], 'late stream A must never be published')
+        assert.equal(activeVoiceStreams.size, 1)
+        assert.equal(isRoomStreamRegistered(room, sA), false)
+        assert.equal(isRoomStreamRegistered(room, sB), true)
+        assert.equal(tA.readyState, 'ended', 'superseded track A must be stopped immediately')
+        assert.equal(tA.stopCalls, 1)
+        assert.equal(voice.micStatus, 'live')
+        assert.equal(voice.deviceId, 'mic-B')
+        assert.equal(tB.readyState, 'live')
+        assert.equal(tB.stopCalls, 0)
+
+        voice.stopMic()
+        assert.equal(voice.micStatus, 'off')
+        assert.equal(activeVoiceStreams.size, 0)
+        assert.equal(isRoomStreamRegistered(room, sB), false)
+        assert.equal(tB.readyState, 'ended')
+        assert.equal(tB.stopCalls, 1)
       } finally {
         voice.close()
         room.leave()
