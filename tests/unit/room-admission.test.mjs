@@ -497,3 +497,58 @@ describe('Admission invariants (randomized)', () => {
     })
   }
 })
+
+describe('Admission: room-full means a full room', () => {
+  it('does not report room-full for a full pending quota, but reports waiting peers once the room fills', () => {
+    const { admission } = setup({ maxPeers: 2, maxPendingPeers: 1 })
+    admission.roster(new Set([higher(1), higher(2)]))
+    assert.equal(admission.isActive(higher(2)), false, 'waits for a pending slot')
+    admission.linkStarting(higher(1))
+    const first = admission.linkReady(higher(1))
+    assert.deepEqual(pick(first.decisions, 'report'), [], 'one ready of two: not full')
+    // higher(2) is promoted into the freed pending slot by the next drop/roster; simulate it
+    // signalling and becoming ready, then a third peer arrives.
+    admission.signalReceived(higher(2))
+    admission.linkStarting(higher(2))
+    admission.roster(new Set([higher(1), higher(2), higher(3)]))
+    const full = admission.linkReady(higher(2))
+    assert.equal(full.join, true)
+    assert.deepEqual(
+      pick(full.decisions, 'report').map((d) => [d.code, d.id]),
+      [['room-full', higher(3)]]
+    )
+  })
+
+  it('reports room-full at most once while the peer stays in the roster', () => {
+    const { admission } = setup({ maxPeers: 1, maxPendingPeers: 1 })
+    admission.roster(new Set([higher(1)]))
+    connect(admission, higher(1))
+    const first = admission.roster(new Set([higher(1), higher(2), higher(3)]))
+    assert.deepEqual(
+      pick(first, 'report')
+        .map((d) => d.id)
+        .sort(),
+      [higher(2), higher(3)].sort()
+    )
+    // The connected peer leaves; the next roster re-admits the waiting peers (one pending slot:
+    // one dials, one waits). Both are still in the roster since their room-full.
+    admission.linkDropped(higher(1), { shouldRetry: false, remoteLeave: true })
+    const readmit = admission.roster(new Set([higher(2), higher(3)]))
+    assert.equal(pick(readmit, 'connect').length, 1)
+    assert.deepEqual(pick(readmit, 'report'), [])
+    // The dialled peer connects and fills the room: the one still waiting is not told again.
+    const dialled = pick(readmit, 'connect')[0].id
+    const waiting = dialled === higher(2) ? higher(3) : higher(2)
+    admission.linkStarting(dialled)
+    const full = admission.linkReady(dialled)
+    assert.equal(full.join, true)
+    assert.deepEqual(pick(full.decisions, 'report'), [], 'no second room-full while in the roster')
+    // After leaving and returning to the roster, room-full is news again.
+    admission.roster(new Set([dialled]))
+    const back = admission.roster(new Set([dialled, waiting]))
+    assert.deepEqual(
+      pick(back, 'report').map((d) => d.id),
+      [waiting]
+    )
+  })
+})

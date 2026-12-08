@@ -235,7 +235,6 @@ export function createAdmission(config: AdmissionConfig): Admission {
       if (pending >= maxPendingPeers || ready + pending >= maxPeers) break
       overflow.delete(id)
       if (id === self || members.has(id) || isSuperseded(id)) continue
-      rejectedFull.delete(id)
       pending++
       dial(addMember(id, false), out)
     }
@@ -257,7 +256,7 @@ export function createAdmission(config: AdmissionConfig): Admission {
       const out: AdmissionDecision[] = []
       for (const id of [...overflow]) if (!present.has(id) || members.has(id)) overflow.delete(id)
       for (const id of [...rejectedFull]) {
-        if (!present.has(id) || members.has(id)) rejectedFull.delete(id)
+        if (!present.has(id)) rejectedFull.delete(id)
       }
       for (const m of [...members.values()]) {
         m.advertised = present.has(m.id)
@@ -275,8 +274,10 @@ export function createAdmission(config: AdmissionConfig): Admission {
         let m = get(id)
         if (!m) {
           if (ready >= maxPeers || pending >= maxPendingPeers) {
+            // Only a full room is 'room-full'; a full pending quota just makes the peer wait
+            // (it is admitted when a slot frees or when it signals and preempts a silent one).
             if (ready < maxPeers) pushBounded(overflow, id, config.maxOverflow)
-            if (markRejectedFull(id)) newlyRejected.push(id)
+            else if (markRejectedFull(id)) newlyRejected.push(id)
             continue
           }
           overflow.delete(id)
@@ -300,7 +301,6 @@ export function createAdmission(config: AdmissionConfig): Admission {
         }
         if (counts().pending < maxPendingPeers) {
           overflow.delete(id)
-          rejectedFull.delete(id)
           m = addMember(id, true)
         }
       }
@@ -363,11 +363,17 @@ export function createAdmission(config: AdmissionConfig): Admission {
         return { join: false, decisions: out }
       }
       m.link = 'ready'
+      // Joined: a later room-full for this peer is news again.
+      rejectedFull.delete(id)
       // A link that keeps failing media right after the handshake keeps its backoff growing.
       if (!isMediaFlapping(m)) m.failures = 0
       m.readyAt = now()
       m.iceFailedReported = false
       m.authFailedReported = false
+      // The room just became full: peers still waiting for a slot now learn it is full.
+      if (counts().ready >= maxPeers) {
+        for (const id of overflow) if (markRejectedFull(id)) out.push(roomFull(id))
+      }
       return { join: true, decisions: out }
     },
 

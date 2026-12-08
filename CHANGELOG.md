@@ -18,6 +18,9 @@ All notable security and API changes to `@dimchansky/meshpost` are documented he
 ### Fixed
 
 - **Mute during the permission prompt:** `voice.setMuted(true)` while `micStatus` was `'requesting'` was dropped, so the microphone went live once permission was granted. The mute intent is now always recorded and applied to the new track before it is published.
+- **`room-full` only for a full room:** it was also reported when just the pending-connection quota was full (no slot problem), and the peer could be admitted right after. Waiting peers are now reported when established peers actually reach `maxPeers` (at most once while they stay in the roster).
+- **Headless Node.js relays:** Node's built-in `WebSocket` never fires `close` after a failed handshake, so refused or hung MQTT/Nostr/WS relays were never reported offline or retried. A socket error is now handled as the close.
+- **Remote audio arriving after video:** `createVoice()` dropped a matching stream whose video track arrived before its audio; it now plays the audio once it arrives.
 - **Join before leave:** `onPeerLeave` / `onPeerStreamEnd` fire only for peers whose `onPeerJoin` fired. A link that completes its handshake after `maxPeers` is reached is closed silently (no leave notice), reported as `'room-full'`, and parked in overflow; overflow promotion is capped by the number of free ready slots (previously it fired a spurious `onPeerLeave` and reconnected on every roster update).
 
 ### Added
