@@ -4735,4 +4735,114 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
       }
     })
   })
+
+  it('createVoice() delivers nested onChange() snapshots in chronological order across multiple subscribers (stopMic on live and setMuted(false) on muted)', async () => {
+    await withStubbedMediaDevices(async (setGetUserMedia) => {
+      const hub = createFakeWebRtcHub()
+
+      // --- Part 1: subscriber 1 calls stopMic() on 'live'; subscriber 2 must see 'requesting' -> 'live' -> 'off' ---
+      {
+        const bus = createPlaintextMemoryBus()
+        const room = joinRoom('voice-onchange-order-stop', {
+          password: 'voice-onchange-order-stop-secret',
+          RTCPeerConnection: hub.FakeRTCPeerConnection,
+          signaling: bus.signaling()
+        })
+        const voice = createVoice(room, {
+          deviceId: 'mic-A',
+          speakingDetection: false,
+          autoUnlock: false
+        })
+
+        try {
+          const tA = makeVoiceTestTrack('ord-stop-A', 'mic-A')
+          const sA = makeVoiceTestStream('s-ord-stop-A', tA)
+          setGetUserMedia(async () => sA)
+
+          const sub2Snapshots = []
+          let stoppedOnce = false
+          voice.onChange((snap) => {
+            if (snap.micStatus === 'live' && !stoppedOnce) {
+              stoppedOnce = true
+              voice.stopMic()
+            }
+          })
+          voice.onChange((snap) => {
+            sub2Snapshots.push(snap)
+          })
+
+          await voice.startMic()
+
+          assert.deepEqual(
+            sub2Snapshots.map((s) => s.micStatus),
+            ['requesting', 'live', 'off'],
+            'subscriber 2 must receive chronological statuses without stale trailing live'
+          )
+          const lastSnap = sub2Snapshots[sub2Snapshots.length - 1]
+          assert.deepEqual(lastSnap, voice.getSnapshot())
+          assert.equal(lastSnap.micStatus, 'off')
+          assert.equal(lastSnap.micStopReason, 'stopped')
+          assert.equal(isRoomStreamRegistered(room, sA), false)
+          assert.equal(tA.readyState, 'ended')
+          assert.equal(tA.stopCalls, 1)
+        } finally {
+          voice.close()
+          room.leave()
+        }
+      }
+
+      // --- Part 2: subscriber 1 calls setMuted(false) on 'muted'; subscriber 2 must see 'muted' -> 'live' ---
+      {
+        const bus = createPlaintextMemoryBus()
+        const room = joinRoom('voice-onchange-order-unmute', {
+          password: 'voice-onchange-order-unmute-secret',
+          RTCPeerConnection: hub.FakeRTCPeerConnection,
+          signaling: bus.signaling()
+        })
+        const voice = createVoice(room, {
+          deviceId: 'mic-B',
+          speakingDetection: false,
+          autoUnlock: false
+        })
+
+        try {
+          const tB = makeVoiceTestTrack('ord-unmute-B', 'mic-B')
+          const sB = makeVoiceTestStream('s-ord-unmute-B', tB)
+          setGetUserMedia(async () => sB)
+
+          assert.equal(await voice.startMic(), 'live')
+
+          const sub2Snapshots = []
+          let unmutedOnce = false
+          voice.onChange((snap) => {
+            if (snap.micStatus === 'muted' && !unmutedOnce) {
+              unmutedOnce = true
+              voice.setMuted(false)
+            }
+          })
+          voice.onChange((snap) => {
+            sub2Snapshots.push(snap)
+          })
+
+          voice.setMuted(true)
+
+          assert.deepEqual(
+            sub2Snapshots.map((s) => s.micStatus),
+            ['muted', 'live'],
+            'subscriber 2 must receive muted then live so UI never sticks on muted while track is live'
+          )
+          const lastSnap = sub2Snapshots[sub2Snapshots.length - 1]
+          assert.deepEqual(lastSnap, voice.getSnapshot())
+          assert.equal(lastSnap.micStatus, 'live')
+          assert.equal(isRoomStreamRegistered(room, sB), true)
+          assert.equal(tB.readyState, 'live')
+          assert.equal(tB.enabled, true)
+          assert.equal(tB.stopCalls, 0)
+        } finally {
+          voice.close()
+          room.leave()
+        }
+      }
+    })
+  })
 })

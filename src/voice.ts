@@ -134,6 +134,8 @@ export interface Voice extends VoiceSnapshot {
   stopMic(): void
   /**
    * Select or hot-swap the local microphone input device (`deviceId`, or `null`/`undefined`/`''` for system default).
+   * When `'requesting'`, supersedes the in-flight acquisition and starts acquiring the new device (the superseded
+   * `startMic()` / `toggleMic()` promise may resolve to `'off'` even after the replacement device becomes `'live'`).
    * When `'live'` or `'muted'`, swaps the active track via `room.replaceStreamTrack()` without SDP renegotiation
    * while the existing stream stays attached (if the previous stream was already detached — for example, because
    * its hardware track ended while `getUserMedia()` was in flight — recovery re-publishes via `room.addStream()`,
@@ -387,7 +389,11 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
     }
   }
 
+  const maxChangeDrainIterations = 64
   let closed = false
+  let firingChanges = false
+  let changeDrainCount = 0
+  const queuedSnapshots: VoiceSnapshot[] = []
   const changes = createListeners<[VoiceSnapshot]>()
 
   function buildSnapshot(): VoiceSnapshot {
@@ -409,7 +415,28 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
 
   function emitChange(): void {
     if (closed) return
-    changes.fire(buildSnapshot())
+    if (firingChanges) {
+      if (changeDrainCount + queuedSnapshots.length >= maxChangeDrainIterations) {
+        reportAsyncError(new RangeError('Maximum voice onChange re-entrancy depth exceeded'))
+        return
+      }
+      queuedSnapshots.push(buildSnapshot())
+      return
+    }
+    firingChanges = true
+    changeDrainCount = 0
+    queuedSnapshots.push(buildSnapshot())
+    try {
+      while (!closed && queuedSnapshots.length > 0) {
+        changeDrainCount++
+        const next = queuedSnapshots.shift()!
+        changes.fire(next)
+      }
+    } finally {
+      firingChanges = false
+      changeDrainCount = 0
+      queuedSnapshots.length = 0
+    }
   }
 
   const remote = createRemoteAudio({
@@ -443,6 +470,7 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
   function closeInternal(roomClosing: boolean): void {
     if (closed) return
     closed = true
+    queuedSnapshots.length = 0
     offStream()
     offStreamEnd()
     offRoomClose()

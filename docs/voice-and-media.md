@@ -139,6 +139,7 @@ Key details:
 
 - `listAudioInputs()` safely returns `[]` on non-DOM runtimes or if `enumerateDevices()` rejects, filters to `kind === 'audioinput'` entries with non-empty `deviceId`, deduplicates by `deviceId`, and trims labels (if you render a separate `"Default microphone"` option in your UI, you can filter synthetic `'default'` / `'communications'` aliases when real hardware devices are present, as in [examples/playground/voice.js](../examples/playground/voice.js)).
 - `fallbackToDefaultOnNotFound: true` applies **only** to initial mic acquisition (`startMic()` / `toggleMic()`). An explicit live `switchDevice(brokenId)` still reports `'not-found'` so your UI can inform the user.
+- Calling `voice.switchDevice(nextId)` while `micStatus === 'requesting'` supersedes the in-flight acquisition and starts requesting `nextId`; the promise returned by the superseded `startMic()` / `toggleMic()` call may resolve to `'off'` even after the replacement device becomes `'live'`.
 - To restore the system default microphone, call `voice.switchDevice(null)` or `voice.switchDevice()`.
 
 ---
