@@ -1,10 +1,7 @@
-import {
-  maxRemoteStreamsPerPeer,
-  parseIncomingStreamTags,
-  streamTagPattern
-} from './stream-tags.js'
+import { parseIncomingStreamTags, streamTagPattern } from './stream-tags.js'
 import { extractUniqueDtlsFingerprint, type PeerIdentity } from './identity.js'
 import { createLinkHandshake, type HandshakeResult } from './link-handshake.js'
+import { createRemoteStreams } from './remote-streams.js'
 import type {
   Delivery,
   PeerStats,
@@ -33,14 +30,8 @@ const leaveNotice = 'meshpost/1/leave'
 const rtcControlPrefix = 'meshpost/1/rtc:'
 const maxRtcControlBytes = 64 * 1024
 const maxRtcQueueDepth = 16
-const maxRemoteStreamTags = 64
-const emptyStreamMeta: PeerStreamMeta = Object.freeze({})
 
 type Timer = ReturnType<typeof setTimeout>
-
-function buildStreamMeta(tag: string | undefined): PeerStreamMeta {
-  return tag !== undefined ? Object.freeze({ tag }) : emptyStreamMeta
-}
 
 /** @internal */
 export interface PeerLinkDropEvent {
@@ -189,16 +180,7 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
   const pendingCandidates: IceCandidatePayload[] = []
   const early: [Uint8Array, Delivery][] = []
   const earlyRtc: string[] = []
-  const earlyStreams: MediaStream[] = []
   let earlyBytes = 0
-
-  interface RemoteStreamRecord {
-    readonly stream: MediaStream
-    meta: PeerStreamMeta
-    readonly tracks: Set<MediaStreamTrack>
-    hadRemovedTrack: boolean
-    readonly detachRemoveListener?: () => void
-  }
 
   let rtcQueue: Promise<void> = Promise.resolve()
   let rtcPending = 0
@@ -213,8 +195,7 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
   // re-added only after their stream-end went out (see planSenders).
   const announcedTags = new Map<MediaStream, string | undefined>()
   const awaitingStreamEnd = new Set<MediaStream>()
-  const remoteStreams = new Map<string, RemoteStreamRecord>()
-  const remoteStreamTags = new Map<string, string>()
+  const remotes = createRemoteStreams({ onStream, onStreamEnd, isClosed: () => closed })
 
   let deadline: Timer | undefined
   let gather: Timer | undefined
@@ -235,9 +216,6 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
     grace = undefined
   }
 
-  const remoteMetaFor = (streamId: string): PeerStreamMeta =>
-    buildStreamMeta(remoteStreamTags.get(streamId))
-
   const collectStreamTags = (): Record<string, string> | undefined => {
     let out: Record<string, string> | undefined
     for (const stream of senders.keys()) {
@@ -248,33 +226,6 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
       }
     }
     return out
-  }
-
-  const mergeRemoteStreamTags = (entries: ReadonlyArray<readonly [string, string]>) => {
-    for (const [id, tag] of entries) {
-      if (remoteStreamTags.has(id)) {
-        remoteStreamTags.delete(id)
-        remoteStreamTags.set(id, tag)
-        continue
-      }
-      if (remoteStreamTags.size >= maxRemoteStreamTags) {
-        let evicted = false
-        for (const existingId of remoteStreamTags.keys()) {
-          if (!remoteStreams.has(existingId)) {
-            remoteStreamTags.delete(existingId)
-            evicted = true
-            break
-          }
-        }
-        if (!evicted) continue
-      }
-      remoteStreamTags.set(id, tag)
-    }
-  }
-
-  const syncRemoteStreamTags = (entries: readonly [string, string][] | null) => {
-    remoteStreamTags.clear()
-    if (entries) mergeRemoteStreamTags(entries)
   }
 
   const sendRtcControl = (payload: object): boolean => {
@@ -462,7 +413,7 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
       channels.reliable.send(frame)
       return true
     },
-    onRemoteStreamTags: (entries) => mergeRemoteStreamTags(entries),
+    onRemoteStreamTags: (entries) => remotes.mergeTags(entries),
     onComplete: (result) => promoteReady(result),
     onFail(message) {
       if (message === undefined) dropInternal({ shouldRetry: true })
@@ -547,13 +498,7 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
       rtcQueue = rtcQueue.then(() => {
         rtcPending--
         if (closed || !ready) return
-        const record = remoteStreams.get(streamId)
-        remoteStreamTags.delete(streamId)
-        if (record) {
-          record.detachRemoveListener?.()
-          remoteStreams.delete(streamId)
-          onStreamEnd(record.stream, record.meta)
-        }
+        remotes.streamEnded(streamId)
       })
       return
     }
@@ -587,7 +532,7 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
               await pc.setLocalDescription({ type: 'rollback' })
               renegotiateQueued = true
             }
-            syncRemoteStreamTags(incomingTags)
+            remotes.replaceTags(incomingTags)
             await pc.setRemoteDescription({ type: 'offer', sdp })
             if (closed) return
             const answer = await pc.createAnswer()
@@ -614,7 +559,7 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
         } else {
           if (pc.signalingState !== 'have-local-offer') return
           try {
-            syncRemoteStreamTags(incomingTags)
+            remotes.replaceTags(incomingTags)
             await pc.setRemoteDescription({ type: 'answer', sdp })
             if (closed) return
             clearTimeout(answerWatchdog)
@@ -657,12 +602,7 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
     } else {
       pc.close()
     }
-    const endedStreams: Array<[MediaStream, PeerStreamMeta]> = ready
-      ? [...remoteStreams.values()].map((r) => [r.stream, r.meta])
-      : []
-    for (const r of remoteStreams.values()) r.detachRemoveListener?.()
-    remoteStreams.clear()
-    remoteStreamTags.clear()
+    const endedStreams = remotes.clear()
     senders.clear()
     announcedTags.clear()
     awaitingStreamEnd.clear()
@@ -673,7 +613,6 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
     pendingCandidates.length = 0
     early.length = 0
     earlyRtc.length = 0
-    earlyStreams.length = 0
     handshake.close()
     return endedStreams
   }
@@ -705,23 +644,10 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
     userId = result.userId
     ready = true
 
-    // Hydrate final hello.st metadata for early 0-RTT streams BEFORE invoking onReady()
-    // so callers inspecting getRemoteStreams() (such as createVoice() inside onPeerJoin)
-    // immediately observe the exact meta.tag before onPeerStream fires.
-    for (const record of remoteStreams.values()) {
-      record.meta = remoteMetaFor(record.stream.id)
-    }
-
+    remotes.markReady()
     onReady()
     if (closed) return
-
-    for (const stream of earlyStreams) {
-      if (closed) break
-      const record = remoteStreams.get(stream.id)
-      if (!record || record.stream !== stream) continue
-      onStream(stream, record.meta)
-    }
-    earlyStreams.length = 0
+    remotes.flushEarly()
     for (const raw of earlyRtc) {
       if (closed) break
       handleRtcControl(raw)
@@ -759,68 +685,7 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
       event.streams[0] ??
       (typeof MediaStream === 'function' ? new MediaStream([event.track]) : undefined)
     if (!stream) return
-    const makeRemoteRecord = (
-      s: MediaStream,
-      meta: PeerStreamMeta,
-      firstTrack: MediaStreamTrack
-    ): RemoteStreamRecord => {
-      const record: RemoteStreamRecord = {
-        stream: s,
-        meta,
-        tracks: new Set([firstTrack]),
-        hadRemovedTrack: false
-      }
-      if (typeof s.addEventListener === 'function' && typeof s.removeEventListener === 'function') {
-        const onRemove = () => {
-          record.hadRemovedTrack = true
-        }
-        s.addEventListener('removetrack', onRemove)
-        return {
-          ...record,
-          get hadRemovedTrack() {
-            return record.hadRemovedTrack
-          },
-          set hadRemovedTrack(v: boolean) {
-            record.hadRemovedTrack = v
-          },
-          detachRemoveListener: () => s.removeEventListener('removetrack', onRemove)
-        }
-      }
-      return record
-    }
-
-    const prev = remoteStreams.get(stream.id)
-    if (prev) {
-      const nextMeta = remoteMetaFor(stream.id)
-      const replacedExistingTrack =
-        !prev.tracks.has(event.track) &&
-        (prev.hadRemovedTrack || [...prev.tracks].some((t) => t.readyState === 'ended'))
-      const superseded =
-        prev.stream !== stream || prev.meta.tag !== nextMeta.tag || replacedExistingTrack
-      if (!superseded) {
-        prev.tracks.add(event.track)
-        return
-      }
-      prev.detachRemoveListener?.()
-      const nextRecord = makeRemoteRecord(stream, nextMeta, event.track)
-      remoteStreams.set(stream.id, nextRecord)
-      if (ready) {
-        onStreamEnd(prev.stream, prev.meta)
-        if (!closed && remoteStreams.get(stream.id) === nextRecord) {
-          onStream(stream, nextMeta)
-        }
-      } else {
-        const idx = earlyStreams.indexOf(prev.stream)
-        if (idx >= 0) earlyStreams[idx] = stream
-        else earlyStreams.push(stream)
-      }
-      return
-    }
-    if (remoteStreams.size >= maxRemoteStreamsPerPeer) return
-    const meta = remoteMetaFor(stream.id)
-    remoteStreams.set(stream.id, makeRemoteRecord(stream, meta, event.track))
-    if (ready) onStream(stream, meta)
-    else earlyStreams.push(stream)
+    remotes.trackArrived(event.track, stream)
   }
 
   deadline = setTimeout(
@@ -1132,7 +997,7 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
     syncMedia,
     getRemoteStreams() {
       if (closed || !ready) return []
-      return [...remoteStreams.values()].map((r) => [r.stream, r.meta])
+      return remotes.list()
     },
     close(options) {
       if (closed) return []
