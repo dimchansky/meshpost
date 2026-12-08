@@ -471,6 +471,114 @@ describe('RemoteAudio: tag filtering, autoplay unlock, per-peer mixer, and speak
     }
   }
 
+  it('plays a matching stream whose audio track arrives after its video track', () => {
+    const fake = makeFakeRemoteAdapter({})
+    const remote = createRemoteAudio({
+      initialVolume: 1,
+      initialDeafened: false,
+      autoUnlock: false,
+      speakingDetection: false,
+      speakingThreshold: 0.03,
+      speakingIntervalMs: 50,
+      streamTag: 'voice',
+      strictStreamTag: false,
+      adapter: fake.adapter,
+      onChange() {}
+    })
+    const peerId = '22222222-0000-4000-8000-000000000002'
+    // A camera+mic stream announced on its first (video) track.
+    const tracks = [{ id: 'v', kind: 'video' }]
+    const listeners = new Set()
+    const stream = {
+      id: 'av',
+      getTracks: () => [...tracks],
+      getAudioTracks: () => tracks.filter((t) => t.kind === 'audio'),
+      addEventListener: (type, fn) => type === 'addtrack' && listeners.add(fn),
+      removeEventListener: (type, fn) => type === 'addtrack' && listeners.delete(fn)
+    }
+    const addTrack = (t) => {
+      tracks.push(t)
+      for (const fn of [...listeners]) fn({ track: t })
+    }
+    remote.addRemoteStream(peerId, stream, {})
+    assert.deepEqual(remote.remotePeers, [])
+    addTrack({ id: 'v2', kind: 'video' })
+    assert.deepEqual(remote.remotePeers, [], 'still no audio')
+    addTrack(makeFakeTrack('a'))
+    assert.deepEqual(remote.remotePeers, [peerId])
+    assert.equal(fake.elements.length, 1)
+    assert.equal(listeners.size, 0, 'stops listening once playing')
+
+    // Ended before its audio arrived: no listener leaks, nothing plays later.
+    const late = { ...stream, id: 'late' }
+    const lateTracks = [{ id: 'v3', kind: 'video' }]
+    const lateListeners = new Set()
+    Object.assign(late, {
+      getAudioTracks: () => lateTracks.filter((t) => t.kind === 'audio'),
+      addEventListener: (type, fn) => type === 'addtrack' && lateListeners.add(fn),
+      removeEventListener: (type, fn) => type === 'addtrack' && lateListeners.delete(fn)
+    })
+    remote.addRemoteStream(peerId, late, {})
+    assert.equal(lateListeners.size, 1)
+    remote.removeRemoteStream(peerId, late)
+    assert.equal(lateListeners.size, 0)
+    remote.close()
+  })
+
+  it('bounds and cleans up streams waiting for audio', () => {
+    const fake = makeFakeRemoteAdapter({})
+    const remote = createRemoteAudio({
+      initialVolume: 1,
+      initialDeafened: false,
+      autoUnlock: false,
+      speakingDetection: false,
+      speakingThreshold: 0.03,
+      speakingIntervalMs: 50,
+      streamTag: 'voice',
+      strictStreamTag: false,
+      adapter: fake.adapter,
+      onChange() {}
+    })
+    const peerId = '22222222-0000-4000-8000-000000000002'
+    const videoOnly = (id) => {
+      const listeners = new Set()
+      return {
+        id,
+        listeners,
+        getAudioTracks: () => [],
+        addEventListener: (type, fn) => type === 'addtrack' && listeners.add(fn),
+        removeEventListener: (type, fn) => type === 'addtrack' && listeners.delete(fn)
+      }
+    }
+    // Wrong tag: never waits.
+    const screen = videoOnly('screen')
+    remote.addRemoteStream(peerId, screen, { tag: 'screen' })
+    assert.equal(screen.listeners.size, 0)
+    // Same stream announced twice: one listener.
+    const s1 = videoOnly('s1')
+    remote.addRemoteStream(peerId, s1, {})
+    remote.addRemoteStream(peerId, s1, {})
+    assert.equal(s1.listeners.size, 1)
+    // A newer object with the same id replaces the waiting one.
+    const s1b = videoOnly('s1')
+    remote.addRemoteStream(peerId, s1b, {})
+    assert.equal(s1.listeners.size, 0)
+    assert.equal(s1b.listeners.size, 1)
+    // Removing the stale object does not detach the newer one.
+    remote.removeRemoteStream(peerId, s1)
+    assert.equal(s1b.listeners.size, 1)
+    // At most 4 waiting streams per peer.
+    const more = ['s2', 's3', 's4', 's5'].map(videoOnly)
+    for (const st of more) remote.addRemoteStream(peerId, st, {})
+    assert.deepEqual(
+      more.map((st) => st.listeners.size),
+      [1, 1, 1, 0]
+    )
+    // close() detaches everything still waiting.
+    remote.close()
+    assert.equal(s1b.listeners.size + more.reduce((n, st) => n + st.listeners.size, 0), 0)
+  })
+
   it('filters stream tags, recovers autoplayBlocked on gesture, and enforces 128-peer mixer LRU', async () => {
     const state = { blockUntilUnlock: true, unlocked: false }
     const fake = makeFakeRemoteAdapter(state)
