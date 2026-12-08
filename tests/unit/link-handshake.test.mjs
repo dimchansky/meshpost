@@ -8,8 +8,9 @@ import { createIdentity } from '../../dist/identity.js'
 
 const A = '11111111-0000-4000-8000-000000000001'
 const B = '22222222-0000-4000-8000-000000000002'
-const FP_A = 'AA:' + '01:'.repeat(31) + '01'
-const FP_B = 'BB:' + '02:'.repeat(31) + '02'
+// Same shape as extractUniqueDtlsFingerprint() output: '<algo> <HEX>'.
+const FP_A = 'sha-256 AA:' + '01:'.repeat(30) + '01'
+const FP_B = 'sha-256 BB:' + '02:'.repeat(30) + '02'
 
 // PBKDF2 (100k iterations) and ECDSA run on real WebCrypto: give async steps real time.
 const settle = (ms = 400) => new Promise((r) => setTimeout(r, ms))
@@ -168,7 +169,7 @@ describe('LinkHandshake: adversarial', () => {
     const key = authKey()
     const { a, b } = pair({ key }, { key })
     a.hs.channelsOpened()
-    a.fps = { ...a.fps, remoteFp: 'CC:' + '03:'.repeat(31) + '03' }
+    a.fps = { ...a.fps, remoteFp: 'sha-256 CC:' + '03:'.repeat(30) + '03' }
     b.hs.channelsOpened()
     await settle()
     assert.equal(a.completed.length, 0)
@@ -277,7 +278,7 @@ describe('LinkHandshake: adversarial', () => {
     await settle()
     assert.ok(prefixes(a).includes('meshpost/1/hello:'))
     assert.equal(a.completed.length, 0)
-    a.fps = { ...a.fps, remoteFp: 'CC:' + '03:'.repeat(31) + '03' }
+    a.fps = { ...a.fps, remoteFp: 'sha-256 CC:' + '03:'.repeat(30) + '03' }
     release()
     await settle()
     assert.deepEqual(a.fails, ['DTLS fingerprint binding changed before ready'])
@@ -291,7 +292,7 @@ describe('LinkHandshake: adversarial', () => {
     a.hs.channelsOpened()
     b.hs.channelsOpened()
     await settle()
-    a.fps = { ...a.fps, remoteFp: 'CC:' + '03:'.repeat(31) + '03' }
+    a.fps = { ...a.fps, remoteFp: 'sha-256 CC:' + '03:'.repeat(30) + '03' }
     gated.release()
     await settle()
     assert.deepEqual(a.fails, ['Peer room-secret verification failed'])
@@ -384,5 +385,56 @@ describe('LinkHandshake: adversarial', () => {
     const side = makeSide(A, B, {})
     assert.equal(side.hs.receive('meshpost/1/rtc:{}'), false)
     assert.equal(side.hs.receive('meshpost/1/leave'), false)
+  })
+
+  it('guards every renegotiation step against a changed DTLS binding', async () => {
+    const key = authKey()
+    const { a, b } = pair({ key }, { key })
+    a.hs.channelsOpened()
+    b.hs.channelsOpened()
+    await settle()
+    assert.equal(a.completed.length, 1)
+    const sdpWith = (fp) => `v=0\r\na=fingerprint:${fp}\r\n`
+    const other = 'sha-256 CC:' + '03:'.repeat(30) + '03'
+    // Unchanged binding passes on every step.
+    assert.equal(a.hs.checkRenegotiation('local-sdp', sdpWith(FP_A)), null)
+    assert.equal(a.hs.checkRenegotiation('remote-sdp', sdpWith(FP_B)), null)
+    assert.equal(a.hs.checkRenegotiation('applied'), null)
+    // Each direction fails with its own message.
+    assert.equal(
+      a.hs.checkRenegotiation('local-sdp', sdpWith(other)),
+      'Local DTLS fingerprint changed during renegotiation'
+    )
+    assert.equal(
+      a.hs.checkRenegotiation('remote-sdp', sdpWith(other)),
+      'Remote DTLS fingerprint changed during renegotiation'
+    )
+    assert.equal(
+      a.hs.checkRenegotiation('local-sdp', 'v=0\r\n'),
+      'Local DTLS fingerprint changed during renegotiation',
+      'an SDP without a unique fingerprint never matches'
+    )
+    const pinnedFps = a.fps
+    a.fps = { ...pinnedFps, remoteFp: other }
+    assert.equal(
+      a.hs.checkRenegotiation('applied'),
+      'DTLS fingerprint binding changed after media answer'
+    )
+    a.fps = { ...pinnedFps, localFp: other }
+    assert.equal(
+      a.hs.checkRenegotiation('applied'),
+      'DTLS fingerprint binding changed after media answer'
+    )
+  })
+
+  it('does not guard renegotiation when nothing was pinned (open room without identity)', async () => {
+    const { a, b } = pair({}, {})
+    a.hs.channelsOpened()
+    b.hs.channelsOpened()
+    await settle()
+    assert.equal(a.hs.pinned, null)
+    assert.equal(a.hs.checkRenegotiation('local-sdp', 'v=0\r\n'), null)
+    assert.equal(a.hs.checkRenegotiation('remote-sdp', 'v=0\r\n'), null)
+    assert.equal(a.hs.checkRenegotiation('applied'), null)
   })
 })

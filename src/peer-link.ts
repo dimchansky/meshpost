@@ -461,11 +461,9 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
         if (closed) return
         await pc.setLocalDescription(offer)
         if (closed || !pc.localDescription) return
-        if (
-          handshake.pinned !== null &&
-          extractUniqueDtlsFingerprint(pc.localDescription.sdp) !== handshake.pinned.localFp
-        ) {
-          failAuth('Local DTLS fingerprint changed during renegotiation')
+        const localBinding = handshake.checkRenegotiation('local-sdp', pc.localDescription.sdp)
+        if (localBinding) {
+          failAuth(localBinding)
           return
         }
         const tags = collectStreamTags()
@@ -537,11 +535,9 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
     rtcQueue = rtcQueue.then(async () => {
       try {
         if (closed || !ready || !isAuthenticated()) return
-        if (
-          handshake.pinned !== null &&
-          extractUniqueDtlsFingerprint(sdp) !== handshake.pinned.remoteFp
-        ) {
-          failAuth('Remote DTLS fingerprint changed during renegotiation')
+        const remoteBinding = handshake.checkRenegotiation('remote-sdp', sdp)
+        if (remoteBinding) {
+          failAuth(remoteBinding)
           return
         }
         if (kind === 'offer') {
@@ -559,11 +555,9 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
             if (closed) return
             await pc.setLocalDescription(answer)
             if (closed || !pc.localDescription) return
-            if (
-              handshake.pinned !== null &&
-              extractUniqueDtlsFingerprint(pc.localDescription.sdp) !== handshake.pinned.localFp
-            ) {
-              failAuth('Local DTLS fingerprint changed during renegotiation')
+            const answerBinding = handshake.checkRenegotiation('local-sdp', pc.localDescription.sdp)
+            if (answerBinding) {
+              failAuth(answerBinding)
               return
             }
             const answerTags = collectStreamTags()
@@ -583,8 +577,9 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
             await pc.setRemoteDescription({ type: 'answer', sdp })
             if (closed) return
             clearTimeout(answerWatchdog)
-            if (handshake.pinned !== null && !handshake.verifyFingerprints()) {
-              failAuth('DTLS fingerprint binding changed after media answer')
+            const appliedBinding = handshake.checkRenegotiation('applied')
+            if (appliedBinding) {
+              failAuth(appliedBinding)
               return
             }
           } catch {
