@@ -261,7 +261,8 @@ export function createLocalMic(config: LocalMicConfig): LocalMic {
     current.unbind()
     if (detachFromRoom && !isRoomClosed(room)) room.removeStream(current.stream, targetPeer)
     stopStream(current.stream)
-    current.track.stop()
+    // The track is normally in the stream; stop it directly only if the stream did not.
+    if (current.track.readyState !== 'ended') current.track.stop()
     onLocalStream(null, { isLive: false })
   }
 

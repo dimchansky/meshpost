@@ -35,6 +35,9 @@
 // - nextCertIndex(): certificate (DTLS fingerprint) index for the next connection.
 // - drainDelayMs: when queued bytes leave bufferedAmount (default: next macrotask).
 // - remoteCloseDelayMs: how long after pc.close() the peer's data channels close (default 0).
+// - freshRemoteStreams: when no receiver of the connection references a remote stream id any
+//   more, the next msid with that id creates a new MediaStream object (Chromium behaviour)
+//   instead of reusing the old one (default: one object per stream id per connection).
 // hub helpers:
 // - hub.kill(pc): ICE/DTLS failure on that side only: connectionState 'failed' (event fires),
 //   nothing is delivered any more in either direction, the peer is NOT notified.
@@ -983,6 +986,15 @@ export function createFakeWebRtcHub(opts = {}) {
       const ids = [...new Set(msids.map(([sid]) => sid).filter((sid) => sid && sid !== '-'))]
       const next = ids.map((id) => {
         let stream = this.#remoteStreams.get(id)
+        if (
+          stream &&
+          opts.freshRemoteStreams &&
+          !this.#transceivers.some((x) => x.remoteStreams.includes(stream))
+        ) {
+          // Chromium: a remote stream no receiver references any more is forgotten, so a later
+          // msid with the same id yields a NEW MediaStream object.
+          stream = undefined
+        }
         if (!stream) {
           // One MediaStream object per stream id per connection, reused for later tracks.
           stream = new FakeMediaStream(id)
