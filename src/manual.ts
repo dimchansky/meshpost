@@ -7,6 +7,7 @@ import {
   toBase64Url,
   type ReplayGuard
 } from './crypto.js'
+import { encodeSignalingAad, type SignalingScope } from './signal-cipher.js'
 import { isSignal, isUuid, type Discovery, type Signal, type Signaling } from './signaling.js'
 
 const maxConnectionTextChars = 128 * 1024
@@ -37,9 +38,11 @@ export interface ManualSignaling {
   forget(peerId: string): void
 }
 
-function buildManualAad(d: Discovery): string {
-  return `meshpost/2/manual:${d.appId.length}:${d.appId}:${d.room.length}:${d.room}`
-}
+const manualScope = (d: Discovery): SignalingScope => ({
+  transport: 'manual',
+  appId: d.appId,
+  room: d.room
+})
 
 /**
  * One instance per room for offline / copy-paste / QR WebRTC exchange.
@@ -87,7 +90,7 @@ export function manualSignaling(outgoing: (to: string, text: string) => void): M
     const boxed = await sealEnvelope(
       key,
       { ...payload, from: d.self, mid, ts: Date.now() },
-      buildManualAad(d)
+      encodeSignalingAad(manualScope(d))
     )
     return JSON.stringify({ v: 2, box: toBase64Url(boxed) })
   }
@@ -286,7 +289,7 @@ export function manualSignaling(outgoing: (to: string, text: string) => void): M
         if (session.closed || activeSession !== session) {
           throw new Error('Room closed while verifying connection text')
         }
-        env = await openEnvelope(key, boxed, buildManualAad(d))
+        env = await openEnvelope(key, boxed, encodeSignalingAad(manualScope(d)))
       } finally {
         session.pendingAcceptCount--
       }

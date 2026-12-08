@@ -2,13 +2,12 @@ import {
   createReplayGuard,
   insecurePasswordMessage,
   maxMidLength,
-  openPayload,
   acquireRoomCrypto,
-  sealPayload,
   type DerivedSignalingKeys,
   type SignalingCryptoTransport
 } from './crypto.js'
 import { createErrorThrottle, type RelayMessage } from './presence.js'
+import { createSignalCipher, type SignalingScope } from './signal-cipher.js'
 import {
   isUuid,
   type Discovery,
@@ -179,17 +178,14 @@ export interface RelayEnvelope {
   readonly keysPromise: Promise<SignalingKeys> | undefined
   readonly isEncrypted: boolean
   readonly setResolvedKey: (key: CryptoKey) => void
-  readonly getKey: () => Promise<CryptoKey | undefined>
-  readonly nextMid: () => string
-  readonly buildJson: (body: Omit<RelayMessage, 'from' | 'mid' | 'ts'>, fixedMid?: string) => string
   readonly sealJson: (
     body: Omit<RelayMessage, 'from' | 'mid' | 'ts'>,
-    aad: string,
+    scope: SignalingScope,
     fixedMid?: string
   ) => Promise<{ readonly plainJson: string; readonly bytes: Uint8Array } | null>
   readonly openEncrypted: (
     boxed: Uint8Array,
-    aad: string,
+    scope: SignalingScope,
     options?: {
       readonly isClosed?: () => boolean
       readonly afterDecrypt?: () => boolean
@@ -198,7 +194,8 @@ export interface RelayEnvelope {
   ) => Promise<Partial<RelayMessage> | null>
   readonly parsePlaintext: (raw: string | Uint8Array, now?: number) => Partial<RelayMessage> | null
   readonly flushBye: (options: {
-    readonly aad: string | undefined
+    /** Undefined while the private topic is not known yet (no encrypted bye possible). */
+    readonly scope: SignalingScope | undefined
     readonly hasReadyTargets: boolean
     readonly onPlain: (byeJson: string) => void
     readonly onEncrypted: (boxed: Uint8Array) => void
@@ -223,8 +220,6 @@ export function createRelayEnvelope(options: {
   const cryptoLease = acquireRoomCrypto(discovery, appId)
   const roomCrypto = cryptoLease.roomCrypto
   const keysPromise = roomCrypto ? roomCrypto.deriveTransportKeys(transport) : undefined
-  let resolvedKey: CryptoKey | undefined
-  let msgSeq = 0
   let pendingDecryptCount = 0
 
   const emitDecryptFailed = () =>
@@ -235,12 +230,24 @@ export function createRelayEnvelope(options: {
       `${transportLabel} signaling message rejected due to system clock skew (>60s)`
     )
 
-  const nextMid = () => discovery.self.slice(0, 8) + ':' + ++msgSeq
+  const aeadKeyPromise = keysPromise?.then((keys) => keys.aeadKey)
+  // Derivation failures are reported by startKeyDerivation; this derived promise must not
+  // surface as an unhandled rejection of its own.
+  void aeadKeyPromise?.catch(() => {})
+  const cipher = createSignalCipher({
+    self: discovery.self,
+    keyPromise: aeadKeyPromise,
+    replayGuard,
+    onClockSkew: emitClockSkew
+  })
 
   const buildJson = (body: Omit<RelayMessage, 'from' | 'mid' | 'ts'>, fixedMid?: string) =>
-    JSON.stringify({ ...body, from: discovery.self, mid: fixedMid ?? nextMid(), ts: Date.now() })
-
-  const getKey = async () => resolvedKey ?? (keysPromise ? (await keysPromise).aeadKey : undefined)
+    JSON.stringify({
+      ...body,
+      from: discovery.self,
+      mid: fixedMid ?? cipher.nextMid(),
+      ts: Date.now()
+    })
 
   const parseAndVerifyMessage = (
     raw: string | Uint8Array,
@@ -257,13 +264,7 @@ export function createRelayEnvelope(options: {
     if (!data || !isUuid(data.from) || data.from === discovery.self) return null
     if (data.to !== undefined && data.to !== discovery.self) return null
     if (authenticated) {
-      const check = replayGuard.checkAuthenticated(data.from, data, now)
-      if (check === 'clock-skew') {
-        emitClockSkew()
-        return null
-      }
-      if (check !== 'ok') return null
-      return data
+      return cipher.checkReplay(data.from, data, now) === 'ok' ? data : null
     }
     if (
       data.mid !== undefined &&
@@ -280,33 +281,28 @@ export function createRelayEnvelope(options: {
   return {
     keysPromise,
     isEncrypted: keysPromise !== undefined,
-    setResolvedKey(key) {
-      resolvedKey = key
-    },
-    getKey,
-    nextMid,
-    buildJson,
-    async sealJson(body, aad, fixedMid) {
+    setResolvedKey: cipher.setResolvedKey,
+    async sealJson(body, scope, fixedMid) {
       const plainJson = buildJson(body, fixedMid)
       const plainBytes = encoder.encode(plainJson)
       try {
-        const key = await getKey()
-        const bytes = key ? await sealPayload(key, plainBytes, aad) : plainBytes
+        const key = await cipher.getKey()
+        const bytes = key ? await cipher.sealBytes(key, plainBytes, scope) : plainBytes
         return { plainJson, bytes }
       } catch {
         return null
       }
     },
-    async openEncrypted(boxed, aad, opts) {
+    async openEncrypted(boxed, scope, opts) {
       if (pendingDecryptCount >= maxDecryptQueueDepth) {
         opts?.onFinally?.()
         return null
       }
       pendingDecryptCount++
       try {
-        const key = await getKey()
+        const key = await cipher.getKey()
         if (!key || opts?.isClosed?.()) return null
-        const plain = await openPayload(key, boxed, aad)
+        const plain = await cipher.openBytes(key, boxed, scope)
         if (opts?.isClosed?.()) return null
         if (!plain) {
           emitDecryptFailed()
@@ -324,7 +320,7 @@ export function createRelayEnvelope(options: {
     parsePlaintext(raw, now) {
       return parseAndVerifyMessage(raw, false, now)
     },
-    flushBye({ aad, hasReadyTargets, onPlain, onEncrypted, onDoneNoBye }) {
+    flushBye({ scope, hasReadyTargets, onPlain, onEncrypted, onDoneNoBye }) {
       // The bye is sealed with the already-derived transport key, so the context can go now.
       cryptoLease.release()
       const byeJson = buildJson({ type: 'bye' })
@@ -332,7 +328,8 @@ export function createRelayEnvelope(options: {
         onPlain(byeJson)
         return
       }
-      if (!resolvedKey || !aad || !hasReadyTargets) {
+      const resolvedKey = cipher.resolvedKey
+      if (!resolvedKey || !scope || !hasReadyTargets) {
         onDoneNoBye()
         return
       }
@@ -343,7 +340,8 @@ export function createRelayEnvelope(options: {
         onDoneNoBye()
       }
       const fallbackTimer = setTimeout(finishNoBye, byeFlushTimeoutMs)
-      void sealPayload(resolvedKey, encoder.encode(byeJson), aad)
+      void cipher
+        .sealBytes(resolvedKey, encoder.encode(byeJson), scope)
         .then((boxed) => {
           clearTimeout(fallbackTimer)
           if (settled) return

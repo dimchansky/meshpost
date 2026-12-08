@@ -227,7 +227,11 @@ export function mqttSignaling(options: MqttSignalingOptions = {}): Signaling {
     ) => {
       if (pool.isClosed() || !roomTopic) return
       const targetTopic = body.to ? roomTopic + '/' + body.to : roomTopic
-      const sealed = await envelope.sealJson(body, 'meshpost/2/mqtt:' + targetTopic, fixedMid)
+      const sealed = await envelope.sealJson(
+        body,
+        { transport: 'mqtt', topic: targetTopic },
+        fixedMid
+      )
       if (!sealed || pool.isClosed()) return
       const frame = buildPublish(targetTopic, sealed.bytes)
       for (const ws of targetSockets ?? pool.readySockets) {
@@ -249,7 +253,7 @@ export function mqttSignaling(options: MqttSignalingOptions = {}): Signaling {
         return
       }
       void envelope
-        .openEncrypted(raw, 'meshpost/2/mqtt:' + msgTopic, { isClosed: pool.isClosed })
+        .openEncrypted(raw, { transport: 'mqtt', topic: msgTopic }, { isClosed: pool.isClosed })
         .then((data) => {
           if (data && !pool.isClosed()) presence.dispatch(data)
         })
@@ -379,7 +383,7 @@ export function mqttSignaling(options: MqttSignalingOptions = {}): Signaling {
           if (!readySet.has(ws)) shutdownSocket(ws)
         }
         envelope.flushBye({
-          aad: roomTopic ? 'meshpost/2/mqtt:' + roomTopic : undefined,
+          scope: roomTopic ? { transport: 'mqtt', topic: roomTopic } : undefined,
           hasReadyTargets: readySockets.length > 0,
           onPlain(byeJson) {
             const frame = roomTopic ? buildPublish(roomTopic, encoder.encode(byeJson)) : undefined

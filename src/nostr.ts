@@ -183,7 +183,7 @@ export function nostrSignaling(options: NostrSignalingOptions = {}): Signaling {
     ) => {
       if (pool.isClosed() || !roomTag) return
       const targetTag = body.to ? roomTag + ':' + body.to : roomTag
-      const sealed = await envelope.sealJson(body, 'meshpost/2/nostr:' + targetTag, fixedMid)
+      const sealed = await envelope.sealJson(body, { transport: 'nostr', tag: targetTag }, fixedMid)
       if (!sealed || pool.isClosed()) return
       const content = envelope.isEncrypted ? toBase64Url(sealed.bytes) : sealed.plainJson
       const frame = buildSignedFrame(targetTag, content)
@@ -241,19 +241,23 @@ export function nostrSignaling(options: NostrSignalingOptions = {}): Signaling {
         }
         inFlightEventIds.add(eventId)
         void envelope
-          .openEncrypted(boxed, 'meshpost/2/nostr:' + tTag, {
-            isClosed: () => pool.isClosed() || seenEventIds.has(eventId),
-            afterDecrypt() {
-              if (!verifySchnorr(hexToBytes(sigHex), idBytes, hexToBytes(peerPubkeyHex))) {
-                return false
+          .openEncrypted(
+            boxed,
+            { transport: 'nostr', tag: tTag },
+            {
+              isClosed: () => pool.isClosed() || seenEventIds.has(eventId),
+              afterDecrypt() {
+                if (!verifySchnorr(hexToBytes(sigHex), idBytes, hexToBytes(peerPubkeyHex))) {
+                  return false
+                }
+                recordEventId(eventId)
+                return true
+              },
+              onFinally() {
+                inFlightEventIds.delete(eventId)
               }
-              recordEventId(eventId)
-              return true
-            },
-            onFinally() {
-              inFlightEventIds.delete(eventId)
             }
-          })
+          )
           .then((data) => {
             if (data && !pool.isClosed()) presence.dispatch(data)
           })
@@ -406,7 +410,7 @@ export function nostrSignaling(options: NostrSignalingOptions = {}): Signaling {
           if (!readySet.has(ws)) shutdownSocket(ws, subIds.get(ws))
         }
         envelope.flushBye({
-          aad: roomTag ? 'meshpost/2/nostr:' + roomTag : undefined,
+          scope: roomTag ? { transport: 'nostr', tag: roomTag } : undefined,
           hasReadyTargets: readySockets.length > 0,
           onPlain(byeJson) {
             const frame = roomTag ? buildSignedFrame(roomTag, byeJson) : undefined

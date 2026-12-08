@@ -6,6 +6,14 @@ import {
   startKeyDerivation,
   validateCommonSignalingOptions
 } from './relay-core.js'
+import type { SignalingScope } from './signal-cipher.js'
+
+/** Tabs messages are bound to the channel and, when directed, to the recipient. */
+const tabsScope = (channel: string, to: string | undefined): SignalingScope => ({
+  transport: 'tabs',
+  channel,
+  ...(to ? { to } : {})
+})
 import { isUuid, namespaceHash, type Discovery, type Signaling } from './signaling.js'
 
 const maxEncryptQueueDepth = 128
@@ -82,12 +90,12 @@ export function tabSignaling(options: TabSignalingOptions = {}): Signaling {
       const targetChannel = channel
       const targetName = channelName
       const targetTo = body.to
-      const aad = 'meshpost/2/tabs:' + targetName + (targetTo ? ':' + targetTo : '')
+      const scope = tabsScope(targetName, targetTo)
       pendingSendCount++
       sendChain = sendChain
         .then(async () => {
           if (closed || channel !== targetChannel) return
-          const sealed = await envelope.sealJson(body, aad)
+          const sealed = await envelope.sealJson(body, scope)
           if (!sealed || closed || channel !== targetChannel) return
           try {
             targetChannel.postMessage({
@@ -150,8 +158,8 @@ export function tabSignaling(options: TabSignalingOptions = {}): Signaling {
         return
       }
       const targetTo = typeof msg.to === 'string' ? msg.to : undefined
-      const aad = 'meshpost/2/tabs:' + channelName + (targetTo ? ':' + targetTo : '')
-      void envelope.openEncrypted(box, aad, { isClosed: () => closed }).then((verified) => {
+      const scope = tabsScope(channelName, targetTo)
+      void envelope.openEncrypted(box, scope, { isClosed: () => closed }).then((verified) => {
         if (verified && !closed) presence.dispatch(verified)
       })
     }
@@ -223,7 +231,7 @@ export function tabSignaling(options: TabSignalingOptions = {}): Signaling {
           return
         }
         envelope.flushBye({
-          aad: channelName ? 'meshpost/2/tabs:' + channelName : undefined,
+          scope: channelName ? { transport: 'tabs', channel: channelName } : undefined,
           hasReadyTargets: true,
           onPlain() {
             finishClose()
