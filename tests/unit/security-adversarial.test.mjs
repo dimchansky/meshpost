@@ -3602,29 +3602,76 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
     }
   })
 
-  it('createVoice() releases tracks and exits live when Room unregisters a corrupted stream on switchDevice(), while keeping previous mic live on normal rollback', async () => {
-    const origNavigatorDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
-    const makeTrack = (id, deviceId) => {
-      const listeners = new Map()
-      return {
-        id,
-        kind: 'audio',
-        enabled: true,
-        stopCalls: 0,
-        getSettings: () => ({ deviceId }),
-        addEventListener(type, fn) {
-          const set = listeners.get(type) ?? new Set()
-          set.add(fn)
-          listeners.set(type, set)
-        },
-        removeEventListener(type, fn) {
-          listeners.get(type)?.delete(fn)
-        },
-        stop() {
-          this.stopCalls++
-        }
+  const makeVoiceTestTrack = (id, deviceId) => {
+    const listeners = new Map()
+    return {
+      id,
+      kind: 'audio',
+      enabled: true,
+      readyState: 'live',
+      stopCalls: 0,
+      getSettings: () => ({ deviceId }),
+      addEventListener(type, fn) {
+        const set = listeners.get(type) ?? new Set()
+        set.add(fn)
+        listeners.set(type, set)
+      },
+      removeEventListener(type, fn) {
+        listeners.get(type)?.delete(fn)
+      },
+      stop() {
+        this.stopCalls++
+        this.readyState = 'ended'
+      },
+      emitHardwareEnded() {
+        this.readyState = 'ended'
+        for (const fn of [...(listeners.get('ended') ?? [])]) fn()
       }
     }
+  }
+
+  const makeVoiceTestStream = (id, track) => {
+    const list = [track]
+    return {
+      id,
+      getTracks: () => [...list],
+      getAudioTracks: () => list.filter((t) => t.kind === 'audio'),
+      addTrack(t) {
+        if (!list.includes(t)) list.push(t)
+      },
+      removeTrack(t) {
+        const i = list.indexOf(t)
+        if (i >= 0) list.splice(i, 1)
+      }
+    }
+  }
+
+  const withStubbedMediaDevices = async (fn) => {
+    const origNavigatorDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+    let getUserMediaImpl = async () => {
+      throw new Error('unconfigured')
+    }
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      writable: true,
+      value: { mediaDevices: { getUserMedia: (c) => getUserMediaImpl(c) } }
+    })
+    try {
+      await fn((impl) => {
+        getUserMediaImpl = impl
+      })
+    } finally {
+      if (origNavigatorDesc) {
+        Object.defineProperty(globalThis, 'navigator', origNavigatorDesc)
+      } else {
+        delete globalThis.navigator
+      }
+    }
+  }
+
+  it('createVoice() releases tracks and exits live when Room unregisters a corrupted stream on switchDevice(), while keeping previous mic live on normal rollback', async () => {
+    const origNavigatorDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+    const makeTrack = makeVoiceTestTrack
 
     let getUserMediaImpl = async () => {
       throw new Error('unconfigured')
@@ -4301,76 +4348,41 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
           room6B.leave()
         }
       }
+    } finally {
+      if (origNavigatorDesc) {
+        Object.defineProperty(globalThis, 'navigator', origNavigatorDesc)
+      } else {
+        delete globalThis.navigator
+      }
+    }
+  })
 
-      // --- Outcome 7a: A is live (or muted), switchDevice('mic-C') is awaiting getUserMedia(),
-      //     A ends ('off'/'ended'), and user calls setMuted(true/false) in that window ->
-      //     C MUST already have the updated track.enabled BEFORE room.addStream() is called! ---
+  it('createVoice() remembers setMuted(true/false) and applies track.enabled before room.addStream() when A ends while switchDevice(C) awaits getUserMedia()', async () => {
+    await withStubbedMediaDevices(async (setGetUserMedia) => {
+      const hub = createFakeWebRtcHub()
       for (const startMuted of [false, true]) {
-        const bus7 = createPlaintextMemoryBus()
-        const room7 = joinRoom(`voice-end-mute-${startMuted}`, {
+        const bus = createPlaintextMemoryBus()
+        const room = joinRoom(`voice-end-mute-${startMuted}`, {
           password: `voice-end-mute-secret-${startMuted}`,
           RTCPeerConnection: hub.FakeRTCPeerConnection,
-          signaling: bus7.signaling()
+          signaling: bus.signaling()
         })
-        const voice7 = createVoice(room7, {
+        const voice = createVoice(room, {
           deviceId: 'mic-A',
           speakingDetection: false,
           autoUnlock: false
         })
 
-        const makeTrack7 = (id, deviceId) => {
-          const listeners = new Map()
-          return {
-            id,
-            kind: 'audio',
-            enabled: true,
-            readyState: 'live',
-            stopCalls: 0,
-            getSettings: () => ({ deviceId }),
-            addEventListener(type, fn) {
-              const set = listeners.get(type) ?? new Set()
-              set.add(fn)
-              listeners.set(type, set)
-            },
-            removeEventListener(type, fn) {
-              listeners.get(type)?.delete(fn)
-            },
-            stop() {
-              this.stopCalls++
-              this.readyState = 'ended'
-            },
-            emitHardwareEnded() {
-              this.readyState = 'ended'
-              for (const fn of [...(listeners.get('ended') ?? [])]) fn()
-            }
-          }
-        }
-        const makeStream7 = (id, tr) => {
-          const list = [tr]
-          return {
-            id,
-            getTracks: () => [...list],
-            getAudioTracks: () => list.filter((t) => t.kind === 'audio'),
-            addTrack(t) {
-              if (!list.includes(t)) list.push(t)
-            },
-            removeTrack(t) {
-              const i = list.indexOf(t)
-              if (i >= 0) list.splice(i, 1)
-            }
-          }
-        }
-
         try {
-          const tA = makeTrack7(`m7-A-${startMuted}`, 'mic-A')
-          const tC = makeTrack7(`m7-C-${startMuted}`, 'mic-C')
-          const sA = makeStream7(`s-m7-A-${startMuted}`, tA)
-          const sC = makeStream7(`s-m7-C-${startMuted}`, tC)
+          const tA = makeVoiceTestTrack(`m7-A-${startMuted}`, 'mic-A')
+          const tC = makeVoiceTestTrack(`m7-C-${startMuted}`, 'mic-C')
+          const sA = makeVoiceTestStream(`s-m7-A-${startMuted}`, tA)
+          const sC = makeVoiceTestStream(`s-m7-C-${startMuted}`, tC)
 
           let releaseC = null
           let enteredC = null
           const enteredCP = new Promise((r) => (enteredC = r))
-          getUserMediaImpl = async (constraints) => {
+          setGetUserMedia(async (constraints) => {
             const req = constraints?.audio?.deviceId?.exact ?? constraints?.audio?.deviceId?.ideal
             if (req === 'mic-A') return sA
             if (req === 'mic-C') {
@@ -4379,34 +4391,32 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
               return sC
             }
             throw new Error('unexpected device ' + req)
-          }
+          })
 
-          assert.equal(await voice7.startMic(), 'live')
+          assert.equal(await voice.startMic(), 'live')
           if (startMuted) {
-            voice7.setMuted(true)
-            assert.equal(voice7.micStatus, 'muted')
+            voice.setMuted(true)
+            assert.equal(voice.micStatus, 'muted')
           }
 
           // Observe track.enabled at the exact moment room.addStream(sC) is invoked
-          const origAddStream = room7.addStream.bind(room7)
+          const origAddStream = room.addStream.bind(room)
           let enabledAtPublishC = null
-          room7.addStream = (st, opts) => {
+          room.addStream = (st, opts) => {
             if (st === sC) {
               enabledAtPublishC = tC.enabled
             }
             return origAddStream(st, opts)
           }
 
-          const swapCP = voice7.switchDevice('mic-C')
+          const swapCP = voice.switchDevice('mic-C')
           await enteredCP
-          // A ends -> controller reports 'off'/'ended' while getUserMedia('mic-C') is still pending
           tA.emitHardwareEnded()
-          assert.equal(voice7.micStatus, 'off')
-          assert.equal(voice7.micStopReason, 'ended')
+          assert.equal(voice.micStatus, 'off')
+          assert.equal(voice.micStopReason, 'ended')
 
-          // User toggles mute/unmute inside that window
           const targetMuted = !startMuted
-          voice7.setMuted(targetMuted)
+          voice.setMuted(targetMuted)
 
           releaseC()
           const finalStatus = await swapCP
@@ -4416,149 +4426,99 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
             `[startMuted=${startMuted}] track C must have enabled=${!targetMuted} BEFORE room.addStream()`
           )
           assert.equal(finalStatus, targetMuted ? 'muted' : 'live')
-          assert.equal(voice7.micStatus, targetMuted ? 'muted' : 'live')
-          assert.equal(voice7.deviceId, 'mic-C')
+          assert.equal(voice.micStatus, targetMuted ? 'muted' : 'live')
+          assert.equal(voice.deviceId, 'mic-C')
           assert.equal(tC.enabled, !targetMuted)
           assert.equal(tC.stopCalls, 0)
         } finally {
-          voice7.close()
-          room7.leave()
+          voice.close()
+          room.leave()
         }
       }
+    })
+  })
 
-      // --- Outcome 7b: A is live, switchDevice('mic-C') is awaiting getUserMedia(), A ends ('off'/'ended'),
-      //     user pre-selects switchDevice('mic-D') in 'off' -> C MUST be cancelled & stopped on arrival,
-      //     never published, status stays 'off', deviceId stays 'mic-D', and next startMic() requests 'mic-D'! ---
-      const bus7b = createPlaintextMemoryBus()
-      const room7b = joinRoom('voice-end-preselect-cancel', {
+  it('createVoice() cancels pending switchDevice(C) when pre-selecting D in off state after A ended', async () => {
+    await withStubbedMediaDevices(async (setGetUserMedia) => {
+      const hub = createFakeWebRtcHub()
+      const bus = createPlaintextMemoryBus()
+      const room = joinRoom('voice-end-preselect-cancel', {
         password: 'voice-end-preselect-secret',
         RTCPeerConnection: hub.FakeRTCPeerConnection,
-        signaling: bus7b.signaling()
+        signaling: bus.signaling()
       })
-      const voice7b = createVoice(room7b, {
+      const voice = createVoice(room, {
         deviceId: 'mic-A',
         speakingDetection: false,
         autoUnlock: false
       })
-      try {
-        const makeTrack7b = (id, deviceId) => {
-          const listeners = new Map()
-          return {
-            id,
-            kind: 'audio',
-            enabled: true,
-            readyState: 'live',
-            stopCalls: 0,
-            getSettings: () => ({ deviceId }),
-            addEventListener(type, fn) {
-              const set = listeners.get(type) ?? new Set()
-              set.add(fn)
-              listeners.set(type, set)
-            },
-            removeEventListener(type, fn) {
-              listeners.get(type)?.delete(fn)
-            },
-            stop() {
-              this.stopCalls++
-              this.readyState = 'ended'
-            },
-            emitHardwareEnded() {
-              this.readyState = 'ended'
-              for (const fn of [...(listeners.get('ended') ?? [])]) fn()
-            }
-          }
-        }
-        const makeStream7b = (id, tr) => {
-          const list = [tr]
-          return {
-            id,
-            getTracks: () => [...list],
-            getAudioTracks: () => list.filter((t) => t.kind === 'audio'),
-            addTrack(t) {
-              if (!list.includes(t)) list.push(t)
-            },
-            removeTrack(t) {
-              const i = list.indexOf(t)
-              if (i >= 0) list.splice(i, 1)
-            }
-          }
-        }
 
-        const tA = makeTrack7b('p7b-A', 'mic-A')
-        const tC = makeTrack7b('p7b-C', 'mic-C')
-        const tD = makeTrack7b('p7b-D', 'mic-D')
-        const sA = makeStream7b('s-p7b-A', tA)
-        const sC = makeStream7b('s-p7b-C', tC)
-        const sD = makeStream7b('s-p7b-D', tD)
+      try {
+        const tA = makeVoiceTestTrack('p7b-A', 'mic-A')
+        const tC = makeVoiceTestTrack('p7b-C', 'mic-C')
+        const tD = makeVoiceTestTrack('p7b-D', 'mic-D')
+        const sA = makeVoiceTestStream('s-p7b-A', tA)
+        const sC = makeVoiceTestStream('s-p7b-C', tC)
+        const sD = makeVoiceTestStream('s-p7b-D', tD)
 
         const gumRequests = []
-        let releaseC7b = null
-        let enteredC7b = null
-        const enteredC7bP = new Promise((r) => (enteredC7b = r))
-        getUserMediaImpl = async (constraints) => {
+        let releaseC = null
+        let enteredC = null
+        const enteredCP = new Promise((r) => (enteredC = r))
+        setGetUserMedia(async (constraints) => {
           const req = constraints?.audio?.deviceId?.exact ?? constraints?.audio?.deviceId?.ideal
           gumRequests.push(req)
           if (req === 'mic-A') return sA
           if (req === 'mic-C') {
-            enteredC7b()
-            await new Promise((r) => (releaseC7b = r))
+            enteredC()
+            await new Promise((r) => (releaseC = r))
             return sC
           }
           if (req === 'mic-D') return sD
           throw new Error('unexpected device ' + req)
+        })
+
+        const publishedStreams = []
+        const origAdd = room.addStream.bind(room)
+        room.addStream = (st, opts) => {
+          publishedStreams.push(st.id)
+          return origAdd(st, opts)
         }
 
-        const publishedStreams7b = []
-        const origAdd7b = room7b.addStream.bind(room7b)
-        room7b.addStream = (st, opts) => {
-          publishedStreams7b.push(st.id)
-          return origAdd7b(st, opts)
-        }
+        assert.equal(await voice.startMic(), 'live')
+        const swapCP = voice.switchDevice('mic-C')
+        await enteredCP
 
-        assert.equal(await voice7b.startMic(), 'live')
-        const swapCP = voice7b.switchDevice('mic-C')
-        await enteredC7bP
-
-        // A ends while C is still pending -> 'off' / 'ended'
         tA.emitHardwareEnded()
-        assert.equal(voice7b.micStatus, 'off')
-        assert.equal(voice7b.micStopReason, 'ended')
+        assert.equal(voice.micStatus, 'off')
+        assert.equal(voice.micStopReason, 'ended')
 
-        // User pre-selects D in 'off' state -> must cancel pending C!
-        assert.equal(await voice7b.switchDevice('mic-D'), 'off')
-        assert.equal(voice7b.deviceId, 'mic-D')
-        assert.equal(voice7b.micStopReason, null)
+        assert.equal(await voice.switchDevice('mic-D'), 'off')
+        assert.equal(voice.deviceId, 'mic-D')
+        assert.equal(voice.micStopReason, null)
 
-        // Now older C resolves -> C must be stopped, never published, status stays 'off', deviceId stays 'mic-D'
-        releaseC7b()
+        releaseC()
         const statusC = await swapCP
         assert.equal(statusC, 'off')
         assert.equal(tC.stopCalls, 1, 'superseded track C must be stopped immediately')
         assert.equal(
-          publishedStreams7b.includes(sC.id),
+          publishedStreams.includes(sC.id),
           false,
           'superseded stream C must never be published'
         )
-        assert.equal(voice7b.micStatus, 'off')
-        assert.equal(voice7b.deviceId, 'mic-D')
-        assert.equal(voice7b.micError, null)
+        assert.equal(voice.micStatus, 'off')
+        assert.equal(voice.deviceId, 'mic-D')
+        assert.equal(voice.micError, null)
 
-        // Subsequent startMic() must request mic-D and go 'live'
-        assert.equal(await voice7b.startMic(), 'live')
+        assert.equal(await voice.startMic(), 'live')
         assert.equal(gumRequests[gumRequests.length - 1], 'mic-D')
-        assert.equal(voice7b.micStatus, 'live')
-        assert.equal(voice7b.deviceId, 'mic-D')
+        assert.equal(voice.micStatus, 'live')
+        assert.equal(voice.deviceId, 'mic-D')
         assert.equal(tD.stopCalls, 0)
       } finally {
-        voice7b.close()
-        room7b.leave()
+        voice.close()
+        room.leave()
       }
-    } finally {
-      if (origNavigatorDesc) {
-        Object.defineProperty(globalThis, 'navigator', origNavigatorDesc)
-      } else {
-        delete globalThis.navigator
-      }
-    }
+    })
   })
 })

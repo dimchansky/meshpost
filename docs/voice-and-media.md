@@ -52,6 +52,8 @@ autoplayBanner.addEventListener('click', () => voice.unlockAudio())
 
 If capture fails, `micStatus` becomes `'error'` and `micError` contains `{ code, message }` where `code` is `'permission-denied' | 'not-found' | 'in-use' | 'insecure-context' | 'room-closed' | 'unknown'`.
 
+In plain `'off'` / `'error'` states with no pending `switchDevice()`, `voice.setMuted()` is a no-op. If the previous microphone track ends while an in-flight `switchDevice()` is still awaiting a replacement track, `voice.setMuted(true/false)` remembers the latest mute state and applies `track.enabled` before `room.addStream()` publishes the replacement.
+
 ---
 
 ## 3. Autoplay Policy & iOS Safari unlocking
@@ -66,7 +68,7 @@ Browsers often block remote `<audio autoplay>` playback until the user interacts
 
 ## 4. Microphone device picker & hot-switching
 
-Use the tree-shakeable `listAudioInputs()` and `onAudioInputsChange()` helpers to populate a `<select>` both before and during a call, and hot-swap live microphones with zero SDP renegotiation via `voice.switchDevice()`.
+Use the tree-shakeable `listAudioInputs()` and `onAudioInputsChange()` helpers to populate a `<select>` both before and during a call, and hot-swap live microphones via `voice.switchDevice()` (using `room.replaceStreamTrack()` with zero SDP renegotiation while the current stream remains attached; if the previous stream was already detached after its track ended mid-switch, recovery re-publishes via `room.addStream()` with in-band SDP renegotiation for connected peers).
 
 ```ts
 import {
@@ -112,8 +114,9 @@ let switchSeq = 0
 micSelect.addEventListener('change', async () => {
   const seq = ++switchSeq
   const nextId = micSelect.value || null
-  // When 'live' or 'muted', swaps the track via room.replaceStreamTrack() with zero SDP renegotiation.
-  // When 'off', updates voice.deviceId immediately (clearing any prior micStopReason) for the next startMic().
+  // When 'live' or 'muted', swaps the active track via room.replaceStreamTrack() without SDP renegotiation
+  // (or re-publishes via room.addStream() with in-band SDP renegotiation if the prior stream already ended).
+  // When 'off', updates voice.deviceId immediately (cancelling any earlier in-flight switch and clearing micStopReason).
   await voice.switchDevice(nextId)
   // Ignore superseded change events so an earlier switch settling later never overwrites a newer choice.
   if (seq !== switchSeq) return

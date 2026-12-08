@@ -123,13 +123,22 @@ export interface Voice extends VoiceSnapshot {
    * Concurrent calls while `'requesting'` coalesce onto the in-flight request. Resolves to `'off'` if closed.
    */
   startMic(): Promise<MicStatus>
-  /** Soft-mute (`true`) or unmute (`false`) an already-acquired local microphone (`'live' | 'muted'`). No-op otherwise. */
+  /**
+   * Soft-mute (`true`) or unmute (`false`) an already-acquired local microphone (`'live' | 'muted'`).
+   * In plain `'off'` / `'error'` states with no in-flight `switchDevice()`, this is a no-op; if a prior
+   * track ended while a `switchDevice()` call is still awaiting a replacement track, the latest mute
+   * state is remembered and applied (`track.enabled`) before `room.addStream()`.
+   */
   setMuted(muted: boolean): void
   /** Detach local stream from the room (`room.removeStream`), cancel any in-flight `getUserMedia`, and stop hardware microphone tracks (`track.stop()`). */
   stopMic(): void
   /**
    * Select or hot-swap the local microphone input device (`deviceId`, or `null`/`undefined`/`''` for system default).
-   * When `'live'` or `'muted'`, swaps the active track via `room.replaceStreamTrack()` without SDP renegotiation.
+   * When `'live'` or `'muted'`, swaps the active track via `room.replaceStreamTrack()` without SDP renegotiation
+   * while the existing stream stays attached (if the previous stream was already detached — for example, because
+   * its hardware track ended while `getUserMedia()` was in flight — recovery re-publishes via `room.addStream()`,
+   * which triggers in-band SDP renegotiation for connected peers). When `'off'` or `'error'`, updates `deviceId`
+   * for the next `startMic()` and cancels any earlier in-flight switch.
    */
   switchDevice(deviceId?: string | null): Promise<MicStatus>
   /** Set playback volume (`0` to `1`, clamped) on all current and future remote `<audio>` elements. */
