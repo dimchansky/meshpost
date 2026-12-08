@@ -8,6 +8,7 @@ import {
   type PeerLink,
   type PeerLinkEnvironment
 } from './peer-link.js'
+import type { DesiredStream } from './local-senders.js'
 import { createAdmission, type AdmissionDecision, type LinkDropInfo } from './room-admission.js'
 import { createSessionReclaim } from './room-reclaim.js'
 import {
@@ -320,9 +321,11 @@ interface Conn {
 }
 
 interface Publication {
-  /** Room-owned snapshot of published tracks (replaced, never mutated in place). */
-  tracks: readonly MediaStreamTrack[]
-  readonly tag: string | undefined
+  /**
+   * What links should send for this stream: its tag and its tracks by slot. Room-owned, frozen,
+   * and replaced (never mutated) on every change, so links can detect changes by identity.
+   */
+  media: DesiredStream
   broadcast: boolean
   readonly targets: Set<string>
 }
@@ -460,11 +463,11 @@ export function joinRoom(name: string, options: RoomOptions): Room {
   // Each ready PeerLink converges its RTP senders towards desiredMediaFor(peerId) on its own queue.
   const publications = new Map<MediaStream, Publication>()
 
-  const desiredMediaFor = (peerId: string): Map<MediaStream, readonly MediaStreamTrack[]> => {
-    const desired = new Map<MediaStream, readonly MediaStreamTrack[]>()
+  const desiredMediaFor = (peerId: string): Map<MediaStream, DesiredStream> => {
+    const desired = new Map<MediaStream, DesiredStream>()
     for (const [stream, publication] of publications) {
       if (publication.broadcast || publication.targets.has(peerId)) {
-        desired.set(stream, publication.tracks)
+        desired.set(stream, publication.media)
       }
     }
     return desired
@@ -472,7 +475,7 @@ export function joinRoom(name: string, options: RoomOptions): Room {
 
   const publishedTrackOwner = (track: MediaStreamTrack): MediaStream | undefined => {
     for (const [stream, publication] of publications) {
-      if (publication.tracks.includes(track)) return stream
+      if (publication.media.tracks.includes(track)) return stream
     }
     return undefined
   }
@@ -643,10 +646,7 @@ export function joinRoom(name: string, options: RoomOptions): Room {
         env: linkEnv,
         peerId: id,
         attempt,
-        media: {
-          getDesiredMedia: () => desiredMediaFor(id),
-          getStreamTag: (stream) => publications.get(stream)?.tag
-        },
+        media: { getDesiredMedia: () => desiredMediaFor(id) },
         events: {
           onPublishSdp(kind, sdp) {
             return Boolean(signaling?.send(id, { kind, attempt, sdp }))
@@ -835,7 +835,7 @@ export function joinRoom(name: string, options: RoomOptions): Room {
       if (to === self) return
       let publication = publications.get(stream)
       if (publication) {
-        if (tag !== undefined && tag !== publication.tag) {
+        if (tag !== undefined && tag !== publication.media.tag) {
           throw new Error(
             'Stream is already published with a different tag; remove all active registrations before changing its tag'
           )
@@ -849,7 +849,11 @@ export function joinRoom(name: string, options: RoomOptions): Room {
             throw new Error('Track is already published in another stream')
           }
         }
-        publication = { tracks, tag, broadcast: false, targets: new Set() }
+        publication = {
+          media: Object.freeze({ tag, tracks: Object.freeze(tracks) }),
+          broadcast: false,
+          targets: new Set()
+        }
         publications.set(stream, publication)
       }
       if (to === undefined) publication.broadcast = true
@@ -878,7 +882,7 @@ export function joinRoom(name: string, options: RoomOptions): Room {
       }
       const publication = publications.get(stream)
       if (!publication) throw new Error('Stream is not published')
-      if (!publication.tracks.includes(oldTrack)) {
+      if (!publication.media.tracks.includes(oldTrack)) {
         throw new Error('oldTrack is not published in this stream')
       }
       if (oldTrack === newTrack) return
@@ -887,7 +891,12 @@ export function joinRoom(name: string, options: RoomOptions): Room {
       }
       if (newTrack.readyState === 'ended') throw new Error('newTrack has already ended')
       if (publishedTrackOwner(newTrack)) throw new Error('newTrack is already published')
-      publication.tracks = publication.tracks.map((t) => (t === oldTrack ? newTrack : t))
+      // Same slot, new track: links swap it on the sender that carried oldTrack.
+      const { tag, tracks } = publication.media
+      publication.media = Object.freeze({
+        tag,
+        tracks: Object.freeze(tracks.map((t) => (t === oldTrack ? newTrack : t)))
+      })
       await syncLinks()
     },
     async getStats(peerId) {

@@ -1,7 +1,7 @@
 import { parseIncomingStreamTags, streamTagPattern } from './stream-tags.js'
 import { extractUniqueDtlsFingerprint, type PeerIdentity } from './identity.js'
 import { createLinkHandshake, type HandshakeResult } from './link-handshake.js'
-import { createLocalSenders } from './local-senders.js'
+import { createLocalSenders, type DesiredMedia } from './local-senders.js'
 import { createRemoteStreams } from './remote-streams.js'
 import type {
   Delivery,
@@ -73,9 +73,8 @@ export interface PeerLinkEnvironment {
 
 /** @internal Local media the link should send (owned by `Room`). */
 export interface PeerLinkMedia {
-  /** Stream handle -> tracks Room wants this link to send. */
-  readonly getDesiredMedia: () => ReadonlyMap<MediaStream, readonly MediaStreamTrack[]>
-  readonly getStreamTag: (stream: MediaStream) => string | undefined
+  /** Stream handle -> what Room wants this link to send for it (tag + tracks by slot). */
+  readonly getDesiredMedia: () => DesiredMedia
 }
 
 /** @internal What the link reports back to `Room`. */
@@ -149,7 +148,7 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
     localReclaimCommitPromise,
     getPendingReclaim
   } = env
-  const { getDesiredMedia, getStreamTag } = media
+  const { getDesiredMedia } = media
   const {
     onPublishSdp,
     onSendIce,
@@ -208,7 +207,7 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
   let renegotiateQueued = false
   let syncWaiters: Array<() => void> = []
   let syncQueued = false
-  const localSenders = createLocalSenders({ port: pc, getDesiredMedia, getStreamTag })
+  const localSenders = createLocalSenders({ port: pc, getDesiredMedia })
   const remotes = createRemoteStreams({ onStream, onStreamEnd, isClosed: () => closed })
 
   let deadline: Timer | undefined

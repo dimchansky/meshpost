@@ -40,19 +40,37 @@ export interface LocalSenders {
 
 const maxSyncPasses = 8
 
-type Desired = ReadonlyMap<MediaStream, readonly MediaStreamTrack[]>
+/**
+ * What one published stream should carry: its tag and its tracks by slot (index). A slot keeps
+ * its RTP sender across track swaps, so per-sender state (and, later, video send parameters)
+ * stays with the source it belongs to. Room replaces the object on every change.
+ *
+ * @internal
+ */
+export interface DesiredStream {
+  readonly tag: string | undefined
+  readonly tracks: readonly MediaStreamTrack[]
+}
+
+/** @internal Stream handle -> desired content. */
+export type DesiredMedia = ReadonlyMap<MediaStream, DesiredStream>
+
+type Desired = DesiredMedia
 
 interface SenderPlan {
+  /** Senders to detach (removeTrack). */
   readonly remove: Array<readonly [MediaStream, RTCRtpSender]>
+  /** Final slot -> sender layout of every planned stream that keeps senders (kept + swapped). */
+  readonly layout: Array<readonly [MediaStream, Map<number, RTCRtpSender>]>
   readonly replace: Array<readonly [RTCRtpSender, MediaStreamTrack]>
-  readonly add: Array<readonly [MediaStream, MediaStreamTrack]>
+  readonly add: Array<readonly [MediaStream, number, MediaStreamTrack]>
   /** Streams to end now and re-add after their stream-end was sent (tag changed). */
   readonly retag: MediaStream[]
 }
 
 const sameDesired = (a: Desired, b: Desired): boolean => {
   if (a.size !== b.size) return false
-  for (const [stream, tracks] of a) if (b.get(stream) !== tracks) return false
+  for (const [stream, media] of a) if (b.get(stream) !== media) return false
   return true
 }
 
@@ -60,10 +78,10 @@ const sameDesired = (a: Desired, b: Desired): boolean => {
 export function createLocalSenders(config: {
   readonly port: SenderPort
   readonly getDesiredMedia: () => Desired
-  readonly getStreamTag: (stream: MediaStream) => string | undefined
 }): LocalSenders {
-  const { port, getDesiredMedia, getStreamTag } = config
-  const senders = new Map<MediaStream, RTCRtpSender[]>()
+  const { port, getDesiredMedia } = config
+  /** Stream -> slot -> sender. */
+  const senders = new Map<MediaStream, Map<number, RTCRtpSender>>()
   /** Tag each stream was announced with to this peer. */
   const announcedTags = new Map<MediaStream, string | undefined>()
   /** Re-tagged streams: ended, re-added only after their stream-end has been sent. */
@@ -73,62 +91,96 @@ export function createLocalSenders(config: {
   /** Senders were added/removed since the last offer (possibly before ready). */
   let senderSetDirty = false
 
-  const addSender = (stream: MediaStream, track: MediaStreamTrack) => {
+  const addSender = (stream: MediaStream, slot: number, track: MediaStreamTrack, tag?: string) => {
     const sender = port.addTrack(track, stream)
-    const list = senders.get(stream)
-    if (list) list.push(sender)
-    else {
-      senders.set(stream, [sender])
-      announcedTags.set(stream, getStreamTag(stream))
+    let slots = senders.get(stream)
+    if (!slots) {
+      slots = new Map()
+      senders.set(stream, slots)
+      announcedTags.set(stream, tag)
     }
+    slots.set(slot, sender)
     pendingStreamEnds.delete(stream.id)
   }
 
-  const removeSender = (stream: MediaStream, sender: RTCRtpSender) => {
+  const detach = (sender: RTCRtpSender) => {
     port.removeTrack(sender)
     if (sender.track !== null) {
       throw new Error('RTCPeerConnection.removeTrack() did not stop the sender')
     }
-    const list = senders.get(stream)
-    const idx = list ? list.indexOf(sender) : -1
-    if (idx >= 0) list!.splice(idx, 1)
-    if (list && list.length === 0) {
-      senders.delete(stream)
-      announcedTags.delete(stream)
-      pendingStreamEnds.add(stream.id)
-    }
   }
 
-  // Pure diff between current senders and the desired snapshot. Same-kind stale/missing pairs
-  // become replaceTrack() swaps (no renegotiation); everything else is removeTrack()/addTrack().
-  const planSenders = (desired: Desired): SenderPlan => {
-    const plan: SenderPlan = { remove: [], replace: [], add: [], retag: [] }
-    for (const [stream, list] of senders) {
-      if (desired.has(stream)) continue
-      for (const sender of list) plan.remove.push([stream, sender])
+  /** Install a stream's slot layout after its removals; an emptied stream ends for the peer. */
+  const setLayout = (stream: MediaStream, layout: Map<number, RTCRtpSender>) => {
+    if (layout.size > 0) {
+      senders.set(stream, layout)
+      return
     }
-    for (const [stream, tracks] of desired) {
-      const list = senders.get(stream) ?? []
-      if (list.length > 0 && announcedTags.get(stream) !== getStreamTag(stream)) {
-        for (const sender of list) plan.remove.push([stream, sender])
+    if (!senders.has(stream)) return
+    senders.delete(stream)
+    announcedTags.delete(stream)
+    pendingStreamEnds.add(stream.id)
+  }
+
+  // Diff between current senders and the desired snapshot (no side effects):
+  // 1. a sender whose track is still published keeps it, under the slot the track now has (a
+  //    re-added stream may list its tracks in another order);
+  // 2. a slot whose track changed to one of the same kind is swapped in place on its own sender
+  //    (what replaceStreamTrack() produces; no renegotiation), so two same-kind sources never
+  //    trade senders;
+  // 3. a remaining slot reuses any same-kind leftover sender; every other sender is removed and
+  //    every still uncovered slot is added.
+  // Concurrent swaps across streams may briefly put one track on two senders; that is allowed.
+  const planSenders = (desired: Desired): SenderPlan => {
+    const plan: SenderPlan = { remove: [], layout: [], replace: [], add: [], retag: [] }
+    for (const [stream, slots] of senders) {
+      if (desired.has(stream)) continue
+      for (const sender of slots.values()) plan.remove.push([stream, sender])
+      plan.layout.push([stream, new Map()])
+    }
+    for (const [stream, { tag, tracks }] of desired) {
+      const slots = senders.get(stream)
+      if (slots && slots.size > 0 && announcedTags.get(stream) !== tag) {
+        // Re-tagged (removed and re-added with another tag): end the stream for the peer first,
+        // then publish it again under the new tag once that stream-end has been sent.
+        for (const sender of slots.values()) plan.remove.push([stream, sender])
+        plan.layout.push([stream, new Map()])
         plan.retag.push(stream)
         continue
       }
       if (awaitingStreamEnd.has(stream)) continue
-      const covered = new Set<MediaStreamTrack>()
-      const stale: RTCRtpSender[] = []
-      for (const sender of list) {
-        const track = sender.track
-        if (track && tracks.includes(track) && !covered.has(track)) covered.add(track)
-        else stale.push(sender)
+      const layout = new Map<number, RTCRtpSender>()
+      const leftover = new Map<number, RTCRtpSender>()
+      for (const [slot, sender] of slots ?? []) {
+        const at = sender.track ? tracks.indexOf(sender.track) : -1
+        if (at >= 0 && !layout.has(at)) layout.set(at, sender)
+        else leftover.set(slot, sender)
       }
-      const missing = tracks.filter((t) => !covered.has(t))
-      for (const sender of stale) {
-        const idx = missing.findIndex((t) => t.kind === sender.track?.kind)
-        if (idx >= 0) plan.replace.push([sender, missing.splice(idx, 1)[0]!])
-        else plan.remove.push([stream, sender])
+      const uncovered: number[] = []
+      tracks.forEach((want, slot) => {
+        if (layout.has(slot)) return
+        const sender = leftover.get(slot)
+        if (sender && sender.track?.kind === want.kind) {
+          leftover.delete(slot)
+          layout.set(slot, sender)
+          plan.replace.push([sender, want])
+        } else uncovered.push(slot)
+      })
+      // Then any same-kind leftover (its track is no longer published) is reused before adding a
+      // sender, e.g. when a replace and a reorder were coalesced into one snapshot.
+      for (const slot of uncovered) {
+        const want = tracks[slot]!
+        const spare = [...leftover].find(([, sender]) => sender.track?.kind === want.kind)
+        if (spare) {
+          leftover.delete(spare[0])
+          layout.set(slot, spare[1])
+          plan.replace.push([spare[1], want])
+        } else plan.add.push([stream, slot, want])
       }
-      for (const track of missing) plan.add.push([stream, track])
+      for (const sender of leftover.values()) plan.remove.push([stream, sender])
+      const changedLayout =
+        !slots || slots.size !== layout.size || [...layout].some(([k, v]) => slots.get(k) !== v)
+      if (slots && changedLayout) plan.layout.push([stream, layout])
     }
     return plan
   }
@@ -145,23 +197,30 @@ export function createLocalSenders(config: {
         previous = desired
         const plan = planSenders(desired)
         if (!canAdd()) plan.add.length = 0
-        const empty = plan.remove.length === 0 && plan.replace.length === 0 && plan.add.length === 0
+        const empty =
+          plan.remove.length === 0 &&
+          plan.replace.length === 0 &&
+          plan.add.length === 0 &&
+          plan.layout.length === 0
         if (empty) return 'converged'
         if (pass >= maxSyncPasses) return 'not-converged'
         for (const stream of plan.retag) awaitingStreamEnd.add(stream)
-        for (const [stream, sender] of plan.remove) removeSender(stream, sender)
+        for (const [, sender] of plan.remove) detach(sender)
+        for (const [stream, layout] of plan.layout) setLayout(stream, layout)
         await Promise.all(plan.replace.map(([sender, track]) => sender.replaceTrack(track)))
         if (isClosed()) return 'closed'
         // Adds go last: a track swapped out of one stream may be re-published in another, and a
         // track can only have one sender per connection, so its old sender must release it first.
-        for (const [stream, track] of plan.add) addSender(stream, track)
+        for (const [stream, slot, track] of plan.add) {
+          addSender(stream, slot, track, desired.get(stream)?.tag)
+        }
         senderSetDirty ||= plan.remove.length > 0 || plan.add.length > 0
       }
     },
 
     attachInitial() {
-      for (const [stream, tracks] of getDesiredMedia()) {
-        for (const track of tracks) addSender(stream, track)
+      for (const [stream, { tag, tracks }] of getDesiredMedia()) {
+        tracks.forEach((track, slot) => addSender(stream, slot, track, tag))
       }
     },
 
@@ -172,7 +231,8 @@ export function createLocalSenders(config: {
     streamTags() {
       let out: Record<string, string> | undefined
       for (const stream of senders.keys()) {
-        const tag = getStreamTag(stream)
+        // The tag the peer was told when this stream started (a changed tag means a re-tag).
+        const tag = announcedTags.get(stream)
         if (tag !== undefined) {
           out ??= {}
           out[stream.id] = tag

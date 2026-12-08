@@ -21,6 +21,8 @@ function makePort(faults = {}) {
         stream: st,
         async replaceTrack(next) {
           if (faults.replaceTrack?.(next)) throw new Error('replaceTrack failed')
+          // Spec: a sender cannot switch to a track of another kind.
+          if (next && this.track && next.kind !== this.track.kind) throw new TypeError('kind')
           this.track = next
         }
       }
@@ -37,17 +39,14 @@ function makePort(faults = {}) {
 
 function setup(faults) {
   const port = makePort(faults)
-  const state = { desired: new Map(), tags: new Map() }
-  const ls = createLocalSenders({
-    port,
-    getDesiredMedia: () => state.desired,
-    getStreamTag: (st) => state.tags.get(st)
-  })
+  const state = { desired: new Map() }
+  const ls = createLocalSenders({ port, getDesiredMedia: () => state.desired })
   const converge = (canAdd = true) => ls.converge({ canAdd: () => canAdd, isClosed: () => false })
   // Snapshot identity changes on every publication change, like Room's.
-  const publish = (st, tracks, tag) => {
-    state.desired = new Map(state.desired).set(st, tracks)
-    if (tag !== undefined) state.tags.set(st, tag)
+  // Like Room: a frozen { tag, tracks } per stream, replaced on every change; the tag sticks
+  // unless given.
+  const publish = (st, tracks, tag = state.desired.get(st)?.tag) => {
+    state.desired = new Map(state.desired).set(st, Object.freeze({ tag, tracks }))
   }
   const unpublish = (st) => {
     const next = new Map(state.desired)
@@ -106,7 +105,7 @@ describe('LocalSenders', () => {
     await t.converge()
     assert.deepEqual(t.ls.streamTags(), { s1: 'voice' })
     t.ls.offerSent()
-    t.state.tags.set(s1, 'screen')
+    t.publish(s1, t.state.desired.get(s1).tracks, 'screen')
     await t.converge()
     assert.deepEqual(t.sent(), [], 'ended under the old tag first')
     const { endedStreamIds, resync } = t.ls.offerSent()
@@ -253,5 +252,88 @@ describe('LocalSenders', () => {
     t.publish(s1, [track()])
     await t.converge()
     assert.equal(t.ls.needsRenegotiation, false)
+  })
+
+  it('swaps a track in its own slot: two same-kind tracks never trade senders', async () => {
+    const t = setup()
+    const s1 = stream('s1')
+    const camera = track('video')
+    const screen = track('video')
+    t.publish(s1, [camera, screen])
+    await t.converge()
+    const [cameraSender, screenSender] = t.port.all
+    // Replace the screen source (slot 1): only the screen sender changes.
+    const screen2 = track('video')
+    t.publish(s1, [camera, screen2])
+    await t.converge()
+    assert.equal(cameraSender.track, camera)
+    assert.equal(screenSender.track, screen2)
+    assert.equal(t.ls.needsRenegotiation, true, 'from the initial adds only')
+    t.ls.offerSent()
+    // Replacing the camera (slot 0) leaves the screen sender alone, with no renegotiation.
+    const camera2 = track('video')
+    t.publish(s1, [camera2, screen2])
+    await t.converge()
+    assert.equal(cameraSender.track, camera2)
+    assert.equal(screenSender.track, screen2)
+    assert.equal(t.ls.needsRenegotiation, false)
+  })
+
+  it('a slot whose track kind changes gets a new sender; a dropped slot loses its sender', async () => {
+    const t = setup()
+    const s1 = stream('s1')
+    const a = track('audio')
+    const v = track('video')
+    t.publish(s1, [a, v])
+    await t.converge()
+    const v2 = track('audio')
+    t.publish(s1, [a, v2])
+    await t.converge()
+    assert.deepEqual(t.sent(), [`s1:${a.id}`, `s1:${v2.id}`])
+    t.publish(s1, [a])
+    await t.converge()
+    assert.deepEqual(t.sent(), [`s1:${a.id}`])
+  })
+
+  it('announces the tag from the snapshot the stream started with', async () => {
+    const t = setup()
+    const s1 = stream('s1')
+    t.publish(s1, [track()], 'camera')
+    await t.converge()
+    assert.deepEqual(t.ls.streamTags(), { s1: 'camera' })
+    // Re-published under another tag but not converged yet: an answer sent now must still
+    // describe what is on the wire, not announce the new tag ahead of the stream-end.
+    t.publish(s1, t.state.desired.get(s1).tracks, 'screen')
+    assert.deepEqual(t.ls.streamTags(), { s1: 'camera' })
+  })
+
+  it('keeps every sender when a re-added stream lists its tracks in another order', async () => {
+    const t = setup()
+    const s1 = stream('s1')
+    const v1 = track('video')
+    const v2 = track('video')
+    t.publish(s1, [v1, v2])
+    await t.converge()
+    const [sender1, sender2] = t.port.all
+    t.ls.offerSent()
+    t.publish(s1, [v2, v1])
+    await t.converge()
+    assert.equal(sender1.track, v1)
+    assert.equal(sender2.track, v2)
+    assert.equal(t.ls.needsRenegotiation, false, 'a reorder changes nothing on the wire')
+    // A track inserted in front: only the new one is added.
+    const a = track('audio')
+    t.publish(s1, [a, v2, v1])
+    await t.converge()
+    assert.equal(sender1.track, v1)
+    assert.equal(sender2.track, v2)
+    assert.equal(t.port.all.length, 3)
+    assert.deepEqual(t.ls.offerSent().endedStreamIds, [])
+    // A later same-kind swap uses the re-keyed slots: replacing v1 (now slot 2) keeps v2 alone.
+    const v3 = track('video')
+    t.publish(s1, [a, v2, v3])
+    await t.converge()
+    assert.equal(sender1.track, v3)
+    assert.equal(sender2.track, v2)
   })
 })

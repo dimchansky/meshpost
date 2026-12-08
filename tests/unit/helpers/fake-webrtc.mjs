@@ -157,6 +157,9 @@ export function createFakeWebRtcHub(opts = {}) {
           if (opts.faults?.replaceTrack?.(pc) === 'throw') {
             throw new Error('injected replaceTrack failure')
           }
+          if (next && this.track && next.kind !== this.track.kind) {
+            throw new TypeError('replaceTrack() cannot change the track kind')
+          }
           this.replaced.push(next)
           this.track = next
         }
