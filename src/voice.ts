@@ -157,7 +157,11 @@ export interface Voice extends VoiceSnapshot {
   isPeerMuted(peerId: string): boolean
   /** Manually trigger synchronous `AudioContext.resume()` + `audio.play()` retry. */
   unlockAudio(): void
-  /** Subscribe to any state change in `VoiceSnapshot`. Supports `ListenOptions` (`{ once, signal }`). */
+  /**
+   * Subscribe to any state change in `VoiceSnapshot`. Supports `ListenOptions` (`{ once, signal }`).
+   * Multiple synchronous state mutations triggered inside a subscriber may coalesce into a single
+   * subsequent snapshot reflecting the latest state.
+   */
   onChange(fn: (snapshot: VoiceSnapshot) => void, options?: ListenOptions): () => void
   /** Release microphone tracks, remove hidden `<audio>` elements, close `AudioContext`, restore `audioSession`, and detach all listeners. */
   close(): void
@@ -393,6 +397,7 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
   let closed = false
   let firingChanges = false
   let pendingChange = false
+  let deferredFlushTimer: ReturnType<typeof setTimeout> | null = null
   const changes = createListeners<[VoiceSnapshot]>()
 
   function buildSnapshot(): VoiceSnapshot {
@@ -412,12 +417,25 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
     })
   }
 
-  function emitChange(): void {
-    if (closed) return
-    if (firingChanges) {
-      pendingChange = true
-      return
+  function cancelDeferredFlush(): void {
+    if (deferredFlushTimer !== null) {
+      clearTimeout(deferredFlushTimer)
+      deferredFlushTimer = null
     }
+  }
+
+  function scheduleDeferredFlush(): void {
+    if (closed || deferredFlushTimer !== null) return
+    deferredFlushTimer = setTimeout(() => {
+      deferredFlushTimer = null
+      if (closed || !pendingChange || firingChanges) return
+      flushChanges()
+    }, 0)
+  }
+
+  function flushChanges(): void {
+    if (closed || firingChanges) return
+    cancelDeferredFlush()
     firingChanges = true
     let rounds = 0
     try {
@@ -425,15 +443,24 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
         pendingChange = false
         changes.fire(buildSnapshot())
         if (!closed && pendingChange && ++rounds >= maxChangeDrainRounds) {
-          pendingChange = false
-          reportAsyncError(new RangeError('Maximum voice onChange re-entrancy depth exceeded'))
-          break
+          scheduleDeferredFlush()
+          return
         }
       } while (!closed && pendingChange)
     } finally {
       firingChanges = false
-      pendingChange = false
+      if (closed) {
+        pendingChange = false
+        cancelDeferredFlush()
+      }
     }
+  }
+
+  function emitChange(): void {
+    if (closed) return
+    pendingChange = true
+    if (firingChanges) return
+    flushChanges()
   }
 
   const remote = createRemoteAudio({
@@ -468,6 +495,7 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
     if (closed) return
     closed = true
     pendingChange = false
+    cancelDeferredFlush()
     offStream()
     offStreamEnd()
     offRoomClose()

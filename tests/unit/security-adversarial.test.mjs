@@ -4919,4 +4919,127 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
       }
     })
   })
+
+  it('createVoice() delivers final snapshot across 62 and 63 sequential onChange() rounds via deferred continuation without RangeError (and cancels on close())', async () => {
+    await withStubbedMediaDevices(async (setGetUserMedia) => {
+      const hub = createFakeWebRtcHub()
+      for (const peerCount of [62, 63]) {
+        const bus = createPlaintextMemoryBus()
+        const room = joinRoom(`voice-onchange-seq-${peerCount}`, {
+          password: `voice-onchange-seq-secret-${peerCount}`,
+          RTCPeerConnection: hub.FakeRTCPeerConnection,
+          signaling: bus.signaling()
+        })
+        const voice = createVoice(room, {
+          deviceId: 'mic-A',
+          speakingDetection: false,
+          autoUnlock: false
+        })
+
+        const reportedErrors = []
+        const origReportError = globalThis.reportError
+        globalThis.reportError = (err) => {
+          reportedErrors.push(err)
+        }
+
+        try {
+          const tA = makeVoiceTestTrack(`seq-${peerCount}`, 'mic-A')
+          const sA = makeVoiceTestStream(`s-seq-${peerCount}`, tA)
+          setGetUserMedia(async () => sA)
+
+          assert.equal(await voice.startMic(), 'live')
+
+          const sub2Snapshots = []
+          let step = 0
+          const offSub1 = voice.onChange(() => {
+            if (step < peerCount) {
+              voice.setPeerVolume(`peer-${step}`, 0.5)
+              step++
+              return
+            }
+            offSub1()
+            voice.setMuted(false)
+          })
+          voice.onChange((snap) => {
+            sub2Snapshots.push(snap)
+          })
+
+          voice.setMuted(true)
+          if (peerCount === 63) {
+            assert.equal(
+              sub2Snapshots.length,
+              64,
+              'synchronous work must yield after 64 rounds and defer the remaining delivery'
+            )
+            await waitFor(() => sub2Snapshots[sub2Snapshots.length - 1]?.micStatus === 'live')
+          }
+
+          assert.equal(
+            reportedErrors.length,
+            0,
+            `[peerCount=${peerCount}] finite sequential cascade must not report RangeError`
+          )
+          const lastSnap = sub2Snapshots[sub2Snapshots.length - 1]
+          assert.deepEqual(lastSnap, voice.getSnapshot())
+          assert.equal(lastSnap.micStatus, 'live')
+          assert.equal(Object.keys(lastSnap.peerVolumes).length, peerCount)
+          assert.equal(isRoomStreamRegistered(room, sA), true)
+          assert.equal(tA.readyState, 'live')
+          assert.equal(tA.enabled, true)
+          assert.equal(tA.stopCalls, 0)
+        } finally {
+          globalThis.reportError = origReportError
+          voice.close()
+          room.leave()
+        }
+      }
+
+      // Verify close() cancels a pending deferred continuation so nothing emits after close()
+      const busClose = createPlaintextMemoryBus()
+      const roomClose = joinRoom('voice-onchange-seq-close', {
+        password: 'voice-onchange-seq-close-secret',
+        RTCPeerConnection: hub.FakeRTCPeerConnection,
+        signaling: busClose.signaling()
+      })
+      const voiceClose = createVoice(roomClose, {
+        deviceId: 'mic-A',
+        speakingDetection: false,
+        autoUnlock: false
+      })
+      try {
+        const tC = makeVoiceTestTrack('seq-close', 'mic-A')
+        const sC = makeVoiceTestStream('s-seq-close', tC)
+        setGetUserMedia(async () => sC)
+        assert.equal(await voiceClose.startMic(), 'live')
+
+        let sub2Count = 0
+        let step = 0
+        const off1 = voiceClose.onChange(() => {
+          if (step < 63) {
+            voiceClose.setPeerVolume(`peer-${step}`, 0.5)
+            step++
+            return
+          }
+          off1()
+          voiceClose.setMuted(false)
+        })
+        voiceClose.onChange(() => {
+          sub2Count++
+        })
+
+        voiceClose.setMuted(true)
+        assert.equal(sub2Count, 64)
+        voiceClose.close()
+        await new Promise((r) => setTimeout(r, 25))
+        assert.equal(
+          sub2Count,
+          64,
+          'deferred continuation must be cancelled when voice.close() runs'
+        )
+      } finally {
+        voiceClose.close()
+        roomClose.leave()
+      }
+    })
+  })
 })

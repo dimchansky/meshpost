@@ -37,7 +37,7 @@ stopBtn.addEventListener('click', () => voice.stopMic())
 autoplayBanner.addEventListener('click', () => voice.unlockAudio())
 ```
 
-`voice.close()` runs automatically when `room.leave()` is called — you do not need to close it manually unless you tear down voice while staying in the room.
+`voice.close()` runs automatically when `room.leave()` is called — you do not need to close it manually unless you tear down voice while staying in the room. Multiple synchronous state mutations triggered inside an `onChange()` callback may coalesce into a single subsequent snapshot containing the latest state.
 
 ---
 
@@ -101,10 +101,16 @@ const ac = new AbortController()
 onAudioInputsChange(renderMicSelect, { immediate: true, signal: ac.signal })
 
 // Browsers hide device labels until microphone permission is granted once;
-// refresh labels after the mic first goes live.
-voice.onChange(
+// refresh labels once on the first transition to 'live'.
+let prevMicStatus = voice.micStatus
+const offLabelRefresh = voice.onChange(
   (snap) => {
-    if (snap.micStatus === 'live') void listAudioInputs().then(renderMicSelect)
+    const enteredLive = prevMicStatus !== 'live' && snap.micStatus === 'live'
+    prevMicStatus = snap.micStatus
+    if (enteredLive) {
+      offLabelRefresh()
+      void listAudioInputs().then(renderMicSelect)
+    }
   },
   { signal: ac.signal }
 )
