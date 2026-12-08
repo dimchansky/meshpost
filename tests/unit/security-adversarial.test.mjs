@@ -4845,4 +4845,78 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
       }
     })
   })
+
+  it('createVoice() delivers final snapshot without RangeError when a once listener applies 62 or 63 peer volumes and unmutes on muted', async () => {
+    await withStubbedMediaDevices(async (setGetUserMedia) => {
+      const hub = createFakeWebRtcHub()
+      for (const peerCount of [62, 63]) {
+        const bus = createPlaintextMemoryBus()
+        const room = joinRoom(`voice-onchange-burst-${peerCount}`, {
+          password: `voice-onchange-burst-secret-${peerCount}`,
+          RTCPeerConnection: hub.FakeRTCPeerConnection,
+          signaling: bus.signaling()
+        })
+        const voice = createVoice(room, {
+          deviceId: 'mic-A',
+          speakingDetection: false,
+          autoUnlock: false
+        })
+
+        const reportedErrors = []
+        const origReportError = globalThis.reportError
+        globalThis.reportError = (err) => {
+          reportedErrors.push(err)
+        }
+
+        try {
+          const tA = makeVoiceTestTrack(`burst-${peerCount}`, 'mic-A')
+          const sA = makeVoiceTestStream(`s-burst-${peerCount}`, tA)
+          setGetUserMedia(async () => sA)
+
+          assert.equal(await voice.startMic(), 'live')
+
+          const sub2Snapshots = []
+          voice.onChange(
+            (snap) => {
+              if (snap.micStatus !== 'muted') return
+              for (let i = 0; i < peerCount; i++) {
+                voice.setPeerVolume(`peer-${i}`, 0.5)
+              }
+              voice.setMuted(false)
+            },
+            { once: true }
+          )
+          voice.onChange((snap) => {
+            sub2Snapshots.push(snap)
+          })
+
+          voice.setMuted(true)
+          await Promise.resolve()
+
+          assert.equal(
+            reportedErrors.length,
+            0,
+            `[peerCount=${peerCount}] finite one-shot mutation burst must not report RangeError`
+          )
+          assert.deepEqual(
+            sub2Snapshots.map((s) => s.micStatus),
+            ['muted', 'live'],
+            `[peerCount=${peerCount}] subscriber 2 must receive muted then live`
+          )
+          const lastSnap = sub2Snapshots[sub2Snapshots.length - 1]
+          assert.deepEqual(lastSnap, voice.getSnapshot())
+          assert.equal(lastSnap.micStatus, 'live')
+          assert.equal(Object.keys(lastSnap.peerVolumes).length, peerCount)
+          assert.equal(isRoomStreamRegistered(room, sA), true)
+          assert.equal(tA.readyState, 'live')
+          assert.equal(tA.enabled, true)
+          assert.equal(tA.stopCalls, 0)
+        } finally {
+          globalThis.reportError = origReportError
+          voice.close()
+          room.leave()
+        }
+      }
+    })
+  })
 })

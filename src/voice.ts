@@ -389,11 +389,10 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
     }
   }
 
-  const maxChangeDrainIterations = 64
+  const maxChangeDrainRounds = 64
   let closed = false
   let firingChanges = false
-  let changeDrainCount = 0
-  const queuedSnapshots: VoiceSnapshot[] = []
+  let pendingChange = false
   const changes = createListeners<[VoiceSnapshot]>()
 
   function buildSnapshot(): VoiceSnapshot {
@@ -416,26 +415,24 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
   function emitChange(): void {
     if (closed) return
     if (firingChanges) {
-      if (changeDrainCount + queuedSnapshots.length >= maxChangeDrainIterations) {
-        reportAsyncError(new RangeError('Maximum voice onChange re-entrancy depth exceeded'))
-        return
-      }
-      queuedSnapshots.push(buildSnapshot())
+      pendingChange = true
       return
     }
     firingChanges = true
-    changeDrainCount = 0
-    queuedSnapshots.push(buildSnapshot())
+    let rounds = 0
     try {
-      while (!closed && queuedSnapshots.length > 0) {
-        changeDrainCount++
-        const next = queuedSnapshots.shift()!
-        changes.fire(next)
-      }
+      do {
+        pendingChange = false
+        changes.fire(buildSnapshot())
+        if (!closed && pendingChange && ++rounds >= maxChangeDrainRounds) {
+          pendingChange = false
+          reportAsyncError(new RangeError('Maximum voice onChange re-entrancy depth exceeded'))
+          break
+        }
+      } while (!closed && pendingChange)
     } finally {
       firingChanges = false
-      changeDrainCount = 0
-      queuedSnapshots.length = 0
+      pendingChange = false
     }
   }
 
@@ -470,7 +467,7 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
   function closeInternal(roomClosing: boolean): void {
     if (closed) return
     closed = true
-    queuedSnapshots.length = 0
+    pendingChange = false
     offStream()
     offStreamEnd()
     offRoomClose()
