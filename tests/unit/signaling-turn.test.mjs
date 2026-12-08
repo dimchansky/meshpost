@@ -9,6 +9,7 @@ import { publicSignaling } from '../../dist/public.js'
 import { fetchTurnCredentials } from '../../dist/turn.js'
 import { parsePeerStats } from '../../dist/room-stats.js'
 import turnWorker from '../../examples/turn-worker/worker.js'
+import { createFakeBroadcastChannelEnv } from './helpers/fake-webrtc.mjs'
 
 const idA = 'aaaaaaaa-0000-4000-8000-000000000001'
 const idB = 'bbbbbbbb-0000-4000-8000-000000000002'
@@ -204,14 +205,7 @@ describe('manualSignaling & combineSignaling', () => {
 
     // With BroadcastChannel available, onTabsState observes local tabs independently of primary
     const prevBC = globalThis.BroadcastChannel
-    class FakeBroadcastChannel {
-      constructor(name) {
-        this.name = name
-      }
-      postMessage() {}
-      close() {}
-    }
-    globalThis.BroadcastChannel = FakeBroadcastChannel
+    globalThis.BroadcastChannel = createFakeBroadcastChannelEnv().FakeBroadcastChannel
     let s
     try {
       const primaryStates = []

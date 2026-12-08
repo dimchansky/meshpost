@@ -29,6 +29,13 @@ import { optionalWsSignaling, wsSignaling } from '../../dist/ws.js'
 import { combineSignaling, withLocalTabs } from '../../dist/combine.js'
 import { publicSignaling } from '../../dist/public.js'
 import {
+  createFakeBroadcastChannelEnv,
+  createFakeWebRtcHub,
+  createPlaintextMemoryBus,
+  makeFakeStream,
+  waitFor
+} from './helpers/fake-webrtc.mjs'
+import {
   buildOpenReclaimStorageKey,
   buildProtectedReclaimStorageKey,
   computeReclaimCommit,
@@ -38,325 +45,6 @@ import {
 const idA = '11111111-0000-4000-8000-000000000001'
 const idB = '22222222-0000-4000-8000-000000000002'
 const idC = '33333333-0000-4000-8000-000000000003'
-
-async function waitFor(predicate, timeoutMs = 3000) {
-  const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
-    if (predicate()) return
-    await new Promise((r) => setTimeout(r, 10))
-  }
-  throw new Error('Timed out waiting for condition')
-}
-
-function createFakeBroadcastChannelEnv() {
-  const channels = new Map()
-  const posted = []
-  class FakeBroadcastChannel {
-    onmessage = null
-    closed = false
-    constructor(name) {
-      this.name = name
-      let set = channels.get(name)
-      if (!set) {
-        set = new Set()
-        channels.set(name, set)
-      }
-      set.add(this)
-    }
-    postMessage(data) {
-      if (this.closed) throw new Error('InvalidStateError')
-      posted.push({ name: this.name, from: this, data })
-      const set = channels.get(this.name)
-      if (!set) return
-      for (const peer of [...set]) {
-        if (peer === this || peer.closed) continue
-        // Simulate structured clone semantics for Uint8Array/objects
-        const cloned = structuredClone(data)
-        queueMicrotask(() => {
-          if (!peer.closed) peer.onmessage?.({ data: cloned })
-        })
-      }
-    }
-    close() {
-      this.closed = true
-      channels.get(this.name)?.delete(this)
-    }
-  }
-  return { FakeBroadcastChannel, channels, posted }
-}
-
-function createFakeWebRtcHub(opts = {}) {
-  let nextPcId = 1
-  const pcsByFp = new Map()
-  const allPcs = new Set()
-
-  class FakeDataChannel {
-    readyState = 'connecting'
-    binaryType = 'arraybuffer'
-    bufferedAmount = 0
-    bufferedAmountLowThreshold = 0
-    onopen = null
-    onclose = null
-    onerror = null
-    onmessage = null
-    onbufferedamountlow = null
-    #listeners = new Map()
-    #peer = null
-    sentFrames = []
-    constructor(label, init = {}) {
-      this.label = label
-      this.id = init.id ?? 0
-    }
-    _link(other) {
-      this.#peer = other
-    }
-    _open() {
-      if (this.readyState !== 'connecting') return
-      this.readyState = 'open'
-      this.onopen?.()
-    }
-    addEventListener(type, fn, o) {
-      const set = this.#listeners.get(type) ?? new Set()
-      set.add({ fn, once: Boolean(o?.once) })
-      this.#listeners.set(type, set)
-    }
-    #sendQueue = Promise.resolve()
-    send(data) {
-      if (this.readyState !== 'open') throw new Error('Channel not open')
-      const payload =
-        data instanceof Uint8Array
-          ? data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength)
-          : data
-      this.sentFrames.push(payload)
-      const peer = this.#peer
-      if (!peer || peer.readyState !== 'open') return
-      const deliver = () => {
-        if (peer.readyState !== 'open') return
-        if (opts.onWireMessage) {
-          const override = opts.onWireMessage(this.label, payload, peer, this)
-          if (override === false) return
-          peer.onmessage?.({ data: override !== undefined ? override : payload })
-          return
-        }
-        peer.onmessage?.({ data: payload })
-      }
-      if (opts.delayMs) {
-        const ms = opts.delayMs(this.label, payload, this)
-        if (this.id === 1) {
-          // Preserve strict SCTP ordered delivery on stream 1 (reliable).
-          this.#sendQueue = this.#sendQueue.then(
-            () =>
-              new Promise((resolve) =>
-                setTimeout(() => {
-                  deliver()
-                  resolve()
-                }, ms)
-              )
-          )
-        } else {
-          setTimeout(deliver, ms)
-        }
-      } else {
-        queueMicrotask(deliver)
-      }
-    }
-    close() {
-      if (this.readyState === 'closed') return
-      this.readyState = 'closed'
-      const set = this.#listeners.get('close')
-      if (set) {
-        for (const item of [...set]) {
-          if (item.once) set.delete(item)
-          item.fn()
-        }
-      }
-      this.onclose?.()
-      if (this.#peer && this.#peer.readyState !== 'closed') {
-        const remote = this.#peer
-        queueMicrotask(() => remote.close())
-      }
-    }
-  }
-
-  class FakeRTCPeerConnection {
-    signalingState = 'stable'
-    connectionState = 'new'
-    iceGatheringState = 'complete'
-    localDescription = null
-    remoteDescription = null
-    currentLocalDescription = null
-    currentRemoteDescription = null
-    sctp = { maxMessageSize: 262144 }
-    onicecandidate = null
-    onicegatheringstatechange = null
-    onconnectionstatechange = null
-    ontrack = null
-    #channels = new Map()
-    #senders = []
-    addTrackCalls = 0
-    createdOffers = []
-    constructor() {
-      const n = opts.nextCertIndex ? opts.nextCertIndex() : nextPcId++
-      const hex = n.toString(16).padStart(2, '0')
-      this._fp = Array.from({ length: 32 }, () => hex).join(':')
-      this._sdp = `v=0\r\na=fingerprint:sha-256 ${this._fp}\r\n`
-      pcsByFp.set(this._fp, this)
-      allPcs.add(this)
-    }
-    _getChannel(id) {
-      return this.#channels.get(id)
-    }
-    createDataChannel(label, init = {}) {
-      const ch = new FakeDataChannel(label, init)
-      this.#channels.set(init.id ?? label, ch)
-      return ch
-    }
-    addTrack(track, stream) {
-      this.addTrackCalls++
-      const sender = {
-        track,
-        stream,
-        async replaceTrack(next) {
-          this.track = next
-        }
-      }
-      this.#senders.push(sender)
-      return sender
-    }
-    removeTrack(sender) {
-      if (sender) sender.track = null
-      const idx = this.#senders.indexOf(sender)
-      if (idx >= 0) this.#senders.splice(idx, 1)
-    }
-    async createOffer() {
-      const streamLines = this.#senders
-        .map((s) => `m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=msid:${s.stream.id} ${s.track.id}`)
-        .join('\r\n')
-      const desc = { type: 'offer', sdp: this._sdp + (streamLines ? streamLines + '\r\n' : '') }
-      this.createdOffers.push(desc.sdp)
-      return desc
-    }
-    async createAnswer() {
-      const streamLines = this.#senders
-        .map((s) => `m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=msid:${s.stream.id} ${s.track.id}`)
-        .join('\r\n')
-      return { type: 'answer', sdp: this._sdp + (streamLines ? streamLines + '\r\n' : '') }
-    }
-    async setLocalDescription(desc) {
-      if (desc.type === 'rollback') {
-        this.signalingState = 'stable'
-        return
-      }
-      this.localDescription = desc
-      this.currentLocalDescription = desc
-      this.signalingState = desc.type === 'offer' ? 'have-local-offer' : 'stable'
-      queueMicrotask(() => this.onicecandidate?.({ candidate: null }))
-    }
-    async setRemoteDescription(desc) {
-      this.remoteDescription = desc
-      this.currentRemoteDescription = desc
-      this.signalingState = desc.type === 'offer' ? 'have-remote-offer' : 'stable'
-      const m = /a=fingerprint:sha-256 ([0-9a-f:]+)/i.exec(desc.sdp)
-      const remote = m ? pcsByFp.get(m[1]) : null
-      if (remote && remote !== this) {
-        if (desc.type === 'answer') {
-          this.connectionState = 'connected'
-          remote.connectionState = 'connected'
-          const openOrder = opts.openOrder ?? [0, 1]
-          for (const id of [0, 1]) {
-            const a = this.#channels.get(id)
-            const b = remote.#channels.get(id)
-            if (a && b) {
-              a._link(b)
-              b._link(a)
-            }
-          }
-          for (let idx = 0; idx < openOrder.length; idx++) {
-            const id = openOrder[idx]
-            const delay = opts.staggerOpenMs ? idx * opts.staggerOpenMs : 0
-            const openPair = () => {
-              const ca = this.#channels.get(id)
-              const cb = remote.#channels.get(id)
-              if (ca) ca.readyState = 'open'
-              if (cb) cb.readyState = 'open'
-              ca?.onopen?.()
-              cb?.onopen?.()
-            }
-            if (delay > 0) setTimeout(openPair, delay)
-            else queueMicrotask(openPair)
-          }
-        }
-        for (const s of remote.#senders) {
-          queueMicrotask(() => {
-            if (this.connectionState !== 'closed') {
-              this.ontrack?.({ track: s.track, streams: [s.stream] })
-            }
-          })
-        }
-      }
-    }
-    async addIceCandidate() {}
-    async getStats() {
-      return new Map()
-    }
-    close() {
-      if (this.connectionState === 'closed') return
-      this.connectionState = 'closed'
-      for (const ch of this.#channels.values()) ch.close()
-      this.onconnectionstatechange?.()
-    }
-  }
-
-  return { FakeRTCPeerConnection, allPcs }
-}
-
-function createPlaintextMemoryBus() {
-  const members = new Map()
-  const broadcastRoster = () => {
-    const ids = [...members.keys()]
-    for (const [self, d] of members) {
-      d.roster(ids.filter((id) => id !== self))
-    }
-  }
-  const signaling = () => (discovery) => {
-    members.set(discovery.self, discovery)
-    queueMicrotask(() => {
-      if (!members.has(discovery.self)) return
-      discovery.status('online')
-      broadcastRoster()
-    })
-    return {
-      trickle: true,
-      send(to, signal) {
-        const target = members.get(to)
-        if (!target) return false
-        queueMicrotask(() => {
-          if (members.has(to)) target.receive(discovery.self, signal)
-        })
-        return true
-      },
-      close() {
-        if (members.delete(discovery.self)) broadcastRoster()
-      }
-    }
-  }
-  return { signaling, members }
-}
-
-function makeFakeStream(id, kind = 'audio') {
-  const tracks = [{ id: `${id}-t1`, kind, stop() {} }]
-  return {
-    id,
-    getTracks: () => [...tracks],
-    addTrack(t) {
-      tracks.push(t)
-    },
-    removeTrack(t) {
-      const idx = tracks.indexOf(t)
-      if (idx >= 0) tracks.splice(idx, 1)
-    }
-  }
-}
 
 describe('Cryptographic test vectors, HKDF domain separation, and single-PBKDF2 RoomCrypto', () => {
   it('matches fixed RFC 2898 PBKDF2 + RFC 5869 HKDF + RFC 2104 HMAC test vectors byte-for-byte', async () => {
@@ -2395,20 +2083,18 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
     }
   })
 
-  // Sender-side RTCPeerConnection that records every RTP sender it ever created (closed PCs
-  // included) and lets a test inject addTrack()/removeTrack() failures per instance.
+  // Sender-side RTCPeerConnection registered in `pcs` (closed PCs included; their senders stay
+  // visible through getSenders()) with per-instance hooks that see the track and stream, which
+  // the hub-wide `faults` option does not.
   const makeSenderTrackingPc = (hub, pcs, hooks = {}) =>
     class SenderTrackingPC extends hub.FakeRTCPeerConnection {
       constructor(cfg) {
         super(cfg)
-        this._senders = []
         pcs.push(this)
       }
       addTrack(track, stream) {
         hooks.beforeAddTrack?.(this, track, stream)
-        const s = super.addTrack(track, stream)
-        this._senders.push(s)
-        return s
+        return super.addTrack(track, stream)
       }
       removeTrack(sender) {
         if (hooks.removeTrack?.(this, sender) === 'skip') return
@@ -2420,7 +2106,7 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
   // Track ids currently carried by RTP senders of links that are still open.
   const liveSenderTrackIds = (pcs) =>
     openPcs(pcs)
-      .flatMap((pc) => pc._senders.map((s) => s.track?.id))
+      .flatMap((pc) => pc.getSenders().map((s) => s.track?.id))
       .filter(Boolean)
       .sort()
   const settleMedia = (ms = 40) => new Promise((r) => setTimeout(r, ms))
@@ -2676,7 +2362,10 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
         await waitFor(() => liveSenderTrackIds(pcs).filter((id) => id === tA.id).length === 2)
 
         const pairs = openPcs(pcs).flatMap((pc) =>
-          pc._senders.filter((s) => s.track === tA).map((s) => ({ pc, s }))
+          pc
+            .getSenders()
+            .filter((s) => s.track === tA)
+            .map((s) => ({ pc, s }))
         )
         assert.equal(pairs.length, 2)
         const [broken, healthy] = pairs
@@ -2741,7 +2430,10 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
         await waitFor(() => liveSenderTrackIds(pcs).filter((id) => id === track.id).length === 2)
 
         const pairs = openPcs(pcs).flatMap((pc) =>
-          pc._senders.filter((s) => s.track === track).map((s) => ({ pc, s }))
+          pc
+            .getSenders()
+            .filter((s) => s.track === track)
+            .map((s) => ({ pc, s }))
         )
         assert.equal(pairs.length, 2)
         brokenPc = pairs[0].pc
@@ -2797,7 +2489,7 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
         mesh.sender.addStream(stream)
         await waitFor(() => failedPc?.connectionState === 'closed')
         assert.ok(mesh.errors.some((e) => e.code === 'media-error'))
-        const healthy = openPcs(pcs).filter((pc) => pc._senders.some((s) => s.track === track))
+        const healthy = openPcs(pcs).filter((pc) => pc.getSenders().some((s) => s.track === track))
         assert.equal(healthy.length, 2, 'healthy peers must keep the published stream')
 
         await waitFor(
@@ -2816,7 +2508,7 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
       let failedPc = null
       const SenderPC = makeSenderTrackingPc(hub, pcs, {
         beforeAddTrack(pc) {
-          if (!failedPc && pc._senders.length === 1) {
+          if (!failedPc && pc.getSenders().length === 1) {
             failedPc = pc
             throw new DOMException('Simulated 2nd-track addTrack failure', 'InvalidAccessError')
           }
@@ -3047,7 +2739,7 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
           assert.equal(await voice.startMic(), 'live')
           await waitFor(() => liveSenderTrackIds(pcs).join() === tA.id)
           const activeSender = openPcs(pcs)
-            .flatMap((pc) => pc._senders)
+            .flatMap((pc) => pc.getSenders())
             .find((s) => s.track === tA)
           activeSender.replaceTrack = async () => {
             throw new DOMException('Peer rejected replaceTrack', 'InvalidModificationError')
