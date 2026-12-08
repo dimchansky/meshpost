@@ -1,8 +1,9 @@
+import { privateRoomKeyPrefix } from './limits.js'
 import {
   createReplayGuard,
   fromBase64Url,
   openEnvelope,
-  resolveRoomCrypto,
+  acquireRoomCrypto,
   sealEnvelope,
   toBase64Url
 } from './crypto.js'
@@ -110,7 +111,8 @@ function createWsSignaling(url: string, options: WsSignalingOptions, optional: b
     let sendChain: Promise<void> = Promise.resolve()
     let recvChain: Promise<void> = Promise.resolve()
     let resolvedKey: CryptoKey | undefined
-    const roomCrypto = useEncryption ? resolveRoomCrypto(discovery) : undefined
+    const cryptoLease = useEncryption ? acquireRoomCrypto(discovery) : undefined
+    const roomCrypto = cryptoLease?.roomCrypto
     const keysPromise = roomCrypto ? roomCrypto.deriveTransportKeys('ws') : undefined
 
     let handshakeTimer: ReturnType<typeof setTimeout> | undefined
@@ -174,6 +176,7 @@ function createWsSignaling(url: string, options: WsSignalingOptions, optional: b
         const current = ws
         ws = undefined
         safeCloseSocket(current)
+        cryptoLease?.release()
         discovery.status('closed', reason)
         return
       }
@@ -404,7 +407,7 @@ function createWsSignaling(url: string, options: WsSignalingOptions, optional: b
         resolvedKey = key
       },
       onPrivateKeys(keys) {
-        roomKey = 'p2_' + keys.privateId
+        roomKey = privateRoomKeyPrefix + keys.privateId
       },
       onConnect: connect,
       onError() {
@@ -467,6 +470,7 @@ function createWsSignaling(url: string, options: WsSignalingOptions, optional: b
           }
           safeCloseSocket(current)
         }
+        cryptoLease?.release()
       }
     }
   }

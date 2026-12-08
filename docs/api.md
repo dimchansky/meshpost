@@ -60,6 +60,7 @@
 - Media streams: `addStream(stream, toOrOptions?: string | AddStreamOptions)`, `removeStream(stream, toOrOptions?: string | RemoveStreamOptions)`, `replaceStreamTrack(stream, oldTrack, newTrack): Promise<void>`, `onPeerStream(fn, options?)`, `onPeerStreamEnd(fn, options?)`.
   - `AddStreamOptions = { to?: string, tag?: string }` (`tag`: `1..32` chars `[a-zA-Z0-9._-]`).
   - `PeerStreamMeta = { readonly tag?: string }`.
+  - `addStream()` snapshots the stream's tracks on its first call and never mutates the caller's `MediaStream`; `addStream()` / `removeStream()` apply asynchronously per link. `replaceStreamTrack()` swaps the track in that snapshot and resolves once every link has converged or been dropped (`'media-error'`); it rejects only for invalid arguments or room state, never because a peer failed. See [behavior.md](./behavior.md#media-streams-addstream-removestream-replacestreamtrack).
 - `ListenOptions = { once?: boolean, signal?: AbortSignal }` — supported on every `on*` method across the library.
 
 ---
@@ -119,6 +120,7 @@
   - Options: `volume` (`1`), `deafened` (`false`), `deviceId` (`null`), `fallbackToDefaultOnNotFound` (`false`), `audioConstraints` (`{ echoCancellation: true, noiseSuppression: true, autoGainControl: true }`), `autoUnlock` (`true`), `speakingDetection` (`true`), `speakingThreshold` (`0.03`), `speakingIntervalMs` (`180`), `to`, `streamTag` (`'voice'`), `strictStreamTag` (`false`).
   - Snapshot fields (also exposed directly as readonly properties on `Voice`): `micStatus: MicStatus`, `micError: MicError | null`, `micStopReason: MicStopReason | null`, `deviceId: string | null`, `autoplayBlocked: boolean`, `deafened: boolean`, `volume: number`, `selfSpeaking: boolean`, `remotePeers: readonly string[]`, `speakingPeers: readonly string[]`, `mutedPeers: readonly string[]`, `peerVolumes: Readonly<Record<string, number>>`.
   - Methods: `getSnapshot()`, `toggleMic()`, `startMic()`, `setMuted(muted)`, `stopMic()`, `switchDevice(deviceId?)`, `setVolume(volume)`, `setPeerVolume(peerId, volume)`, `getPeerVolume(peerId)`, `setDeafened(deafened)`, `setPeerMuted(peerId, muted)`, `isPeerMuted(peerId)`, `unlockAudio()`, `onChange(fn, options?)`, `close()` (also runs automatically on `room.leave()`).
+  - `onChange` is asynchronous and coalesced (microtask after the change, snapshot of the committed state; changes made inside a listener arrive as a follow-up call on the next macrotask; nothing after `close()`). `getSnapshot()` is synchronous and current.
   - `MicStatus = 'off' | 'requesting' | 'live' | 'muted' | 'error'`.
   - `MicStopReason = 'stopped' | 'ended'` (`'stopped'` after local `stopMic()`/`close()`, `'ended'` after unexpected hardware `track.onended`, `null` before first stop or while active/errored).
   - `MicErrorCode = 'permission-denied' | 'not-found' | 'in-use' | 'insecure-context' | 'room-closed' | 'unknown'`.

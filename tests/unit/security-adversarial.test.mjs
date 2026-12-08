@@ -13,7 +13,7 @@ import {
   toBase64Url,
   verifyPeerAuthMac
 } from '../../dist/crypto.js'
-import { generateRoomSecret, isRoomStreamRegistered, joinRoom } from '../../dist/room.js'
+import { generateRoomSecret, joinRoom } from '../../dist/room.js'
 import { createVoice } from '../../dist/voice.js'
 import { createPeerLink } from '../../dist/peer-link.js'
 import { createChannel } from '../../dist/channel.js'
@@ -2395,55 +2395,76 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
     }
   })
 
-  it('rolls back partial addStream() failures atomically across single peer and multi-peer broadcast', async () => {
-    const hub = createFakeWebRtcHub()
-    const bus = createPlaintextMemoryBus()
-    const senderPcs = []
-    class StrictTrackPC extends hub.FakeRTCPeerConnection {
+  // Sender-side RTCPeerConnection that records every RTP sender it ever created (closed PCs
+  // included) and lets a test inject addTrack()/removeTrack() failures per instance.
+  const makeSenderTrackingPc = (hub, pcs, hooks = {}) =>
+    class SenderTrackingPC extends hub.FakeRTCPeerConnection {
       constructor(cfg) {
         super(cfg)
-        this._activeTracks = new Set()
-        senderPcs.push(this)
+        this._senders = []
+        pcs.push(this)
       }
       addTrack(track, stream) {
-        if (this._activeTracks.has(track)) {
-          throw new DOMException('A sender already exists for the track.', 'InvalidAccessError')
-        }
-        this._activeTracks.add(track)
-        return super.addTrack(track, stream)
+        hooks.beforeAddTrack?.(this, track, stream)
+        const s = super.addTrack(track, stream)
+        this._senders.push(s)
+        return s
       }
       removeTrack(sender) {
-        if (sender?.track) this._activeTracks.delete(sender.track)
+        if (hooks.removeTrack?.(this, sender) === 'skip') return
         return super.removeTrack(sender)
       }
     }
 
-    const secret = 'atomic-rollback-secret-128'
-    const sender = joinRoom('atomic-media-room', {
-      password: secret,
-      RTCPeerConnection: StrictTrackPC,
-      signaling: bus.signaling()
-    })
-    const peer1 = joinRoom('atomic-media-room', {
-      password: secret,
-      RTCPeerConnection: hub.FakeRTCPeerConnection,
-      signaling: bus.signaling()
-    })
-    const peer2 = joinRoom('atomic-media-room', {
-      password: secret,
-      RTCPeerConnection: hub.FakeRTCPeerConnection,
-      signaling: bus.signaling()
-    })
+  const openPcs = (pcs) => pcs.filter((pc) => pc.connectionState !== 'closed')
+  // Track ids currently carried by RTP senders of links that are still open.
+  const liveSenderTrackIds = (pcs) =>
+    openPcs(pcs)
+      .flatMap((pc) => pc._senders.map((s) => s.track?.id))
+      .filter(Boolean)
+      .sort()
+  const settleMedia = (ms = 40) => new Promise((r) => setTimeout(r, ms))
 
+  const joinMediaMesh = async (name, SenderPC, hub, peerCount) => {
+    const bus = createPlaintextMemoryBus()
+    const opts = (PC) => ({
+      password: `${name}-secret`,
+      RTCPeerConnection: PC,
+      signaling: bus.signaling()
+    })
+    const sender = joinRoom(name, opts(SenderPC))
+    const errors = []
+    sender.onError((e) => errors.push(e))
+    const peers = Array.from({ length: peerCount }, () =>
+      joinRoom(name, opts(hub.FakeRTCPeerConnection))
+    )
+    const connected = () =>
+      peers.every((p) => sender.peers.includes(p.id) && p.peers.includes(sender.id))
+    const close = () => {
+      sender.leave()
+      for (const p of peers) p.leave()
+    }
     try {
-      await waitFor(
-        () =>
-          sender.peers.includes(peer1.id) &&
-          sender.peers.includes(peer2.id) &&
-          peer1.peers.includes(sender.id) &&
-          peer2.peers.includes(sender.id)
-      )
+      await waitFor(connected)
+    } catch (err) {
+      close()
+      throw err
+    }
+    const joinLate = () => {
+      const p = joinRoom(name, opts(hub.FakeRTCPeerConnection))
+      peers.push(p)
+      return p
+    }
+    return { sender, peers, errors, connected, close, joinLate }
+  }
 
+  it('rejects addStream()/replaceStreamTrack() of a track already published in another stream without touching any peer or late joiner', async () => {
+    const hub = createFakeWebRtcHub()
+    const pcs = []
+    const mesh = await joinMediaMesh('dup-track-room', makeSenderTrackingPc(hub, pcs), hub, 2)
+    const { sender } = mesh
+    const [, peer2] = mesh.peers
+    try {
       const vidTrack = { id: 'vid-1', kind: 'video', stop() {} }
       const forbiddenAudioTrack = { id: 'aud-forbidden', kind: 'audio', stop() {} }
       const videoStream = { id: 's-vid', getTracks: () => [vidTrack] }
@@ -2452,59 +2473,42 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
         getTracks: () => [forbiddenAudioTrack, vidTrack]
       }
 
-      // Attach videoStream ONLY to peer2, then attempt broadcast of compositeStream [audio, vidTrack]
       sender.addStream(videoStream, { to: peer2.id })
-      assert.throws(
-        () => sender.addStream(compositeStream),
-        (err) => err?.name === 'InvalidAccessError'
-      )
+      await waitFor(() => liveSenderTrackIds(pcs).includes(vidTrack.id))
 
-      // No sender PC may still hold forbiddenAudioTrack, and vidTrack must exist on exactly 1 PC (peer2)
-      const activePerPc = senderPcs.map((pc) => [...pc._activeTracks])
-      assert.equal(
-        activePerPc.some((tracks) => tracks.includes(forbiddenAudioTrack)),
-        false,
-        'failed broadcast addStream must roll back forbiddenAudioTrack on every peer'
-      )
-      assert.equal(
-        activePerPc.filter((tracks) => tracks.includes(vidTrack)).length,
-        1,
-        'original targeted videoStream on peer2 must be preserved while peer1 rollback removes duplicate'
-      )
-
-      // Targeted partial failure directly on peer2 must also roll back forbiddenAudioTrack and preserve vidTrack
+      assert.throws(() => sender.addStream(compositeStream), /already published in another stream/)
       assert.throws(
         () => sender.addStream(compositeStream, { to: peer2.id }),
-        (err) => err?.name === 'InvalidAccessError'
+        /already published in another stream/
       )
-      const activeAfterTargeted = senderPcs.map((pc) => [...pc._activeTracks])
-      assert.equal(
-        activeAfterTargeted.some((tracks) => tracks.includes(forbiddenAudioTrack)),
-        false
-      )
-      assert.equal(activeAfterTargeted.filter((tracks) => tracks.includes(vidTrack)).length, 1)
 
-      // Late-joining peer3 must NOT receive compositeStream (broadcastStreams stayed clean)
-      const peer3 = joinRoom('atomic-media-room', {
-        password: secret,
-        RTCPeerConnection: hub.FakeRTCPeerConnection,
-        signaling: bus.signaling()
-      })
-      try {
-        await waitFor(() => sender.peers.includes(peer3.id) && peer3.peers.includes(sender.id))
-        const activeWithPeer3 = senderPcs.map((pc) => [...pc._activeTracks])
-        assert.equal(
-          activeWithPeer3.some((tracks) => tracks.includes(forbiddenAudioTrack)),
-          false,
-          'late joiner must not inherit rolled-back compositeStream'
-        )
-      } finally {
-        peer3.leave()
-      }
+      const otherVideo = { id: 'vid-other', kind: 'video', stop() {} }
+      const otherStream = { id: 's-other', getTracks: () => [otherVideo] }
+      sender.addStream(otherStream, { to: peer2.id })
+      await assert.rejects(
+        () => sender.replaceStreamTrack(otherStream, otherVideo, vidTrack),
+        /already published/
+      )
+
+      await waitFor(() => liveSenderTrackIds(pcs).includes(otherVideo.id))
+      await settleMedia()
+      assert.deepEqual(
+        liveSenderTrackIds(pcs),
+        [otherVideo.id, vidTrack.id].sort(),
+        'rejected publication must never reach any RTP sender'
+      )
+
+      const peer3 = mesh.joinLate()
+      await waitFor(() => sender.peers.includes(peer3.id) && peer3.peers.includes(sender.id))
+      await settleMedia()
+      assert.equal(
+        liveSenderTrackIds(pcs).includes(forbiddenAudioTrack.id),
+        false,
+        'late joiner must not inherit the rejected composite stream'
+      )
+      assert.deepEqual(liveSenderTrackIds(pcs), [otherVideo.id, vidTrack.id].sort())
     } finally {
-      sender.leave()
-      peer1.leave()
-      peer2.leave()
+      mesh.close()
     }
   })
 
@@ -2534,7 +2538,7 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
       emptyBroadcast.addTrack({ id: 't-late-b', kind: 'audio', stop() {} })
       emptyTargeted.addTrack({ id: 't-late-t', kind: 'audio', stop() {} })
 
-      // Calling replaceStreamTrack on an ignored empty stream must reject as not attached
+      // Calling replaceStreamTrack on an ignored empty stream must reject as not published
       await assert.rejects(
         () =>
           sender.replaceStreamTrack(emptyBroadcast, emptyBroadcast.getTracks()[0], {
@@ -2542,7 +2546,7 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
             kind: 'audio',
             stop() {}
           }),
-        /Stream is not attached to this room/
+        /Stream is not published/
       )
 
       const peer2 = joinRoom('empty-unit-room', {
@@ -2552,15 +2556,16 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
       })
       try {
         await waitFor(() => sender.peers.includes(peer2.id) && peer2.peers.includes(sender.id))
-        await new Promise((r) => setTimeout(r, 40))
+        await settleMedia()
         // Zero addTrack calls on any connected PC because empty streams were never registered
-        const totalAddTrack = [...hub.allPcs].reduce((n, pc) => n + pc.addTrackCalls, 0)
-        assert.equal(totalAddTrack, 0)
+        const totalAddTrack = () => [...hub.allPcs].reduce((n, pc) => n + pc.addTrackCalls, 0)
+        assert.equal(totalAddTrack(), 0)
 
         // Positive control: explicit addStream() after track is present attaches cleanly
         sender.addStream(emptyBroadcast, { tag: 'b-explicit' })
-        const totalAfterExplicit = [...hub.allPcs].reduce((n, pc) => n + pc.addTrackCalls, 0)
-        assert.equal(totalAfterExplicit, 1)
+        await waitFor(() => totalAddTrack() === 1)
+        await settleMedia()
+        assert.equal(totalAddTrack(), 1)
       } finally {
         peer2.leave()
       }
@@ -2569,874 +2574,267 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
     }
   })
 
-  it('serializes concurrent replaceStreamTrack(), rejects stale oldTrack, and halts unintended track with AggregateError when rollback fails', async () => {
+  it('replaceStreamTrack() validates against the Room snapshot (stale oldTrack rejected), never mutates the caller MediaStream, and converges every peer', async () => {
     const hub = createFakeWebRtcHub()
-    const bus = createPlaintextMemoryBus()
-    const senderPcs = []
-    class TrackedFakePC extends hub.FakeRTCPeerConnection {
-      constructor(cfg) {
-        super(cfg)
-        this._senders = []
-        senderPcs.push(this)
-      }
-      addTrack(track, stream) {
-        const s = super.addTrack(track, stream)
-        this._senders.push(s)
-        return s
-      }
-      removeTrack(sender) {
-        if (sender) sender.track = null
-        return super.removeTrack(sender)
-      }
-    }
-
-    const secret = 'replace-edge-unit-secret'
-    const sender = joinRoom('replace-edge-unit', {
-      password: secret,
-      RTCPeerConnection: TrackedFakePC,
-      signaling: bus.signaling()
-    })
-    const peer1 = joinRoom('replace-edge-unit', {
-      password: secret,
-      RTCPeerConnection: hub.FakeRTCPeerConnection,
-      signaling: bus.signaling()
-    })
-    const peer2 = joinRoom('replace-edge-unit', {
-      password: secret,
-      RTCPeerConnection: hub.FakeRTCPeerConnection,
-      signaling: bus.signaling()
-    })
-
+    const pcs = []
+    const mesh = await joinMediaMesh(
+      'replace-snapshot-room',
+      makeSenderTrackingPc(hub, pcs),
+      hub,
+      2
+    )
+    const { sender } = mesh
     try {
-      await waitFor(
-        () =>
-          sender.peers.includes(peer1.id) &&
-          sender.peers.includes(peer2.id) &&
-          peer1.peers.includes(sender.id) &&
-          peer2.peers.includes(sender.id)
-      )
-
       const tA = { id: 'tA', kind: 'audio', stop() {} }
       const tB = { id: 'tB', kind: 'audio', stop() {} }
       const tC = { id: 'tC', kind: 'audio', stop() {} }
-      const tD = { id: 'tD', kind: 'audio', stop() {} }
       const stream = makeFakeStream('s-main', 'audio')
       stream.removeTrack(stream.getTracks()[0])
       stream.addTrack(tA)
 
       sender.addStream(stream)
-      const activeSenders = senderPcs.flatMap((pc) => pc._senders.filter((s) => s.track === tA))
-      assert.equal(activeSenders.length, 2)
+      await waitFor(() => liveSenderTrackIds(pcs).join() === 'tA,tA')
 
-      // 1. Concurrent A -> B and A -> C: first resolves, second rejects with stale-track error
+      // Concurrent A -> B and A -> C: the first wins, the second sees a stale oldTrack
       const [resAB, resAC] = await Promise.allSettled([
         sender.replaceStreamTrack(stream, tA, tB),
         sender.replaceStreamTrack(stream, tA, tC)
       ])
       assert.equal(resAB.status, 'fulfilled')
       assert.equal(resAC.status, 'rejected')
-      assert.match(String(resAC.reason), /not present in this stream/i)
-      assert.deepEqual(stream.getTracks(), [tB])
-      assert.deepEqual(
-        activeSenders.map((s) => s.track),
-        [tB, tB]
-      )
+      assert.match(String(resAC.reason), /oldTrack is not published/i)
+      assert.deepEqual(liveSenderTrackIds(pcs), ['tB', 'tB'])
+      assert.deepEqual(stream.getTracks(), [tA], 'Room must never mutate the caller MediaStream')
 
-      // 2. Sequential stale A -> C also rejects cleanly
+      // Sequential stale A -> C also rejects
       await assert.rejects(
         () => sender.replaceStreamTrack(stream, tA, tC),
-        /not present in this stream/i
+        /oldTrack is not published/i
       )
-      assert.deepEqual(stream.getTracks(), [tB])
 
-      // 3. Double failure (B -> D): sender[0] succeeds then fails rollback D -> B; sender[1] fails B -> D
-      const orig0 = activeSenders[0].replaceTrack.bind(activeSenders[0])
-      const orig1 = activeSenders[1].replaceTrack.bind(activeSenders[1])
-      activeSenders[0].replaceTrack = async (next) => {
-        if (next === tB) {
-          throw new DOMException('Rollback failed on peer 1', 'InvalidStateError')
-        }
-        return orig0(next)
-      }
-      activeSenders[1].replaceTrack = async (next) => {
-        if (next === tD) {
-          throw new DOMException('Initial replace failed on peer 2', 'InvalidModificationError')
-        }
-        return orig1(next)
-      }
-
-      let caught = null
-      try {
-        await sender.replaceStreamTrack(stream, tB, tD)
-      } catch (err) {
-        caught = err
-      }
-      assert.ok(caught instanceof AggregateError, 'double failure must throw AggregateError')
-      assert.equal(caught.errors.length, 2)
-      assert.deepEqual(caught.errors.map((e) => e.name).sort(), [
-        'InvalidModificationError',
-        'InvalidStateError'
-      ])
-      // Local stream stays on tB; sender[0] halted (null, NOT tD!); sender[1] stays on tB
-      assert.deepEqual(stream.getTracks(), [tB])
-      assert.equal(
-        activeSenders[0].track,
-        null,
-        'failed rollback sender must be halted (not left on tD)'
+      // Argument validation rejects without changing what is transmitted
+      await assert.rejects(
+        () => sender.replaceStreamTrack(stream, tB, { kind: 'audio' }),
+        TypeError
       )
-      assert.equal(activeSenders[1].track, tB, 'other peer sender must remain on tB')
-    } finally {
-      sender.leave()
-      peer1.leave()
-      peer2.leave()
-    }
-  })
+      await assert.rejects(
+        () => sender.replaceStreamTrack(stream, tB, { id: 'v', kind: 'video', stop() {} }),
+        TypeError
+      )
+      await assert.rejects(
+        () =>
+          sender.replaceStreamTrack(stream, tB, {
+            id: 'ended',
+            kind: 'audio',
+            readyState: 'ended',
+            stop() {}
+          }),
+        /already ended/
+      )
+      await assert.rejects(
+        () => sender.replaceStreamTrack(makeFakeStream('s-unpublished'), tB, tC),
+        /Stream is not published/
+      )
+      await settleMedia()
+      assert.deepEqual(liveSenderTrackIds(pcs), ['tB', 'tB'])
+      assert.deepEqual(stream.getTracks(), [tA])
 
-  it('closes affected PeerLink and preserves halt error when pc.removeTrack() fails during rollback halt', async () => {
-    const hub = createFakeWebRtcHub()
-    const bus = createPlaintextMemoryBus()
-    const senderPcs = []
-    let failRemoveTrackOnPc = null
-
-    class BrokenRemovePC extends hub.FakeRTCPeerConnection {
-      constructor(cfg) {
-        super(cfg)
-        this._senders = []
-        this._closed = false
-        senderPcs.push(this)
-      }
-      addTrack(track, stream) {
-        const s = super.addTrack(track, stream)
-        this._senders.push(s)
-        return s
-      }
-      removeTrack(sender) {
-        if (this === failRemoveTrackOnPc) {
-          throw new DOMException('Simulated removeTrack failure', 'InvalidAccessError')
-        }
-        if (sender) sender.track = null
-        return super.removeTrack(sender)
-      }
-      close() {
-        this._closed = true
-        return super.close()
-      }
-    }
-
-    const secret = 'halt-close-unit-secret'
-    const sender = joinRoom('halt-close-unit', {
-      password: secret,
-      RTCPeerConnection: BrokenRemovePC,
-      signaling: bus.signaling()
-    })
-    const peer1 = joinRoom('halt-close-unit', {
-      password: secret,
-      RTCPeerConnection: hub.FakeRTCPeerConnection,
-      signaling: bus.signaling()
-    })
-    const peer2 = joinRoom('halt-close-unit', {
-      password: secret,
-      RTCPeerConnection: hub.FakeRTCPeerConnection,
-      signaling: bus.signaling()
-    })
-
-    try {
+      // Late joiner receives the current snapshot (tB), never the caller stream's stale tA
+      const peer3 = mesh.joinLate()
       await waitFor(
         () =>
-          sender.peers.includes(peer1.id) &&
-          sender.peers.includes(peer2.id) &&
-          peer1.peers.includes(sender.id) &&
-          peer2.peers.includes(sender.id)
+          sender.peers.includes(peer3.id) &&
+          peer3.peers.includes(sender.id) &&
+          liveSenderTrackIds(pcs).length === 3
       )
-
-      const tA = { id: 'tA', kind: 'audio', stop() {} }
-      const tB = { id: 'tB', kind: 'audio', stop() {} }
-      const stream = makeFakeStream('s-halt', 'audio')
-      stream.removeTrack(stream.getTracks()[0])
-      stream.addTrack(tA)
-      sender.addStream(stream)
-
-      const activePairs = senderPcs
-        .map((pc) => ({ pc, sender: pc._senders.find((s) => s.track === tA) }))
-        .filter((x) => x.sender)
-      assert.equal(activePairs.length, 2)
-
-      // Pair 0 succeeds A -> B, fails rollback B -> A, AND fails pc.removeTrack(); Pair 1 fails A -> B
-      failRemoveTrackOnPc = activePairs[0].pc
-      const orig0 = activePairs[0].sender.replaceTrack.bind(activePairs[0].sender)
-      const orig1 = activePairs[1].sender.replaceTrack.bind(activePairs[1].sender)
-      activePairs[0].sender.replaceTrack = async (next) => {
-        if (next === tA) throw new DOMException('Rollback failed', 'InvalidStateError')
-        return orig0(next)
-      }
-      activePairs[1].sender.replaceTrack = async (next) => {
-        if (next === tB) throw new DOMException('Replace failed', 'InvalidModificationError')
-        return orig1(next)
-      }
-
-      let caught = null
-      try {
-        await sender.replaceStreamTrack(stream, tA, tB)
-      } catch (err) {
-        caught = err
-      }
-      assert.ok(caught instanceof AggregateError, 'must throw AggregateError with all failures')
+      assert.deepEqual(liveSenderTrackIds(pcs), ['tB', 'tB', 'tB'])
       assert.equal(
-        caught.errors.length,
-        3,
-        'must preserve replace, rollback, and removeTrack errors'
+        mesh.errors.some((e) => e.code === 'media-error'),
+        false
       )
-      assert.deepEqual(caught.errors.map((e) => e.name).sort(), [
-        'InvalidAccessError',
-        'InvalidModificationError',
-        'InvalidStateError'
-      ])
-      assert.equal(
-        activePairs[0].pc._closed,
-        true,
-        'affected PeerLink must be closed when pc.removeTrack() cannot halt unintended track'
-      )
-      assert.equal(activePairs[1].pc._closed, false, 'unaffected peer link must remain open')
-      assert.equal(activePairs[1].sender.track, tA, 'unaffected peer must remain on tA')
-      assert.deepEqual(stream.getTracks(), [tA])
     } finally {
-      sender.leave()
-      peer1.leave()
-      peer2.leave()
+      mesh.close()
     }
   })
 
-  it('closes affected PeerLink and finishes cleanup on healthy peers when pc.removeTrack() throws or silently leaves track on removeStream() or partial addStream() rollback', async () => {
-    for (const mode of ['throws', 'silent-stuck']) {
-      // --- Part A: removeStream() across 2 peers ---
+  it('drops only the affected link with media-error when sender.replaceTrack() rejects or silently keeps the old track; healthy peers converge and no open link transmits the old track', async () => {
+    for (const mode of ['rejects', 'silently-ignored']) {
       const hub = createFakeWebRtcHub()
-      const bus = createPlaintextMemoryBus()
-      const senderPcs = []
-      let brokenPc = null
-
-      class FlakyRemovePC extends hub.FakeRTCPeerConnection {
-        constructor(cfg) {
-          super(cfg)
-          this._senders = []
-          this._closed = false
-          senderPcs.push(this)
-        }
-        addTrack(track, stream) {
-          const s = super.addTrack(track, stream)
-          this._senders.push(s)
-          return s
-        }
-        getSenders() {
-          return [...this._senders]
-        }
-        removeTrack(sender) {
-          if (this === brokenPc) {
-            if (mode === 'throws') {
-              throw new DOMException('Simulated removeTrack throw', 'InvalidStateError')
-            }
-            // Silent no-op: returns without clearing sender.track!
-            return
-          }
-          if (sender) sender.track = null
-          return super.removeTrack(sender)
-        }
-        close() {
-          this._closed = true
-          return super.close()
-        }
-      }
-
-      const secret = `detach-guard-${mode}`
-      const errors = []
-      const sender = joinRoom(`detach-guard-${mode}`, {
-        password: secret,
-        RTCPeerConnection: FlakyRemovePC,
-        signaling: bus.signaling()
-      })
-      sender.onError((e) => errors.push(e))
-      const peer1 = joinRoom(`detach-guard-${mode}`, {
-        password: secret,
-        RTCPeerConnection: hub.FakeRTCPeerConnection,
-        signaling: bus.signaling()
-      })
-      const peer2 = joinRoom(`detach-guard-${mode}`, {
-        password: secret,
-        RTCPeerConnection: hub.FakeRTCPeerConnection,
-        signaling: bus.signaling()
-      })
-
+      const pcs = []
+      const mesh = await joinMediaMesh(
+        `replace-fail-${mode}`,
+        makeSenderTrackingPc(hub, pcs),
+        hub,
+        2
+      )
+      const { sender } = mesh
       try {
+        const tA = { id: `rf-A-${mode}`, kind: 'audio', stop() {} }
+        const tB = { id: `rf-B-${mode}`, kind: 'audio', stop() {} }
+        const stream = { id: `s-rf-${mode}`, getTracks: () => [tA] }
+        sender.addStream(stream)
+        await waitFor(() => liveSenderTrackIds(pcs).filter((id) => id === tA.id).length === 2)
+
+        const pairs = openPcs(pcs).flatMap((pc) =>
+          pc._senders.filter((s) => s.track === tA).map((s) => ({ pc, s }))
+        )
+        assert.equal(pairs.length, 2)
+        const [broken, healthy] = pairs
+        broken.s.replaceTrack =
+          mode === 'rejects'
+            ? async () => {
+                throw new DOMException('Simulated replaceTrack failure', 'InvalidModificationError')
+              }
+            : async () => {}
+
+        // Per-link failures are not caller errors: the swap is committed and the link is dropped
+        await sender.replaceStreamTrack(stream, tA, tB)
+        assert.equal(broken.pc.connectionState, 'closed', `[${mode}] affected link must be dropped`)
+        assert.notEqual(
+          healthy.pc.connectionState,
+          'closed',
+          `[${mode}] healthy link must stay open`
+        )
+        assert.equal(healthy.s.track, tB)
+        assert.equal(
+          liveSenderTrackIds(pcs).includes(tA.id),
+          false,
+          `[${mode}] no open link may keep transmitting the replaced track`
+        )
+        assert.ok(
+          mesh.errors.some((e) => e.code === 'media-error'),
+          `[${mode}] must report media-error for the dropped link`
+        )
+
+        // The dropped peer reconnects and converges on the new track only
         await waitFor(
           () =>
-            sender.peers.includes(peer1.id) &&
-            sender.peers.includes(peer2.id) &&
-            peer1.peers.includes(sender.id) &&
-            peer2.peers.includes(sender.id)
+            mesh.connected() && liveSenderTrackIds(pcs).filter((id) => id === tB.id).length === 2
         )
-        const stream = makeFakeStream(`s-detach-${mode}`, 'audio')
-        sender.addStream(stream)
-        const pairs = senderPcs
-          .map((pc) => ({ pc, sender: pc._senders.find((s) => s.track === stream.getTracks()[0]) }))
-          .filter((x) => x.sender)
-        assert.equal(pairs.length, 2)
+        assert.equal(liveSenderTrackIds(pcs).includes(tA.id), false)
+      } finally {
+        mesh.close()
+      }
+    }
+  })
 
-        // Break removeTrack on the first PC; the second PC must still be detached cleanly
+  it('drops only the affected link with media-error when pc.removeTrack() throws or silently leaves the track on removeStream(); healthy peers are detached', async () => {
+    for (const mode of ['throws', 'silent-stuck']) {
+      const hub = createFakeWebRtcHub()
+      const pcs = []
+      let brokenPc = null
+      const SenderPC = makeSenderTrackingPc(hub, pcs, {
+        removeTrack(pc) {
+          if (pc !== brokenPc) return undefined
+          if (mode === 'throws') {
+            throw new DOMException('Simulated removeTrack throw', 'InvalidStateError')
+          }
+          return 'skip' // Silent no-op: returns without clearing sender.track
+        }
+      })
+      const mesh = await joinMediaMesh(`detach-guard-${mode}`, SenderPC, hub, 2)
+      const { sender } = mesh
+      try {
+        const stream = makeFakeStream(`s-detach-${mode}`, 'audio')
+        const [track] = stream.getTracks()
+        sender.addStream(stream)
+        await waitFor(() => liveSenderTrackIds(pcs).filter((id) => id === track.id).length === 2)
+
+        const pairs = openPcs(pcs).flatMap((pc) =>
+          pc._senders.filter((s) => s.track === track).map((s) => ({ pc, s }))
+        )
+        assert.equal(pairs.length, 2)
         brokenPc = pairs[0].pc
         sender.removeStream(stream)
 
-        assert.equal(
-          pairs[0].pc._closed,
-          true,
-          `[${mode}] affected PC must close when removeTrack fails during removeStream()`
+        await waitFor(() => brokenPc.connectionState === 'closed' && pairs[1].s.track === null)
+        assert.notEqual(
+          pairs[1].pc.connectionState,
+          'closed',
+          `[${mode}] healthy peer link must remain open during removeStream()`
         )
-        assert.equal(
-          pairs[1].pc._closed,
-          false,
-          `[${mode}] healthy peer PC must remain open during removeStream()`
-        )
-        assert.equal(
-          pairs[1].sender.track,
-          null,
-          `[${mode}] healthy peer sender must be detached cleanly`
+        assert.deepEqual(
+          liveSenderTrackIds(pcs),
+          [],
+          `[${mode}] no open link may transmit a removed stream`
         )
         assert.ok(
-          errors.some((e) => e.code === 'media-error'),
-          `[${mode}] must emit media-error when closing affected PeerLink`
+          mesh.errors.some((e) => e.code === 'media-error'),
+          `[${mode}] must emit media-error when dropping the affected link`
         )
+
+        // After reconnecting, the removed stream is not re-sent to anyone
+        const pcCountBefore = pcs.length
+        await waitFor(() => mesh.connected() && pcs.length > pcCountBefore)
+        await settleMedia()
+        assert.deepEqual(liveSenderTrackIds(pcs), [])
       } finally {
-        sender.leave()
-        peer1.leave()
-        peer2.leave()
+        mesh.close()
       }
+    }
+  })
 
-      // --- Part B: partial addStream() rollback across 3 peers ---
-      const hub2 = createFakeWebRtcHub()
-      const bus2 = createPlaintextMemoryBus()
-      const attachOrder = []
-
-      class FlakyRollbackPC extends hub2.FakeRTCPeerConnection {
-        constructor(cfg) {
-          super(cfg)
-          this._senders = []
-          this._closed = false
-        }
-        addTrack(track, stream) {
-          attachOrder.push(this)
-          if (attachOrder.length === 3) {
+  it('drops only the affected link with media-error when pc.addTrack() throws during broadcast or multi-track addStream(); healthy peers keep the stream and the dropped peer converges after retry', async () => {
+    // --- Part A: broadcast to 3 peers, 3rd addTrack() throws once ---
+    {
+      const hub = createFakeWebRtcHub()
+      const pcs = []
+      let addTrackCalls = 0
+      let failedPc = null
+      const SenderPC = makeSenderTrackingPc(hub, pcs, {
+        beforeAddTrack(pc) {
+          if (++addTrackCalls === 3) {
+            failedPc = pc
             throw new DOMException('Simulated addTrack failure on 3rd peer', 'InvalidAccessError')
           }
-          const s = super.addTrack(track, stream)
-          this._senders.push(s)
-          return s
         }
-        getSenders() {
-          return [...this._senders]
-        }
-        removeTrack(sender) {
-          if (this === attachOrder[0]) {
-            if (mode === 'throws') {
-              throw new DOMException('Simulated rollback removeTrack throw', 'InvalidStateError')
-            }
-            return
-          }
-          if (sender) sender.track = null
-          return super.removeTrack(sender)
-        }
-        close() {
-          this._closed = true
-          return super.close()
-        }
-      }
-
-      const secret2 = `rb-guard-${mode}`
-      const sender2 = joinRoom(`rb-guard-${mode}`, {
-        password: secret2,
-        RTCPeerConnection: FlakyRollbackPC,
-        signaling: bus2.signaling()
       })
-      const p1 = joinRoom(`rb-guard-${mode}`, {
-        password: secret2,
-        RTCPeerConnection: hub2.FakeRTCPeerConnection,
-        signaling: bus2.signaling()
-      })
-      const p2 = joinRoom(`rb-guard-${mode}`, {
-        password: secret2,
-        RTCPeerConnection: hub2.FakeRTCPeerConnection,
-        signaling: bus2.signaling()
-      })
-      const p3 = joinRoom(`rb-guard-${mode}`, {
-        password: secret2,
-        RTCPeerConnection: hub2.FakeRTCPeerConnection,
-        signaling: bus2.signaling()
-      })
-
+      const mesh = await joinMediaMesh('add-fail-broadcast', SenderPC, hub, 3)
       try {
+        const stream = makeFakeStream('s-add-fail', 'audio')
+        const [track] = stream.getTracks()
+        // Per-link failures never surface as a caller exception
+        mesh.sender.addStream(stream)
+        await waitFor(() => failedPc?.connectionState === 'closed')
+        assert.ok(mesh.errors.some((e) => e.code === 'media-error'))
+        const healthy = openPcs(pcs).filter((pc) => pc._senders.some((s) => s.track === track))
+        assert.equal(healthy.length, 2, 'healthy peers must keep the published stream')
+
         await waitFor(
           () =>
-            sender2.peers.includes(p1.id) &&
-            sender2.peers.includes(p2.id) &&
-            sender2.peers.includes(p3.id) &&
-            p1.peers.includes(sender2.id) &&
-            p2.peers.includes(sender2.id) &&
-            p3.peers.includes(sender2.id)
-        )
-
-        const stream2 = makeFakeStream(`s-rb-${mode}`, 'audio')
-        assert.throws(() => sender2.addStream(stream2), /Simulated addTrack failure/)
-        assert.equal(attachOrder.length, 3)
-
-        assert.equal(
-          attachOrder[0]._closed,
-          true,
-          `[${mode}] first peer PC must close when rollback removeTrack fails`
-        )
-        assert.equal(
-          attachOrder[1]._closed,
-          false,
-          `[${mode}] second healthy peer PC must stay open after rollback`
-        )
-        assert.ok(
-          attachOrder[1]._senders.every((s) => s.track === null),
-          `[${mode}] second healthy peer must finish rollback cleanly`
+            mesh.connected() && liveSenderTrackIds(pcs).filter((id) => id === track.id).length === 3
         )
       } finally {
-        sender2.leave()
-        p1.leave()
-        p2.leave()
-        p3.leave()
+        mesh.close()
       }
+    }
 
-      // --- Part C: single-peer multi-track partial addStream() rollback failure ---
-      const hub3 = createFakeWebRtcHub()
-      const bus3 = createPlaintextMemoryBus()
-      const pcs3 = []
-      class FlakySingleRollbackPC extends hub3.FakeRTCPeerConnection {
-        constructor(cfg) {
-          super(cfg)
-          this._senders = []
-          this._closed = false
-          pcs3.push(this)
-        }
-        addTrack(track, stream) {
-          if (this._senders.length === 1) {
+    // --- Part B: single peer, 2nd track of a multi-track stream fails once ---
+    {
+      const hub = createFakeWebRtcHub()
+      const pcs = []
+      let failedPc = null
+      const SenderPC = makeSenderTrackingPc(hub, pcs, {
+        beforeAddTrack(pc) {
+          if (!failedPc && pc._senders.length === 1) {
+            failedPc = pc
             throw new DOMException('Simulated 2nd-track addTrack failure', 'InvalidAccessError')
           }
-          const s = super.addTrack(track, stream)
-          this._senders.push(s)
-          return s
         }
-        getSenders() {
-          return [...this._senders]
-        }
-        removeTrack(sender) {
-          if (mode === 'throws') {
-            throw new DOMException('Simulated single-peer rollback throw', 'InvalidStateError')
-          }
-          return
-        }
-        close() {
-          this._closed = true
-          return super.close()
-        }
-      }
-      const secret3 = `rb-single-${mode}`
-      const sender3 = joinRoom(`rb-single-${mode}`, {
-        password: secret3,
-        RTCPeerConnection: FlakySingleRollbackPC,
-        signaling: bus3.signaling()
       })
-      const pSingle = joinRoom(`rb-single-${mode}`, {
-        password: secret3,
-        RTCPeerConnection: hub3.FakeRTCPeerConnection,
-        signaling: bus3.signaling()
-      })
+      const mesh = await joinMediaMesh('add-fail-multi', SenderPC, hub, 1)
       try {
+        const t1 = { id: 'multi-1', kind: 'audio', stop() {} }
+        const t2 = { id: 'multi-2', kind: 'video', stop() {} }
+        mesh.sender.addStream({ id: 's-multi', getTracks: () => [t1, t2] })
+        await waitFor(() => failedPc?.connectionState === 'closed')
+        assert.ok(mesh.errors.some((e) => e.code === 'media-error'))
+
         await waitFor(
-          () => sender3.peers.includes(pSingle.id) && pSingle.peers.includes(sender3.id)
-        )
-        const t1 = { id: `m1-${mode}`, kind: 'audio', stop() {} }
-        const t2 = { id: `m2-${mode}`, kind: 'video', stop() {} }
-        const multiStream = { id: `s-multi-${mode}`, getTracks: () => [t1, t2] }
-        assert.throws(() => sender3.addStream(multiStream), /Simulated 2nd-track addTrack failure/)
-        const livePc = pcs3.find((pc) => pc._senders.length === 1)
-        assert.ok(livePc, `[${mode}] expected PC that attached first track`)
-        assert.equal(
-          livePc._closed,
-          true,
-          `[${mode}] PC must close when rolling back track 1 fails after track 2 throws`
+          () => mesh.connected() && liveSenderTrackIds(pcs).join() === [t1.id, t2.id].sort().join()
         )
       } finally {
-        sender3.leave()
-        pSingle.leave()
-      }
-    }
-  })
-
-  it('halts remaining unintended track after rollbackAll exhausts maxConvergencePasses and keeps stream intact when replaceStreamTrack addTrack() throws', async () => {
-    // --- Part A: rollbackAll hits 16-pass limit because non-standard replaceTrack() resolves without updating sender.track ---
-    const hub = createFakeWebRtcHub()
-    const bus = createPlaintextMemoryBus()
-    const senderPcs = []
-
-    class TrackedPC extends hub.FakeRTCPeerConnection {
-      constructor(cfg) {
-        super(cfg)
-        this._senders = []
-        senderPcs.push(this)
-      }
-      addTrack(track, stream) {
-        const s = super.addTrack(track, stream)
-        this._senders.push(s)
-        return s
-      }
-      getSenders() {
-        return [...this._senders]
-      }
-      removeTrack(sender) {
-        if (sender) sender.track = null
-        return super.removeTrack(sender)
-      }
-    }
-
-    const secret = 'rb-limit-secret'
-    const sender = joinRoom('rb-limit-room', {
-      password: secret,
-      RTCPeerConnection: TrackedPC,
-      signaling: bus.signaling()
-    })
-    const peer1 = joinRoom('rb-limit-room', {
-      password: secret,
-      RTCPeerConnection: hub.FakeRTCPeerConnection,
-      signaling: bus.signaling()
-    })
-    const peer2 = joinRoom('rb-limit-room', {
-      password: secret,
-      RTCPeerConnection: hub.FakeRTCPeerConnection,
-      signaling: bus.signaling()
-    })
-
-    try {
-      await waitFor(
-        () =>
-          sender.peers.includes(peer1.id) &&
-          sender.peers.includes(peer2.id) &&
-          peer1.peers.includes(sender.id) &&
-          peer2.peers.includes(sender.id)
-      )
-      const tA = { id: 'lim-A', kind: 'audio', stop() {} }
-      const tB = { id: 'lim-B', kind: 'audio', stop() {} }
-      const stream = makeFakeStream('s-limit', 'audio')
-      stream.removeTrack(stream.getTracks()[0])
-      stream.addTrack(tA)
-      sender.addStream(stream)
-
-      const senders = senderPcs.map((pc) => pc._senders.find((s) => s.track === tA)).filter(Boolean)
-      assert.equal(senders.length, 2)
-
-      // Sender 0 swaps A -> B, then on rollback B -> A resolves silently WITHOUT restoring sender.track!
-      const orig0 = senders[0].replaceTrack.bind(senders[0])
-      let rollbackCalls = 0
-      senders[0].replaceTrack = async (next) => {
-        if (next === tA) {
-          rollbackCalls++
-          return // silently leaves sender.track === tB!
-        }
-        return orig0(next)
-      }
-      // Sender 1 fails A -> B
-      senders[1].replaceTrack = async () => {
-        throw new DOMException('Peer 2 failed A -> B', 'InvalidModificationError')
-      }
-
-      let caught = null
-      try {
-        await sender.replaceStreamTrack(stream, tA, tB)
-      } catch (err) {
-        caught = err
-      }
-      assert.equal(rollbackCalls, 16, 'rollback must run up to maxConvergencePasses')
-      assert.ok(caught instanceof AggregateError, 'exhausted rollback must reject AggregateError')
-      assert.equal(
-        senders[0].track,
-        null,
-        'post-limit sweep must halt any sender still holding newTrack before Promise settles'
-      )
-      assert.equal(senders[1].track, tA, 'unaffected peer stays on oldTrack')
-      assert.deepEqual(stream.getTracks(), [tA], 'local stream stays on oldTrack')
-    } finally {
-      sender.leave()
-      peer1.leave()
-      peer2.leave()
-    }
-
-    // --- Part B: invalid replacement track / throwing stream.addTrack() never empties local MediaStream ---
-    const soloBus = createPlaintextMemoryBus()
-    const solo = joinRoom('solo-invalid-track', {
-      password: 'solo-secret',
-      RTCPeerConnection: hub.FakeRTCPeerConnection,
-      signaling: soloBus.signaling()
-    })
-    try {
-      const realTrack = { id: 'real-audio', kind: 'audio', _validTrack: true, stop() {} }
-      const tracks = [realTrack]
-      const strictStream = {
-        id: 'strict-stream',
-        getTracks: () => [...tracks],
-        addTrack(t) {
-          if (!t?._validTrack) {
-            throw new TypeError(
-              "Failed to execute 'addTrack' on 'MediaStream': parameter 1 is not of type 'MediaStreamTrack'."
-            )
-          }
-          if (!tracks.includes(t)) tracks.push(t)
-        },
-        removeTrack(t) {
-          const i = tracks.indexOf(t)
-          if (i >= 0) tracks.splice(i, 1)
-        }
-      }
-      solo.addStream(strictStream)
-      await assert.rejects(
-        () => solo.replaceStreamTrack(strictStream, realTrack, { kind: 'audio' }),
-        TypeError
-      )
-      assert.deepEqual(
-        strictStream.getTracks(),
-        [realTrack],
-        'failed replaceStreamTrack must leave original track intact in local stream'
-      )
-    } finally {
-      solo.leave()
-    }
-  })
-
-  it('unregisters and detaches corrupted custom MediaStream on rollbackAll(true) or local-swap cleanup failure so late/reconnected peers never receive aborted track B while other streams continue', async () => {
-    for (const failOn of ['rollback-addTrack', 'rollback-removeTrack', 'local-swap-cleanup']) {
-      const hub = createFakeWebRtcHub()
-      const bus = createPlaintextMemoryBus()
-      const senderPcs = []
-
-      class TrackedPC extends hub.FakeRTCPeerConnection {
-        constructor(cfg) {
-          super(cfg)
-          this._senders = []
-          senderPcs.push(this)
-        }
-        addTrack(track, stream) {
-          const s = super.addTrack(track, stream)
-          this._senders.push(s)
-          return s
-        }
-        getSenders() {
-          return [...this._senders]
-        }
-        removeTrack(sender) {
-          if (sender) sender.track = null
-          return super.removeTrack(sender)
-        }
-      }
-
-      const secret = `rb-local-throw-${failOn}`
-      const sender = joinRoom(`rb-local-throw-${failOn}`, {
-        password: secret,
-        RTCPeerConnection: TrackedPC,
-        signaling: bus.signaling()
-      })
-      const peer1 = joinRoom(`rb-local-throw-${failOn}`, {
-        password: secret,
-        RTCPeerConnection: hub.FakeRTCPeerConnection,
-        signaling: bus.signaling()
-      })
-      const peer2 = joinRoom(`rb-local-throw-${failOn}`, {
-        password: secret,
-        RTCPeerConnection: hub.FakeRTCPeerConnection,
-        signaling: bus.signaling()
-      })
-
-      let peer3 = null
-      try {
-        await waitFor(
-          () =>
-            sender.peers.includes(peer1.id) &&
-            sender.peers.includes(peer2.id) &&
-            peer1.peers.includes(sender.id) &&
-            peer2.peers.includes(sender.id)
-        )
-
-        // Publish an unrelated healthy broadcast stream that must keep working throughout
-        const otherStream = makeFakeStream(`s-other-${failOn}`, 'audio')
-        const otherTrack = otherStream.getTracks()[0]
-        sender.addStream(otherStream, { tag: 'other' })
-
-        const tA = { id: `lt-A-${failOn}`, kind: 'audio', stop() {} }
-        const tB = { id: `lt-B-${failOn}`, kind: 'audio', stop() {} }
-        const tracks = [tA]
-        let armFailure = false
-        const customStream = {
-          id: `s-lt-${failOn}`,
-          getTracks: () => [...tracks],
-          addTrack(t) {
-            if (armFailure && failOn === 'rollback-addTrack' && t === tA) {
-              throw new DOMException('Custom stream restore addTrack failed', 'OperationError')
-            }
-            if (!tracks.includes(t)) tracks.push(t)
-          },
-          removeTrack(t) {
-            if (armFailure && failOn === 'rollback-removeTrack' && t === tB) {
-              throw new DOMException('Custom stream restore removeTrack failed', 'OperationError')
-            }
-            if (armFailure && failOn === 'local-swap-cleanup' && t === tA) {
-              throw new DOMException('Local swap removeTrack(oldTrack) failed', 'OperationError')
-            }
-            if (armFailure && failOn === 'local-swap-cleanup' && t === tB) {
-              throw new DOMException('Local cleanup removeTrack(newTrack) failed', 'AbortError')
-            }
-            const idx = tracks.indexOf(t)
-            if (idx >= 0) tracks.splice(idx, 1)
-          }
-        }
-
-        if (failOn === 'local-swap-cleanup') {
-          // Publish both broadcast and targeted registrations for customStream
-          sender.addStream(customStream, { tag: 'voice' })
-          sender.addStream(customStream, { to: peer1.id, tag: 'voice' })
-          armFailure = true
-        } else {
-          // Publish customStream targeted to peer1 first so Pass 1 updates peer1,
-          // then attach broadcast (bringing in peer2) so Pass 2 fails on peer2 and triggers rollbackAll(true)
-          sender.addStream(customStream, { to: peer1.id, tag: 'voice' })
-          const p1Sender = senderPcs.flatMap((pc) => pc._senders).find((s) => s.track === tA)
-          assert.ok(p1Sender)
-          const origP1Replace = p1Sender.replaceTrack.bind(p1Sender)
-          let hooked = true
-          p1Sender.replaceTrack = async (next) => {
-            const res = await origP1Replace(next)
-            if (hooked && next === tB) {
-              hooked = false
-              // Register broadcast as well (so both broadcast and targeted registrations exist!)
-              sender.addStream(customStream, { tag: 'voice' })
-              const p2Sender = senderPcs
-                .flatMap((pc) => pc._senders)
-                .find((s) => s !== p1Sender && s.track === tA)
-              assert.ok(p2Sender)
-              p2Sender.replaceTrack = async (n2) => {
-                if (n2 === tB) {
-                  armFailure = true
-                  throw new DOMException('Peer2 Pass 2 failed', 'InvalidModificationError')
-                }
-              }
-            }
-            return res
-          }
-        }
-
-        let caught = null
-        try {
-          await sender.replaceStreamTrack(customStream, tA, tB)
-        } catch (err) {
-          caught = err
-        }
-        assert.ok(
-          caught instanceof AggregateError,
-          `[${failOn}] must reject with AggregateError combining original and local cleanup errors`
-        )
-        assert.match(
-          caught.message,
-          /could not restore the local MediaStream; all broadcast and targeted registrations.*cleared and detached.*original addStream\(\) options/i,
-          `[${failOn}] AggregateError message must explain that registrations and tag were cleared and original addStream() options are needed`
-        )
-        const expectedErrorNames =
-          failOn === 'local-swap-cleanup'
-            ? ['AbortError', 'OperationError']
-            : ['InvalidModificationError', 'OperationError']
-        assert.deepEqual(caught.errors.map((e) => e.name).sort(), expectedErrorNames)
-
-        // Every sender for customStream on current peers must be detached (null), while otherStream stays live
-        const customSenders = senderPcs.flatMap((pc) =>
-          pc._senders.filter((s) => s.stream === customStream)
-        )
-        assert.ok(
-          customSenders.every((s) => s.track === null),
-          `[${failOn}] all senders of corrupted stream must be detached (neither B nor stale A)`
-        )
-        const otherSenders = senderPcs.flatMap((pc) =>
-          pc._senders.filter((s) => s.stream === otherStream && s.track === otherTrack)
-        )
-        assert.equal(
-          otherSenders.length,
-          2,
-          `[${failOn}] unrelated otherStream must stay live on both existing peers`
-        )
-
-        // 1) Connect a new late peer3 -> must receive otherStream, NEVER customStream or tB
-        const rx3 = []
-        peer3 = joinRoom(`rb-local-throw-${failOn}`, {
-          password: secret,
-          RTCPeerConnection: hub.FakeRTCPeerConnection,
-          signaling: bus.signaling()
-        })
-        peer3.onPeerStream((_p, st, m) =>
-          rx3.push({ id: st.id, tag: m.tag ?? null, tracks: st.getTracks().map((t) => t.id) })
-        )
-        await waitFor(
-          () =>
-            sender.peers.includes(peer3.id) &&
-            peer3.peers.includes(sender.id) &&
-            rx3.some((e) => e.id === otherStream.id)
-        )
-        await new Promise((r) => setTimeout(r, 40))
-        assert.equal(
-          rx3.some((e) => e.id === customStream.id || e.tracks.includes(tB.id)),
-          false,
-          `[${failOn}] late joiner must NEVER receive corrupted stream or aborted track B`
-        )
-
-        // 2) Reconnect targeted peer1 (drop all active sender PCs so peer1 itself reconnects under the same peer1.id)
-        const rx1AfterReconnect = []
-        peer1.onPeerStream((_p, st, m) =>
-          rx1AfterReconnect.push({
-            id: st.id,
-            tag: m.tag ?? null,
-            tracks: st.getTracks().map((t) => t.id)
-          })
-        )
-        const pcCountBeforeReconnect = senderPcs.length
-        for (const pc of [...senderPcs]) {
-          if (pc.connectionState !== 'closed') {
-            pc.close()
-          }
-        }
-        await waitFor(
-          () =>
-            senderPcs.length > pcCountBeforeReconnect &&
-            sender.peers.includes(peer1.id) &&
-            sender.peers.includes(peer2.id) &&
-            sender.peers.includes(peer3.id) &&
-            rx1AfterReconnect.some((e) => e.id === otherStream.id)
-        )
-        await new Promise((r) => setTimeout(r, 60))
-        const newlyAddedTracksOnSender = senderPcs
-          .slice(pcCountBeforeReconnect)
-          .flatMap((pc) => pc._senders.map((s) => s.track?.id))
-        assert.equal(
-          newlyAddedTracksOnSender.includes(tB.id) || newlyAddedTracksOnSender.includes(tA.id),
-          false,
-          `[${failOn}] reconnected peer must NEVER receive corrupted stream or aborted track B`
-        )
-        assert.ok(
-          newlyAddedTracksOnSender.includes(otherTrack.id),
-          `[${failOn}] reconnected peer must still receive healthy otherStream`
-        )
-        assert.equal(
-          rx1AfterReconnect.some((e) => e.id === customStream.id || e.tracks.includes(tB.id)),
-          false,
-          `[${failOn}] reconnected targeted peer1 must never see customStream or track B`
-        )
-      } finally {
-        peer3?.leave()
-        sender.leave()
-        peer1.leave()
-        peer2.leave()
+        mesh.close()
       }
     }
   })
@@ -3501,104 +2899,6 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
       sender.leave()
       peer1.leave()
       peer2.leave()
-    }
-  })
-
-  it('rejects replaceStreamTrack() when custom MediaStream addTrack() or removeTrack() silently leaves wrong tracks (no network)', async () => {
-    const hub = createFakeWebRtcHub()
-    const bus = createPlaintextMemoryBus()
-    const room = joinRoom('silent-local-swap-room', {
-      password: 'silent-local-swap-secret',
-      RTCPeerConnection: hub.FakeRTCPeerConnection,
-      signaling: bus.signaling()
-    })
-
-    try {
-      // Case 1: silent no-op addTrack(B) — must reject and preserve [A] (never empty stream!)
-      const tA1 = { id: 'noop-add-A', kind: 'audio', stop() {} }
-      const tB1 = { id: 'noop-add-B', kind: 'audio', stop() {} }
-      const tracks1 = [tA1]
-      const noopAddStream = {
-        id: 's-noop-add',
-        getTracks: () => [...tracks1],
-        addTrack() {
-          // Silent no-op: returns without adding B!
-        },
-        removeTrack(t) {
-          const i = tracks1.indexOf(t)
-          if (i >= 0) tracks1.splice(i, 1)
-        }
-      }
-      room.addStream(noopAddStream)
-      await assert.rejects(
-        () => room.replaceStreamTrack(noopAddStream, tA1, tB1),
-        /addTrack\(\) did not add the replacement track/i
-      )
-      assert.deepEqual(
-        noopAddStream.getTracks(),
-        [tA1],
-        'silent no-op addTrack(B) must leave [A] intact instead of []'
-      )
-
-      // Case 2: silent no-op removeTrack(A), while cleanup removeTrack(B) succeeds — must reject and restore [A]
-      const tA2 = { id: 'noop-rmA-A', kind: 'audio', stop() {} }
-      const tB2 = { id: 'noop-rmA-B', kind: 'audio', stop() {} }
-      const tracks2 = [tA2]
-      const noopRemoveOldStream = {
-        id: 's-noop-rm-old',
-        getTracks: () => [...tracks2],
-        addTrack(t) {
-          if (!tracks2.includes(t)) tracks2.push(t)
-        },
-        removeTrack(t) {
-          if (t === tA2) return // Silent no-op on oldTrack!
-          const i = tracks2.indexOf(t)
-          if (i >= 0) tracks2.splice(i, 1)
-        }
-      }
-      room.addStream(noopRemoveOldStream)
-      await assert.rejects(
-        () => room.replaceStreamTrack(noopRemoveOldStream, tA2, tB2),
-        /did not apply the requested track replacement/i
-      )
-      assert.deepEqual(
-        noopRemoveOldStream.getTracks(),
-        [tA2],
-        'silent no-op removeTrack(A) must roll back B and leave [A] (never [A, B])'
-      )
-
-      // Case 3: silent no-op removeTrack for BOTH A and B — cleanup cannot remove B -> unregister stream with AggregateError
-      const tA3 = { id: 'noop-rmAll-A', kind: 'audio', stop() {} }
-      const tB3 = { id: 'noop-rmAll-B', kind: 'audio', stop() {} }
-      const tracks3 = [tA3]
-      const noopRemoveAllStream = {
-        id: 's-noop-rm-all',
-        getTracks: () => [...tracks3],
-        addTrack(t) {
-          if (!tracks3.includes(t)) tracks3.push(t)
-        },
-        removeTrack() {
-          // Silent no-op for every track -> [A, B] stays corrupted!
-        }
-      }
-      room.addStream(noopRemoveAllStream)
-      let err3 = null
-      try {
-        await room.replaceStreamTrack(noopRemoveAllStream, tA3, tB3)
-      } catch (err) {
-        err3 = err
-      }
-      assert.ok(
-        err3 instanceof AggregateError,
-        'unrestorable silent no-op must throw AggregateError'
-      )
-      assert.match(err3.message, /all broadcast and targeted registrations.*cleared and detached/i)
-      await assert.rejects(
-        () => room.replaceStreamTrack(noopRemoveAllStream, tA3, tB3),
-        /Stream is not attached to this room/i
-      )
-    } finally {
-      room.leave()
     }
   })
 
@@ -3669,697 +2969,273 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
     }
   }
 
-  it('createVoice() releases tracks and exits live when Room unregisters a corrupted stream on switchDevice(), while keeping previous mic live on normal rollback', async () => {
-    const origNavigatorDesc = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
-    const makeTrack = makeVoiceTestTrack
+  const requestedDevice = (constraints) =>
+    constraints?.audio?.deviceId?.exact ?? constraints?.audio?.deviceId?.ideal ?? null
 
-    let getUserMediaImpl = async () => {
-      throw new Error('unconfigured')
-    }
-    const stubNavigator = {
-      mediaDevices: {
-        getUserMedia: (c) => getUserMediaImpl(c)
-      }
-    }
-    Object.defineProperty(globalThis, 'navigator', {
-      configurable: true,
-      writable: true,
-      value: stubNavigator
-    })
-
-    const hub = createFakeWebRtcHub()
+  // Voice on room A (sender PCs tracked) connected to a plain room B.
+  const joinVoicePair = async (name, hub, voiceOptions = {}) => {
+    const pcs = []
     const bus = createPlaintextMemoryBus()
-
+    const opts = (PC) => ({
+      password: `${name}-secret`,
+      RTCPeerConnection: PC,
+      signaling: bus.signaling()
+    })
+    const roomA = joinRoom(name, opts(makeSenderTrackingPc(hub, pcs)))
+    const roomB = joinRoom(name, opts(hub.FakeRTCPeerConnection))
+    const errors = []
+    roomA.onError((e) => errors.push(e))
+    const voice = createVoice(roomA, {
+      deviceId: 'mic-A',
+      speakingDetection: false,
+      autoUnlock: false,
+      ...voiceOptions
+    })
+    const connected = () => roomA.peers.includes(roomB.id) && roomB.peers.includes(roomA.id)
+    const close = () => {
+      voice.close()
+      roomA.leave()
+      roomB.leave()
+    }
     try {
-      // --- Outcome 1: Corrupted stream unregistered by Room during switchDevice() ---
-      const room1 = joinRoom('voice-corrupt-detach', {
-        password: 'voice-corrupt-secret',
-        RTCPeerConnection: hub.FakeRTCPeerConnection,
-        signaling: bus.signaling()
-      })
-      const voice1 = createVoice(room1, {
-        speakingDetection: false,
-        autoUnlock: false
-      })
-      try {
-        const t1 = makeTrack('v-corrupt-1', 'mic-1')
-        const t2 = makeTrack('v-corrupt-2', 'mic-2')
-        const t3 = makeTrack('v-healthy-3', 'mic-3')
+      await waitFor(connected)
+    } catch (err) {
+      close()
+      throw err
+    }
+    return { roomA, roomB, voice, pcs, errors, connected, close }
+  }
 
-        const s1Tracks = [t1]
-        const brokenStream1 = {
-          id: 's-voice-broken-1',
-          getTracks: () => [...s1Tracks],
-          getAudioTracks: () => s1Tracks.filter((t) => t.kind === 'audio'),
-          addTrack(t) {
-            if (!s1Tracks.includes(t)) s1Tracks.push(t)
-          },
-          removeTrack() {
-            // Fails both swap removeTrack(t1) AND cleanup removeTrack(t2) -> Room unregisters stream!
-            throw new DOMException('Broken custom MediaStream.removeTrack()', 'OperationError')
-          }
-        }
-        const s2Tracks = [t2]
-        const stream2 = {
-          id: 's-voice-2',
-          getTracks: () => [...s2Tracks],
-          getAudioTracks: () => s2Tracks.filter((t) => t.kind === 'audio'),
-          addTrack: (t) => s2Tracks.push(t),
-          removeTrack: (t) => {
-            const i = s2Tracks.indexOf(t)
-            if (i >= 0) s2Tracks.splice(i, 1)
-          }
-        }
-        const s3Tracks = [t3]
-        const healthyStream3 = {
-          id: 's-voice-3',
-          getTracks: () => [...s3Tracks],
-          getAudioTracks: () => s3Tracks.filter((t) => t.kind === 'audio'),
-          addTrack: (t) => s3Tracks.push(t),
-          removeTrack: (t) => {
-            const i = s3Tracks.indexOf(t)
-            if (i >= 0) s3Tracks.splice(i, 1)
-          }
-        }
-
-        let callNum = 0
-        getUserMediaImpl = async () => {
-          callNum++
-          if (callNum === 1) return brokenStream1
-          if (callNum === 2) return stream2
-          return healthyStream3
-        }
-
-        assert.equal(await voice1.startMic(), 'live')
-        assert.equal(voice1.micStatus, 'live')
-
-        // switchDevice() triggers broken removeTrack() -> Room unregisters brokenStream1 ->
-        // voice1 MUST exit 'live'/'muted', report 'error', and stop BOTH captured tracks!
-        const statusAfterBrokenSwap = await voice1.switchDevice('mic-2')
-        assert.equal(statusAfterBrokenSwap, 'error')
-        assert.equal(voice1.micStatus, 'error')
-        assert.notEqual(voice1.micError, null)
-        assert.equal(t1.stopCalls, 1, 'original track must be stopped when Room unregisters stream')
-        assert.equal(t2.stopCalls, 1, 'aborted replacement track must be stopped')
-
-        // Confirm Room indeed unregistered brokenStream1
-        await assert.rejects(
-          () => room1.replaceStreamTrack(brokenStream1, t1, t3),
-          /Stream is not attached to this room/i
-        )
-
-        // Calling startMic() again MUST cleanly re-acquire and re-publish a fresh mic stream!
-        assert.equal(await voice1.startMic(), 'live')
-        assert.equal(voice1.micStatus, 'live')
-        assert.equal(voice1.micError, null)
-        assert.equal(t3.stopCalls, 0)
-      } finally {
-        voice1.close()
-        room1.leave()
+  // Wraps room.replaceStreamTrack() so a test can pause it before or after Room applies the swap.
+  const gateReplaceStreamTrack = (room, { after = false, when = () => true } = {}) => {
+    const orig = room.replaceStreamTrack.bind(room)
+    let enter
+    let release
+    const entered = new Promise((r) => (enter = r))
+    const gate = new Promise((r) => (release = r))
+    room.replaceStreamTrack = async (st, oldT, newT) => {
+      if (!when(newT)) return orig(st, oldT, newT)
+      if (!after) {
+        enter()
+        await gate
+        return orig(st, oldT, newT)
       }
+      await orig(st, oldT, newT)
+      enter()
+      await gate
+    }
+    return { entered, release: () => release() }
+  }
 
-      // --- Outcome 2: Normal successful rollback (peer rejects replaceTrack; stream stays registered) ---
-      const bus2 = createPlaintextMemoryBus()
-      const senderPcs = []
-      class TrackedPC extends hub.FakeRTCPeerConnection {
-        constructor(cfg) {
-          super(cfg)
-          this._senders = []
-          senderPcs.push(this)
-        }
-        addTrack(track, stream) {
-          const s = super.addTrack(track, stream)
-          this._senders.push(s)
-          return s
-        }
-      }
-      const roomA = joinRoom('voice-normal-rollback', {
-        password: 'voice-normal-rb-secret',
-        RTCPeerConnection: TrackedPC,
-        signaling: bus2.signaling()
-      })
-      const roomB = joinRoom('voice-normal-rollback', {
-        password: 'voice-normal-rb-secret',
-        RTCPeerConnection: hub.FakeRTCPeerConnection,
-        signaling: bus2.signaling()
-      })
-      const voiceA = createVoice(roomA, {
-        speakingDetection: false,
-        autoUnlock: false
-      })
-      try {
-        await waitFor(() => roomA.peers.includes(roomB.id) && roomB.peers.includes(roomA.id))
-        const oldT = makeTrack('v-rb-old', 'mic-old')
-        const newT = makeTrack('v-rb-new', 'mic-new')
-        const makeHealthyStream = (id, tr) => {
-          const list = [tr]
-          return {
-            id,
-            getTracks: () => [...list],
-            getAudioTracks: () => list.filter((t) => t.kind === 'audio'),
-            addTrack(t) {
-              if (!list.includes(t)) list.push(t)
-            },
-            removeTrack(t) {
-              const i = list.indexOf(t)
-              if (i >= 0) list.splice(i, 1)
-            }
-          }
-        }
-        const sOld = makeHealthyStream('s-rb-old', oldT)
-        const sNew = makeHealthyStream('s-rb-new', newT)
-        let n = 0
-        getUserMediaImpl = async () => (++n === 1 ? sOld : sNew)
+  it('createVoice() switchDevice() never leaves a stale mic track on an open RTP sender: failing peer replaceTrack(), old mic ending mid-swap, overlapping switch, and stopMic() mid-swap', async () => {
+    await withStubbedMediaDevices(async (setGetUserMedia) => {
+      const hub = createFakeWebRtcHub()
 
-        assert.equal(await voiceA.startMic(), 'live')
-        const activeSender = senderPcs.flatMap((pc) => pc._senders).find((s) => s.track === oldT)
-        assert.ok(activeSender)
-        activeSender.replaceTrack = async () => {
-          throw new DOMException('Peer rejected replaceTrack', 'InvalidModificationError')
-        }
-
-        // Normal rollback keeps sOld registered in roomA -> voiceA stays 'live' and does NOT stop oldT!
-        const statusAfterNormalRb = await voiceA.switchDevice('mic-new')
-        assert.equal(statusAfterNormalRb, 'live')
-        assert.equal(voiceA.micStatus, 'live')
-        assert.notEqual(voiceA.micError, null)
-        assert.equal(oldT.stopCalls, 0, 'original mic track must keep running on normal rollback')
-        assert.equal(newT.stopCalls, 1, 'aborted replacement track must be stopped')
-        assert.equal(activeSender.track, oldT, 'active sender must remain on original mic track')
-      } finally {
-        voiceA.close()
-        roomA.leave()
-        roomB.leave()
-      }
-
-      // --- Outcome 3: Original mic ends (readyState='ended' + 'ended' event) DURING in-flight switchDevice()
-      //                and replaceStreamTrack() subsequently rejects -> voice transitions to 'off' with
-      //                micStopReason='ended', detaches stream, stops tracks, and next startMic() calls getUserMedia()! ---
-      const bus3 = createPlaintextMemoryBus()
-      const senderPcs3 = []
-      class TrackedPC3 extends hub.FakeRTCPeerConnection {
-        constructor(cfg) {
-          super(cfg)
-          this._senders = []
-          senderPcs3.push(this)
-        }
-        addTrack(track, stream) {
-          const s = super.addTrack(track, stream)
-          this._senders.push(s)
-          return s
-        }
-      }
-      const roomEndA = joinRoom('voice-ended-during-swap', {
-        password: 'voice-ended-swap-secret',
-        RTCPeerConnection: TrackedPC3,
-        signaling: bus3.signaling()
-      })
-      const roomEndB = joinRoom('voice-ended-during-swap', {
-        password: 'voice-ended-swap-secret',
-        RTCPeerConnection: hub.FakeRTCPeerConnection,
-        signaling: bus3.signaling()
-      })
-      const voiceEnd = createVoice(roomEndA, {
-        speakingDetection: false,
-        autoUnlock: false
-      })
-      try {
-        await waitFor(
-          () => roomEndA.peers.includes(roomEndB.id) && roomEndB.peers.includes(roomEndA.id)
-        )
-        const makeReadyTrack = (id, deviceId) => {
-          const listeners = new Map()
-          return {
-            id,
-            kind: 'audio',
-            enabled: true,
-            readyState: 'live',
-            stopCalls: 0,
-            getSettings: () => ({ deviceId }),
-            addEventListener(type, fn) {
-              const set = listeners.get(type) ?? new Set()
-              set.add(fn)
-              listeners.set(type, set)
-            },
-            removeEventListener(type, fn) {
-              listeners.get(type)?.delete(fn)
-            },
-            stop() {
-              this.stopCalls++
-              this.readyState = 'ended'
-            },
-            emitHardwareEnded() {
-              this.readyState = 'ended'
-              for (const fn of [...(listeners.get('ended') ?? [])]) fn()
-            }
-          }
-        }
-        const makeStream = (id, tr) => {
-          const list = [tr]
-          return {
-            id,
-            getTracks: () => [...list],
-            getAudioTracks: () => list.filter((t) => t.kind === 'audio'),
-            addTrack(t) {
-              if (!list.includes(t)) list.push(t)
-            },
-            removeTrack(t) {
-              const i = list.indexOf(t)
-              if (i >= 0) list.splice(i, 1)
-            }
-          }
-        }
-
-        const tOldEnd = makeReadyTrack('v-end-old', 'mic-old')
-        const tNewFail = makeReadyTrack('v-end-new', 'mic-new')
-        const tFresh = makeReadyTrack('v-end-fresh', 'mic-fresh')
-        const sOldEnd = makeStream('s-end-old', tOldEnd)
-        const sNewFail = makeStream('s-end-new', tNewFail)
-        const sFresh = makeStream('s-end-fresh', tFresh)
-
-        let gumCalls = 0
-        getUserMediaImpl = async () => {
-          gumCalls++
-          if (gumCalls === 1) return sOldEnd
-          if (gumCalls === 2) return sNewFail
-          return sFresh
-        }
-
-        assert.equal(await voiceEnd.startMic(), 'live')
-        assert.equal(gumCalls, 1)
-        const activeSender3 = senderPcs3
-          .flatMap((pc) => pc._senders)
-          .find((s) => s.track === tOldEnd)
-        assert.ok(activeSender3)
-
-        let releaseReject = null
-        let enteredReplace = null
-        const enteredReplaceP = new Promise((r) => (enteredReplace = r))
-        activeSender3.replaceTrack = async () => {
-          enteredReplace()
-          await new Promise((r) => (releaseReject = r))
-          throw new DOMException('Simulated replace rejection', 'InvalidModificationError')
-        }
-
-        const swapP = voiceEnd.switchDevice('mic-new')
-        await enteredReplaceP
-        // While replaceStreamTrack() is in flight (ended listener detached), old mic ends!
-        tOldEnd.emitHardwareEnded()
-        releaseReject()
-
-        const statusAfterEndedRollback = await swapP
-        assert.equal(statusAfterEndedRollback, 'off')
-        assert.equal(voiceEnd.micStatus, 'off')
-        assert.equal(voiceEnd.micStopReason, 'ended')
-        assert.equal(tNewFail.stopCalls, 1, 'aborted replacement track must be stopped')
-        assert.equal(tOldEnd.stopCalls, 1, 'ended original track must be released via teardown')
-        assert.equal(
-          activeSender3.track,
-          null,
-          'publication must be detached from Room when restored track already ended'
-        )
-        await assert.rejects(
-          () => roomEndA.replaceStreamTrack(sOldEnd, tOldEnd, tFresh),
-          /Stream is not attached to this room/i
-        )
-
-        // Subsequent startMic() MUST invoke getUserMedia() for a brand-new mic and return 'live'!
-        assert.equal(await voiceEnd.startMic(), 'live')
-        assert.equal(
-          gumCalls,
-          3,
-          'startMic() must call getUserMedia() after ended-during-swap teardown'
-        )
-        assert.equal(voiceEnd.micStatus, 'live')
-        assert.equal(tFresh.stopCalls, 0)
-      } finally {
-        voiceEnd.close()
-        roomEndA.leave()
-        roomEndB.leave()
-      }
-
-      // --- Outcome 4 & 5: Overlapping switchDevice('mic-B') + failing switchDevice('mic-C') (NotFoundError)
-      //     Case 4 (B stays live): voice.deviceId updates to 'mic-B' and preserves 'not-found' error from C
-      //     Case 5 (B ends before B's swap returns): voice transitions to 'off' / 'ended' and next startMic() re-acquires ---
-      for (const bEndsBeforeReturn of [false, true]) {
-        const busOvl = createPlaintextMemoryBus()
-        const senderPcsOvl = []
-        class TrackedPCOvl extends hub.FakeRTCPeerConnection {
-          constructor(cfg) {
-            super(cfg)
-            this._senders = []
-            senderPcsOvl.push(this)
-          }
-          addTrack(track, stream) {
-            const s = super.addTrack(track, stream)
-            this._senders.push(s)
-            return s
-          }
-        }
-        const roomOvlA = joinRoom(`voice-ovl-${bEndsBeforeReturn}`, {
-          password: `voice-ovl-secret-${bEndsBeforeReturn}`,
-          RTCPeerConnection: TrackedPCOvl,
-          signaling: busOvl.signaling()
-        })
-        const roomOvlB = joinRoom(`voice-ovl-${bEndsBeforeReturn}`, {
-          password: `voice-ovl-secret-${bEndsBeforeReturn}`,
-          RTCPeerConnection: hub.FakeRTCPeerConnection,
-          signaling: busOvl.signaling()
-        })
-        const voiceOvl = createVoice(roomOvlA, {
-          deviceId: 'mic-A',
-          speakingDetection: false,
-          autoUnlock: false
-        })
-
+      // --- Case 1: the peer's replaceTrack() fails -> only that link is dropped, the mic moves on ---
+      {
+        const pair = await joinVoicePair('voice-swap-peer-fail', hub)
+        const { voice, pcs } = pair
         try {
-          await waitFor(
-            () => roomOvlA.peers.includes(roomOvlB.id) && roomOvlB.peers.includes(roomOvlA.id)
-          )
-          const makeOvlTrack = (id, deviceId) => {
-            const listeners = new Map()
-            return {
-              id,
-              kind: 'audio',
-              enabled: true,
-              readyState: 'live',
-              stopCalls: 0,
-              getSettings: () => ({ deviceId }),
-              addEventListener(type, fn) {
-                const set = listeners.get(type) ?? new Set()
-                set.add(fn)
-                listeners.set(type, set)
-              },
-              removeEventListener(type, fn) {
-                listeners.get(type)?.delete(fn)
-              },
-              stop() {
-                this.stopCalls++
-                this.readyState = 'ended'
-              },
-              emitHardwareEnded() {
-                this.readyState = 'ended'
-                for (const fn of [...(listeners.get('ended') ?? [])]) fn()
-              }
-            }
+          const tA = makeVoiceTestTrack('pf-A', 'mic-A')
+          const tB = makeVoiceTestTrack('pf-B', 'mic-B')
+          const streams = {
+            'mic-A': makeVoiceTestStream('s-pf-A', tA),
+            'mic-B': makeVoiceTestStream('s-pf-B', tB)
           }
-          const makeOvlStream = (id, tr) => {
-            const list = [tr]
-            return {
-              id,
-              getTracks: () => [...list],
-              getAudioTracks: () => list.filter((t) => t.kind === 'audio'),
-              addTrack(t) {
-                if (!list.includes(t)) list.push(t)
-              },
-              removeTrack(t) {
-                const i = list.indexOf(t)
-                if (i >= 0) list.splice(i, 1)
-              }
-            }
-          }
+          setGetUserMedia(async (c) => streams[requestedDevice(c)])
 
-          const tA = makeOvlTrack(`ovl-A-${bEndsBeforeReturn}`, 'mic-A')
-          const tB = makeOvlTrack(`ovl-B-${bEndsBeforeReturn}`, 'mic-B')
-          const tD = makeOvlTrack(`ovl-D-${bEndsBeforeReturn}`, 'mic-D')
-          const sA = makeOvlStream(`s-ovl-A-${bEndsBeforeReturn}`, tA)
-          const sB = makeOvlStream(`s-ovl-B-${bEndsBeforeReturn}`, tB)
-          const sD = makeOvlStream(`s-ovl-D-${bEndsBeforeReturn}`, tD)
-
-          let gumCount = 0
-          getUserMediaImpl = async (constraints) => {
-            gumCount++
-            const req = constraints?.audio?.deviceId?.exact ?? constraints?.audio?.deviceId?.ideal
-            if (req === 'mic-A') return sA
-            if (req === 'mic-B') return sB
-            if (req === 'mic-C') {
-              throw new DOMException('Requested mic-C not found', 'NotFoundError')
-            }
-            return sD
-          }
-
-          assert.equal(await voiceOvl.startMic(), 'live')
-          assert.equal(voiceOvl.deviceId, 'mic-A')
-          assert.equal(gumCount, 1)
-
-          // Intercept roomOvlA.replaceStreamTrack so A -> B completes in Room, then pauses
-          // right before resolving back to voice-mic.ts!
-          const origReplace = roomOvlA.replaceStreamTrack.bind(roomOvlA)
-          let notifyApplied = null
-          const appliedInRoomP = new Promise((r) => (notifyApplied = r))
-          let releaseB = null
-          roomOvlA.replaceStreamTrack = async (st, oldT, newT) => {
-            await origReplace(st, oldT, newT)
-            if (newT === tB) {
-              notifyApplied()
-              await new Promise((r) => (releaseB = r))
-            }
-          }
-
-          const swapBP = voiceOvl.switchDevice('mic-B')
-          await appliedInRoomP
-
-          // While A -> B is already applied in Room (tB in sA) but its Promise hasn't returned yet,
-          // trigger overlapping switchDevice('mic-C') which fails getUserMedia() with NotFoundError!
-          await voiceOvl.switchDevice('mic-C')
-          assert.equal(voiceOvl.micError?.code, 'not-found')
-
-          if (bEndsBeforeReturn) {
-            tB.emitHardwareEnded()
-          }
-          releaseB()
-          const statusAfterB = await swapBP
-
-          const activeSenderOvl = senderPcsOvl.flatMap((pc) => pc._senders)[0]
-          if (!bEndsBeforeReturn) {
-            assert.equal(statusAfterB, 'live')
-            assert.equal(voiceOvl.micStatus, 'live')
-            assert.equal(
-              voiceOvl.deviceId,
-              'mic-B',
-              'live track B must be reflected in voice.deviceId even after overlapping C failed'
-            )
-            assert.equal(
-              voiceOvl.micError?.code,
-              'not-found',
-              'NotFoundError from failing mic-C must be preserved'
-            )
-            assert.equal(tA.stopCalls, 1)
-            assert.equal(tB.stopCalls, 0)
-            assert.equal(activeSenderOvl.track, tB)
-          } else {
-            assert.equal(statusAfterB, 'off')
-            assert.equal(voiceOvl.micStatus, 'off')
-            assert.equal(voiceOvl.micStopReason, 'ended')
-            assert.equal(tA.stopCalls, 1)
-            assert.ok(tB.stopCalls >= 1)
-            assert.equal(activeSenderOvl.track, null, 'ended track B must be detached from Room')
-
-            // Pre-selecting a device while 'off' (even right after 'ended') clears micStopReason and stores the choice
-            assert.equal(await voiceOvl.switchDevice('mic-D'), 'off')
-            assert.equal(voiceOvl.micStopReason, null)
-            assert.equal(voiceOvl.micError, null)
-            assert.equal(voiceOvl.deviceId, 'mic-D')
-
-            // Next startMic() MUST invoke getUserMedia() for mic-D and return 'live'
-            const gumBeforeRestart = gumCount
-            assert.equal(await voiceOvl.startMic(), 'live')
-            assert.equal(gumCount, gumBeforeRestart + 1)
-            assert.equal(voiceOvl.micStatus, 'live')
-            assert.equal(voiceOvl.deviceId, 'mic-D')
-            assert.equal(tD.stopCalls, 0)
-          }
-        } finally {
-          voiceOvl.close()
-          roomOvlA.leave()
-          roomOvlB.leave()
-        }
-      }
-
-      // --- Outcome 6: Overlapping switchDevice('mic-B') + available switchDevice('mic-C') when B ends
-      //                before B's swap returns -> C MUST be published ('live', deviceId='mic-C', receiver active on C),
-      //                while explicit stopMic() still cancels an in-flight C! ---
-      for (const explicitStop of [false, true]) {
-        const bus6 = createPlaintextMemoryBus()
-        const senderPcs6 = []
-        class TrackedPC6 extends hub.FakeRTCPeerConnection {
-          constructor(cfg) {
-            super(cfg)
-            this._senders = []
-            senderPcs6.push(this)
-          }
-          addTrack(track, stream) {
-            const s = super.addTrack(track, stream)
-            this._senders.push(s)
-            return s
-          }
-        }
-        const room6A = joinRoom(`voice-ovl-okC-${explicitStop}`, {
-          password: `voice-ovl-okC-secret-${explicitStop}`,
-          RTCPeerConnection: TrackedPC6,
-          signaling: bus6.signaling()
-        })
-        const room6B = joinRoom(`voice-ovl-okC-${explicitStop}`, {
-          password: `voice-ovl-okC-secret-${explicitStop}`,
-          RTCPeerConnection: hub.FakeRTCPeerConnection,
-          signaling: bus6.signaling()
-        })
-        const rx6Streams = []
-        room6B.onPeerStream((_p, st, meta) =>
-          rx6Streams.push({
-            id: st.id,
-            tag: meta.tag ?? null,
-            tracks: st.getTracks().map((t) => t.id)
-          })
-        )
-        const voice6 = createVoice(room6A, {
-          deviceId: 'mic-A',
-          speakingDetection: false,
-          autoUnlock: false
-        })
-
-        try {
-          await waitFor(() => room6A.peers.includes(room6B.id) && room6B.peers.includes(room6A.id))
-          const makeTrack6 = (id, deviceId) => {
-            const listeners = new Map()
-            return {
-              id,
-              kind: 'audio',
-              enabled: true,
-              readyState: 'live',
-              stopCalls: 0,
-              getSettings: () => ({ deviceId }),
-              addEventListener(type, fn) {
-                const set = listeners.get(type) ?? new Set()
-                set.add(fn)
-                listeners.set(type, set)
-              },
-              removeEventListener(type, fn) {
-                listeners.get(type)?.delete(fn)
-              },
-              stop() {
-                this.stopCalls++
-                this.readyState = 'ended'
-              },
-              emitHardwareEnded() {
-                this.readyState = 'ended'
-                for (const fn of [...(listeners.get('ended') ?? [])]) fn()
-              }
-            }
-          }
-          const makeStream6 = (id, tr) => {
-            const list = [tr]
-            return {
-              id,
-              getTracks: () => [...list],
-              getAudioTracks: () => list.filter((t) => t.kind === 'audio'),
-              addTrack(t) {
-                if (!list.includes(t)) list.push(t)
-              },
-              removeTrack(t) {
-                const i = list.indexOf(t)
-                if (i >= 0) list.splice(i, 1)
-              }
-            }
-          }
-
-          const tA = makeTrack6(`okC-A-${explicitStop}`, 'mic-A')
-          const tB = makeTrack6(`okC-B-${explicitStop}`, 'mic-B')
-          const tC = makeTrack6(`okC-C-${explicitStop}`, 'mic-C')
-          const sA = makeStream6(`s-okC-A-${explicitStop}`, tA)
-          const sB = makeStream6(`s-okC-B-${explicitStop}`, tB)
-          const sC = makeStream6(`s-okC-C-${explicitStop}`, tC)
-
-          getUserMediaImpl = async (constraints) => {
-            const req = constraints?.audio?.deviceId?.exact ?? constraints?.audio?.deviceId?.ideal
-            if (req === 'mic-A') return sA
-            if (req === 'mic-B') return sB
-            if (req === 'mic-C') return sC
-            throw new Error('unexpected device ' + req)
-          }
-
-          assert.equal(await voice6.startMic(), 'live')
-
-          const origReplace6 = room6A.replaceStreamTrack.bind(room6A)
-          let notifyApplied6 = null
-          const applied6P = new Promise((r) => (notifyApplied6 = r))
-          let releaseB6 = null
-          room6A.replaceStreamTrack = async (st, oldT, newT) => {
-            await origReplace6(st, oldT, newT)
-            if (newT === tB) {
-              notifyApplied6()
-              await new Promise((r) => (releaseB6 = r))
-            }
-          }
-
-          const swapBP = voice6.switchDevice('mic-B')
-          await applied6P
-
-          // Start switchDevice('mic-C') which succeeds getUserMedia() with live track C and queues behind B!
-          const swapCP = voice6.switchDevice('mic-C')
-          await new Promise((r) => setTimeout(r, 15))
-
-          // Intermediate B ends before B's swap returns; optionally also test explicit stopMic()!
-          tB.emitHardwareEnded()
-          if (explicitStop) {
-            voice6.stopMic()
-          }
-          releaseB6()
-
-          const [, statusC] = await Promise.all([swapBP, swapCP])
-          const liveTracksOnSender = senderPcs6
+          assert.equal(await voice.startMic(), 'live')
+          await waitFor(() => liveSenderTrackIds(pcs).join() === tA.id)
+          const activeSender = openPcs(pcs)
             .flatMap((pc) => pc._senders)
-            .map((s) => s.track?.id)
-            .filter(Boolean)
+            .find((s) => s.track === tA)
+          activeSender.replaceTrack = async () => {
+            throw new DOMException('Peer rejected replaceTrack', 'InvalidModificationError')
+          }
+
+          assert.equal(await voice.switchDevice('mic-B'), 'live')
+          assert.equal(voice.deviceId, 'mic-B')
+          assert.equal(tA.stopCalls, 1, 'replaced mic track must be released')
+          assert.equal(tB.stopCalls, 0)
+          assert.equal(liveSenderTrackIds(pcs).includes(tA.id), false)
+          assert.ok(pair.errors.some((e) => e.code === 'media-error'))
+          await waitFor(() => pair.connected() && liveSenderTrackIds(pcs).join() === tB.id)
+        } finally {
+          pair.close()
+        }
+      }
+
+      // --- Case 2: the old mic ends while the swap is in flight -> new device is published fresh ---
+      {
+        const pair = await joinVoicePair('voice-swap-old-ends', hub)
+        const { voice, pcs, roomA } = pair
+        try {
+          const tA = makeVoiceTestTrack('oe-A', 'mic-A')
+          const tB = makeVoiceTestTrack('oe-B', 'mic-B')
+          const streams = {
+            'mic-A': makeVoiceTestStream('s-oe-A', tA),
+            'mic-B': makeVoiceTestStream('s-oe-B', tB)
+          }
+          setGetUserMedia(async (c) => streams[requestedDevice(c)])
+
+          assert.equal(await voice.startMic(), 'live')
+          await waitFor(() => liveSenderTrackIds(pcs).join() === tA.id)
+
+          const gate = gateReplaceStreamTrack(roomA)
+          const swapP = voice.switchDevice('mic-B')
+          await gate.entered
+          tA.emitHardwareEnded()
+          assert.equal(voice.micStatus, 'requesting')
+          assert.equal(voice.micStopReason, null)
+          gate.release()
+
+          assert.equal(await swapP, 'live')
+          assert.equal(voice.micStatus, 'live')
+          assert.equal(voice.deviceId, 'mic-B')
+          assert.ok(tA.stopCalls >= 1, 'ended original track must be released')
+          assert.equal(tB.stopCalls, 0)
+          await waitFor(() => liveSenderTrackIds(pcs).join() === tB.id)
+        } finally {
+          pair.close()
+        }
+      }
+
+      // --- Case 3: switchDevice(B) applied in Room, switchDevice(C) queued, B ends before the swap
+      //     returns -> C goes live; with stopMic() mid-swap nothing transmits and all tracks stop ---
+      for (const explicitStop of [false, true]) {
+        const pair = await joinVoicePair(`voice-swap-overlap-${explicitStop}`, hub)
+        const { voice, pcs, roomA } = pair
+        try {
+          const tA = makeVoiceTestTrack(`ov-A-${explicitStop}`, 'mic-A')
+          const tB = makeVoiceTestTrack(`ov-B-${explicitStop}`, 'mic-B')
+          const tC = makeVoiceTestTrack(`ov-C-${explicitStop}`, 'mic-C')
+          const streams = {
+            'mic-A': makeVoiceTestStream(`s-ov-A-${explicitStop}`, tA),
+            'mic-B': makeVoiceTestStream(`s-ov-B-${explicitStop}`, tB),
+            'mic-C': makeVoiceTestStream(`s-ov-C-${explicitStop}`, tC)
+          }
+          const acquired = []
+          setGetUserMedia(async (c) => {
+            const s = streams[requestedDevice(c)]
+            acquired.push(...s.getTracks())
+            return s
+          })
+
+          assert.equal(await voice.startMic(), 'live')
+          await waitFor(() => liveSenderTrackIds(pcs).join() === tA.id)
+
+          const gate = gateReplaceStreamTrack(roomA, { after: true, when: (t) => t === tB })
+          const swapBP = voice.switchDevice('mic-B')
+          await gate.entered
+          const swapCP = voice.switchDevice('mic-C')
+          tB.emitHardwareEnded()
+          if (explicitStop) voice.stopMic()
+          gate.release()
+          const [, statusC] = await Promise.all([swapBP, swapCP])
 
           if (!explicitStop) {
             assert.equal(statusC, 'live')
-            assert.equal(voice6.micStatus, 'live')
-            assert.equal(voice6.deviceId, 'mic-C')
-            assert.equal(voice6.micStopReason, null)
-            assert.equal(voice6.micError, null)
+            assert.equal(voice.micStatus, 'live')
+            assert.equal(voice.deviceId, 'mic-C')
+            assert.equal(voice.micError, null)
             assert.equal(tA.stopCalls, 1)
             assert.ok(tB.stopCalls >= 1)
             assert.equal(tC.stopCalls, 0, 'available track C must stay live and published')
-            assert.deepEqual(
-              liveTracksOnSender,
-              [tC.id],
-              'sender PC must actively transmit track C'
-            )
-            await waitFor(() =>
-              rx6Streams.some(
-                (e) => e.id === sC.id && e.tag === 'voice' && e.tracks.includes(tC.id)
-              )
-            )
+            await waitFor(() => liveSenderTrackIds(pcs).join() === tC.id)
           } else {
             assert.equal(statusC, 'off')
-            assert.equal(voice6.micStatus, 'off')
-            assert.equal(voice6.micStopReason, 'stopped')
-            assert.equal(tC.stopCalls, 1, 'explicit stopMic() must still cancel and stop C')
-            assert.deepEqual(
-              liveTracksOnSender,
-              [],
-              'no track may transmit after explicit stopMic()'
-            )
+            assert.equal(voice.micStatus, 'off')
+            assert.equal(voice.micStopReason, 'stopped')
+            await settleMedia()
+            for (const t of acquired) {
+              assert.equal(t.readyState, 'ended', `acquired track ${t.id} must be stopped`)
+            }
+            assert.deepEqual(liveSenderTrackIds(pcs), [], 'nothing may transmit after stopMic()')
           }
         } finally {
-          voice6.close()
-          room6A.leave()
-          room6B.leave()
+          pair.close()
         }
       }
-    } finally {
-      if (origNavigatorDesc) {
-        Object.defineProperty(globalThis, 'navigator', origNavigatorDesc)
-      } else {
-        delete globalThis.navigator
-      }
-    }
+    })
   })
 
-  it('createVoice() remembers setMuted(true/false) and applies track.enabled before room.addStream() when A ends while switchDevice(C) awaits getUserMedia()', async () => {
+  it('createVoice() never loses setMuted() intent: while requesting the first track, mid-swap, and after the old mic ends during a pending switchDevice()', async () => {
     await withStubbedMediaDevices(async (setGetUserMedia) => {
       const hub = createFakeWebRtcHub()
+
+      // --- Part 1: setMuted(true) while the initial getUserMedia() is pending ---
+      {
+        const bus = createPlaintextMemoryBus()
+        const room = joinRoom('voice-mute-requesting', {
+          password: 'voice-mute-requesting-secret',
+          RTCPeerConnection: hub.FakeRTCPeerConnection,
+          signaling: bus.signaling()
+        })
+        const voice = createVoice(room, {
+          deviceId: 'mic-A',
+          speakingDetection: false,
+          autoUnlock: false
+        })
+        try {
+          const tA = makeVoiceTestTrack('mr-A', 'mic-A')
+          const sA = makeVoiceTestStream('s-mr-A', tA)
+          let releaseA
+          setGetUserMedia(async () => {
+            await new Promise((r) => (releaseA = r))
+            return sA
+          })
+          let enabledAtPublish = null
+          const origAdd = room.addStream.bind(room)
+          room.addStream = (st, opts) => {
+            if (st === sA) enabledAtPublish = tA.enabled
+            return origAdd(st, opts)
+          }
+
+          const startP = voice.startMic()
+          assert.equal(voice.micStatus, 'requesting')
+          voice.setMuted(true)
+          await waitFor(() => releaseA !== undefined)
+          releaseA()
+          assert.equal(await startP, 'muted')
+          assert.equal(enabledAtPublish, false, 'track must be disabled before it is published')
+          assert.equal(tA.enabled, false)
+          assert.equal(voice.micStatus, 'muted')
+        } finally {
+          voice.close()
+          room.leave()
+        }
+      }
+
+      // --- Part 2: setMuted(true) while the replacement track is already being handed to peers ---
+      {
+        const pair = await joinVoicePair('voice-mute-mid-swap', hub)
+        const { voice, roomA } = pair
+        try {
+          const tA = makeVoiceTestTrack('ms-A', 'mic-A')
+          const tB = makeVoiceTestTrack('ms-B', 'mic-B')
+          const streams = {
+            'mic-A': makeVoiceTestStream('s-ms-A', tA),
+            'mic-B': makeVoiceTestStream('s-ms-B', tB)
+          }
+          setGetUserMedia(async (c) => streams[requestedDevice(c)])
+          assert.equal(await voice.startMic(), 'live')
+
+          const gate = gateReplaceStreamTrack(roomA, { after: true })
+          const swapP = voice.switchDevice('mic-B')
+          await gate.entered
+          assert.equal(tB.enabled, true)
+          voice.setMuted(true)
+          assert.equal(tB.enabled, false, 'mute must apply to the in-flight swap track immediately')
+          gate.release()
+          assert.equal(await swapP, 'muted')
+          assert.equal(voice.deviceId, 'mic-B')
+          assert.equal(tB.enabled, false)
+        } finally {
+          pair.close()
+        }
+      }
+
+      // --- Part 3: old mic A ends while switchDevice(C) awaits getUserMedia(); setMuted() meanwhile ---
       for (const startMuted of [false, true]) {
         const bus = createPlaintextMemoryBus()
         const room = joinRoom(`voice-end-mute-${startMuted}`, {
@@ -4383,7 +3259,7 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
           let enteredC = null
           const enteredCP = new Promise((r) => (enteredC = r))
           setGetUserMedia(async (constraints) => {
-            const req = constraints?.audio?.deviceId?.exact ?? constraints?.audio?.deviceId?.ideal
+            const req = requestedDevice(constraints)
             if (req === 'mic-A') return sA
             if (req === 'mic-C') {
               enteredC()
@@ -4412,8 +3288,9 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
           const swapCP = voice.switchDevice('mic-C')
           await enteredCP
           tA.emitHardwareEnded()
-          assert.equal(voice.micStatus, 'off')
-          assert.equal(voice.micStopReason, 'ended')
+          assert.equal(voice.micStatus, 'requesting')
+          assert.equal(voice.micStopReason, null)
+          assert.equal(tA.readyState, 'ended')
 
           const targetMuted = !startMuted
           voice.setMuted(targetMuted)
@@ -4438,7 +3315,7 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
     })
   })
 
-  it('createVoice() cancels pending switchDevice(C) when pre-selecting D in off state after A ended', async () => {
+  it('createVoice() abandons a pending getUserMedia() superseded by switchDevice() or stopMic(): the stale track is stopped on arrival and never published; switchDevice() while off only pre-selects', async () => {
     await withStubbedMediaDevices(async (setGetUserMedia) => {
       const hub = createFakeWebRtcHub()
       const bus = createPlaintextMemoryBus()
@@ -4454,28 +3331,20 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
       })
 
       try {
-        const tA = makeVoiceTestTrack('p7b-A', 'mic-A')
-        const tC = makeVoiceTestTrack('p7b-C', 'mic-C')
-        const tD = makeVoiceTestTrack('p7b-D', 'mic-D')
-        const sA = makeVoiceTestStream('s-p7b-A', tA)
-        const sC = makeVoiceTestStream('s-p7b-C', tC)
-        const sD = makeVoiceTestStream('s-p7b-D', tD)
-
+        const tracks = {}
+        const streams = {}
+        for (const dev of ['A', 'C', 'D', 'E', 'F']) {
+          tracks[dev] = makeVoiceTestTrack(`p7b-${dev}`, `mic-${dev}`)
+          streams[`mic-${dev}`] = makeVoiceTestStream(`s-p7b-${dev}`, tracks[dev])
+        }
+        const gated = new Set(['mic-C', 'mic-E'])
+        const releases = {}
         const gumRequests = []
-        let releaseC = null
-        let enteredC = null
-        const enteredCP = new Promise((r) => (enteredC = r))
         setGetUserMedia(async (constraints) => {
-          const req = constraints?.audio?.deviceId?.exact ?? constraints?.audio?.deviceId?.ideal
+          const req = requestedDevice(constraints)
           gumRequests.push(req)
-          if (req === 'mic-A') return sA
-          if (req === 'mic-C') {
-            enteredC()
-            await new Promise((r) => (releaseC = r))
-            return sC
-          }
-          if (req === 'mic-D') return sD
-          throw new Error('unexpected device ' + req)
+          if (gated.has(req)) await new Promise((r) => (releases[req] = r))
+          return streams[req]
         })
 
         const publishedStreams = []
@@ -4485,36 +3354,58 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
           return origAdd(st, opts)
         }
 
+        // A live; switch to C (pending); A ends -> requesting; switch to D supersedes C
         assert.equal(await voice.startMic(), 'live')
         const swapCP = voice.switchDevice('mic-C')
-        await enteredCP
+        await waitFor(() => releases['mic-C'] !== undefined)
+        tracks.A.emitHardwareEnded()
+        assert.equal(voice.micStatus, 'requesting')
 
-        tA.emitHardwareEnded()
-        assert.equal(voice.micStatus, 'off')
-        assert.equal(voice.micStopReason, 'ended')
-
-        assert.equal(await voice.switchDevice('mic-D'), 'off')
-        assert.equal(voice.deviceId, 'mic-D')
-        assert.equal(voice.micStopReason, null)
-
-        releaseC()
-        const statusC = await swapCP
-        assert.equal(statusC, 'off')
-        assert.equal(tC.stopCalls, 1, 'superseded track C must be stopped immediately')
-        assert.equal(
-          publishedStreams.includes(sC.id),
-          false,
-          'superseded stream C must never be published'
-        )
-        assert.equal(voice.micStatus, 'off')
+        const swapDP = voice.switchDevice('mic-D')
+        assert.equal(await swapDP, 'live')
+        assert.equal(await swapCP, 'live')
         assert.equal(voice.deviceId, 'mic-D')
         assert.equal(voice.micError, null)
 
-        assert.equal(await voice.startMic(), 'live')
-        assert.equal(gumRequests[gumRequests.length - 1], 'mic-D')
-        assert.equal(voice.micStatus, 'live')
+        releases['mic-C']()
+        await waitFor(() => tracks.C.stopCalls === 1)
+        assert.equal(
+          publishedStreams.includes(streams['mic-C'].id),
+          false,
+          'superseded C never published'
+        )
         assert.equal(voice.deviceId, 'mic-D')
-        assert.equal(tD.stopCalls, 0)
+        assert.equal(tracks.D.stopCalls, 0)
+
+        // stopMic() while a switch to E is pending: E is stopped on arrival and never published
+        const swapEP = voice.switchDevice('mic-E')
+        await waitFor(() => releases['mic-E'] !== undefined)
+        voice.stopMic()
+        assert.equal(voice.micStatus, 'off')
+        assert.equal(voice.micStopReason, 'stopped')
+        assert.equal(tracks.D.readyState, 'ended')
+        assert.equal(await swapEP, 'off')
+        releases['mic-E']()
+        await waitFor(() => tracks.E.stopCalls === 1)
+        assert.equal(
+          publishedStreams.includes(streams['mic-E'].id),
+          false,
+          'stale E never published'
+        )
+        assert.equal(voice.micStatus, 'off')
+
+        // switchDevice() while off only pre-selects
+        const gumBefore = gumRequests.length
+        assert.equal(await voice.switchDevice('mic-F'), 'off')
+        assert.equal(gumRequests.length, gumBefore, 'pre-selecting while off must not open the mic')
+        assert.equal(voice.deviceId, 'mic-F')
+        assert.equal(voice.micStopReason, null)
+        assert.equal(voice.micError, null)
+
+        assert.equal(await voice.startMic(), 'live')
+        assert.equal(gumRequests[gumRequests.length - 1], 'mic-F')
+        assert.equal(voice.deviceId, 'mic-F')
+        assert.equal(tracks.F.stopCalls, 0)
       } finally {
         voice.close()
         room.leave()
@@ -4522,71 +3413,45 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
     })
   })
 
-  it('createVoice() hot-swaps published stream cleanly when switchDevice(B) is called synchronously inside the first live onChange() notification', async () => {
+  it('createVoice() hot-swaps the published track cleanly when switchDevice(B) is called inside the first live onChange() notification', async () => {
     await withStubbedMediaDevices(async (setGetUserMedia) => {
       const hub = createFakeWebRtcHub()
-      const bus = createPlaintextMemoryBus()
-      const room = joinRoom('voice-reentrant-live-switch', {
-        password: 'voice-reentrant-live-secret',
-        RTCPeerConnection: hub.FakeRTCPeerConnection,
-        signaling: bus.signaling()
-      })
-      const voice = createVoice(room, {
-        deviceId: 'mic-A',
-        speakingDetection: false,
-        autoUnlock: false
-      })
+      const pair = await joinVoicePair('voice-reentrant-live-switch', hub)
+      const { voice, roomA: room, pcs } = pair
 
       try {
         const tA = makeVoiceTestTrack('re-live-A', 'mic-A')
         const tB = makeVoiceTestTrack('re-live-B', 'mic-B')
-        const sA = makeVoiceTestStream('s-re-live-A', tA)
-        const sB = makeVoiceTestStream('s-re-live-B', tB)
-        const capturedTracks = [tA, tB]
+        const streams = {
+          'mic-A': makeVoiceTestStream('s-re-live-A', tA),
+          'mic-B': makeVoiceTestStream('s-re-live-B', tB)
+        }
+        setGetUserMedia(async (c) => streams[requestedDevice(c)])
 
-        setGetUserMedia(async (constraints) => {
-          const req = constraints?.audio?.deviceId?.exact ?? constraints?.audio?.deviceId?.ideal
-          if (req === 'mic-A') return sA
-          if (req === 'mic-B') return sB
-          throw new Error('unexpected device ' + req)
-        })
-
-        const activeVoiceStreams = new Set()
         const addStreamCalls = []
         const replaceCalls = []
         const origAdd = room.addStream.bind(room)
-        const origRemove = room.removeStream.bind(room)
         const origReplace = room.replaceStreamTrack.bind(room)
         room.addStream = (st, opts) => {
           addStreamCalls.push(st)
-          activeVoiceStreams.add(st)
           return origAdd(st, opts)
-        }
-        room.removeStream = (st, to) => {
-          activeVoiceStreams.delete(st)
-          return origRemove(st, to)
         }
         room.replaceStreamTrack = (st, oldT, newT) => {
           replaceCalls.push([st, oldT, newT])
           return origReplace(st, oldT, newT)
         }
 
-        let triggeredSwitch = false
         let switchBP = null
         voice.onChange((snapshot) => {
-          if (snapshot.micStatus === 'live' && !triggeredSwitch) {
-            triggeredSwitch = true
+          if (snapshot.micStatus === 'live' && switchBP === null) {
             switchBP = voice.switchDevice('mic-B')
           }
         })
 
-        const startStatus = await voice.startMic()
-        assert.equal(triggeredSwitch, true, 'onChange must fire live notification')
-        assert.ok(switchBP !== null, 're-entrant switchDevice(B) must be invoked')
-        const switchStatus = await switchBP
+        assert.equal(await voice.startMic(), 'live')
+        await waitFor(() => switchBP !== null)
+        assert.equal(await switchBP, 'live')
 
-        assert.equal(startStatus, 'live')
-        assert.equal(switchStatus, 'live')
         assert.equal(voice.micStatus, 'live')
         assert.equal(voice.deviceId, 'mic-B')
         assert.equal(voice.micError, null)
@@ -4596,38 +3461,24 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
           're-entrant switchDevice(B) on live must hot-swap instead of publishing a second stream'
         )
         assert.equal(replaceCalls.length, 1, 'must replace track in-place via replaceStreamTrack()')
-        assert.equal(activeVoiceStreams.size, 1, 'exactly one voice stream must remain registered')
-        assert.equal(isRoomStreamRegistered(room, sA), true)
-        assert.equal(isRoomStreamRegistered(room, sB), false)
-        assert.deepEqual(sA.getAudioTracks(), [tB])
         assert.equal(tA.readyState, 'ended', 'original track A must be stopped after hot-swap')
         assert.equal(tA.stopCalls, 1)
         assert.equal(tB.readyState, 'live')
         assert.equal(tB.enabled, true)
-        assert.equal(tB.stopCalls, 0)
+        await waitFor(() => liveSenderTrackIds(pcs).join() === tB.id)
 
         voice.stopMic()
         assert.equal(voice.micStatus, 'off')
         assert.equal(voice.micStopReason, 'stopped')
-        assert.equal(activeVoiceStreams.size, 0, 'no voice registration may remain after stopMic()')
-        assert.equal(isRoomStreamRegistered(room, sA), false)
-        assert.equal(isRoomStreamRegistered(room, sB), false)
-        for (const tr of capturedTracks) {
-          assert.equal(
-            tr.readyState,
-            'ended',
-            `captured track ${tr.id} must be ended after stopMic()`
-          )
-          assert.ok(tr.stopCalls >= 1, `captured track ${tr.id} must have stop() called`)
-        }
+        assert.equal(tB.readyState, 'ended')
+        await waitFor(() => liveSenderTrackIds(pcs).length === 0)
       } finally {
-        voice.close()
-        room.leave()
+        pair.close()
       }
     })
   })
 
-  it('createVoice() supersedes in-flight acquisition when switchDevice(B) is called synchronously inside the first requesting onChange() notification', async () => {
+  it('createVoice() supersedes in-flight acquisition when switchDevice(B) is called inside the first requesting onChange() notification', async () => {
     await withStubbedMediaDevices(async (setGetUserMedia) => {
       const hub = createFakeWebRtcHub()
       const bus = createPlaintextMemoryBus()
@@ -4652,7 +3503,7 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
         let releaseA = null
         let releaseB = null
         setGetUserMedia(async (constraints) => {
-          const req = constraints?.audio?.deviceId?.exact ?? constraints?.audio?.deviceId?.ideal
+          const req = requestedDevice(constraints)
           gumRequests.push(req)
           if (req === 'mic-A') {
             await new Promise((r) => (releaseA = r))
@@ -4679,45 +3530,35 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
           return origRemove(st, to)
         }
 
-        let triggeredSwitch = false
         let switchBP = null
         voice.onChange((snapshot) => {
-          if (snapshot.micStatus === 'requesting' && !triggeredSwitch) {
-            triggeredSwitch = true
+          if (snapshot.micStatus === 'requesting' && switchBP === null) {
             switchBP = voice.switchDevice('mic-B')
           }
         })
 
         const startAP = voice.startMic()
-        assert.equal(triggeredSwitch, true, 'onChange must fire requesting notification')
-        assert.ok(switchBP !== null, 're-entrant switchDevice(B) must be invoked')
+        await waitFor(() => switchBP !== null && releaseB !== null)
         assert.equal(voice.micStatus, 'requesting')
-        assert.equal(voice.deviceId, 'mic-B')
         assert.deepEqual(gumRequests, ['mic-A', 'mic-B'])
 
         // Resolve B first -> B becomes live
         releaseB()
-        const switchStatus = await switchBP
-        assert.equal(switchStatus, 'live')
+        assert.equal(await switchBP, 'live')
         assert.equal(voice.micStatus, 'live')
         assert.equal(voice.deviceId, 'mic-B')
         assert.equal(voice.micError, null)
         assert.deepEqual(publishedStreams, [sB.id])
-        assert.equal(isRoomStreamRegistered(room, sB), true)
-        assert.equal(isRoomStreamRegistered(room, sA), false)
         assert.equal(tB.readyState, 'live')
         assert.equal(tB.enabled, true)
 
         // Late resolution of superseded request A must NOT publish A or overwrite deviceId
         releaseA()
-        const startStatus = await startAP
-        assert.equal(startStatus, 'off')
+        assert.equal(await startAP, 'live')
+        await waitFor(() => tA.stopCalls === 1)
         assert.deepEqual(publishedStreams, [sB.id], 'late stream A must never be published')
-        assert.equal(activeVoiceStreams.size, 1)
-        assert.equal(isRoomStreamRegistered(room, sA), false)
-        assert.equal(isRoomStreamRegistered(room, sB), true)
-        assert.equal(tA.readyState, 'ended', 'superseded track A must be stopped immediately')
-        assert.equal(tA.stopCalls, 1)
+        assert.deepEqual([...activeVoiceStreams], [sB])
+        assert.equal(tA.readyState, 'ended', 'superseded track A must be stopped')
         assert.equal(voice.micStatus, 'live')
         assert.equal(voice.deviceId, 'mic-B')
         assert.equal(tB.readyState, 'live')
@@ -4726,9 +3567,7 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
         voice.stopMic()
         assert.equal(voice.micStatus, 'off')
         assert.equal(activeVoiceStreams.size, 0)
-        assert.equal(isRoomStreamRegistered(room, sB), false)
         assert.equal(tB.readyState, 'ended')
-        assert.equal(tB.stopCalls, 1)
       } finally {
         voice.close()
         room.leave()
@@ -4736,34 +3575,33 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
     })
   })
 
-  it('createVoice() delivers nested onChange() snapshots in chronological order across multiple subscribers (stopMic on live and setMuted(false) on muted)', async () => {
+  it('createVoice() delivers onChange() snapshots asynchronously after each change completes, identically to every subscriber, re-delivers changes made inside a listener, and stops at close()', async () => {
     await withStubbedMediaDevices(async (setGetUserMedia) => {
       const hub = createFakeWebRtcHub()
-
-      // --- Part 1: subscriber 1 calls stopMic() on 'live'; subscriber 2 must see 'requesting' -> 'live' -> 'off' ---
-      {
+      const newVoice = (name, deviceId) => {
         const bus = createPlaintextMemoryBus()
-        const room = joinRoom('voice-onchange-order-stop', {
-          password: 'voice-onchange-order-stop-secret',
+        const room = joinRoom(name, {
+          password: `${name}-secret`,
           RTCPeerConnection: hub.FakeRTCPeerConnection,
           signaling: bus.signaling()
         })
-        const voice = createVoice(room, {
-          deviceId: 'mic-A',
-          speakingDetection: false,
-          autoUnlock: false
-        })
+        const voice = createVoice(room, { deviceId, speakingDetection: false, autoUnlock: false })
+        return { room, voice }
+      }
 
+      // --- Part 1: subscriber 1 calls stopMic() on 'live'; subscriber 2 sees 'requesting' -> 'live' -> 'off' ---
+      {
+        const { room, voice } = newVoice('voice-onchange-order-stop', 'mic-A')
         try {
           const tA = makeVoiceTestTrack('ord-stop-A', 'mic-A')
           const sA = makeVoiceTestStream('s-ord-stop-A', tA)
           setGetUserMedia(async () => sA)
 
+          const sub1Snapshots = []
           const sub2Snapshots = []
-          let stoppedOnce = false
           voice.onChange((snap) => {
-            if (snap.micStatus === 'live' && !stoppedOnce) {
-              stoppedOnce = true
+            sub1Snapshots.push(snap)
+            if (snap.micStatus === 'live' && !sub1Snapshots.some((s) => s.micStatus === 'off')) {
               voice.stopMic()
             }
           })
@@ -4771,118 +3609,46 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
             sub2Snapshots.push(snap)
           })
 
-          await voice.startMic()
+          const startP = voice.startMic()
+          assert.equal(sub2Snapshots.length, 0, 'notifications must not fire synchronously')
+          await startP
+          await waitFor(() => sub2Snapshots.at(-1)?.micStatus === 'off')
 
           assert.deepEqual(
             sub2Snapshots.map((s) => s.micStatus),
             ['requesting', 'live', 'off'],
             'subscriber 2 must receive chronological statuses without stale trailing live'
           )
-          const lastSnap = sub2Snapshots[sub2Snapshots.length - 1]
+          assert.equal(sub1Snapshots.length, sub2Snapshots.length)
+          sub1Snapshots.forEach((s, i) =>
+            assert.equal(s, sub2Snapshots[i], 'every subscriber must see the same snapshot')
+          )
+          const lastSnap = sub2Snapshots.at(-1)
           assert.deepEqual(lastSnap, voice.getSnapshot())
-          assert.equal(lastSnap.micStatus, 'off')
           assert.equal(lastSnap.micStopReason, 'stopped')
-          assert.equal(isRoomStreamRegistered(room, sA), false)
+          assert.equal(sub2Snapshots[1].micStopReason, null)
           assert.equal(tA.readyState, 'ended')
-          assert.equal(tA.stopCalls, 1)
         } finally {
           voice.close()
           room.leave()
         }
       }
 
-      // --- Part 2: subscriber 1 calls setMuted(false) on 'muted'; subscriber 2 must see 'muted' -> 'live' ---
+      // --- Part 2: subscriber 1 calls setMuted(false) on 'muted'; subscriber 2 sees 'muted' -> 'live' ---
       {
-        const bus = createPlaintextMemoryBus()
-        const room = joinRoom('voice-onchange-order-unmute', {
-          password: 'voice-onchange-order-unmute-secret',
-          RTCPeerConnection: hub.FakeRTCPeerConnection,
-          signaling: bus.signaling()
-        })
-        const voice = createVoice(room, {
-          deviceId: 'mic-B',
-          speakingDetection: false,
-          autoUnlock: false
-        })
-
+        const { room, voice } = newVoice('voice-onchange-order-unmute', 'mic-B')
         try {
           const tB = makeVoiceTestTrack('ord-unmute-B', 'mic-B')
           const sB = makeVoiceTestStream('s-ord-unmute-B', tB)
           setGetUserMedia(async () => sB)
 
           assert.equal(await voice.startMic(), 'live')
-
-          const sub2Snapshots = []
-          let unmutedOnce = false
-          voice.onChange((snap) => {
-            if (snap.micStatus === 'muted' && !unmutedOnce) {
-              unmutedOnce = true
-              voice.setMuted(false)
-            }
-          })
-          voice.onChange((snap) => {
-            sub2Snapshots.push(snap)
-          })
-
-          voice.setMuted(true)
-
-          assert.deepEqual(
-            sub2Snapshots.map((s) => s.micStatus),
-            ['muted', 'live'],
-            'subscriber 2 must receive muted then live so UI never sticks on muted while track is live'
-          )
-          const lastSnap = sub2Snapshots[sub2Snapshots.length - 1]
-          assert.deepEqual(lastSnap, voice.getSnapshot())
-          assert.equal(lastSnap.micStatus, 'live')
-          assert.equal(isRoomStreamRegistered(room, sB), true)
-          assert.equal(tB.readyState, 'live')
-          assert.equal(tB.enabled, true)
-          assert.equal(tB.stopCalls, 0)
-        } finally {
-          voice.close()
-          room.leave()
-        }
-      }
-    })
-  })
-
-  it('createVoice() delivers final snapshot without RangeError when a once listener applies 62 or 63 peer volumes and unmutes on muted', async () => {
-    await withStubbedMediaDevices(async (setGetUserMedia) => {
-      const hub = createFakeWebRtcHub()
-      for (const peerCount of [62, 63]) {
-        const bus = createPlaintextMemoryBus()
-        const room = joinRoom(`voice-onchange-burst-${peerCount}`, {
-          password: `voice-onchange-burst-secret-${peerCount}`,
-          RTCPeerConnection: hub.FakeRTCPeerConnection,
-          signaling: bus.signaling()
-        })
-        const voice = createVoice(room, {
-          deviceId: 'mic-A',
-          speakingDetection: false,
-          autoUnlock: false
-        })
-
-        const reportedErrors = []
-        const origReportError = globalThis.reportError
-        globalThis.reportError = (err) => {
-          reportedErrors.push(err)
-        }
-
-        try {
-          const tA = makeVoiceTestTrack(`burst-${peerCount}`, 'mic-A')
-          const sA = makeVoiceTestStream(`s-burst-${peerCount}`, tA)
-          setGetUserMedia(async () => sA)
-
-          assert.equal(await voice.startMic(), 'live')
+          await new Promise((r) => setTimeout(r, 0))
 
           const sub2Snapshots = []
           voice.onChange(
             (snap) => {
-              if (snap.micStatus !== 'muted') return
-              for (let i = 0; i < peerCount; i++) {
-                voice.setPeerVolume(`peer-${i}`, 0.5)
-              }
-              voice.setMuted(false)
+              if (snap.micStatus === 'muted') voice.setMuted(false)
             },
             { once: true }
           )
@@ -4891,154 +3657,67 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
           })
 
           voice.setMuted(true)
-          await Promise.resolve()
+          assert.equal(tB.enabled, false)
+          await waitFor(() => sub2Snapshots.length >= 2)
+          await new Promise((r) => setTimeout(r, 0))
 
-          assert.equal(
-            reportedErrors.length,
-            0,
-            `[peerCount=${peerCount}] finite one-shot mutation burst must not report RangeError`
-          )
           assert.deepEqual(
             sub2Snapshots.map((s) => s.micStatus),
             ['muted', 'live'],
-            `[peerCount=${peerCount}] subscriber 2 must receive muted then live`
+            'subscriber 2 must receive muted then live so UI never sticks on muted while track is live'
           )
-          const lastSnap = sub2Snapshots[sub2Snapshots.length - 1]
-          assert.deepEqual(lastSnap, voice.getSnapshot())
-          assert.equal(lastSnap.micStatus, 'live')
-          assert.equal(Object.keys(lastSnap.peerVolumes).length, peerCount)
-          assert.equal(isRoomStreamRegistered(room, sA), true)
-          assert.equal(tA.readyState, 'live')
-          assert.equal(tA.enabled, true)
-          assert.equal(tA.stopCalls, 0)
+          assert.deepEqual(sub2Snapshots.at(-1), voice.getSnapshot())
+          assert.equal(tB.readyState, 'live')
+          assert.equal(tB.enabled, true)
+          assert.equal(tB.stopCalls, 0)
         } finally {
-          globalThis.reportError = origReportError
           voice.close()
           room.leave()
         }
       }
-    })
-  })
 
-  it('createVoice() delivers final snapshot across 62 and 63 sequential onChange() rounds via deferred continuation without RangeError (and cancels on close())', async () => {
-    await withStubbedMediaDevices(async (setGetUserMedia) => {
-      const hub = createFakeWebRtcHub()
-      for (const peerCount of [62, 63]) {
-        const bus = createPlaintextMemoryBus()
-        const room = joinRoom(`voice-onchange-seq-${peerCount}`, {
-          password: `voice-onchange-seq-secret-${peerCount}`,
-          RTCPeerConnection: hub.FakeRTCPeerConnection,
-          signaling: bus.signaling()
-        })
-        const voice = createVoice(room, {
-          deviceId: 'mic-A',
-          speakingDetection: false,
-          autoUnlock: false
-        })
-
-        const reportedErrors = []
-        const origReportError = globalThis.reportError
-        globalThis.reportError = (err) => {
-          reportedErrors.push(err)
-        }
-
+      // --- Part 3: no notification is delivered after close(), including one deferred by a listener ---
+      {
+        const { room, voice } = newVoice('voice-onchange-close', 'mic-C')
         try {
-          const tA = makeVoiceTestTrack(`seq-${peerCount}`, 'mic-A')
-          const sA = makeVoiceTestStream(`s-seq-${peerCount}`, tA)
-          setGetUserMedia(async () => sA)
-
+          const tC = makeVoiceTestTrack('ord-close-C', 'mic-C')
+          setGetUserMedia(async () => makeVoiceTestStream('s-ord-close-C', tC))
           assert.equal(await voice.startMic(), 'live')
+          await new Promise((r) => setTimeout(r, 0))
 
-          const sub2Snapshots = []
-          let step = 0
-          const offSub1 = voice.onChange(() => {
-            if (step < peerCount) {
-              voice.setPeerVolume(`peer-${step}`, 0.5)
-              step++
-              return
-            }
-            offSub1()
-            voice.setMuted(false)
+          let count = 0
+          voice.onChange(() => {
+            count++
+            voice.setPeerVolume(`peer-${count}`, 0.5)
+            queueMicrotask(() => voice.close())
           })
-          voice.onChange((snap) => {
-            sub2Snapshots.push(snap)
-          })
-
           voice.setMuted(true)
-          if (peerCount === 63) {
-            assert.equal(
-              sub2Snapshots.length,
-              64,
-              'synchronous work must yield after 64 rounds and defer the remaining delivery'
-            )
-            await waitFor(() => sub2Snapshots[sub2Snapshots.length - 1]?.micStatus === 'live')
-          }
-
+          await waitFor(() => count >= 1)
+          await new Promise((r) => setTimeout(r, 25))
           assert.equal(
-            reportedErrors.length,
-            0,
-            `[peerCount=${peerCount}] finite sequential cascade must not report RangeError`
+            count,
+            1,
+            'a change deferred by a listener must not be delivered after close()'
           )
-          const lastSnap = sub2Snapshots[sub2Snapshots.length - 1]
-          assert.deepEqual(lastSnap, voice.getSnapshot())
-          assert.equal(lastSnap.micStatus, 'live')
-          assert.equal(Object.keys(lastSnap.peerVolumes).length, peerCount)
-          assert.equal(isRoomStreamRegistered(room, sA), true)
-          assert.equal(tA.readyState, 'live')
-          assert.equal(tA.enabled, true)
-          assert.equal(tA.stopCalls, 0)
+          assert.equal(tC.readyState, 'ended')
+
+          // Changes made right before close() are never delivered either
+          const { room: room2, voice: voice2 } = newVoice('voice-onchange-close-2', 'mic-C')
+          try {
+            let count2 = 0
+            voice2.onChange(() => count2++)
+            voice2.setPeerVolume('peer-x', 0.3)
+            voice2.close()
+            await new Promise((r) => setTimeout(r, 25))
+            assert.equal(count2, 0)
+          } finally {
+            voice2.close()
+            room2.leave()
+          }
         } finally {
-          globalThis.reportError = origReportError
           voice.close()
           room.leave()
         }
-      }
-
-      // Verify close() cancels a pending deferred continuation so nothing emits after close()
-      const busClose = createPlaintextMemoryBus()
-      const roomClose = joinRoom('voice-onchange-seq-close', {
-        password: 'voice-onchange-seq-close-secret',
-        RTCPeerConnection: hub.FakeRTCPeerConnection,
-        signaling: busClose.signaling()
-      })
-      const voiceClose = createVoice(roomClose, {
-        deviceId: 'mic-A',
-        speakingDetection: false,
-        autoUnlock: false
-      })
-      try {
-        const tC = makeVoiceTestTrack('seq-close', 'mic-A')
-        const sC = makeVoiceTestStream('s-seq-close', tC)
-        setGetUserMedia(async () => sC)
-        assert.equal(await voiceClose.startMic(), 'live')
-
-        let sub2Count = 0
-        let step = 0
-        const off1 = voiceClose.onChange(() => {
-          if (step < 63) {
-            voiceClose.setPeerVolume(`peer-${step}`, 0.5)
-            step++
-            return
-          }
-          off1()
-          voiceClose.setMuted(false)
-        })
-        voiceClose.onChange(() => {
-          sub2Count++
-        })
-
-        voiceClose.setMuted(true)
-        assert.equal(sub2Count, 64)
-        voiceClose.close()
-        await new Promise((r) => setTimeout(r, 25))
-        assert.equal(
-          sub2Count,
-          64,
-          'deferred continuation must be cancelled when voice.close() runs'
-        )
-      } finally {
-        voiceClose.close()
-        roomClose.leave()
       }
     })
   })

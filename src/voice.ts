@@ -110,37 +110,42 @@ export interface VoiceOptions {
 
 /** Headless P2P voice chat controller built on top of a `Room`. */
 export interface Voice extends VoiceSnapshot {
-  /** Return an immutable snapshot of all current voice states. */
+  /** Return an immutable snapshot of all current voice states (synchronous and always current). */
   getSnapshot(): VoiceSnapshot
   /**
    * Acquire microphone on first call (`'off' | 'error'` -> `'requesting'` -> `'live'`),
    * or toggle instant soft-mute (`track.enabled`) without WebRTC renegotiation (`'live'` <-> `'muted'`).
-   * Concurrent calls while `'requesting'` coalesce onto the in-flight request. Resolves to `'off'` if closed.
+   * While `'requesting'`, returns the in-flight request unchanged. Resolves to `'off'` if closed.
    */
   toggleMic(): Promise<MicStatus>
   /**
-   * Acquire microphone if not active, or unmute if currently soft-muted.
-   * Concurrent calls while `'requesting'` coalesce onto the in-flight request. Resolves to `'off'` if closed.
+   * Ask for the microphone to be live: acquire it if not active, and clear any mute intent (unmuting a
+   * soft-muted or still-requesting mic). Concurrent calls while `'requesting'` coalesce onto the in-flight
+   * request. Resolves with the settled status, or `'off'` if closed.
    */
   startMic(): Promise<MicStatus>
   /**
-   * Soft-mute (`true`) or unmute (`false`) an already-acquired local microphone (`'live' | 'muted'`).
-   * In plain `'off'` / `'error'` states with no in-flight `switchDevice()`, this is a no-op; if a prior
-   * track ended while a `switchDevice()` call is still awaiting a replacement track, the latest mute
-   * state is remembered and applied (`track.enabled`) before `room.addStream()`.
+   * Soft-mute (`true`) or unmute (`false`) the local microphone via `track.enabled` (no renegotiation).
+   * Always records the mute intent, also while `'requesting'` or mid-switch: it is applied to the track
+   * when it arrives and immediately to an in-flight replacement track. In plain `'off'` / `'error'` it has
+   * no lasting effect (the next `startMic()` starts unmuted).
    */
   setMuted(muted: boolean): void
-  /** Detach local stream from the room (`room.removeStream`), cancel any in-flight `getUserMedia`, and stop hardware microphone tracks (`track.stop()`). */
+  /**
+   * Stop hardware microphone tracks (`track.stop()`) synchronously, unpublish the stream (`room.removeStream`),
+   * and abandon any pending `getUserMedia()` (a late track is stopped on arrival and never published).
+   */
   stopMic(): void
   /**
    * Select or hot-swap the local microphone input device (`deviceId`, or `null`/`undefined`/`''` for system default).
-   * When `'requesting'`, supersedes the in-flight acquisition and starts acquiring the new device (the superseded
-   * `startMic()` / `toggleMic()` promise may resolve to `'off'` even after the replacement device becomes `'live'`).
-   * When `'live'` or `'muted'`, swaps the active track via `room.replaceStreamTrack()` without SDP renegotiation
-   * while the existing stream stays attached (if the previous stream was already detached — for example, because
-   * its hardware track ended while `getUserMedia()` was in flight — recovery re-publishes via `room.addStream()`,
-   * which triggers in-band SDP renegotiation for connected peers). When `'off'` or `'error'`, updates `deviceId`
-   * for the next `startMic()` and cancels any earlier in-flight switch.
+   * - `'off'` / `'error'`: only pre-selects the device for the next `startMic()`.
+   * - `'requesting'`: abandons the pending `getUserMedia()` and requests the new device instead.
+   * - `'live'` / `'muted'`: swaps the track via `room.replaceStreamTrack()` without SDP renegotiation. A failed
+   *   switch (or a swap the room refuses) keeps the current device live and sets `micError`. If the active track
+   *   ends while the switch is pending, status becomes `'requesting'` and the new device is published fresh via
+   *   `room.addStream()` (in-band renegotiation).
+   * A superseded call (by a later `switchDevice()` or `stopMic()`) resolves with the final settled status,
+   * not necessarily `'off'`.
    */
   switchDevice(deviceId?: string | null): Promise<MicStatus>
   /** Set playback volume (`0` to `1`, clamped) on all current and future remote `<audio>` elements. */
@@ -158,9 +163,10 @@ export interface Voice extends VoiceSnapshot {
   /** Manually trigger synchronous `AudioContext.resume()` + `audio.play()` retry. */
   unlockAudio(): void
   /**
-   * Subscribe to any state change in `VoiceSnapshot`. Supports `ListenOptions` (`{ once, signal }`).
-   * Multiple synchronous state mutations triggered inside a subscriber may coalesce into a single
-   * subsequent snapshot reflecting the latest state.
+   * Subscribe to state changes in `VoiceSnapshot`. Supports `ListenOptions` (`{ once, signal }`).
+   * Asynchronous and coalesced: delivered on a microtask after the change with a snapshot of the
+   * committed state (several changes may produce one call); changes made inside a listener arrive as
+   * a follow-up call on the next macrotask. Nothing is delivered after `close()`. Use `getSnapshot()` for synchronous state.
    */
   onChange(fn: (snapshot: VoiceSnapshot) => void, options?: ListenOptions): () => void
   /** Release microphone tracks, remove hidden `<audio>` elements, close `AudioContext`, restore `audioSession`, and detach all listeners. */
@@ -393,11 +399,15 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
     }
   }
 
-  const maxChangeDrainRounds = 64
   let closed = false
+  // Post-commit, coalesced notifications:
+  // mutations only mark the snapshot dirty; listeners run later with the latest committed state,
+  // so they never observe a half-applied transition and cannot re-enter one. Changes made by a
+  // listener are delivered on the next macrotask, so a listener that always mutates cannot starve
+  // the event loop.
+  let changeScheduled = false
   let firingChanges = false
-  let pendingChange = false
-  let deferredFlushTimer: ReturnType<typeof setTimeout> | null = null
+  let deferredFlush: ReturnType<typeof setTimeout> | null = null
   const changes = createListeners<[VoiceSnapshot]>()
 
   function buildSnapshot(): VoiceSnapshot {
@@ -417,50 +427,23 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
     })
   }
 
-  function cancelDeferredFlush(): void {
-    if (deferredFlushTimer !== null) {
-      clearTimeout(deferredFlushTimer)
-      deferredFlushTimer = null
-    }
-  }
-
-  function scheduleDeferredFlush(): void {
-    if (closed || deferredFlushTimer !== null) return
-    deferredFlushTimer = setTimeout(() => {
-      deferredFlushTimer = null
-      if (closed || !pendingChange || firingChanges) return
-      flushChanges()
-    }, 0)
-  }
-
   function flushChanges(): void {
-    if (closed || firingChanges) return
-    cancelDeferredFlush()
+    changeScheduled = false
+    deferredFlush = null
+    if (closed) return
     firingChanges = true
-    let rounds = 0
     try {
-      do {
-        pendingChange = false
-        changes.fire(buildSnapshot())
-        if (!closed && pendingChange && ++rounds >= maxChangeDrainRounds) {
-          scheduleDeferredFlush()
-          return
-        }
-      } while (!closed && pendingChange)
+      changes.fire(buildSnapshot())
     } finally {
       firingChanges = false
-      if (closed) {
-        pendingChange = false
-        cancelDeferredFlush()
-      }
     }
   }
 
   function emitChange(): void {
-    if (closed) return
-    pendingChange = true
-    if (firingChanges) return
-    flushChanges()
+    if (closed || changeScheduled) return
+    changeScheduled = true
+    if (firingChanges) deferredFlush = setTimeout(flushChanges, 0)
+    else queueMicrotask(flushChanges)
   }
 
   const remote = createRemoteAudio({
@@ -494,8 +477,8 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
   function closeInternal(roomClosing: boolean): void {
     if (closed) return
     closed = true
-    pendingChange = false
-    cancelDeferredFlush()
+    if (deferredFlush !== null) clearTimeout(deferredFlush)
+    deferredFlush = null
     offStream()
     offStreamEnd()
     offRoomClose()

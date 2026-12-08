@@ -209,7 +209,8 @@ describe('LocalMic: fallback, coalescing, iOS audioSession, and switchDevice rac
 
     resolveSlow()
     await pSlow
-    assert.equal(tSlow.stopped, true) // stale track stopped immediately!
+    await new Promise((r) => setImmediate(r)) // drain the microtasks of the abandoned getUserMedia()
+    assert.equal(tSlow.stopped, true) // stale track stopped as soon as it arrives
     assert.equal(mic.deviceId, 'mic-fast')
     mic.close(false)
   })

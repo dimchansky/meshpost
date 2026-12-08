@@ -1210,7 +1210,7 @@ test('real browser WebRTC MITM: active splicing across two established DTLS conn
   }
 })
 
-test('real browser WebRTC: failed partial addStream() rolls back leaked audio tracks across single peer and multi-peer broadcast (with positive audio RTP control)', async ({
+test('real browser WebRTC: addStream() rejecting a track owned by another publication leaks no audio across single peer and multi-peer broadcast (with positive audio RTP control)', async ({
   context,
   browserName
 }) => {
@@ -1328,7 +1328,7 @@ test('real browser WebRTC: failed partial addStream() rolls back leaked audio tr
         return { pcs, RTCPeerConnection: TrackedRTCPeerConnection }
       }
 
-      // --- Scenario A: Single-peer partial addStream() failure ---
+      // --- Scenario A: Single-peer addStream() with a track owned by another publication ---
       const sigA = createMemorySignaling()
       const secretA = Meshpost.generateRoomSecret()
       const senderTracker = makeTracker()
@@ -1382,10 +1382,12 @@ test('real browser WebRTC: failed partial addStream() rolls back leaked audio tr
 
         // 2. Attempt to add composite stream [new forbidden audio, already-attached vid1]
         let addErrorName = null
+        let addErrorMessage = null
         try {
           sender.addStream(compositeStream)
         } catch (err) {
           addErrorName = err?.name ?? String(err)
+          addErrorMessage = err?.message ?? null
         }
 
         const activeTracksAfterFailedAdd = senderTracker.pcs.flatMap((pc) =>
@@ -1431,6 +1433,9 @@ test('real browser WebRTC: failed partial addStream() rolls back leaked audio tr
           vid1.track.id
         )
         const vid2ActiveAfterRenegotiation = activeTracksAfterRenegotiation.includes(vid2.track.id)
+        const forbiddenAudioInSendersAfterRenegotiation = activeTracksAfterRenegotiation.includes(
+          forbiddenAudio.track.id
+        )
         const videoBytesAfterRenegotiation = await sumInboundRtpBytes(receiverTracker.pcs, 'video')
         const inboundAudioBytesAfterRenegotiation = await sumInboundRtpBytes(
           receiverTracker.pcs,
@@ -1454,7 +1459,7 @@ test('real browser WebRTC: failed partial addStream() rolls back leaked audio tr
         sender.leave()
         receiver.leave()
 
-        // --- Scenario B: Multi-peer broadcast partial failure rollback ---
+        // --- Scenario B: Multi-peer broadcast with a track owned by another publication ---
         const sigB = createMemorySignaling()
         const secretB = Meshpost.generateRoomSecret()
         const bSenderTracker = makeTracker()
@@ -1506,7 +1511,7 @@ test('real browser WebRTC: failed partial addStream() rolls back leaked audio tr
             'Scenario B 3-peer connect'
           )
 
-          // Attach bVideoStream1 ONLY to bPeer2 (so broadcast of bComposite will succeed on bPeer1 and fail on bPeer2)
+          // Attach bVideoStream1 ONLY to bPeer2; broadcasting bComposite (which reuses bVid1) must be rejected
           bSender.addStream(bVideoStream1, { to: bPeer2.id })
           await waitFor(
             () => peer2Streams.some((s) => s.id === bVideoStream1.id),
@@ -1515,10 +1520,12 @@ test('real browser WebRTC: failed partial addStream() rolls back leaked audio tr
           )
 
           let broadcastErrorName = null
+          let broadcastErrorMessage = null
           try {
             bSender.addStream(bComposite)
           } catch (err) {
             broadcastErrorName = err?.name ?? String(err)
+            broadcastErrorMessage = err?.message ?? null
           }
 
           const bSenderActiveTrackIds = bSenderTracker.pcs.flatMap((pc) =>
@@ -1545,7 +1552,7 @@ test('real browser WebRTC: failed partial addStream() rolls back leaked audio tr
           const peer1InboundAudioBytes = await sumInboundRtpBytes(bPeer1Tracker.pcs, 'audio')
           const peer2InboundAudioBytes = await sumInboundRtpBytes(bPeer2Tracker.pcs, 'audio')
 
-          // Late joiner bPeer3 must NOT receive bComposite either (broadcastStreams stayed clean)
+          // Late joiner bPeer3 must NOT receive bComposite either (it was never published)
           const bPeer3 = Meshpost.joinRoom('partial-addstream-b', {
             appId: 'media-rollback-b',
             password: secretB,
@@ -1566,6 +1573,7 @@ test('real browser WebRTC: failed partial addStream() rolls back leaked audio tr
           return {
             scenarioA: {
               addErrorName,
+              addErrorMessage,
               videoBytesBefore,
               videoBytesAfterRenegotiation,
               forbiddenAudioInSendersAfterFailedAdd,
@@ -1573,12 +1581,14 @@ test('real browser WebRTC: failed partial addStream() rolls back leaked audio tr
               vid1StillActiveAfterRenegotiation,
               vid2ActiveAfterRenegotiation,
               forbiddenAudioInSendersAfterRemove,
+              forbiddenAudioInSendersAfterRenegotiation,
               inboundAudioBytesAfterRenegotiation,
               receiverAudioTracksAfterRenegotiation,
               positiveControlAudioBytes
             },
             scenarioB: {
               broadcastErrorName,
+              broadcastErrorMessage,
               bForbiddenAudioInAnySender,
               bVid1SenderCount,
               peer1InboundAudioBytes,
@@ -1602,12 +1612,15 @@ test('real browser WebRTC: failed partial addStream() rolls back leaked audio tr
   )
 
   // Scenario A assertions
-  expect(result.scenarioA.addErrorName).toBe('InvalidAccessError')
+  // A track owned by another publication is rejected synchronously; nothing is published.
+  expect(result.scenarioA.addErrorName).toBe('Error')
+  expect(result.scenarioA.addErrorMessage).toBe('Track is already published in another stream')
   expect(result.scenarioA.forbiddenAudioInSendersAfterFailedAdd).toBe(false)
   expect(result.scenarioA.vid1InSendersAfterFailedAdd).toBe(true)
   expect(result.scenarioA.vid1StillActiveAfterRenegotiation).toBe(true)
   expect(result.scenarioA.vid2ActiveAfterRenegotiation).toBe(true)
   expect(result.scenarioA.forbiddenAudioInSendersAfterRemove).toBe(false)
+  expect(result.scenarioA.forbiddenAudioInSendersAfterRenegotiation).toBe(false)
   if (requireVideoRtp) {
     expect(result.scenarioA.videoBytesAfterRenegotiation).toBeGreaterThan(
       result.scenarioA.videoBytesBefore
@@ -1618,7 +1631,10 @@ test('real browser WebRTC: failed partial addStream() rolls back leaked audio tr
   expect(result.scenarioA.positiveControlAudioBytes).toBeGreaterThan(0)
 
   // Scenario B assertions
-  expect(result.scenarioB.broadcastErrorName).toBe('InvalidAccessError')
+  expect(result.scenarioB.broadcastErrorName).toBe('Error')
+  expect(result.scenarioB.broadcastErrorMessage).toBe(
+    'Track is already published in another stream'
+  )
   expect(result.scenarioB.bForbiddenAudioInAnySender).toBe(false)
   expect(result.scenarioB.bVid1SenderCount).toBe(1) // only bPeer2's original videoStream1
   expect(result.scenarioB.peer1InboundAudioBytes).toBe(0)
@@ -1626,7 +1642,7 @@ test('real browser WebRTC: failed partial addStream() rolls back leaked audio tr
   expect(result.scenarioB.peer3ReceivedStreamCount).toBe(0)
 })
 
-test('real browser WebRTC: replaceStreamTrack() updates pre-ready open-room senders, succeeds on ready links, and rolls back atomically on partial multi-peer failure', async ({
+test('real browser WebRTC: replaceStreamTrack() updates pre-ready open-room senders, succeeds on ready links, and drops only the failing link (media-error) on partial multi-peer failure without mutating the caller stream', async ({
   context
 }) => {
   const page = await context.newPage()
@@ -1820,7 +1836,7 @@ test('real browser WebRTC: replaceStreamTrack() updates pre-ready open-room send
       await openNew.stop()
     }
 
-    // --- Case 2 & 3: Protected room with 2 peers (successful replace + partial failure rollback) ---
+    // --- Case 2 & 3: Protected room with 2 peers (successful replace + partial failure drops one link) ---
     const protBus = createMemorySignaling()
     const secret = Meshpost.generateRoomSecret()
     const senderTracker = makeTracker()
@@ -1852,9 +1868,11 @@ test('real browser WebRTC: replaceStreamTrack() updates pre-ready open-room send
     const peer1Streams = []
     const peer2Streams = []
     const senderErrors = []
+    const senderLeaves = []
     peer1.onPeerStream((_p, s) => peer1Streams.push(s))
     peer2.onPeerStream((_p, s) => peer2Streams.push(s))
     sender.onError((e) => senderErrors.push(e.code))
+    sender.onPeerLeave((id) => senderLeaves.push(id))
 
     const t1 = makeAudioTrack(440)
     const t2 = makeAudioTrack(660)
@@ -1917,14 +1935,25 @@ test('real browser WebRTC: replaceStreamTrack() updates pre-ready open-room send
         p2BytesAfterSuccess
       }
 
-      // Case 3: Partial failure with 2 peers — 1st peer succeeds, 2nd peer rejects with InvalidModificationError
-      const activeSenders = senderTracker.pcs
-        .filter((pc) => pc.connectionState !== 'closed')
-        .flatMap((pc) => pc.getSenders().filter((s) => s.track?.id === t2.track.id))
-      if (activeSenders.length !== 2) {
+      // Case 3: Partial failure with 2 peers — 1st link converges, 2nd link's replaceTrack() rejects.
+      // New contract: the call still resolves; the failing link is dropped with media-error and
+      // retried; the healthy link carries t3; no open link keeps sending t2.
+      const activePcs = senderTracker.pcs.filter(
+        (pc) =>
+          pc.connectionState !== 'closed' &&
+          pc.getSenders().some((s) => s.track?.id === t2.track.id)
+      )
+      const activeSenders = activePcs.flatMap((pc) =>
+        pc.getSenders().filter((s) => s.track?.id === t2.track.id)
+      )
+      if (activeSenders.length !== 2 || activePcs.length !== 2) {
         throw new Error('Expected exactly 2 active audio senders, got ' + activeSenders.length)
       }
       const failingSender = activeSenders[1]
+      const failingPc = activePcs.find((pc) => pc.getSenders().includes(failingSender))
+      const healthySender = activeSenders[0]
+      const peer1PcCountBeforeFailure = peer1Tracker.pcs.length
+      const peer2PcCountBeforeFailure = peer2Tracker.pcs.length
       const origReplaceTrack = failingSender.replaceTrack.bind(failingSender)
       let failOnce = true
       failingSender.replaceTrack = async (nextTrack) => {
@@ -1939,38 +1968,73 @@ test('real browser WebRTC: replaceStreamTrack() updates pre-ready open-room send
       }
 
       let partialErrorName = null
+      let partialResolved = false
       try {
         await sender.replaceStreamTrack(sharedStream, t2.track, t3.track)
+        partialResolved = true
       } catch (err) {
         partialErrorName = err?.name ?? String(err)
       }
 
-      const senderTracksAfterPartialFailure = activeSenders.map((s) => s.track?.id ?? null)
-      const p1BytesBeforeCheck = await sumInboundAudioBytes(peer1Tracker.pcs)
-      const p2BytesBeforeCheck = await sumInboundAudioBytes(peer2Tracker.pcs)
+      // Synchronously after the promise settles (I4): the failing link is closed and no open
+      // sender carries anything other than the new snapshot track.
+      const failingPcClosedOnSettle =
+        failingPc.connectionState === 'closed' || failingPc.signalingState === 'closed'
+      const healthySenderTrackOnSettle = healthySender.track?.id ?? null
+      const openSenderTracksOnSettle = senderTracker.pcs
+        .filter((pc) => pc.connectionState !== 'closed' && pc.signalingState !== 'closed')
+        .flatMap((pc) => pc.getSenders().map((s) => s.track?.id ?? null))
+        .filter(Boolean)
+      const mediaErrorEmitted = senderErrors.includes('media-error')
+      const droppedPeerId = senderLeaves[0] ?? null
+      const healthyPeerTracker = droppedPeerId === peer1.id ? peer2Tracker : peer1Tracker
+      const droppedPeerTracker = droppedPeerId === peer1.id ? peer1Tracker : peer2Tracker
+      const droppedPcCountBefore =
+        droppedPeerId === peer1.id ? peer1PcCountBeforeFailure : peer2PcCountBeforeFailure
+      const healthyPcCountBefore =
+        droppedPeerId === peer1.id ? peer2PcCountBeforeFailure : peer1PcCountBeforeFailure
+
+      // Healthy peer keeps receiving audio on its existing link.
+      const healthyBytesBeforeCheck = await sumInboundAudioBytes(healthyPeerTracker.pcs)
+      await waitFor(
+        async () => (await sumInboundAudioBytes(healthyPeerTracker.pcs)) > healthyBytesBeforeCheck,
+        10_000,
+        'healthy peer audio RTP continuing after partial failure'
+      )
+      const healthyBytesAfterCheck = await sumInboundAudioBytes(healthyPeerTracker.pcs)
+
+      // The dropped peer is retried and receives audio again on a fresh link carrying t3.
       await waitFor(
         async () =>
-          (await sumInboundAudioBytes(peer1Tracker.pcs)) > p1BytesBeforeCheck &&
-          (await sumInboundAudioBytes(peer2Tracker.pcs)) > p2BytesBeforeCheck,
-        10_000,
-        'rolled-back audio RTP continuing on both peers'
+          sender.peers.includes(peer1.id) &&
+          sender.peers.includes(peer2.id) &&
+          (await sumInboundAudioBytes(droppedPeerTracker.pcs.slice(droppedPcCountBefore))) > 0,
+        25_000,
+        'dropped peer reconnects and receives audio RTP'
       )
-      const p1BytesAfterRollback = await sumInboundAudioBytes(peer1Tracker.pcs)
-      const p2BytesAfterRollback = await sumInboundAudioBytes(peer2Tracker.pcs)
+      const openSenderTracksAfterRetry = senderTracker.pcs
+        .filter((pc) => pc.connectionState !== 'closed' && pc.signalingState !== 'closed')
+        .flatMap((pc) => pc.getSenders().map((s) => s.track?.id ?? null))
+        .filter(Boolean)
 
       const case3 = {
         partialErrorName,
-        mediaErrorEmitted: senderErrors.includes('media-error'),
-        expectedKeptTrackId: t2.track.id,
-        rejectedNewTrackId: t3.track.id,
+        partialResolved,
+        mediaErrorEmitted,
+        droppedPeerId,
+        failingPcClosedOnSettle,
+        healthySenderTrackOnSettle,
+        openSenderTracksOnSettle,
+        openSenderTracksAfterRetry,
+        healthyPeerCreatedNewPc: healthyPeerTracker.pcs.length > healthyPcCountBefore,
+        originalTrackId: t1.track.id,
+        previousTrackId: t2.track.id,
+        newTrackId: t3.track.id,
         oldTrackReadyState: t2.track.readyState,
         newTrackReadyState: t3.track.readyState,
         localStreamTrackIds: sharedStream.getTracks().map((t) => t.id),
-        senderTracksAfterPartialFailure,
-        p1BytesBeforeCheck,
-        p1BytesAfterRollback,
-        p2BytesBeforeCheck,
-        p2BytesAfterRollback
+        healthyBytesBeforeCheck,
+        healthyBytesAfterCheck
       }
 
       return { case1, case2, case3 }
@@ -1988,7 +2052,8 @@ test('real browser WebRTC: replaceStreamTrack() updates pre-ready open-room send
   expect(result.case1.readyBeforeReplace).toBe(false)
   expect(result.case1.replacePromiseResolved).toBe(true)
   expect(result.case1.oldTrackReadyState).toBe('live')
-  expect(result.case1.localStreamTrackIds).toEqual([result.case1.newTrackId])
+  // Room snapshots tracks and never mutates the caller's MediaStream.
+  expect(result.case1.localStreamTrackIds).toEqual([result.case1.oldTrackId])
   expect(result.case1.senderTracksBeforeReady).toContain(result.case1.newTrackId)
   expect(result.case1.senderTracksBeforeReady).not.toContain(result.case1.oldTrackId)
   expect(result.case1.senderTracksAfterReady).toContain(result.case1.newTrackId)
@@ -1999,7 +2064,7 @@ test('real browser WebRTC: replaceStreamTrack() updates pre-ready open-room send
   // Case 2: protected room successful replaceStreamTrack
   expect(result.case2.successPromiseResolved).toBe(true)
   expect(result.case2.oldTrackReadyState).toBe('live')
-  expect(result.case2.localStreamTrackIds).toEqual([result.case2.newTrackId])
+  expect(result.case2.localStreamTrackIds).toEqual([result.case2.oldTrackId])
   expect(result.case2.senderTracksAfterSuccess).toEqual([
     result.case2.newTrackId,
     result.case2.newTrackId
@@ -2007,18 +2072,24 @@ test('real browser WebRTC: replaceStreamTrack() updates pre-ready open-room send
   expect(result.case2.p1BytesAfterSuccess).toBeGreaterThan(result.case2.p1BytesBeforeSuccess)
   expect(result.case2.p2BytesAfterSuccess).toBeGreaterThan(result.case2.p2BytesBeforeSuccess)
 
-  // Case 3: protected room partial failure with 2 peers rolls back cleanly and rejects
-  expect(result.case3.partialErrorName).toBe('InvalidModificationError')
+  // Case 3: partial failure resolves; only the failing link is dropped (media-error) and retried
+  expect(result.case3.partialErrorName).toBe(null)
+  expect(result.case3.partialResolved).toBe(true)
   expect(result.case3.mediaErrorEmitted).toBe(true)
+  expect(result.case3.droppedPeerId).not.toBe(null)
+  expect(result.case3.failingPcClosedOnSettle).toBe(true)
+  expect(result.case3.healthySenderTrackOnSettle).toBe(result.case3.newTrackId)
+  expect(result.case3.openSenderTracksOnSettle.length).toBeGreaterThan(0)
+  for (const id of result.case3.openSenderTracksOnSettle) expect(id).toBe(result.case3.newTrackId)
+  expect(result.case3.openSenderTracksAfterRetry.length).toBeGreaterThanOrEqual(2)
+  for (const id of result.case3.openSenderTracksAfterRetry) {
+    expect(id).toBe(result.case3.newTrackId)
+  }
+  expect(result.case3.healthyPeerCreatedNewPc).toBe(false)
   expect(result.case3.oldTrackReadyState).toBe('live')
   expect(result.case3.newTrackReadyState).toBe('live')
-  expect(result.case3.localStreamTrackIds).toEqual([result.case3.expectedKeptTrackId])
-  expect(result.case3.senderTracksAfterPartialFailure).toEqual([
-    result.case3.expectedKeptTrackId,
-    result.case3.expectedKeptTrackId
-  ])
-  expect(result.case3.p1BytesAfterRollback).toBeGreaterThan(result.case3.p1BytesBeforeCheck)
-  expect(result.case3.p2BytesAfterRollback).toBeGreaterThan(result.case3.p2BytesBeforeCheck)
+  expect(result.case3.localStreamTrackIds).toEqual([result.case3.originalTrackId])
+  expect(result.case3.healthyBytesAfterCheck).toBeGreaterThan(result.case3.healthyBytesBeforeCheck)
 })
 
 test('real browser WebRTC: addStream() ignores empty MediaStreams for both broadcast and targeted peers (with positive explicit addStream control)', async ({
@@ -2582,7 +2653,7 @@ test('real browser WebRTC: voice.setMuted(true/false) during in-flight switchDev
   expect(result.unmuteRace.reverseUnmuteDecoded.signal).toBeGreaterThan(0.02)
 })
 
-test('real browser WebRTC: concurrent/stale replaceStreamTrack() never publishes two sources, and double failure halts unintended track with AggregateError', async ({
+test('real browser WebRTC: concurrent/stale replaceStreamTrack() never publishes two sources, and a per-link replace failure drops only that link (media-error, no rollback) while the healthy link carries the new track', async ({
   context
 }) => {
   const page = await context.newPage()
@@ -2692,7 +2763,11 @@ test('real browser WebRTC: concurrent/stale replaceStreamTrack() never publishes
     })
 
     const existingStreams = []
+    const senderErrors = []
+    const senderLeaves = []
     existingPeer.onPeerStream((_p, s) => existingStreams.push(s))
+    sender.onError((e) => senderErrors.push(e.code))
+    sender.onPeerLeave((id) => senderLeaves.push(id))
 
     const tA = makeAudioTrack(330)
     const tB = makeAudioTrack(440)
@@ -2784,16 +2859,20 @@ test('real browser WebRTC: concurrent/stale replaceStreamTrack() never publishes
         latePeerReceivedAudioTracks: lateStreams.flatMap((s) => s.getAudioTracks()).length
       }
 
-      // --- Part 2: Double failure (B -> D): existingPc succeeds then fails rollback D -> B; latePc fails B -> D ---
+      // --- Part 2: B -> D where existingPc's sender swaps fine and latePc's sender rejects.
+      // New contract: no rollback (sender1 is never asked to go back to B), the call resolves, the
+      // failing late link is dropped with media-error, and no open link sends anything but D.
       const sender1 = existingPc.getSenders().find((s) => s.track === tB.track)
       const sender2 = latePcOnSender.getSenders().find((s) => s.track === tB.track)
       if (!sender1 || !sender2) throw new Error('Expected active B senders on both peers')
 
       const orig1 = sender1.replaceTrack.bind(sender1)
       const orig2 = sender2.replaceTrack.bind(sender2)
+      let rollbackAttempted = false
       sender1.replaceTrack = async (next) => {
         if (next === tB.track) {
-          throw new DOMException('Simulated rollback failure on peer1', 'InvalidStateError')
+          rollbackAttempted = true
+          throw new DOMException('Unexpected rollback on peer1', 'InvalidStateError')
         }
         return orig1(next)
       }
@@ -2803,42 +2882,70 @@ test('real browser WebRTC: concurrent/stale replaceStreamTrack() never publishes
         }
         return orig2(next)
       }
+      const lateTrackerPcCountBefore = lateTracker.pcs.length
+      const existingTrackerPcCountBefore = p1Tracker.pcs.length
 
-      let doubleFailInfo = null
+      let failError = null
+      let failResolved = false
       try {
         await sender.replaceStreamTrack(stream, tB.track, tD.track)
+        failResolved = true
       } catch (err) {
-        doubleFailInfo = {
-          isAggregateError: err instanceof AggregateError,
-          errorNames:
-            err instanceof AggregateError
-              ? err.errors.map((e) => e?.name ?? String(e))
-              : [err?.name]
-        }
+        failError = err?.name ?? String(err)
       }
 
-      const sender1TrackAfter = labelOf(sender1.track?.id ?? null)
-      const sender2TrackAfter = labelOf(sender2.track?.id ?? null)
-      const peer2BytesBefore = await sumInboundAudioBytes(lateTracker.pcs)
+      const sender1TrackOnSettle = labelOf(sender1.track?.id ?? null)
+      const latePcClosedOnSettle =
+        latePcOnSender.connectionState === 'closed' || latePcOnSender.signalingState === 'closed'
+      const openSendersOnSettle = sTracker.pcs
+        .filter((pc) => pc.connectionState !== 'closed' && pc.signalingState !== 'closed')
+        .flatMap((pc) => pc.getSenders().map((s) => labelOf(s.track?.id ?? null)))
+        .filter(Boolean)
+      const mediaErrorEmitted = senderErrors.includes('media-error')
+      const droppedPeers = [...senderLeaves]
+
+      const peer1BytesBefore = await sumInboundAudioBytes(p1Tracker.pcs)
       await waitFor(
-        async () => (await sumInboundAudioBytes(lateTracker.pcs)) > peer2BytesBefore,
+        async () => (await sumInboundAudioBytes(p1Tracker.pcs)) > peer1BytesBefore,
         10_000,
-        'peer2 continuing on kept track B'
+        'existing peer continuing on new track D'
       )
-      const peer2BytesAfter = await sumInboundAudioBytes(lateTracker.pcs)
+      const peer1BytesAfter = await sumInboundAudioBytes(p1Tracker.pcs)
 
-      const doubleFailRes = {
-        doubleFailInfo,
+      // The dropped late link is retried and the fresh link carries only D.
+      await waitFor(
+        async () =>
+          sender.peers.includes(latePeer.id) &&
+          latePeer.peers.includes(sender.id) &&
+          (await sumInboundAudioBytes(lateTracker.pcs.slice(lateTrackerPcCountBefore))) > 0,
+        25_000,
+        'late peer reconnects and receives audio RTP'
+      )
+      const openSendersAfterRetry = sTracker.pcs
+        .filter((pc) => pc.connectionState !== 'closed' && pc.signalingState !== 'closed')
+        .flatMap((pc) => pc.getSenders().map((s) => labelOf(s.track?.id ?? null)))
+        .filter(Boolean)
+
+      const failRes = {
+        failError,
+        failResolved,
+        rollbackAttempted,
+        mediaErrorEmitted,
+        droppedPeers,
+        latePeerId: latePeer.id,
+        latePcClosedOnSettle,
         localStreamTracks: stream.getTracks().map((t) => labelOf(t.id)),
-        sender1TrackAfter,
-        sender2TrackAfter,
-        keptTrackReadyState: tB.track.readyState,
-        unintendedTrackReadyState: tD.track.readyState,
-        peer2BytesBefore,
-        peer2BytesAfter
+        sender1TrackOnSettle,
+        openSendersOnSettle,
+        openSendersAfterRetry,
+        existingPeerCreatedNewPc: p1Tracker.pcs.length > existingTrackerPcCountBefore,
+        previousTrackReadyState: tB.track.readyState,
+        newTrackReadyState: tD.track.readyState,
+        peer1BytesBefore,
+        peer1BytesAfter
       }
 
-      return { concurrencyRes, doubleFailRes }
+      return { concurrencyRes, failRes }
     } finally {
       latePeer?.leave()
       sender.leave()
@@ -2852,30 +2959,37 @@ test('real browser WebRTC: concurrent/stale replaceStreamTrack() never publishes
 
   // Part 1: Concurrent/stale replaceStreamTrack
   expect(result.concurrencyRes.promiseAB).toBe('fulfilled')
-  expect(result.concurrencyRes.promiseAC).toMatch(/rejected:.*not present in this stream/i)
-  expect(result.concurrencyRes.sequentialStaleAC).toMatch(/not present in this stream/i)
-  expect(result.concurrencyRes.localStreamTracks).toEqual(['B'])
+  // The first call swaps the snapshot synchronously, so the concurrent A -> C is already stale.
+  expect(result.concurrencyRes.promiseAC).toMatch(
+    /rejected:.*oldTrack is not published in this stream/
+  )
+  expect(result.concurrencyRes.sequentialStaleAC).toMatch(
+    /oldTrack is not published in this stream/
+  )
+  // Room never mutates the caller's MediaStream.
+  expect(result.concurrencyRes.localStreamTracks).toEqual(['A'])
   expect(result.concurrencyRes.existingPeerSenders).toEqual(['B'])
   expect(result.concurrencyRes.latePeerSendersOnSender).toEqual(['B'])
   expect(result.concurrencyRes.latePeerReceivedAudioTracks).toBe(1)
 
-  // Part 2: Double failure (replace + rollback fail -> halt unintended track & AggregateError with both errors)
-  expect(result.doubleFailRes.doubleFailInfo?.isAggregateError).toBe(true)
-  expect([...result.doubleFailRes.doubleFailInfo.errorNames].sort()).toEqual([
-    'InvalidModificationError',
-    'InvalidStateError'
-  ])
-  expect(result.doubleFailRes.localStreamTracks).toEqual(['B'])
-  expect(result.doubleFailRes.sender1TrackAfter).toBe(null)
-  expect(result.doubleFailRes.sender2TrackAfter).toBe('B')
-  expect(result.doubleFailRes.keptTrackReadyState).toBe('live')
-  expect(result.doubleFailRes.unintendedTrackReadyState).toBe('live')
-  expect(result.doubleFailRes.peer2BytesAfter).toBeGreaterThan(
-    result.doubleFailRes.peer2BytesBefore
-  )
+  // Part 2: per-link failure -> resolve, drop failing link with media-error, no rollback
+  expect(result.failRes.failError).toBe(null)
+  expect(result.failRes.failResolved).toBe(true)
+  expect(result.failRes.rollbackAttempted).toBe(false)
+  expect(result.failRes.mediaErrorEmitted).toBe(true)
+  expect(result.failRes.droppedPeers).toEqual([result.failRes.latePeerId])
+  expect(result.failRes.latePcClosedOnSettle).toBe(true)
+  expect(result.failRes.localStreamTracks).toEqual(['A'])
+  expect(result.failRes.sender1TrackOnSettle).toBe('D')
+  expect(result.failRes.openSendersOnSettle).toEqual(['D'])
+  expect(result.failRes.openSendersAfterRetry).toEqual(['D', 'D'])
+  expect(result.failRes.existingPeerCreatedNewPc).toBe(false)
+  expect(result.failRes.previousTrackReadyState).toBe('live')
+  expect(result.failRes.newTrackReadyState).toBe('live')
+  expect(result.failRes.peer1BytesAfter).toBeGreaterThan(result.failRes.peer1BytesBefore)
 })
 
-test('real browser WebRTC: removeStream() before ready detaches immediately (broadcast & targeted), and replaceStreamTrack() converges across mid-flight remove/re-add and 3-peer late attach rollback', async ({
+test('real browser WebRTC: removeStream() before ready detaches pre-ready senders (broadcast & targeted), and replaceStreamTrack() converges across mid-flight remove/re-add and 3-peer late attach with a failing link', async ({
   context,
   browserName
 }) => {
@@ -3151,9 +3265,20 @@ test('real browser WebRTC: removeStream() before ready detaches immediately (bro
           } else {
             offerer.removeStream(removedStream)
           }
-          const senderTracksImmediatelyAfterRemove = offererT.pcs.flatMap((pc) =>
+          // removeStream() takes effect asynchronously on the link's queue: poll until the
+          // pre-ready sender no longer carries the removed track, still before ready.
+          await waitFor(
+            () =>
+              !offererT.pcs.some((pc) =>
+                pc.getSenders().some((s) => s.track?.id === toneRemoved.track.id)
+              ),
+            10_000,
+            'pre-ready sender detached after removeStream'
+          )
+          const senderTracksAfterRemoveConverged = offererT.pcs.flatMap((pc) =>
             pc.getSenders().map((s) => s.track?.id ?? null)
           )
+          const peersWhenRemoveConverged = offerer.peers.length
 
           // Deliver SDP answer while identity signing still delays transition to ready
           bus.releaseAnswers()
@@ -3195,7 +3320,8 @@ test('real browser WebRTC: removeStream() before ready detaches immediately (bro
             peersBeforeRemove,
             peersWhileHandshakeDelayed,
             removedTrackId: toneRemoved.track.id,
-            senderTracksImmediatelyAfterRemove,
+            senderTracksAfterRemoveConverged,
+            peersWhenRemoveConverged,
             decodedWhilePreReady,
             positiveDecoded
           }
@@ -3354,7 +3480,7 @@ test('real browser WebRTC: removeStream() before ready detaches immediately (bro
       }
 
       // =========================================================================
-      // Scenario 2: Public-API receiver playback after plain removeStream()+addStream()
+      // Scenario 2: Public-API receiver playback after removeStream() then addStream()
       //             AND after removeStream()+addStream() during replaceStreamTrack(A -> B),
       //             measuring strictly from onPeerStream/onPeerStreamEnd + srcObject with meta.tag
       // =========================================================================
@@ -3403,9 +3529,18 @@ test('real browser WebRTC: removeStream() before ready detaches immediately (bro
           () => `Scenario 2 initial 440 Hz public audio, last=${JSON.stringify(initialDecoded)}`
         )
 
-        // Part 2a: Plain synchronous removeStream(s2Stream) + addStream(s2Stream, { tag: 'voice' })
+        // Part 2a: removeStream(s2Stream), wait for the public end event, then
+        // addStream(s2Stream, { tag: 'voice' }) again. Media changes are applied asynchronously
+        // on the link's queue, so poll for each public event instead of expecting them inline.
         const eventsBeforePlainReadd = appProbe2.events.length
         s2.removeStream(s2Stream)
+        await waitFor(
+          () =>
+            appProbe2.events.length >= eventsBeforePlainReadd + 1 && appProbe2.activeCount() === 0,
+          15_000,
+          () =>
+            `Scenario 2a public onPeerStreamEnd after removeStream, events=${JSON.stringify(appProbe2.events)}`
+        )
         s2.addStream(s2Stream, { tag: 'voice' })
         await waitFor(
           () =>
@@ -3414,7 +3549,7 @@ test('real browser WebRTC: removeStream() before ready detaches immediately (bro
             appProbe2.activeTrackCount() === 1,
           15_000,
           () =>
-            `Scenario 2a public onPeerStreamEnd+onPeerStream after plain remove+add, events=${JSON.stringify(appProbe2.events)}`
+            `Scenario 2a public onPeerStreamEnd+onPeerStream after remove+add, events=${JSON.stringify(appProbe2.events)}`
         )
         let decodedAfterPlainReadd = { signal: 0, maxRms: 0, peakHz: 0 }
         await waitFor(
@@ -3428,19 +3563,24 @@ test('real browser WebRTC: removeStream() before ready detaches immediately (bro
           },
           15_000,
           () =>
-            `Scenario 2a receiver public audio decoding 440 Hz after plain remove+add, last=${JSON.stringify(decodedAfterPlainReadd)}`
+            `Scenario 2a receiver public audio decoding 440 Hz after remove+add, last=${JSON.stringify(decodedAfterPlainReadd)}`
         )
         const plainReaddEvents = appProbe2.events.slice(eventsBeforePlainReadd)
 
-        // Part 2b: removeStream(s2Stream) + addStream(s2Stream, { tag: 'voice' }) DURING replaceStreamTrack(A -> B)
+        // Part 2b: removeStream(s2Stream) + addStream(s2Stream, { tag: 'voice' }) DURING
+        // replaceStreamTrack(A -> B). The re-add re-snapshots the caller's (never mutated)
+        // MediaStream, which still holds A, so the link must converge back to exactly one source: A.
         const senderPc = s2T.pcs.find((pc) => pc.connectionState !== 'closed')
         const origSender = senderPc.getSenders().find((s) => s.track === s2A.track)
         if (!origSender)
           throw new Error('Scenario 2b: active sender for A not found after plain re-add')
         const origReplace = origSender.replaceTrack.bind(origSender)
         const eventsBeforeReplaceReadd = appProbe2.events.length
+        let readdDone = false
         origSender.replaceTrack = async (next) => {
           await origReplace(next)
+          if (readdDone) return
+          readdDone = true
           // Native replaceTrack succeeded; before returning to Room, remove and re-add stream on same PeerLink!
           s2.removeStream(s2Stream)
           s2.addStream(s2Stream, { tag: 'voice' })
@@ -3453,33 +3593,35 @@ test('real browser WebRTC: removeStream() before ready detaches immediately (bro
           replaceStatus = `rejected: ${err?.message ?? err}`
         }
 
-        const activeSenderTrackLabels = senderPc
-          .getSenders()
-          .map((s) =>
-            s.track?.id === s2B.track.id ? 'B' : s.track?.id === s2A.track.id ? 'A' : null
-          )
-          .filter(Boolean)
-
+        const labelS2 = (id) => (id === s2B.track.id ? 'B' : id === s2A.track.id ? 'A' : null)
         await waitFor(
           () =>
-            appProbe2.events.length >= eventsBeforeReplaceReadd + 2 &&
-            appProbe2.activeCount() === 1 &&
-            appProbe2.activeTrackCount() === 1,
-          15_000,
+            senderPc
+              .getSenders()
+              .map((s) => labelS2(s.track?.id))
+              .filter(Boolean)
+              .join() === 'A',
+          10_000,
           () =>
-            `Scenario 2b public onPeerStreamEnd+onPeerStream after replace+readd, events=${JSON.stringify(appProbe2.events)}`
+            `Scenario 2b sender converged to A, got ${JSON.stringify(senderPc.getSenders().map((s) => labelS2(s.track?.id)))}`
         )
+        const activeSenderTrackLabels = senderPc
+          .getSenders()
+          .map((s) => labelS2(s.track?.id))
+          .filter(Boolean)
+        const senderPcOpen = senderPc.connectionState !== 'closed'
+
         await new Promise((r) => setTimeout(r, 450))
         let decodedAfter = { signal: 0, maxRms: 0, peakHz: 0 }
         await waitFor(
           async () => {
             decodedAfter = await appProbe2.measure(200)
             if (decodedAfter.signal <= 0.02) return false
-            return !requireAudioPitch || (decodedAfter.peakHz >= 590 && decodedAfter.peakHz <= 730)
+            return !requireAudioPitch || (decodedAfter.peakHz >= 380 && decodedAfter.peakHz <= 500)
           },
           15_000,
           () =>
-            `Scenario 2b receiver public audio decoding 660 Hz (B) instead of 440 Hz (A), last=${JSON.stringify(decodedAfter)}`
+            `Scenario 2b receiver public audio decoding 440 Hz (A, the re-added snapshot), last=${JSON.stringify(decodedAfter)}`
         )
         const replaceReaddEvents = appProbe2.events.slice(eventsBeforeReplaceReadd)
 
@@ -3493,6 +3635,7 @@ test('real browser WebRTC: removeStream() before ready detaches immediately (bro
             .getTracks()
             .map((t) => (t.id === s2B.track.id ? 'B' : t.id === s2A.track.id ? 'A' : t.id)),
           activeSenderTrackLabels,
+          senderPcOpen,
           activeAppStreams: appProbe2.activeCount(),
           activeAppTracks: appProbe2.activeTrackCount(),
           decodedAfter
@@ -3506,9 +3649,10 @@ test('real browser WebRTC: removeStream() before ready detaches immediately (bro
       }
 
       // =========================================================================
-      // Scenario 3: 3 peers — peer2 added during Pass 1 and fails; peer3 added while
-      //             Pass 2 awaits peer2 (receiving B directly) -> rollback MUST restore
-      //             all 3 senders to [A, A, A] and peer3 decodes 440 Hz (A) via public API
+      // Scenario 3: 3 peers — stream published only to peer1; while peer1's sender swaps A -> B,
+      //             the stream is attached to peer2 (whose addTrack() fails) and peer3.
+      //             Late attaches must carry only the snapshot track B, the failing peer2 link
+      //             is dropped with media-error and retried, and no open link ever sends A again.
       // =========================================================================
       const bus3 = makeBus()
       const sec3 = Meshpost.generateRoomSecret()
@@ -3516,35 +3660,67 @@ test('real browser WebRTC: removeStream() before ready detaches immediately (bro
       const p1T = makeTracker()
       const p2T = makeTracker()
       const p3T = makeTracker()
-      const s3 = Meshpost.joinRoom('late-rollback-3p', {
-        appId: 'late-rb-3p',
+      const s3 = Meshpost.joinRoom('late-attach-3p', {
+        appId: 'late-attach-3p',
         password: sec3,
         signaling: bus3.signaling(),
         RTCPeerConnection: s3T.RTCPeerConnection,
         rtcConfig: { iceServers: [] }
       })
-      const p1 = Meshpost.joinRoom('late-rollback-3p', {
-        appId: 'late-rb-3p',
+      const p1 = Meshpost.joinRoom('late-attach-3p', {
+        appId: 'late-attach-3p',
         password: sec3,
         signaling: bus3.signaling(),
         RTCPeerConnection: p1T.RTCPeerConnection,
         rtcConfig: { iceServers: [] }
       })
-      const p2 = Meshpost.joinRoom('late-rollback-3p', {
-        appId: 'late-rb-3p',
+      const p2 = Meshpost.joinRoom('late-attach-3p', {
+        appId: 'late-attach-3p',
         password: sec3,
         signaling: bus3.signaling(),
         RTCPeerConnection: p2T.RTCPeerConnection,
         rtcConfig: { iceServers: [] }
       })
-      const p3 = Meshpost.joinRoom('late-rollback-3p', {
-        appId: 'late-rb-3p',
+      const p3 = Meshpost.joinRoom('late-attach-3p', {
+        appId: 'late-attach-3p',
         password: sec3,
         signaling: bus3.signaling(),
         RTCPeerConnection: p3T.RTCPeerConnection,
         rtcConfig: { iceServers: [] }
       })
       const probe3 = createPublicAppAudioProbe(p3, p3T.pcs)
+      const s3Errors = []
+      const s3Leaves = []
+      s3.onError((e) => s3Errors.push(e.code))
+      s3.onPeerLeave((id) => s3Leaves.push(id))
+
+      const ufragOf = (sdp) => /a=ice-ufrag:(\S+)/.exec(sdp ?? '')?.[1] ?? null
+      // Map a remote peer's open RTCPeerConnections to the sender-side one via ICE ufrags
+      // (unique per connection, unlike Chrome's shared DTLS certificate).
+      const senderPcFor = (peerTracker) => {
+        const ufrags = new Set(
+          peerTracker.pcs
+            .filter((pc) => pc.connectionState !== 'closed')
+            .map((pc) => ufragOf(pc.localDescription?.sdp))
+            .filter(Boolean)
+        )
+        return (
+          s3T.pcs.find(
+            (pc) =>
+              pc.connectionState !== 'closed' && ufrags.has(ufragOf(pc.remoteDescription?.sdp))
+          ) ?? null
+        )
+      }
+      const labelS3 = (id) => (id === s3A.track.id ? 'A' : id === s3B.track.id ? 'B' : null)
+      const openSenderLabels = () =>
+        s3T.pcs
+          .filter((pc) => pc.connectionState !== 'closed' && pc.signalingState !== 'closed')
+          .flatMap((pc) =>
+            pc
+              .getSenders()
+              .map((s) => labelS3(s.track?.id))
+              .filter(Boolean)
+          )
 
       const s3A = makeToneTrack(440)
       const s3B = makeToneTrack(660)
@@ -3562,11 +3738,28 @@ test('real browser WebRTC: removeStream() before ready detaches immediately (bro
           15_000,
           'Scenario 3 4-peer connect'
         )
+        const p1Pc = senderPcFor(p1T)
+        const p2Pc = senderPcFor(p2T)
+        const p3Pc = senderPcFor(p3T)
+        if (!p1Pc || !p2Pc || !p3Pc || new Set([p1Pc, p2Pc, p3Pc]).size !== 3) {
+          throw new Error('Scenario 3: could not map sender pcs to peers')
+        }
 
         // Start with stream published ONLY to peer1
         s3.addStream(s3Stream, { to: p1.id })
-        const p1Sender = s3T.pcs.flatMap((pc) => pc.getSenders()).find((s) => s.track === s3A.track)
-        if (!p1Sender) throw new Error('Scenario 3: p1 sender not found')
+        await waitFor(
+          () => p1Pc.getSenders().some((s) => s.track === s3A.track),
+          10_000,
+          'Scenario 3 p1 sender attached'
+        )
+        const p1Sender = p1Pc.getSenders().find((s) => s.track === s3A.track)
+
+        // peer2's link fails to attach any track
+        let p2AddAttempts = 0
+        p2Pc.addTrack = () => {
+          p2AddAttempts++
+          throw new DOMException('Simulated peer2 failure', 'InvalidModificationError')
+        }
 
         const origP1Replace = p1Sender.replaceTrack.bind(p1Sender)
         let p1Hooked = true
@@ -3574,21 +3767,9 @@ test('real browser WebRTC: removeStream() before ready detaches immediately (bro
           const res = await origP1Replace(next)
           if (p1Hooked && next === s3B.track) {
             p1Hooked = false
-            // While Pass 1 finishes on peer1, attach stream (still A) to peer2 and make peer2 fail Pass 2
+            // While peer1's swap is in flight, attach the stream to peer2 (fails) and peer3.
             s3.addStream(s3Stream, { to: p2.id })
-            const p2Sender = s3T.pcs
-              .flatMap((pc) => pc.getSenders())
-              .find((s) => s !== p1Sender && s.track === s3A.track)
-            if (!p2Sender) throw new Error('Scenario 3: p2 sender not found')
-            const origP2Replace = p2Sender.replaceTrack.bind(p2Sender)
-            p2Sender.replaceTrack = async (n2) => {
-              if (n2 === s3B.track) {
-                // At this exact moment local s3Stream already holds B! Attach it to peer3 -> peer3 gets B directly!
-                s3.addStream(s3Stream, { to: p3.id })
-                throw new DOMException('Simulated peer2 failure', 'InvalidModificationError')
-              }
-              return origP2Replace(n2)
-            }
+            s3.addStream(s3Stream, { to: p3.id })
           }
           return res
         }
@@ -3599,42 +3780,67 @@ test('real browser WebRTC: removeStream() before ready detaches immediately (bro
         } catch (err) {
           replaceErrorName = err?.name ?? String(err)
         }
+        const labelsOnSettle = openSenderLabels()
 
-        const allFinalSenders = s3T.pcs
-          .filter((pc) => pc.connectionState !== 'closed')
-          .flatMap((pc) =>
-            pc
-              .getSenders()
-              .map((s) =>
-                s.track?.id === s3A.track.id ? 'A' : s.track?.id === s3B.track.id ? 'B' : null
-              )
-              .filter(Boolean)
-          )
-
-        // Verify peer3 decodes 440 Hz (A), NOT 660 Hz (B), after rollback completed
-        await new Promise((r) => setTimeout(r, 450))
-        let peer3DecodedAfterRollback = { signal: 0, maxRms: 0, peakHz: 0 }
+        // Late attaches run asynchronously on each link's queue: poll until peer2 was dropped
+        // with media-error and peer3 carries the new track.
         await waitFor(
-          async () => {
-            peer3DecodedAfterRollback = await probe3.measure(200)
-            if (peer3DecodedAfterRollback.signal <= 0.02) return false
-            return (
-              !requireAudioPitch ||
-              (peer3DecodedAfterRollback.peakHz >= 380 && peer3DecodedAfterRollback.peakHz <= 500)
-            )
-          },
+          () =>
+            s3Errors.includes('media-error') &&
+            (p2Pc.connectionState === 'closed' || p2Pc.signalingState === 'closed') &&
+            p3Pc.getSenders().some((s) => s.track === s3B.track),
           15_000,
           () =>
-            `Scenario 3 peer3 decoding 440 Hz (A) after rollback, last=${JSON.stringify(peer3DecodedAfterRollback)}`
+            `Scenario 3 peer2 dropped and peer3 attached, errors=${JSON.stringify(s3Errors)} p2=${p2Pc.connectionState}`
         )
+        const labelsAfterLateAttach = openSenderLabels()
+        const p1SenderTrack = labelS3(p1Sender.track?.id)
+        const p3SenderTracks = p3Pc
+          .getSenders()
+          .map((s) => labelS3(s.track?.id))
+          .filter(Boolean)
+
+        // Verify peer3 decodes 660 Hz (B), never 440 Hz (A)
+        await new Promise((r) => setTimeout(r, 450))
+        let peer3Decoded = { signal: 0, maxRms: 0, peakHz: 0 }
+        await waitFor(
+          async () => {
+            peer3Decoded = await probe3.measure(200)
+            if (peer3Decoded.signal <= 0.02) return false
+            return !requireAudioPitch || (peer3Decoded.peakHz >= 590 && peer3Decoded.peakHz <= 730)
+          },
+          15_000,
+          () => `Scenario 3 peer3 decoding 660 Hz (B), last=${JSON.stringify(peer3Decoded)}`
+        )
+
+        // peer2 is retried and its fresh link carries only B
+        await waitFor(
+          () => {
+            const fresh = senderPcFor(p2T)
+            return (
+              s3.peers.includes(p2.id) &&
+              fresh !== null &&
+              fresh !== p2Pc &&
+              fresh.getSenders().some((s) => s.track === s3B.track)
+            )
+          },
+          25_000,
+          'Scenario 3 peer2 reconnects with B'
+        )
+        const labelsAfterRetry = openSenderLabels()
 
         scenario3 = {
           replaceErrorName,
-          localStreamTracks: s3Stream
-            .getTracks()
-            .map((t) => (t.id === s3A.track.id ? 'A' : t.id === s3B.track.id ? 'B' : t.id)),
-          allFinalSenders,
-          peer3DecodedAfterRollback
+          localStreamTracks: s3Stream.getTracks().map((t) => labelS3(t.id) ?? t.id),
+          labelsOnSettle,
+          labelsAfterLateAttach,
+          labelsAfterRetry,
+          p1SenderTrack,
+          p3SenderTracks,
+          p2AddAttempts,
+          p2Dropped: s3Leaves.includes(p2.id),
+          p1OrP3Dropped: s3Leaves.includes(p1.id) || s3Leaves.includes(p3.id),
+          peer3Decoded
         }
       } finally {
         s3.leave()
@@ -3687,7 +3893,8 @@ test('real browser WebRTC: removeStream() before ready detaches immediately (bro
   for (const s1 of [result.scenario1Broadcast, result.scenario1Targeted]) {
     expect(s1.peersBeforeRemove).toBe(0)
     expect(s1.peersWhileHandshakeDelayed).toBe(0)
-    expect(s1.senderTracksImmediatelyAfterRemove).not.toContain(s1.removedTrackId)
+    expect(s1.peersWhenRemoveConverged).toBe(0)
+    expect(s1.senderTracksAfterRemoveConverged).not.toContain(s1.removedTrackId)
     expect(s1.decodedWhilePreReady.signal).toBeLessThan(0.01)
   }
   expect(result.scenario1Broadcast.positiveDecoded.signal).toBeGreaterThan(0.02)
@@ -3704,30 +3911,46 @@ test('real browser WebRTC: removeStream() before ready detaches immediately (bro
     expect(result.scenario2.decodedAfterPlainReadd.peakHz).toBeLessThanOrEqual(500)
   }
   expect(result.scenario2.replaceStatus).toBe('fulfilled')
-  expect(result.scenario2.replaceReaddEvents.map((e) => [e.type, e.tag])).toEqual([
-    ['end', 'voice'],
-    ['start', 'voice']
-  ])
-  expect(result.scenario2.localStreamTracks).toEqual(['B'])
-  expect(result.scenario2.activeSenderTrackLabels).toEqual(['B'])
+  // A same-tick remove+re-add is coalesced by convergence; any public events that do fire must be
+  // well-formed end/start pairs with the stream's tag.
+  const readdEvents = result.scenario2.replaceReaddEvents.map((e) => [e.type, e.tag])
+  expect(readdEvents.length % 2).toBe(0)
+  for (let i = 0; i < readdEvents.length; i += 2) {
+    expect(readdEvents.slice(i, i + 2)).toEqual([
+      ['end', 'voice'],
+      ['start', 'voice']
+    ])
+  }
+  // Caller's MediaStream is never mutated; the re-added snapshot (A) wins; one source only.
+  expect(result.scenario2.localStreamTracks).toEqual(['A'])
+  expect(result.scenario2.activeSenderTrackLabels).toEqual(['A'])
+  expect(result.scenario2.senderPcOpen).toBe(true)
   expect(result.scenario2.activeAppStreams).toBe(1)
   expect(result.scenario2.activeAppTracks).toBe(1)
   expect(result.scenario2.decodedAfter.signal).toBeGreaterThan(0.02)
   if (requireAudioPitch) {
     expect(result.scenario2.decodedAfter.maxRms).toBeGreaterThan(0.02)
-    expect(result.scenario2.decodedAfter.peakHz).toBeGreaterThanOrEqual(590)
-    expect(result.scenario2.decodedAfter.peakHz).toBeLessThanOrEqual(730)
+    expect(result.scenario2.decodedAfter.peakHz).toBeGreaterThanOrEqual(380)
+    expect(result.scenario2.decodedAfter.peakHz).toBeLessThanOrEqual(500)
   }
 
-  // Scenario 3 assertions (3-peer late attach during failing Pass 2 rolls back ALL 3 senders to A)
-  expect(result.scenario3.replaceErrorName).toBe('InvalidModificationError')
+  // Scenario 3 assertions (3-peer late attach during replace: only B is ever sent after settle,
+  // failing peer2 link dropped with media-error and retried; healthy links untouched)
+  expect(result.scenario3.replaceErrorName).toBe(null)
   expect(result.scenario3.localStreamTracks).toEqual(['A'])
-  expect(result.scenario3.allFinalSenders).toEqual(['A', 'A', 'A'])
-  expect(result.scenario3.peer3DecodedAfterRollback.signal).toBeGreaterThan(0.02)
+  expect(result.scenario3.labelsOnSettle).not.toContain('A')
+  expect(result.scenario3.labelsAfterLateAttach).toEqual(['B', 'B'])
+  expect(result.scenario3.labelsAfterRetry).toEqual(['B', 'B', 'B'])
+  expect(result.scenario3.p1SenderTrack).toBe('B')
+  expect(result.scenario3.p3SenderTracks).toEqual(['B'])
+  expect(result.scenario3.p2AddAttempts).toBeGreaterThan(0)
+  expect(result.scenario3.p2Dropped).toBe(true)
+  expect(result.scenario3.p1OrP3Dropped).toBe(false)
+  expect(result.scenario3.peer3Decoded.signal).toBeGreaterThan(0.02)
   if (requireAudioPitch) {
-    expect(result.scenario3.peer3DecodedAfterRollback.maxRms).toBeGreaterThan(0.02)
-    expect(result.scenario3.peer3DecodedAfterRollback.peakHz).toBeGreaterThanOrEqual(380)
-    expect(result.scenario3.peer3DecodedAfterRollback.peakHz).toBeLessThanOrEqual(500)
+    expect(result.scenario3.peer3Decoded.maxRms).toBeGreaterThan(0.02)
+    expect(result.scenario3.peer3Decoded.peakHz).toBeGreaterThanOrEqual(590)
+    expect(result.scenario3.peer3Decoded.peakHz).toBeLessThanOrEqual(730)
   }
 
   // Scenario 4 assertions (invalid track argument leaves local MediaStream intact)
@@ -3897,6 +4120,7 @@ test('real browser WebRTC: createVoice() in onPeerJoin respects 0-RTT stream tag
     const tagTone = makeToneTrack(440)
     const tagStream = new MediaStream([tagTone.track])
     let p2 = null
+    let p3 = null
     let part2
     try {
       await waitFor(() => s2.peers.includes(p1.id) && p1.peers.includes(s2.id), 15_000, 'Part 2 p1')
@@ -3939,12 +4163,32 @@ test('real browser WebRTC: createVoice() in onPeerJoin respects 0-RTT stream tag
       s2.removeStream(tagStream)
       s2.removeStream(tagStream, { to: p1.id })
       s2.addStream(tagStream, { tag: 'screen' })
+      let screenPropagated = true
+      try {
+        await waitFor(
+          () =>
+            p1Events.some(([t, , tag]) => t === 'start' && tag === 'screen') &&
+            p2Events.some(([t, , tag]) => t === 'start' && tag === 'screen'),
+          15_000,
+          'Part 2 both peers receive screen after full remove+readd'
+        )
+      } catch {
+        screenPropagated = false
+      }
+
+      // A late joiner after the re-publish must see the same active tag as existing recipients.
+      p3 = Meshpost.joinRoom('consistent-tag-room', {
+        appId: 'tag-cons',
+        password: sec2,
+        signaling: bus2(),
+        rtcConfig: { iceServers: [] }
+      })
+      const p3Events = []
+      p3.onPeerStream((_p, st, m) => p3Events.push(['start', st.id, m.tag ?? null]))
       await waitFor(
-        () =>
-          p1Events.some(([t, , tag]) => t === 'start' && tag === 'screen') &&
-          p2Events.some(([t, , tag]) => t === 'start' && tag === 'screen'),
+        () => s2.peers.includes(p3.id) && p3.peers.includes(s2.id) && p3Events.length >= 1,
         15_000,
-        'Part 2 both peers receive screen after full remove+readd'
+        'Part 2 late joiner p3 receives stream'
       )
 
       part2 = {
@@ -3952,10 +4196,15 @@ test('real browser WebRTC: createVoice() in onPeerJoin respects 0-RTT stream tag
         p2EventsWhileBroadcastAbsent,
         p1TagWhileVoice,
         p2TagWhileVoice,
+        screenPropagated,
+        p1Events: [...p1Events],
+        p2Events: [...p2Events],
         p1LastEvent: p1Events[p1Events.length - 1],
-        p2LastEvent: p2Events[p2Events.length - 1]
+        p2LastEvent: p2Events[p2Events.length - 1],
+        p3LastEvent: p3Events[p3Events.length - 1]
       }
     } finally {
+      p3?.leave()
       p2?.leave()
       s2.leave()
       p1.leave()
@@ -4020,6 +4269,10 @@ test('real browser WebRTC: createVoice() in onPeerJoin respects 0-RTT stream tag
       // 3a: Valid cross-realm track from same-origin iframe MUST succeed
       await rA.replaceStreamTrack(crossStream, parentTone.track, iframeTrack)
       const streamAfterIframe = crossStream.getTracks().map((t) => t.id)
+      const openSenderTrackIdsAfterIframe = s3Tpcs
+        .filter((pc) => pc.connectionState !== 'closed')
+        .flatMap((pc) => pc.getSenders().map((s) => s.track?.id ?? null))
+        .filter(Boolean)
       const senderHasIframeTrack = s3Tpcs.some((pc) =>
         pc.getSenders().some((s) => s.track === iframeTrack)
       )
@@ -4032,14 +4285,20 @@ test('real browser WebRTC: createVoice() in onPeerJoin respects 0-RTT stream tag
         plainObjErrName = err?.name ?? String(err)
       }
       const streamAfterInvalid = crossStream.getTracks().map((t) => t.id)
+      const senderStillHasIframeTrack = s3Tpcs.some((pc) =>
+        pc.getSenders().some((s) => s.track === iframeTrack)
+      )
 
       part3 = {
         isCrossRealm,
+        parentTrackId: parentTone.track.id,
         iframeTrackId: iframeTrack.id,
         streamAfterIframe,
+        openSenderTrackIdsAfterIframe,
         senderHasIframeTrack,
         plainObjErrName,
-        streamAfterInvalid
+        streamAfterInvalid,
+        senderStillHasIframeTrack
       }
     } finally {
       rA.leave()
@@ -4073,15 +4332,22 @@ test('real browser WebRTC: createVoice() in onPeerJoin respects 0-RTT stream tag
   expect(result.part2.p2EventsWhileBroadcastAbsent).toEqual([])
   expect(result.part2.p1TagWhileVoice).toBe('voice')
   expect(result.part2.p2TagWhileVoice).toBe('voice')
-  expect(result.part2.p1LastEvent[0]).toBe('start')
-  expect(result.part2.p1LastEvent[2]).toBe('screen')
-  expect(result.part2.p2LastEvent[0]).toBe('start')
-  expect(result.part2.p2LastEvent[2]).toBe('screen')
+  // Soft so Part 3 is still checked if tag propagation regresses.
+  expect.soft(result.part2.screenPropagated, JSON.stringify(result.part2)).toBe(true)
+  expect.soft(result.part2.p1LastEvent[0]).toBe('start')
+  expect.soft(result.part2.p1LastEvent[2]).toBe('screen')
+  expect.soft(result.part2.p2LastEvent[0]).toBe('start')
+  expect.soft(result.part2.p2LastEvent[2]).toBe('screen')
+  expect.soft(result.part2.p3LastEvent[2]).toBe('screen')
 
-  // Part 3 assertions: cross-realm iframe MediaStreamTrack accepted; plain object rejected without corrupting stream
+  // Part 3 assertions: cross-realm iframe MediaStreamTrack accepted; plain object rejected without changing the published track
   expect(result.part3.isCrossRealm).toBe(true)
-  expect(result.part3.streamAfterIframe).toEqual([result.part3.iframeTrackId])
+  // Room never mutates the caller's MediaStream; once the call settles the sender carries only the
+  // cross-realm track.
+  expect(result.part3.streamAfterIframe).toEqual([result.part3.parentTrackId])
   expect(result.part3.senderHasIframeTrack).toBe(true)
+  expect(result.part3.openSenderTrackIdsAfterIframe).toEqual([result.part3.iframeTrackId])
   expect(result.part3.plainObjErrName).toBe('TypeError')
-  expect(result.part3.streamAfterInvalid).toEqual([result.part3.iframeTrackId])
+  expect(result.part3.streamAfterInvalid).toEqual([result.part3.parentTrackId])
+  expect(result.part3.senderStillHasIframeTrack).toBe(true)
 })

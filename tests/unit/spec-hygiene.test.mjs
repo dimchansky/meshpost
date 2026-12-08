@@ -13,6 +13,7 @@ import {
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { classifyRfc8122ProbeOutcome } from '../../scripts/test-werift.mjs'
+import { maxAuthFrameBytes, privateRoomKeyPrefix } from '../../dist/limits.js'
 
 const repoRoot = resolve(import.meta.dirname, '..', '..')
 const read = (rel) => readFileSync(resolve(repoRoot, rel), 'utf8')
@@ -26,11 +27,8 @@ describe('release & specification hygiene', () => {
     assert.equal(lock.packages?.['']?.version, pkg.version)
   })
 
-  it('keeps docs/behavior.md auth frame size aligned with src/peer-link.ts', () => {
-    const peerLink = read('src/peer-link.ts')
-    const match = peerLink.match(/const maxAuthFrameBytes\s*=\s*(\d+)/)
-    assert.ok(match, 'maxAuthFrameBytes constant must exist in src/peer-link.ts')
-    const limit = match[1]
+  it('keeps docs/behavior.md auth frame size aligned with the implementation', () => {
+    const limit = String(maxAuthFrameBytes)
     const behavior = read('docs/behavior.md')
     assert.match(
       behavior,
@@ -61,11 +59,12 @@ describe('release & specification hygiene', () => {
     )
   })
 
-  it('keeps examples/ws-worker/README.md prefix aligned with src/ws.ts', () => {
-    const wsSrc = read('src/ws.ts')
-    assert.match(wsSrc, /'p2_'/, 'src/ws.ts should use p2_ prefix for privateTopic')
+  it('keeps examples/ws-worker/README.md prefix aligned with the implementation', () => {
     const wsReadme = read('examples/ws-worker/README.md')
-    assert.match(wsReadme, /'p2_'/, 'examples/ws-worker/README.md must document p2_ prefix')
+    assert.ok(
+      wsReadme.includes(`'${privateRoomKeyPrefix}'`),
+      `examples/ws-worker/README.md must document the ${privateRoomKeyPrefix} prefix`
+    )
     assert.equal(wsReadme.includes("'p_' + privateId"), false)
   })
 })

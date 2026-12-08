@@ -3170,7 +3170,7 @@ test('v0.3 withLocalTabs and fetchTurnCredentials: offline local-tab connect, pr
   ])
 })
 
-test('v0.3 createVoice: late-mount hydration, 4-stream cap, coalesced getUserMedia, micEpoch stopMic race, 6-path audioSession restore, and room.leave auto-close', async ({
+test('v0.3 createVoice: late-mount hydration, 4-stream cap, coalesced getUserMedia, stopMic cancellation race, 6-path audioSession restore, and room.leave auto-close', async ({
   context
 }) => {
   const [a, b] = await Promise.all([
@@ -3211,7 +3211,7 @@ test('v0.3 createVoice: late-mount hydration, 4-stream cap, coalesced getUserMed
   const aId = await self(a)
   expect(await b.evaluate(() => window.__voice.remotePeers)).toEqual([aId])
 
-  // 2. Coalesced toggleMic/startMic, micEpoch cancellation on stopMic(), and 6-path navigator.audioSession save/restore
+  // 2. Coalesced toggleMic/startMic, getUserMedia cancellation on stopMic(), and 6-path navigator.audioSession save/restore
   const micAudit = await b.evaluate(async () => {
     const voice = window.__voice
     const fakeSession = { type: 'playback' }
@@ -6185,12 +6185,16 @@ test('v0.4.2 Step 1: voice switchDevice clears error, preserves ideal vs exact c
       vIdeal.stopMic()
 
       // 2. Peer volumes reflected immutably & sparsely in VoiceSnapshot and voice.peerVolumes
+      // onChange is delivered asynchronously (coalesced after the change commits).
+      const settleOnChange = () => new Promise((r) => setTimeout(r, 0))
       vIdeal.setPeerVolume('peer-a', 0.4)
+      await settleOnChange()
       const snapAfterVol = idealSnapshots[idealSnapshots.length - 1]
       const volFrozen = Object.isFrozen(snapAfterVol.peerVolumes)
       const volVal = snapAfterVol.peerVolumes['peer-a']
       const getterVal = vIdeal.peerVolumes['peer-a']
       vIdeal.setPeerVolume('peer-a', 1)
+      await settleOnChange()
       const snapAfterReset = idealSnapshots[idealSnapshots.length - 1]
 
       // 3. switchDevice() from 'error' resets micStatus -> 'off' and micError -> null
@@ -6202,7 +6206,7 @@ test('v0.4.2 Step 1: voice switchDevice clears error, preserves ideal vs exact c
       const errAfterSwitch = vIdeal.micError
       const devAfterSwitch = vIdeal.deviceId
 
-      // 4. Acquiring system default -> stopMic -> startMic must keep { ideal }, NOT { exact }
+      // 4. Acquiring system default -> stopMic -> startMic must never escalate to { exact }
       await vIdeal.startMic()
       vIdeal.stopMic()
       await vIdeal.startMic()
@@ -6238,10 +6242,10 @@ test('v0.4.2 Step 1: voice switchDevice clears error, preserves ideal vs exact c
     { ideal: 'usb-ideal' }, // 1. initial ideal preserved
     { exact: 'broken-mic' }, // 3. explicit switchDevice before failed startMic
     null, // 4a. system default after switchDevice(null)
-    { ideal: 'sys-default-1' }, // 4b. stopMic -> startMic preserves ideal (not exact!)
+    null, // 4b. stopMic -> startMic keeps requesting the system default (never exact!)
     { exact: 'usb-2' }, // 5a. explicit live switchDevice('usb-2') uses exact
     null, // 5b. live switchDevice(null) uses system default
-    { ideal: 'sys-default-1' } // 5c. subsequent stopMic -> startMic stays ideal!
+    null // 5c. subsequent stopMic -> startMic stays system default (never exact!)
   ])
   expect(res.volFrozen).toBe(true)
   expect(res.volVal).toBe(0.4)

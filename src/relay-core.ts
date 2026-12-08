@@ -3,7 +3,7 @@ import {
   insecurePasswordMessage,
   maxMidLength,
   openPayload,
-  resolveRoomCrypto,
+  acquireRoomCrypto,
   sealPayload,
   type DerivedSignalingKeys,
   type SignalingCryptoTransport
@@ -206,6 +206,8 @@ export interface RelayEnvelope {
   }) => void
   readonly emitDecryptFailed: () => void
   readonly prune: (now?: number) => void
+  /** Dispose a crypto context this envelope derived for itself (adapter `appId` override). */
+  readonly release: () => void
 }
 
 /** @internal */
@@ -218,7 +220,8 @@ export function createRelayEnvelope(options: {
   const { discovery, transport, transportLabel, appId } = options
   const replayGuard = createReplayGuard()
   const emitError = createErrorThrottle((code, message) => discovery.error?.(code, message))
-  const roomCrypto = resolveRoomCrypto(discovery, appId)
+  const cryptoLease = acquireRoomCrypto(discovery, appId)
+  const roomCrypto = cryptoLease.roomCrypto
   const keysPromise = roomCrypto ? roomCrypto.deriveTransportKeys(transport) : undefined
   let resolvedKey: CryptoKey | undefined
   let msgSeq = 0
@@ -322,6 +325,8 @@ export function createRelayEnvelope(options: {
       return parseAndVerifyMessage(raw, false, now)
     },
     flushBye({ aad, hasReadyTargets, onPlain, onEncrypted, onDoneNoBye }) {
+      // The bye is sealed with the already-derived transport key, so the context can go now.
+      cryptoLease.release()
       const byeJson = buildJson({ type: 'bye' })
       if (!keysPromise) {
         onPlain(byeJson)
@@ -353,7 +358,8 @@ export function createRelayEnvelope(options: {
     emitDecryptFailed,
     prune(now) {
       replayGuard.prune(now)
-    }
+    },
+    release: cryptoLease.release
   }
 }
 

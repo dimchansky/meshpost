@@ -124,7 +124,7 @@
     "check:versions": "node scripts/check-versions.mjs",
     "check:pkg": "npm run check:versions && publint && npm run check:readme",
     "demo": "npm run build && node examples/build.mjs",
-    "test:unit": "node --test tests/unit/*.test.mjs",
+    "test:unit": "node --test --test-timeout=60000 tests/unit/*.test.mjs",
     "test:e2e": "npm run demo && playwright test",
     "test": "npm run demo && npm run test:unit && playwright test",
     "demo:tabs": "npm run demo && node examples/serve.mjs",

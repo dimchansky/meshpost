@@ -301,32 +301,84 @@ export function createRoomCrypto(
   }
 }
 
-const roomCryptoByDiscovery = new WeakMap<Discovery, RoomCrypto>()
+/**
+ * Room-wide crypto context carried on the root `Discovery` under an enumerable symbol key, so that
+ * adapter wrappers which copy the object (`{ ...discovery }`) keep sharing the single PBKDF2 pass
+ * derived by `joinRoom()`.
+ */
+const roomCryptoKey = Symbol('meshpost.roomCrypto')
+
+interface SharedRoomCrypto {
+  /** Facade without `dispose()`: only `joinRoom()` may dispose the shared context. */
+  readonly context: RoomCrypto
+  readonly password: string
+}
+
+type DiscoveryWithCrypto = Discovery & { readonly [roomCryptoKey]?: SharedRoomCrypto }
 
 /** @internal */
 export function attachRoomCrypto(discovery: Discovery, roomCrypto: RoomCrypto): void {
-  roomCryptoByDiscovery.set(discovery, roomCrypto)
+  if (discovery.password === undefined) return
+  const context: RoomCrypto = Object.freeze({
+    appId: roomCrypto.appId,
+    room: roomCrypto.room,
+    isDisposed: roomCrypto.isDisposed,
+    derivePeerAuthKey: () => roomCrypto.derivePeerAuthKey(),
+    deriveTransportKeys: (transport: SignalingCryptoTransport) =>
+      roomCrypto.deriveTransportKeys(transport),
+    deriveManualKey: () => roomCrypto.deriveManualKey(),
+    deriveReclaimScope: () => roomCrypto.deriveReclaimScope(),
+    dispose() {}
+  })
+  const shared: SharedRoomCrypto = Object.freeze({ context, password: discovery.password })
+  defineShared(discovery, shared)
+}
+
+function defineShared(discovery: Discovery, shared: SharedRoomCrypto): void {
+  try {
+    Object.defineProperty(discovery, roomCryptoKey, { value: shared, enumerable: true })
+  } catch {
+    // Frozen/non-extensible wrapper object: its adapters derive a private context instead.
+  }
 }
 
 /** @internal */
 export function propagateRoomCrypto(child: Discovery, parent: Discovery): void {
-  const existing = roomCryptoByDiscovery.get(parent)
-  if (existing) roomCryptoByDiscovery.set(child, existing)
+  const existing = (parent as DiscoveryWithCrypto)[roomCryptoKey]
+  if (existing && !(child as DiscoveryWithCrypto)[roomCryptoKey]) defineShared(child, existing)
 }
 
 /** @internal */
-export function resolveRoomCrypto(
+export interface RoomCryptoLease {
+  readonly roomCrypto: RoomCrypto | undefined
+  /** Dispose the context if this lease created it; the shared room context is left to `joinRoom()`. */
+  release(): void
+}
+
+/**
+ * Reuse the room's shared crypto context, or derive a private one (custom adapters, or an adapter
+ * `appId` override that changes the key-derivation salt) that the caller must `release()` on close.
+ *
+ * @internal
+ */
+export function acquireRoomCrypto(
   discovery: Discovery,
   effectiveAppId?: string,
   insecureMessage = insecurePasswordMessage
-): RoomCrypto | undefined {
-  if (discovery.password === undefined) return undefined
+): RoomCryptoLease {
+  if (discovery.password === undefined) return { roomCrypto: undefined, release() {} }
   const appId = effectiveAppId ?? discovery.appId
-  const existing = roomCryptoByDiscovery.get(discovery)
-  if (existing && existing.appId === appId && existing.room === discovery.room) {
-    return existing
+  const shared = (discovery as DiscoveryWithCrypto)[roomCryptoKey]
+  if (
+    shared &&
+    shared.password === discovery.password &&
+    shared.context.appId === appId &&
+    shared.context.room === discovery.room
+  ) {
+    return { roomCrypto: shared.context, release() {} }
   }
-  return createRoomCrypto(discovery.password, appId, discovery.room, insecureMessage)
+  const owned = createRoomCrypto(discovery.password, appId, discovery.room, insecureMessage)
+  return { roomCrypto: owned, release: () => owned.dispose() }
 }
 
 /**

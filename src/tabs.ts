@@ -203,6 +203,7 @@ export function tabSignaling(options: TabSignalingOptions = {}): Signaling {
         timer = undefined
         const ch = channel
         channel = undefined
+        if (!ch || !useEncryption) envelope.release()
         if (!ch) return
         ch.onmessage = null
         const finishClose = () => {

@@ -1,4 +1,5 @@
 import { signPeerAuthMac, toBase64Url, verifyPeerAuthMac } from './crypto.js'
+import { maxAuthFrameBytes } from './limits.js'
 import {
   decodeCanonicalBase64Url,
   extractUniqueDtlsFingerprint,
@@ -22,6 +23,7 @@ export const maxPacketBytes = 16 * 1024
 
 const bufferLimit = { unreliable: 64 * 1024, reliable: 256 * 1024 }
 const disconnectGrace = 8_000
+const answerTimeoutMs = 15_000
 const trickleBatchMs = 50
 const trickleBatchSize = 16
 /** @internal */
@@ -30,7 +32,6 @@ export const maxTrickleCandidates = 64
 const leaveNotice = 'meshpost/1/leave'
 const authInitPrefix = 'meshpost/2/auth-init:'
 const authProofPrefix = 'meshpost/2/auth-proof:'
-const maxAuthFrameBytes = 256
 const helloPrefix = 'meshpost/1/hello:'
 const maxHelloBytes = 4096
 const rtcControlPrefix = 'meshpost/1/rtc:'
@@ -154,6 +155,8 @@ function parseHelloFrame(
 export interface PeerLinkDropEvent {
   readonly shouldRetry: boolean
   readonly remoteLeave?: boolean
+  /** Dropped because local media could not be converged/negotiated (Room keeps its backoff). */
+  readonly mediaFailure?: boolean
   readonly endedStreams: ReadonlyArray<readonly [MediaStream, PeerStreamMeta]>
   readonly error?: { readonly code: 'ice-failed' | 'auth-failed'; readonly message: string }
 }
@@ -180,7 +183,8 @@ export interface PeerLinkConfig {
     | Promise<{ readonly id: string; readonly secret: string } | null>
     | { readonly id: string; readonly secret: string }
     | null
-  readonly getDesiredStreams: () => ReadonlySet<MediaStream>
+  /** Desired local media for this link: stream handle -> tracks Room wants this link to send. */
+  readonly getDesiredMedia: () => ReadonlyMap<MediaStream, readonly MediaStreamTrack[]>
   readonly getStreamTag: (stream: MediaStream) => string | undefined
   readonly onPublishSdp: (kind: 'offer' | 'answer', sdp: string) => boolean
   readonly onSendIce: (candidates: IceCandidatePayload[]) => void
@@ -208,22 +212,14 @@ export interface PeerLink {
   send(bytes: Uint8Array, delivery: Delivery): SendResult
   sendUnloadLeave(): void
   getStats(): Promise<PeerStats | null>
-  attachStream(stream: MediaStream, renegotiate?: boolean): boolean
-  detachStream(stream: MediaStream, renegotiate?: boolean): boolean
-  rollbackStream(stream: MediaStream): void
-  scheduleRenegotiate(): void
-  reconcileStreams(): void
-  replaceTrack(
-    stream: MediaStream,
-    oldTrack: MediaStreamTrack,
-    newTrack: MediaStreamTrack,
-    options?: { readonly silentError?: boolean }
-  ): Promise<boolean>
-  hasTrack(stream: MediaStream, track: MediaStreamTrack): boolean
-  haltTrack(
-    stream: MediaStream,
-    track: MediaStreamTrack
-  ): { readonly halted: boolean; readonly error?: unknown }
+  /**
+   * Converge RTP senders towards `getDesiredMedia()` on the link's serialized RTC queue.
+   * Resolves once a convergence pass that started after this call has finished, or the link closed.
+   * Before ready only undesired senders are removed or swapped (open rooms); additions and
+   * renegotiation happen on the pass that runs when the link becomes ready.
+   * Never rejects: a link that cannot converge is dropped (`media-error`, retried by Room).
+   */
+  syncMedia(): Promise<void>
   getRemoteStreams(): Array<[MediaStream, PeerStreamMeta]>
   close(options?: {
     readonly flushLeave?: boolean
@@ -250,7 +246,7 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
     peerAuthKeyPromise,
     localReclaimCommitPromise,
     getPendingReclaim,
-    getDesiredStreams,
+    getDesiredMedia,
     getStreamTag,
     onPublishSdp,
     onSendIce,
@@ -338,7 +334,14 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
   let renegotiateQueued = false
   const pendingStreamEnds = new Set<string>()
   const senders = new Map<MediaStream, RTCRtpSender[]>()
-  const uncommittedAttach = new Map<MediaStream, boolean>()
+  let syncWaiters: Array<() => void> = []
+  let syncQueued = false
+  // Senders were added/removed since the last renegotiation (possibly before ready).
+  let senderSetDirty = false
+  // Tag each stream was announced with to this peer; streams re-tagged since are ended first and
+  // re-added only after their stream-end went out (see planSenders).
+  const announcedTags = new Map<MediaStream, string | undefined>()
+  const awaitingStreamEnd = new Set<MediaStream>()
   const remoteStreams = new Map<string, RemoteStreamRecord>()
   const remoteStreamTags = new Map<string, string>()
 
@@ -346,8 +349,11 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
   let gather: Timer | undefined
   let iceFlush: Timer | undefined
   let grace: Timer | undefined
+  let answerWatchdog: Timer | undefined
 
   const clearAllTimers = () => {
+    clearTimeout(answerWatchdog)
+    answerWatchdog = undefined
     clearTimeout(deadline)
     deadline = undefined
     clearTimeout(gather)
@@ -410,84 +416,152 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
     }
   }
 
-  const isSenderStillSending = (sender: RTCRtpSender, track: MediaStreamTrack | null): boolean =>
-    !closed &&
-    track !== null &&
-    (sender.track === track ||
-      (typeof pc.getSenders === 'function' &&
-        pc.getSenders().some((s) => s === sender && s.track === track)))
-
-  const removeSendersOrDrop = (
-    senderList: readonly RTCRtpSender[],
-    dropReason: string
-  ): boolean => {
-    let failed = false
-    for (const sender of senderList) {
-      const priorTrack = sender.track
-      let threw = false
-      try {
-        pc.removeTrack(sender)
-      } catch {
-        threw = true
-      }
-      if (closed) return false
-      if (threw || isSenderStillSending(sender, priorTrack)) {
-        failed = true
-      }
+  const addSender = (stream: MediaStream, track: MediaStreamTrack) => {
+    const sender = pc.addTrack(track, stream)
+    const list = senders.get(stream)
+    if (list) list.push(sender)
+    else {
+      senders.set(stream, [sender])
+      announcedTags.set(stream, getStreamTag(stream))
     }
-    if (failed && !closed) {
-      onMediaError(dropReason)
-      dropInternal({ shouldRetry: true })
-      return false
-    }
-    return !closed
-  }
-
-  const attachStreamInternal = (stream: MediaStream): boolean => {
-    if (closed || (requirePeerAuth && !authVerified) || senders.has(stream)) return false
-    const tracks = stream.getTracks()
-    if (tracks.length === 0) return false
-    const hadPendingEnd = pendingStreamEnds.has(stream.id)
-    const added: RTCRtpSender[] = []
-    try {
-      for (const track of tracks) {
-        added.push(pc.addTrack(track, stream))
-      }
-    } catch (error) {
-      removeSendersOrDrop(
-        added,
-        'Closed peer link after failing to roll back partial media stream attachment'
-      )
-      throw error
-    }
-    senders.set(stream, added)
     pendingStreamEnds.delete(stream.id)
-    uncommittedAttach.set(stream, hadPendingEnd)
+  }
+
+  const removeSender = (stream: MediaStream, sender: RTCRtpSender) => {
+    pc.removeTrack(sender)
+    if (sender.track !== null) {
+      throw new Error('RTCPeerConnection.removeTrack() did not stop the sender')
+    }
+    const list = senders.get(stream)
+    const idx = list ? list.indexOf(sender) : -1
+    if (idx >= 0) list!.splice(idx, 1)
+    if (list && list.length === 0) {
+      senders.delete(stream)
+      announcedTags.delete(stream)
+      pendingStreamEnds.add(stream.id)
+    }
+  }
+
+  // Authentication/binding failures: close the link and let Room retry (reported as 'auth-failed').
+  const failAuth = (message: string) => {
+    dropInternal({ shouldRetry: true, error: { code: 'auth-failed', message } })
+  }
+
+  const failMedia = (message: string) => {
+    if (closed) return
+    onMediaError(message)
+    dropInternal({ shouldRetry: true, mediaFailure: true })
+  }
+
+  interface SenderPlan {
+    readonly remove: Array<readonly [MediaStream, RTCRtpSender]>
+    readonly replace: Array<readonly [RTCRtpSender, MediaStreamTrack]>
+    readonly add: Array<readonly [MediaStream, MediaStreamTrack]>
+  }
+
+  // Pure diff between current senders and the desired snapshot. Same-kind stale/missing pairs
+  // become replaceTrack() swaps (no renegotiation); everything else is removeTrack()/addTrack().
+  const planSenders = (
+    desired: ReadonlyMap<MediaStream, readonly MediaStreamTrack[]>
+  ): SenderPlan => {
+    const plan: SenderPlan = { remove: [], replace: [], add: [] }
+    for (const [stream, list] of senders) {
+      if (desired.has(stream)) continue
+      for (const sender of list) plan.remove.push([stream, sender])
+    }
+    for (const [stream, tracks] of desired) {
+      const list = senders.get(stream) ?? []
+      if (list.length > 0 && announcedTags.get(stream) !== getStreamTag(stream)) {
+        // Re-tagged (removed and re-added with another tag): end the stream for the peer first,
+        // then publish it again under the new tag once that stream-end has been sent.
+        for (const sender of list) plan.remove.push([stream, sender])
+        awaitingStreamEnd.add(stream)
+        continue
+      }
+      if (awaitingStreamEnd.has(stream)) continue
+      const covered = new Set<MediaStreamTrack>()
+      const stale: RTCRtpSender[] = []
+      for (const sender of list) {
+        const track = sender.track
+        if (track && tracks.includes(track) && !covered.has(track)) covered.add(track)
+        else stale.push(sender)
+      }
+      const missing = tracks.filter((t) => !covered.has(t))
+      for (const sender of stale) {
+        const idx = missing.findIndex((t) => t.kind === sender.track?.kind)
+        if (idx >= 0) plan.replace.push([sender, missing.splice(idx, 1)[0]!])
+        else plan.remove.push([stream, sender])
+      }
+      for (const track of missing) plan.add.push([stream, track])
+    }
+    return plan
+  }
+
+  const maxSyncPasses = 8
+
+  const sameDesired = (
+    a: ReadonlyMap<MediaStream, readonly MediaStreamTrack[]>,
+    b: ReadonlyMap<MediaStream, readonly MediaStreamTrack[]>
+  ): boolean => {
+    if (a.size !== b.size) return false
+    for (const [stream, tracks] of a) if (b.get(stream) !== tracks) return false
     return true
   }
 
-  const detachStreamInternal = (stream: MediaStream): boolean => {
-    const added = senders.get(stream)
-    if (!added) return false
-    if (!removeSendersOrDrop(added, 'Closed peer link after failing to detach media stream')) {
-      return false
+  // Idempotent convergence: re-read the desired snapshot after every await so that changes made
+  // meanwhile are picked up; a link that still differs after maxSyncPasses is dropped (I3/I4).
+  // Before ready (open rooms only: the 0-RTT offerer may already carry media) only removals and
+  // same-kind swaps are applied, so nothing undesired keeps flowing; additions wait for ready.
+  const convergeSenders = async () => {
+    let previous: ReadonlyMap<MediaStream, readonly MediaStreamTrack[]> | null = null
+    for (let pass = 0; ; pass++) {
+      if (closed) return
+      const desired = getDesiredMedia()
+      // Only passes that re-plan an unchanged snapshot count toward the limit, so a burst of
+      // legitimate publication changes is never mistaken for a failure to converge.
+      if (previous && !sameDesired(previous, desired)) pass = 0
+      previous = desired
+      const plan = planSenders(desired)
+      if (!ready) plan.add.length = 0
+      if (plan.remove.length === 0 && plan.replace.length === 0 && plan.add.length === 0) break
+      if (pass >= maxSyncPasses) {
+        failMedia('Media senders did not converge')
+        return
+      }
+      for (const [stream, sender] of plan.remove) removeSender(stream, sender)
+      await Promise.all(plan.replace.map(([sender, track]) => sender.replaceTrack(track)))
+      if (closed) return
+      // Adds go last: a track swapped out of one stream may be re-published in another, and a
+      // track can only have one sender per connection, so its old sender must release it first.
+      for (const [stream, track] of plan.add) addSender(stream, track)
+      senderSetDirty ||= plan.remove.length > 0 || plan.add.length > 0
     }
-    uncommittedAttach.delete(stream)
-    senders.delete(stream)
-    pendingStreamEnds.add(stream.id)
-    return true
+    if (ready && (senderSetDirty || pendingStreamEnds.size > 0)) enqueueRenegotiate()
   }
 
-  const rollbackStreamInternal = (stream: MediaStream): void => {
-    const added = senders.get(stream)
-    if (!added) return
-    const hadPendingEnd = uncommittedAttach.get(stream) ?? false
-    if (!removeSendersOrDrop(added, 'Closed peer link after failing to roll back media stream')) {
-      return
-    }
-    uncommittedAttach.delete(stream)
-    senders.delete(stream)
-    if (hadPendingEnd) pendingStreamEnds.add(stream.id)
+  const requestSync = () => {
+    if (closed || syncQueued || (!ready && requirePeerAuth)) return
+    syncQueued = true
+    rtcQueue = rtcQueue.then(async () => {
+      syncQueued = false
+      const waiters = syncWaiters
+      syncWaiters = []
+      try {
+        await convergeSenders()
+      } catch {
+        failMedia('Failed to update media senders')
+      } finally {
+        for (const resolve of waiters) resolve()
+      }
+    })
+  }
+
+  const syncMedia = (): Promise<void> => {
+    // Authenticated links carry no media before ready; the pass run on ready applies the latest state.
+    if (closed || (!ready && requirePeerAuth)) return Promise.resolve()
+    const done = new Promise<void>((resolve) => syncWaiters.push(resolve))
+    requestSync()
+    return done
   }
 
   const readCurrentFingerprints = (): {
@@ -520,7 +594,6 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
   }
 
   const enqueueRenegotiate = () => {
-    uncommittedAttach.clear()
     renegotiateQueued = true
     rtcQueue = rtcQueue.then(async () => {
       if (
@@ -543,30 +616,38 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
           pinnedLocalFp !== null &&
           extractUniqueDtlsFingerprint(pc.localDescription.sdp) !== pinnedLocalFp
         ) {
-          dropInternal({
-            shouldRetry: true,
-            error: {
-              code: 'auth-failed',
-              message: 'Local DTLS fingerprint changed during renegotiation'
-            }
-          })
+          failAuth('Local DTLS fingerprint changed during renegotiation')
           return
         }
         const tags = collectStreamTags()
         if (
-          sendRtcControl({
+          !sendRtcControl({
             kind: 'offer',
             sdp: pc.localDescription.sdp,
             ...(tags ? { tags } : {})
           })
         ) {
-          for (const id of pendingStreamEnds) {
-            sendRtcControl({ kind: 'stream-end', id })
+          // Stuck in have-local-offer would block renegotiation in both directions for good.
+          failMedia('Failed to send media offer')
+          return
+        }
+        clearTimeout(answerWatchdog)
+        answerWatchdog = setTimeout(() => {
+          if (!closed && pc.signalingState === 'have-local-offer') {
+            failMedia('Media offer was not answered')
           }
-          pendingStreamEnds.clear()
+        }, answerTimeoutMs)
+        for (const id of pendingStreamEnds) {
+          sendRtcControl({ kind: 'stream-end', id })
+        }
+        pendingStreamEnds.clear()
+        senderSetDirty = false
+        if (awaitingStreamEnd.size > 0) {
+          awaitingStreamEnd.clear()
+          requestSync()
         }
       } catch {
-        if (!closed) onMediaError('Failed to negotiate media tracks')
+        failMedia('Failed to negotiate media tracks')
       }
     })
   }
@@ -614,13 +695,7 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
       try {
         if (closed || !ready || !authVerified) return
         if (pinnedRemoteFp !== null && extractUniqueDtlsFingerprint(sdp) !== pinnedRemoteFp) {
-          dropInternal({
-            shouldRetry: true,
-            error: {
-              code: 'auth-failed',
-              message: 'Remote DTLS fingerprint changed during renegotiation'
-            }
-          })
+          failAuth('Remote DTLS fingerprint changed during renegotiation')
           return
         }
         if (kind === 'offer') {
@@ -642,13 +717,7 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
               pinnedLocalFp !== null &&
               extractUniqueDtlsFingerprint(pc.localDescription.sdp) !== pinnedLocalFp
             ) {
-              dropInternal({
-                shouldRetry: true,
-                error: {
-                  code: 'auth-failed',
-                  message: 'Local DTLS fingerprint changed during renegotiation'
-                }
-              })
+              failAuth('Local DTLS fingerprint changed during renegotiation')
               return
             }
             const answerTags = collectStreamTags()
@@ -658,7 +727,7 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
               ...(answerTags ? { tags: answerTags } : {})
             })
           } catch {
-            if (!closed) onMediaError('Failed to apply media offer')
+            failMedia('Failed to apply media offer')
           }
           if (!closed && renegotiateQueued) enqueueRenegotiate()
         } else {
@@ -667,18 +736,13 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
             syncRemoteStreamTags(incomingTags)
             await pc.setRemoteDescription({ type: 'answer', sdp })
             if (closed) return
+            clearTimeout(answerWatchdog)
             if (pinnedRemoteFp !== null && !pinOrVerifyCurrentFingerprints()) {
-              dropInternal({
-                shouldRetry: true,
-                error: {
-                  code: 'auth-failed',
-                  message: 'DTLS fingerprint binding changed after media answer'
-                }
-              })
+              failAuth('DTLS fingerprint binding changed after media answer')
               return
             }
           } catch {
-            if (!closed) onMediaError('Failed to apply media answer')
+            failMedia('Failed to apply media answer')
           }
           if (!closed && renegotiateQueued) enqueueRenegotiate()
         }
@@ -719,7 +783,11 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
     remoteStreams.clear()
     remoteStreamTags.clear()
     senders.clear()
-    uncommittedAttach.clear()
+    announcedTags.clear()
+    awaitingStreamEnd.clear()
+    const waiters = syncWaiters
+    syncWaiters = []
+    for (const resolve of waiters) resolve()
     pendingStreamEnds.clear()
     pendingCandidates.length = 0
     early.length = 0
@@ -744,29 +812,6 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
     }
   }
 
-  const reconcileStreams = () => {
-    if (closed || !ready) return
-    const desired = getDesiredStreams()
-    let needsRenegotiate = false
-    for (const stream of desired) {
-      try {
-        if (attachStreamInternal(stream)) {
-          uncommittedAttach.delete(stream)
-          needsRenegotiate = true
-        }
-      } catch {
-        onMediaError('Failed to attach media stream')
-      }
-    }
-    for (const stream of [...senders.keys()]) {
-      if (closed) return
-      if (!desired.has(stream) && detachStreamInternal(stream)) {
-        needsRenegotiate = true
-      }
-    }
-    if (!closed && (needsRenegotiate || pendingStreamEnds.size > 0)) enqueueRenegotiate()
-  }
-
   const tryPromoteReady = () => {
     if (
       closed ||
@@ -780,10 +825,7 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
       return
     }
     if (requirePeerAuth && !pinOrVerifyCurrentFingerprints()) {
-      dropInternal({
-        shouldRetry: true,
-        error: { code: 'auth-failed', message: 'DTLS fingerprint binding changed before ready' }
-      })
+      failAuth('DTLS fingerprint binding changed before ready')
       return
     }
     const reclaimMatch = pendingReclaimMatch
@@ -826,7 +868,7 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
       onPacket(bytes, mode)
     }
     early.length = 0
-    reconcileStreams()
+    requestSync()
   }
 
   const buildHelloFrame = async (): Promise<string> => {
@@ -897,19 +939,13 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
     void (async () => {
       try {
         if (requirePeerAuth && !pinOrVerifyCurrentFingerprints()) {
-          dropInternal({
-            shouldRetry: true,
-            error: { code: 'auth-failed', message: 'DTLS fingerprint binding changed before hello' }
-          })
+          failAuth('DTLS fingerprint binding changed before hello')
           return
         }
         const frame = await buildHelloFrame()
         if (closed) return
         if (requirePeerAuth && !pinOrVerifyCurrentFingerprints()) {
-          dropInternal({
-            shouldRetry: true,
-            error: { code: 'auth-failed', message: 'DTLS fingerprint binding changed before hello' }
-          })
+          failAuth('DTLS fingerprint binding changed before hello')
           return
         }
         if (channels.reliable.readyState !== 'open') {
@@ -948,19 +984,13 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
       try {
         const fps = pinOrVerifyCurrentFingerprints()
         if (!fps || !localNonceBytes || !remoteNonceBytes) {
-          dropInternal({
-            shouldRetry: true,
-            error: { code: 'auth-failed', message: 'Missing unique DTLS fingerprint for peer auth' }
-          })
+          failAuth('Missing unique DTLS fingerprint for peer auth')
           return
         }
         const key = await peerAuthKeyPromise!
         if (closed) return
         if (!pinOrVerifyCurrentFingerprints()) {
-          dropInternal({
-            shouldRetry: true,
-            error: { code: 'auth-failed', message: 'DTLS fingerprint changed during peer auth' }
-          })
+          failAuth('DTLS fingerprint changed during peer auth')
           return
         }
         const mac = await signPeerAuthMac(key, {
@@ -983,10 +1013,7 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
         trySendHello()
       } catch {
         if (!closed) {
-          dropInternal({
-            shouldRetry: true,
-            error: { code: 'auth-failed', message: 'Peer authentication proof failed' }
-          })
+          failAuth('Peer authentication proof failed')
         }
       }
     })()
@@ -1000,20 +1027,14 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
     helloReceived = true
     const parsedRes = parseHelloFrame(data, self, peerId)
     if (!parsedRes.ok) {
-      dropInternal({
-        shouldRetry: true,
-        error: { code: 'auth-failed', message: parsedRes.error }
-      })
+      failAuth(parsedRes.error)
       return
     }
     const { parsed } = parsedRes
     void verifyHello(parsed).then((verified) => {
       if (closed) return
       if (!verified.ok) {
-        dropInternal({
-          shouldRetry: true,
-          error: { code: 'auth-failed', message: verified.error }
-        })
+        failAuth(verified.error)
         return
       }
       if (parsed.initialStreamTags) mergeRemoteStreamTags(parsed.initialStreamTags)
@@ -1027,24 +1048,22 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
 
   // Attach active local streams before initial createOffer() ONLY in open rooms.
   // In password-protected rooms, never attach real media before mutual PeerLink auth completes:
-  // reconcileStreams() attaches desired streams via in-band renegotiation strictly after ready.
+  // the post-ready syncMedia() pass attaches desired media via in-band renegotiation.
+  // A failure here is left for that pass, which converges or drops the link.
   if (!requirePeerAuth && self < peerId) {
-    for (const stream of getDesiredStreams()) {
-      try {
-        if (attachStreamInternal(stream)) uncommittedAttach.delete(stream)
-      } catch {
-        // Rollback already happened inside attachStreamInternal; skip conflicting stream.
+    try {
+      for (const [stream, tracks] of getDesiredMedia()) {
+        for (const track of tracks) addSender(stream, track)
       }
+    } catch {
+      // Converged (or dropped) by the post-ready syncMedia() pass.
     }
   }
 
   pc.ontrack = (event) => {
     if (closed) return
     if (requirePeerAuth && !authVerified) {
-      dropInternal({
-        shouldRetry: true,
-        error: { code: 'auth-failed', message: 'Received media track before peer authentication' }
-      })
+      failAuth('Received media track before peer authentication')
       return
     }
     const stream =
@@ -1156,10 +1175,7 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
       channelsOpen = true
       if (requirePeerAuth) {
         if (!pinOrVerifyCurrentFingerprints()) {
-          dropInternal({
-            shouldRetry: true,
-            error: { code: 'auth-failed', message: 'Missing unique DTLS fingerprint for peer auth' }
-          })
+          failAuth('Missing unique DTLS fingerprint for peer auth')
           return
         }
         try {
@@ -1182,10 +1198,7 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
       }
       if (typeof data === 'string' && delivery === 'reliable' && data.startsWith(authInitPrefix)) {
         if (!requirePeerAuth || authInitReceived || data.length > maxAuthFrameBytes) {
-          dropInternal({
-            shouldRetry: true,
-            error: { code: 'auth-failed', message: 'Unexpected or invalid peer auth challenge' }
-          })
+          failAuth('Unexpected or invalid peer auth challenge')
           return
         }
         let parsed: Record<string, unknown> | null = null
@@ -1201,10 +1214,7 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
         const nonceBytes =
           parsed && parsed.v === 2 ? decodeCanonicalBase64Url(parsed.n, 22, 16) : null
         if (!nonceBytes || parsed!.n === localNonceB64 || !pinOrVerifyCurrentFingerprints()) {
-          dropInternal({
-            shouldRetry: true,
-            error: { code: 'auth-failed', message: 'Invalid peer auth challenge' }
-          })
+          failAuth('Invalid peer auth challenge')
           return
         }
         remoteNonceBytes = nonceBytes
@@ -1219,10 +1229,7 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
           authProofReceived ||
           data.length > maxAuthFrameBytes
         ) {
-          dropInternal({
-            shouldRetry: true,
-            error: { code: 'auth-failed', message: 'Unexpected or invalid peer auth proof' }
-          })
+          failAuth('Unexpected or invalid peer auth proof')
           return
         }
         let parsed: Record<string, unknown> | null = null
@@ -1238,10 +1245,7 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
         const macBytes =
           parsed && parsed.v === 2 ? decodeCanonicalBase64Url(parsed.mac, 43, 32) : null
         if (!macBytes) {
-          dropInternal({
-            shouldRetry: true,
-            error: { code: 'auth-failed', message: 'Invalid peer auth proof format' }
-          })
+          failAuth('Invalid peer auth proof format')
           return
         }
         authProofReceived = true
@@ -1250,10 +1254,7 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
           try {
             const fps = pinOrVerifyCurrentFingerprints()
             if (!fps || !localNonceBytes || !expectedRemoteNonce) {
-              dropInternal({
-                shouldRetry: true,
-                error: { code: 'auth-failed', message: 'DTLS fingerprint binding failed' }
-              })
+              failAuth('DTLS fingerprint binding failed')
               return
             }
             const key = await peerAuthKeyPromise!
@@ -1270,10 +1271,7 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
             })
             if (closed) return
             if (!ok || !pinOrVerifyCurrentFingerprints()) {
-              dropInternal({
-                shouldRetry: true,
-                error: { code: 'auth-failed', message: 'Peer room-secret verification failed' }
-              })
+              failAuth('Peer room-secret verification failed')
               return
             }
             authVerified = true
@@ -1285,10 +1283,7 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
             }
           } catch {
             if (!closed) {
-              dropInternal({
-                shouldRetry: true,
-                error: { code: 'auth-failed', message: 'Peer authentication verification error' }
-              })
+              failAuth('Peer authentication verification error')
             }
           }
         })()
@@ -1297,13 +1292,7 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
       if (typeof data === 'string' && delivery === 'reliable' && data.startsWith(helloPrefix)) {
         if (requirePeerAuth && !authVerified) {
           if (!authProofReceived || pendingHelloRaw !== null || data.length > maxHelloBytes) {
-            dropInternal({
-              shouldRetry: true,
-              error: {
-                code: 'auth-failed',
-                message: 'Peer attempted handshake without room-secret authentication'
-              }
-            })
+            failAuth('Peer attempted handshake without room-secret authentication')
             return
           }
           pendingHelloRaw = data
@@ -1318,10 +1307,7 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
         data.startsWith(rtcControlPrefix)
       ) {
         if (requirePeerAuth && !authVerified) {
-          dropInternal({
-            shouldRetry: true,
-            error: { code: 'auth-failed', message: 'Received media control before authentication' }
-          })
+          failAuth('Received media control before authentication')
           return
         }
         if (ready) handleRtcControl(data)
@@ -1331,10 +1317,7 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
       const isBufferView = ArrayBuffer.isView(data)
       if (!(data instanceof ArrayBuffer) && !isBufferView) return
       if (requirePeerAuth && !authVerified) {
-        dropInternal({
-          shouldRetry: true,
-          error: { code: 'auth-failed', message: 'Received data before peer authentication' }
-        })
+        failAuth('Received data before peer authentication')
         return
       }
       if (data.byteLength > maxPacketBytes) {
@@ -1575,84 +1558,7 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
         return null
       }
     },
-    attachStream(stream, renegotiate = true) {
-      if (requirePeerAuth && !authVerified) return false
-      const added = attachStreamInternal(stream)
-      if (added && renegotiate && ready) {
-        uncommittedAttach.delete(stream)
-        enqueueRenegotiate()
-      }
-      return added
-    },
-    detachStream(stream, renegotiate = true) {
-      const removed = detachStreamInternal(stream)
-      if (removed && renegotiate && ready) enqueueRenegotiate()
-      return removed
-    },
-    rollbackStream: rollbackStreamInternal,
-    scheduleRenegotiate() {
-      if (!closed && ready) enqueueRenegotiate()
-    },
-    reconcileStreams,
-    async replaceTrack(stream, oldTrack, newTrack, options) {
-      const senderList = senders.get(stream)
-      if (closed || (requirePeerAuth && !authVerified) || !senderList) return false
-      const targetSender = senderList.find((s) => s.track === oldTrack)
-      if (!targetSender) return false
-      try {
-        await targetSender.replaceTrack(newTrack)
-        return !closed
-      } catch (error) {
-        if (closed) return false
-        if (!options?.silentError && ready) onMediaError('Failed to replace media track')
-        throw error
-      }
-    },
-    hasTrack(stream, track) {
-      if (closed) return false
-      const senderList = senders.get(stream)
-      return Boolean(senderList?.some((s) => s.track === track))
-    },
-    haltTrack(stream, track) {
-      if (closed) return { halted: true }
-      const senderList = senders.get(stream)
-      if (!senderList) return { halted: true }
-      const idx = senderList.findIndex((s) => s.track === track)
-      if (idx < 0) return { halted: true }
-      const stuckSender = senderList[idx]!
-      let removeError: unknown
-      let removeThrew = false
-      try {
-        pc.removeTrack(stuckSender)
-      } catch (err) {
-        removeThrew = true
-        removeError = err
-      }
-      const stillSending = isSenderStillSending(stuckSender, track)
-      if (removeThrew || stillSending) {
-        const haltError = removeThrew
-          ? removeError
-          : new Error(
-              'RTCPeerConnection.removeTrack() failed to stop unintended track transmission'
-            )
-        if (!closed) {
-          onMediaError('Closed peer link after failing to halt unintended media track')
-          dropInternal({ shouldRetry: true })
-        }
-        return { halted: false, error: haltError }
-      }
-      senderList.splice(idx, 1)
-      if (senderList.length === 0) {
-        senders.delete(stream)
-        uncommittedAttach.delete(stream)
-        pendingStreamEnds.add(stream.id)
-      }
-      if (ready) {
-        enqueueRenegotiate()
-        onMediaError('Failed to roll back media track; halted unintended track transmission')
-      }
-      return { halted: true }
-    },
+    syncMedia,
     getRemoteStreams() {
       if (closed || !ready) return []
       return [...remoteStreams.values()].map((r) => [r.stream, r.meta])

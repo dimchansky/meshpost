@@ -26,7 +26,6 @@ interface RoomInternals {
   isClosed(): boolean
   onClose(fn: () => void): () => void
   getRemoteStreams(): Array<[string, MediaStream, PeerStreamMeta]>
-  isLocalStreamRegistered(stream: MediaStream, to?: string): boolean
 }
 
 const roomInternals = new WeakMap<Room, RoomInternals>()
@@ -68,12 +67,6 @@ export function onRoomClose(room: Room, fn: () => void): () => void {
 /** @internal */
 export function getRoomRemoteStreams(room: Room): Array<[string, MediaStream, PeerStreamMeta]> {
   return roomInternals.get(room)?.getRemoteStreams() ?? []
-}
-
-/** @internal */
-export function isRoomStreamRegistered(room: Room, stream: MediaStream, to?: string): boolean {
-  const internal = roomInternals.get(room)
-  return internal ? internal.isLocalStreamRegistered(stream, to) : true
 }
 
 /** @internal */
@@ -266,11 +259,27 @@ export interface Room {
   ): () => void
   /** Subscribe to structured room and signaling errors. Returns an unsubscribe function. */
   onError(fn: (error: RoomError) => void, options?: ListenOptions): () => void
-  /** Attach a local MediaStream to all connected/future peers (broadcast), or selectively to one peer (`to`), optionally carrying a semantic `tag`. */
+  /**
+   * Publish a local MediaStream to all connected/future peers (broadcast), or selectively to one peer (`to`),
+   * optionally carrying a semantic `tag`. The stream's tracks are snapshotted on the first call (later calls
+   * with another target reuse the snapshot; tracks added to `stream` afterwards are not sent), and `stream`
+   * itself is never mutated. Ignores streams with no tracks. Throws if a track is already published in another
+   * stream, or if the stream is already published with a different `tag`. Peers are updated asynchronously.
+   */
   addStream(stream: MediaStream, toOrOptions?: string | AddStreamOptions): void
-  /** Detach a previously added local MediaStream from broadcast (`to` omitted) or from one peer (`to`). Does not stop local tracks. */
+  /**
+   * Remove the broadcast (`to` omitted) or one targeted (`to`) registration of a published MediaStream.
+   * Peers are updated asynchronously; to cut media instantly, set `track.enabled = false` or call `track.stop()`.
+   * Does not stop local tracks.
+   */
   removeStream(stream: MediaStream, toOrOptions?: string | RemoveStreamOptions): void
-  /** Hot-swap a track inside an already-added local MediaStream via `RTCRtpSender.replaceTrack()` without SDP renegotiation. Does not stop `oldTrack`. */
+  /**
+   * Swap `oldTrack` for `newTrack` in the published snapshot of `stream` (peers use `RTCRtpSender.replaceTrack()`
+   * without SDP renegotiation). Resolves once every link has converged or been dropped (`'media-error'`, retried).
+   * Rejects only if the room is closed, `stream` is not published, `oldTrack` is not in its published snapshot,
+   * an argument is not a track, kinds differ, `newTrack` has ended, or `newTrack` is already published.
+   * `oldTrack === newTrack` is a no-op. Never mutates `stream` (update your own preview) and never stops `oldTrack`.
+   */
   replaceStreamTrack(
     stream: MediaStream,
     oldTrack: MediaStreamTrack,
@@ -296,6 +305,10 @@ const maxPeersDefault = 32
 const maxPendingPeersCap = 32
 const maxAdvertisedOverflow = 256
 const maxRejectedFull = 512
+// A link that fails media within this window after ready, this many times in a row, is treated
+// as failing deterministically: Room keeps growing its retry backoff instead of re-dialing.
+const mediaFlapWindowMs = 10_000
+const mediaFlapThreshold = 3
 type Timer = ReturnType<typeof setTimeout>
 
 interface Peer {
@@ -305,11 +318,45 @@ interface Peer {
   receivedSignal: boolean
   previous: number | null
   failures: number
+  /** `onPeerJoin` fired for the current link; `onPeerLeave` / `onPeerStreamEnd` fire only while set. */
+  joined?: boolean
+  /** When the current link became ready. */
+  readyAt?: number
+  /** Consecutive media-error drops that each happened soon after ready (a deterministic failure). */
+  mediaFailures?: number
+  /** While flapping: until when remote re-dials are ignored (no later than our own retry fires). */
+  mediaBackoffUntil?: number
   iceFailedReported?: boolean
   authFailedReported?: boolean
   earlyIce?: { attempt: number; candidates: IceCandidatePayload[] }
   retry?: Timer
   link?: PeerLink
+}
+
+interface Publication {
+  /** Room-owned snapshot of published tracks (replaced, never mutated in place). */
+  tracks: readonly MediaStreamTrack[]
+  readonly tag: string | undefined
+  broadcast: boolean
+  readonly targets: Set<string>
+}
+
+function isMediaStreamLike(value: unknown): value is MediaStream {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    typeof (value as MediaStream).getTracks === 'function' &&
+    typeof (value as MediaStream).id === 'string'
+  )
+}
+
+function isMediaTrackLike(value: unknown): value is MediaStreamTrack {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    typeof (value as MediaStreamTrack).kind === 'string' &&
+    typeof (value as MediaStreamTrack).id === 'string'
+  )
 }
 
 function parseStreamTarget(
@@ -425,27 +472,35 @@ export function joinRoom(name: string, options: RoomOptions): Room {
     }
   })
 
-  // Room-level desired local streams & tags (link-level SDP/senders live inside PeerLink).
-  const broadcastStreams = new Set<MediaStream>()
-  const peerStreams = new Map<string, Set<MediaStream>>()
-  const localStreamTags = new Map<MediaStream, string>()
-  const streamReplaceQueues = new WeakMap<MediaStream, Promise<void>>()
+  // Room is the single owner of local publications (docs/behavior.md, "Media streams").
+  // Keys are caller MediaStream handles (their ids become remote stream ids); the track lists are
+  // Room-owned snapshots, so callers can never desynchronise them by mutating their MediaStream.
+  // Each ready PeerLink converges its RTP senders towards desiredMediaFor(peerId) on its own queue.
+  const publications = new Map<MediaStream, Publication>()
 
-  const desiredStreamsFor = (peerId: string): Set<MediaStream> => {
-    const set = new Set<MediaStream>(broadcastStreams)
-    const targeted = peerStreams.get(peerId)
-    if (targeted) {
-      for (const s of targeted) set.add(s)
+  const desiredMediaFor = (peerId: string): Map<MediaStream, readonly MediaStreamTrack[]> => {
+    const desired = new Map<MediaStream, readonly MediaStreamTrack[]>()
+    for (const [stream, publication] of publications) {
+      if (publication.broadcast || publication.targets.has(peerId)) {
+        desired.set(stream, publication.tracks)
+      }
     }
-    return set
+    return desired
   }
 
-  const isStreamRegistered = (stream: MediaStream): boolean => {
-    if (broadcastStreams.has(stream)) return true
-    for (const set of peerStreams.values()) {
-      if (set.has(stream)) return true
+  const publishedTrackOwner = (track: MediaStreamTrack): MediaStream | undefined => {
+    for (const [stream, publication] of publications) {
+      if (publication.tracks.includes(track)) return stream
     }
-    return false
+    return undefined
+  }
+
+  const syncLinks = async (): Promise<void> => {
+    const pending: Promise<void>[] = []
+    for (const peer of peers.values()) {
+      if (peer.link) pending.push(peer.link.syncMedia())
+    }
+    await Promise.all(pending)
   }
 
   const extendedGather =
@@ -564,7 +619,9 @@ export function joinRoom(name: string, options: RoomOptions): Room {
     let { readyCount, pendingCount } = countPeers()
     if (readyCount >= maxPeers) return
     for (const id of [...advertisedOverflow]) {
-      if (pendingCount >= maxPendingPeers) break
+      // Promote no more peers than there are free ready slots, so promotion itself cannot
+      // overshoot maxPeers and bounce the losers back with another 'room-full'.
+      if (pendingCount >= maxPendingPeers || readyCount + pendingCount >= maxPeers) break
       advertisedOverflow.delete(id)
       if (id === self || peers.has(id) || reclaim.isSuperseded(id)) continue
       rejectedFull.delete(id)
@@ -594,21 +651,22 @@ export function joinRoom(name: string, options: RoomOptions): Room {
 
   function finishDrop(
     peer: Peer,
-    link: PeerLink,
     endedStreams: ReadonlyArray<readonly [MediaStream, PeerStreamMeta]>,
     wasReady: boolean,
     shouldRetry: boolean,
     error?: PeerLinkDropEvent['error']
   ) {
+    const wasJoined = peer.joined === true
+    peer.joined = false
     if (!peer.advertised) peers.delete(peer.id)
-    for (const [stream, meta] of endedStreams) {
-      peerStreamEndListeners.fire(peer.id, stream, meta)
-    }
-    if (wasReady) {
+    if (wasJoined) {
+      for (const [stream, meta] of endedStreams) {
+        peerStreamEndListeners.fire(peer.id, stream, meta)
+      }
       leaves.fire(peer.id)
-      // A ready peer transitioning back to pending must never push pendingCount above maxPendingPeers.
-      if (!stopped && peer.advertised) enforcePendingQuota(peer.id)
     }
+    // A ready peer transitioning back to pending must never push pendingCount above maxPendingPeers.
+    if (wasReady && !stopped && peer.advertised) enforcePendingQuota(peer.id)
     if (
       !stopped &&
       !wasReady &&
@@ -635,7 +693,6 @@ export function joinRoom(name: string, options: RoomOptions): Room {
         errors.fire({ code: error.code, peerId: peer.id, message: error.message })
       }
     }
-    void link
   }
 
   function drop(peer: Peer, link: PeerLink, flushLeave = false, shouldRetry = true) {
@@ -645,23 +702,30 @@ export function joinRoom(name: string, options: RoomOptions): Room {
     if (link.accepted) peer.previous = link.attempt
     if (peer.earlyIce?.attempt === link.attempt) delete peer.earlyIce
     const endedStreams = link.close({ flushLeave })
-    finishDrop(peer, link, endedStreams, wasReady, shouldRetry)
+    finishDrop(peer, endedStreams, wasReady, shouldRetry)
   }
+
+  const countOtherPendingLinks = (excludeId: string): number => {
+    let count = 0
+    for (const p of peers.values()) {
+      if (p.link && !p.link.ready && p.id !== excludeId) count++
+    }
+    return count
+  }
+
+  // After a media-error drop the local backoff decides when to reconnect: the remote side sees an
+  // ordinary drop and would otherwise re-dial immediately, turning a deterministic media failure
+  // into endless join/leave churn.
+  const isMediaFlapping = (peer: Peer): boolean => (peer.mediaFailures ?? 0) >= mediaFlapThreshold
+
+  const inMediaBackoff = (peer: Peer): boolean =>
+    peer.mediaBackoffUntil !== undefined && Date.now() < peer.mediaBackoffUntil
 
   function negotiate(peer: Peer, attempt: number, remoteOffer?: string) {
     if (stopped || !peer.advertised || !signaling || !peers.has(peer.id)) return
-    let activePendingLinks = 0
-    for (const p of peers.values()) {
-      if (p.link && !p.link.ready && p.id !== peer.id) activePendingLinks++
-    }
-    if (activePendingLinks >= maxPendingPeers) {
+    if (countOtherPendingLinks(peer.id) >= maxPendingPeers) {
       enforcePendingQuota(peer.id)
-      if (!peers.has(peer.id)) return
-      let remainingPendingLinks = 0
-      for (const p of peers.values()) {
-        if (p.link && !p.link.ready && p.id !== peer.id) remainingPendingLinks++
-      }
-      if (remainingPendingLinks >= maxPendingPeers) return
+      if (!peers.has(peer.id) || countOtherPendingLinks(peer.id) >= maxPendingPeers) return
     }
     clearTimeout(peer.retry)
     delete peer.retry
@@ -685,8 +749,8 @@ export function joinRoom(name: string, options: RoomOptions): Room {
         peerAuthKeyPromise,
         localReclaimCommitPromise: reclaim.localCommitPromise,
         getPendingReclaim: reclaim.getPendingReclaim,
-        getDesiredStreams: () => desiredStreamsFor(peer.id),
-        getStreamTag: (stream) => localStreamTags.get(stream),
+        getDesiredMedia: () => desiredMediaFor(peer.id),
+        getStreamTag: (stream) => publications.get(stream)?.tag,
         onPublishSdp(kind, sdp) {
           return Boolean(signaling?.send(peer.id, { kind, attempt, sdp }))
         },
@@ -709,7 +773,17 @@ export function joinRoom(name: string, options: RoomOptions): Room {
         onReady() {
           if (stopped || peer.link !== link) return
           if (countPeers().readyCount > maxPeers) {
-            drop(peer, link!, true, false)
+            // Never joined: close without a leave notice (which would make the remote stop
+            // accepting our signals until its roster changes) and without onPeerLeave, and park
+            // the peer in overflow so it is promoted when a slot frees. Unlike the roster path,
+            // queue even while ready-full: promotion is the only way back for this peer.
+            delete peer.link
+            clearTimeout(peer.retry)
+            delete peer.retry
+            link!.close({ flushLeave: false })
+            peers.delete(peer.id)
+            if (!peer.advertised) return
+            queueOverflow(peer.id)
             if (markRejectedFull(peer.id)) {
               errors.fire({
                 code: 'room-full',
@@ -719,9 +793,12 @@ export function joinRoom(name: string, options: RoomOptions): Room {
             }
             return
           }
-          peer.failures = 0
+          // A link that keeps failing media right after the handshake keeps its backoff growing.
+          if (!isMediaFlapping(peer)) peer.failures = 0
+          peer.readyAt = Date.now()
           peer.iceFailedReported = false
           peer.authFailedReported = false
+          peer.joined = true
           joins.fire(peer.id)
         },
         onDrop(event) {
@@ -731,7 +808,18 @@ export function joinRoom(name: string, options: RoomOptions): Room {
           if (link!.accepted) peer.previous = link!.attempt
           if (peer.earlyIce?.attempt === link!.attempt) delete peer.earlyIce
           if (event.remoteLeave) peer.advertised = false
-          finishDrop(peer, link!, event.endedStreams, wasReady, event.shouldRetry, event.error)
+          if (!event.mediaFailure) peer.mediaFailures = 0
+          else if (wasReady && Date.now() - (peer.readyAt ?? 0) < mediaFlapWindowMs) {
+            peer.mediaFailures = (peer.mediaFailures ?? 0) + 1
+          } else peer.mediaFailures = 1
+          // Ignore the remote's immediate re-dial for (at least) the minimum jittered delay of our
+          // own retry, which then reconnects; the window always expires, so it cannot lock out.
+          delete peer.mediaBackoffUntil
+          if (isMediaFlapping(peer)) {
+            peer.mediaBackoffUntil =
+              Date.now() + 0.75 * Math.min(8000, 350 * 2 ** Math.min(peer.failures, 5))
+          }
+          finishDrop(peer, event.endedStreams, wasReady, event.shouldRetry, event.error)
         },
         onPacket(bytes, delivery) {
           if (!stopped && peer.link === link) packets.fire(peer.id, bytes, delivery)
@@ -818,7 +906,7 @@ export function joinRoom(name: string, options: RoomOptions): Room {
         } else {
           link.resendOfferIfPending()
         }
-      } else {
+      } else if (!inMediaBackoff(peer)) {
         clearTimeout(peer.retry)
         delete peer.retry
         discover(peer)
@@ -826,6 +914,7 @@ export function joinRoom(name: string, options: RoomOptions): Room {
     } else if (signal.kind === 'offer') {
       const baseline = link?.attempt ?? peer.previous ?? 0
       if (self <= id || signal.attempt <= baseline) return
+      if (!link && inMediaBackoff(peer)) return
       // Reject extreme attempt jumps once a baseline exists to prevent attempt-space exhaustion DoS.
       if (baseline > 0 && signal.attempt - baseline > 1024) return
       if (link) drop(peer, link, false, false)
@@ -994,420 +1083,65 @@ export function joinRoom(name: string, options: RoomOptions): Room {
     onPeerStreamEnd: peerStreamEndListeners.add,
     addStream(stream, toOrOptions) {
       if (stopped) throw new Error('Room is closed')
-      if (!stream || typeof stream.getTracks !== 'function')
-        throw new TypeError('Expected a MediaStream')
+      if (!isMediaStreamLike(stream)) throw new TypeError('Expected a MediaStream')
       const { to, tag } = parseStreamTarget(toOrOptions, true)
       if (to === self) return
-      if (stream.getTracks().length === 0) return
-      if (isStreamRegistered(stream)) {
-        const existingTag = localStreamTags.get(stream)
-        if (tag !== undefined && tag !== existingTag) {
+      let publication = publications.get(stream)
+      if (publication) {
+        if (tag !== undefined && tag !== publication.tag) {
           throw new Error(
             'Stream is already published with a different tag; remove all active registrations before changing its tag'
           )
         }
-      }
-
-      const targetLinks: PeerLink[] = []
-      if (to === undefined) {
-        for (const peer of peers.values()) {
-          if (peer.link?.ready) targetLinks.push(peer.link)
-        }
       } else {
-        const link = peers.get(to)?.link
-        if (link?.ready) targetLinks.push(link)
-      }
-
-      const attached: PeerLink[] = []
-      try {
-        for (const link of targetLinks) {
-          if (link.attachStream(stream, false)) {
-            attached.push(link)
+        const tracks = [...new Set(stream.getTracks())]
+        if (tracks.length === 0) return
+        for (const track of tracks) {
+          if (!isMediaTrackLike(track)) throw new TypeError('Expected MediaStreamTrack items')
+          if (publishedTrackOwner(track)) {
+            throw new Error('Track is already published in another stream')
           }
         }
-      } catch (error) {
-        for (const link of attached) {
-          link.rollbackStream(stream)
-        }
-        throw error
+        publication = { tracks, tag, broadcast: false, targets: new Set() }
+        publications.set(stream, publication)
       }
-
-      if (tag !== undefined) localStreamTags.set(stream, tag)
-      if (to === undefined) {
-        broadcastStreams.add(stream)
-      } else {
-        let set = peerStreams.get(to)
-        if (!set) {
-          set = new Set()
-          peerStreams.set(to, set)
-        }
-        set.add(stream)
-      }
-
-      for (const link of attached) {
-        link.scheduleRenegotiate()
-      }
+      if (to === undefined) publication.broadcast = true
+      else publication.targets.add(to)
+      void syncLinks()
     },
     removeStream(stream, toOrOptions) {
-      const { to } = parseStreamTarget(toOrOptions, false)
       if (stopped || !stream) return
+      const { to } = parseStreamTarget(toOrOptions, false)
+      const publication = publications.get(stream)
+      if (!publication) return
       if (to === undefined) {
-        if (!broadcastStreams.delete(stream)) return
-        if (!isStreamRegistered(stream)) localStreamTags.delete(stream)
-        for (const peer of [...peers.values()]) {
-          if (peerStreams.get(peer.id)?.has(stream)) continue
-          peer.link?.detachStream(stream, true)
-        }
+        if (!publication.broadcast) return
+        publication.broadcast = false
+      } else if (!publication.targets.delete(to)) {
         return
       }
-      const set = peerStreams.get(to)
-      if (!set?.delete(stream)) return
-      if (set.size === 0) peerStreams.delete(to)
-      if (!isStreamRegistered(stream)) localStreamTags.delete(stream)
-      if (broadcastStreams.has(stream)) return
-      peers.get(to)?.link?.detachStream(stream, true)
+      if (!publication.broadcast && publication.targets.size === 0) publications.delete(stream)
+      void syncLinks()
     },
-    replaceStreamTrack(stream, oldTrack, newTrack) {
-      if (stopped) return Promise.reject(new Error('Room is closed'))
-      if (!stream || typeof stream.getTracks !== 'function')
-        return Promise.reject(new TypeError('Expected a MediaStream'))
-      if (
-        !oldTrack ||
-        typeof oldTrack.kind !== 'string' ||
-        !newTrack ||
-        typeof newTrack.kind !== 'string' ||
-        oldTrack.kind !== newTrack.kind
-      ) {
-        return Promise.reject(new TypeError('Expected matching-kind MediaStreamTrack instances'))
+    async replaceStreamTrack(stream, oldTrack, newTrack) {
+      if (stopped) throw new Error('Room is closed')
+      if (!isMediaStreamLike(stream)) throw new TypeError('Expected a MediaStream')
+      if (!isMediaTrackLike(oldTrack) || !isMediaTrackLike(newTrack)) {
+        throw new TypeError('Expected MediaStreamTrack arguments')
       }
-      if (!isStreamRegistered(stream)) {
-        return Promise.reject(new Error('Stream is not attached to this room'))
+      const publication = publications.get(stream)
+      if (!publication) throw new Error('Stream is not published')
+      if (!publication.tracks.includes(oldTrack)) {
+        throw new Error('oldTrack is not published in this stream')
       }
-
-      const execute = async (): Promise<void> => {
-        if (stopped) throw new Error('Room is closed')
-        if (!isStreamRegistered(stream)) {
-          throw new Error('Stream is not attached to this room')
-        }
-        const currentTracks = stream.getTracks()
-        if (!currentTracks.includes(oldTrack)) {
-          throw new Error('Track to replace is not present in this stream')
-        }
-        if (oldTrack === newTrack) return
-        if (currentTracks.includes(newTrack)) {
-          throw new Error('Replacement track is already present in this stream')
-        }
-
-        const maxConvergencePasses = 16
-
-        const linksWithTrack = (
-          track: MediaStreamTrack,
-          exclude?: ReadonlySet<PeerLink>
-        ): PeerLink[] => {
-          const out: PeerLink[] = []
-          for (const peer of peers.values()) {
-            const link = peer.link
-            if (link && !exclude?.has(link) && link.hasTrack(stream, track)) {
-              out.push(link)
-            }
-          }
-          return out
-        }
-
-        interface RollbackOutcome {
-          readonly peerFailures: readonly unknown[]
-          readonly localFailures: readonly unknown[]
-          readonly streamDetached: boolean
-        }
-
-        const unregisterAndDetachStream = (): void => {
-          broadcastStreams.delete(stream)
-          for (const [peerId, set] of [...peerStreams.entries()]) {
-            set.delete(stream)
-            if (set.size === 0) peerStreams.delete(peerId)
-          }
-          localStreamTags.delete(stream)
-          for (const peer of [...peers.values()]) {
-            peer.link?.detachStream(stream, true)
-          }
-        }
-
-        const restoreLocalStream = (): {
-          readonly restored: boolean
-          readonly errors: unknown[]
-        } => {
-          const localErrors: unknown[] = []
-          try {
-            if (!stream.getTracks().includes(oldTrack)) {
-              stream.addTrack(oldTrack)
-            }
-          } catch (err) {
-            localErrors.push(err)
-          }
-          try {
-            if (stream.getTracks().includes(newTrack)) {
-              stream.removeTrack(newTrack)
-            }
-          } catch (err) {
-            localErrors.push(err)
-          }
-          let restored = false
-          try {
-            const finalTracks = stream.getTracks()
-            restored = finalTracks.includes(oldTrack) && !finalTracks.includes(newTrack)
-          } catch (err) {
-            localErrors.push(err)
-            restored = false
-          }
-          if (!restored && localErrors.length === 0) {
-            localErrors.push(
-              new Error(
-                'Local MediaStream could not be restored to its pre-replacement track state'
-              )
-            )
-          }
-          return { restored, errors: localErrors }
-        }
-
-        const rollbackAll = async (
-          restoreStream: boolean,
-          precollectedLocalErrors: readonly unknown[] = [],
-          alreadyCheckedRestore?: boolean
-        ): Promise<RollbackOutcome> => {
-          const localFailures: unknown[] = [...precollectedLocalErrors]
-          let streamDetached = false
-
-          // Restore local MediaStream synchronously first so any peer attached during rollback
-          // immediately receives oldTrack instead of newTrack. If local restoration fails or
-          // leaves the stream corrupted (missing oldTrack or still containing newTrack), remove
-          // all broadcast/targeted registrations and detach the stream from all current peers so
-          // late joiners and reconnects can never re-publish the corrupted stream or aborted newTrack.
-          if (restoreStream) {
-            const localOutcome = restoreLocalStream()
-            localFailures.push(...localOutcome.errors)
-            if (!localOutcome.restored) {
-              unregisterAndDetachStream()
-              streamDetached = true
-            }
-          } else if (alreadyCheckedRestore === false) {
-            unregisterAndDetachStream()
-            streamDetached = true
-          }
-
-          if (streamDetached) {
-            return { peerFailures: [], localFailures, streamDetached: true }
-          }
-
-          const peerFailures: unknown[] = []
-          const failedLinks = new Set<PeerLink>()
-          for (let pass = 0; pass < maxConvergencePasses; pass++) {
-            const links = linksWithTrack(newTrack, failedLinks)
-            if (links.length === 0) break
-            const results = await Promise.allSettled(
-              links.map((link) =>
-                link.replaceTrack(stream, newTrack, oldTrack, { silentError: true })
-              )
-            )
-            for (let i = 0; i < results.length; i++) {
-              const res = results[i]!
-              const link = links[i]!
-              if (res.status === 'rejected') {
-                failedLinks.add(link)
-                peerFailures.push(res.reason)
-                const haltRes = link.haltTrack(stream, newTrack)
-                if (haltRes.error !== undefined) {
-                  peerFailures.push(haltRes.error)
-                }
-              }
-            }
-          }
-          const remainingAfterLimit = linksWithTrack(newTrack)
-          if (remainingAfterLimit.length > 0) {
-            peerFailures.push(
-              new Error(
-                'Rollback did not converge within maximum passes; halted remaining unintended track transmission'
-              )
-            )
-            for (const link of remainingAfterLimit) {
-              while (link.hasTrack(stream, newTrack)) {
-                const haltRes = link.haltTrack(stream, newTrack)
-                if (haltRes.error !== undefined) {
-                  peerFailures.push(haltRes.error)
-                }
-                if (!haltRes.halted) break
-              }
-            }
-          }
-          return { peerFailures, localFailures, streamDetached: false }
-        }
-
-        const throwCombined = (failures: readonly unknown[], outcome: RollbackOutcome): never => {
-          const allRollbackErrors = [...outcome.localFailures, ...outcome.peerFailures]
-          if (outcome.streamDetached) {
-            throw new AggregateError(
-              [...failures, ...allRollbackErrors],
-              'Failed to replace media track and could not restore the local MediaStream; all broadcast and targeted registrations for this stream (and its tag) were cleared and detached from all peers — repair the stream and re-publish it with the original addStream() options (e.g. to/tag)'
-            )
-          }
-          if (outcome.peerFailures.length > 0 && outcome.localFailures.length > 0) {
-            throw new AggregateError(
-              [...failures, ...allRollbackErrors],
-              'Failed to replace media track; rollback failed on one or more peers and reported a local MediaStream error (unintended track transmission was halted; stream registration remains active)'
-            )
-          }
-          if (outcome.peerFailures.length > 0) {
-            throw new AggregateError(
-              [...failures, ...outcome.peerFailures],
-              'Failed to replace media track and peer rollback failed on one or more peers; unintended track transmission was halted while the stream registration remains active'
-            )
-          }
-          if (outcome.localFailures.length > 0) {
-            throw new AggregateError(
-              [...failures, ...outcome.localFailures],
-              'Failed to replace media track; active peers rolled back to the original track while local MediaStream cleanup reported an error (stream registration remains active)'
-            )
-          }
-          throw failures.length === 1
-            ? failures[0]
-            : new AggregateError(
-                failures,
-                'Failed to replace media track on multiple peers; rolled back to the original track'
-              )
-        }
-
-        const replaceOnLinks = async (links: readonly PeerLink[]): Promise<unknown[]> => {
-          if (links.length === 0) return []
-          const results = await Promise.allSettled(
-            links.map((link) => link.replaceTrack(stream, oldTrack, newTrack))
-          )
-          const failures: unknown[] = []
-          for (const res of results) {
-            if (res.status === 'rejected') {
-              failures.push(res.reason)
-            }
-          }
-          return failures
-        }
-
-        const initialFailures = await replaceOnLinks(linksWithTrack(oldTrack))
-        if (initialFailures.length > 0) {
-          const outcome = await rollbackAll(false)
-          throwCombined(initialFailures, outcome)
-        }
-
-        if (stopped) {
-          const outcome = await rollbackAll(false)
-          throwCombined([new Error('Room is closed')], outcome)
-        }
-        if (!isStreamRegistered(stream)) {
-          const outcome = await rollbackAll(false)
-          throwCombined([new Error('Stream is not attached to this room')], outcome)
-        }
-
-        // Update local MediaStream only after active peers succeeded. Add newTrack before
-        // removing oldTrack so a TypeError or other failure in addTrack() never leaves stream
-        // empty without oldTrack. If local cleanup fails to restore [oldTrack] without newTrack,
-        // unregister and detach the corrupted stream so it can never re-publish newTrack.
-        let addedNewTrack = false
-        try {
-          if (!stream.getTracks().includes(newTrack)) {
-            stream.addTrack(newTrack)
-            addedNewTrack = true
-          }
-          if (!stream.getTracks().includes(newTrack)) {
-            throw new Error('Local MediaStream.addTrack() did not add the replacement track')
-          }
-          if (stream.getTracks().includes(oldTrack)) {
-            stream.removeTrack(oldTrack)
-          }
-          const updatedTracks = stream.getTracks()
-          if (!updatedTracks.includes(newTrack) || updatedTracks.includes(oldTrack)) {
-            throw new Error('Local MediaStream did not apply the requested track replacement')
-          }
-        } catch (localErr) {
-          const cleanupErrors: unknown[] = []
-          if (addedNewTrack) {
-            try {
-              if (stream.getTracks().includes(newTrack)) {
-                stream.removeTrack(newTrack)
-              }
-            } catch (cleanupErr) {
-              cleanupErrors.push(cleanupErr)
-            }
-          }
-          try {
-            if (!stream.getTracks().includes(oldTrack)) {
-              stream.addTrack(oldTrack)
-            }
-          } catch (cleanupErr) {
-            cleanupErrors.push(cleanupErr)
-          }
-          let restored = false
-          try {
-            const finalTracks = stream.getTracks()
-            restored = finalTracks.includes(oldTrack) && !finalTracks.includes(newTrack)
-          } catch (inspectErr) {
-            cleanupErrors.push(inspectErr)
-            restored = false
-          }
-          if (!restored && cleanupErrors.length === 0) {
-            cleanupErrors.push(
-              new Error(
-                'Local MediaStream could not be restored to its pre-replacement track state'
-              )
-            )
-          }
-          const outcome = await rollbackAll(false, cleanupErrors, restored)
-          throwCombined([localErr], outcome)
-        }
-
-        let converged = false
-        for (let pass = 0; pass < maxConvergencePasses; pass++) {
-          if (stopped) {
-            const outcome = await rollbackAll(true)
-            throwCombined([new Error('Room is closed')], outcome)
-          }
-          if (!isStreamRegistered(stream)) {
-            const outcome = await rollbackAll(true)
-            throwCombined([new Error('Stream is not attached to this room')], outcome)
-          }
-          const remaining = linksWithTrack(oldTrack)
-          if (remaining.length === 0) {
-            converged = true
-            break
-          }
-          const lateFailures = await replaceOnLinks(remaining)
-          if (lateFailures.length > 0) {
-            const outcome = await rollbackAll(true)
-            throwCombined(lateFailures, outcome)
-          }
-        }
-        if (!converged) {
-          const outcome = await rollbackAll(true)
-          throwCombined(
-            [
-              new Error(
-                'Stream track replacement did not converge due to concurrent stream updates'
-              )
-            ],
-            outcome
-          )
-        }
+      if (oldTrack === newTrack) return
+      if (newTrack.kind !== oldTrack.kind) {
+        throw new TypeError('newTrack must have the same kind as oldTrack')
       }
-
-      // Serialize replacements on the same MediaStream so concurrent calls cannot interleave or
-      // silently publish multiple tracks from a stale oldTrack reference.
-      const prev = streamReplaceQueues.get(stream) ?? Promise.resolve()
-      const run = prev.catch(() => {}).then(execute)
-      const tail = run.then(
-        () => undefined,
-        () => undefined
-      )
-      streamReplaceQueues.set(stream, tail)
-      void tail.finally(() => {
-        if (streamReplaceQueues.get(stream) === tail) streamReplaceQueues.delete(stream)
-      })
-      return run
+      if (newTrack.readyState === 'ended') throw new Error('newTrack has already ended')
+      if (publishedTrackOwner(newTrack)) throw new Error('newTrack is already published')
+      publication.tracks = publication.tracks.map((t) => (t === oldTrack ? newTrack : t))
+      await syncLinks()
     },
     async getStats(peerId) {
       if (stopped || peerId === self) return null
@@ -1451,9 +1185,7 @@ export function joinRoom(name: string, options: RoomOptions): Room {
       peers.clear()
       advertisedOverflow.clear()
       rejectedFull.clear()
-      broadcastStreams.clear()
-      peerStreams.clear()
-      localStreamTags.clear()
+      publications.clear()
       if (!wasClosed) status.fire('closed')
       for (const group of [
         joins,
@@ -1492,12 +1224,6 @@ export function joinRoom(name: string, options: RoomOptions): Room {
         }
       }
       return out
-    },
-    isLocalStreamRegistered(stream, to) {
-      if (stopped) return false
-      return to === undefined
-        ? broadcastStreams.has(stream)
-        : (peerStreams.get(to)?.has(stream) ?? false)
     }
   })
 

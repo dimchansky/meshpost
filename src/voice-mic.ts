@@ -1,4 +1,4 @@
-import { isRoomClosed, isRoomStreamRegistered, type Room } from './room.js'
+import { isRoomClosed, type Room } from './room.js'
 import type { MicError, MicStatus, MicStopReason } from './voice.js'
 
 /** @internal */
@@ -137,7 +137,39 @@ export interface LocalMic {
   close(roomClosing: boolean): void
 }
 
-/** @internal */
+interface ActiveMic {
+  /** Stream handle published via `room.addStream()`; LocalMic owns and mutates its track list. */
+  readonly stream: MediaStream
+  readonly track: MediaStreamTrack
+  /** Device request (`intent` shape) this track satisfies. */
+  readonly requestedId: string | null
+  readonly exact: boolean
+  readonly unbind: () => void
+}
+
+const insecureContextError: MicError = Object.freeze({
+  code: 'insecure-context',
+  message: 'Microphone access requires HTTPS or localhost'
+})
+const roomClosedError: MicError = Object.freeze({ code: 'room-closed', message: 'Room is closed' })
+
+function stopStream(stream: MediaStream): void {
+  for (const track of stream.getTracks()) track.stop()
+}
+
+function trackDeviceId(track: MediaStreamTrack): string | null {
+  const id = track.getSettings?.().deviceId
+  return typeof id === 'string' && id.length > 0 ? id : null
+}
+
+/**
+ * Local microphone controller built as a reconciler:
+ * commands only edit `intent`; a single `drive()` loop (one per `generation`) makes `active`
+ * match it. `stopMic()` / `close()` release hardware synchronously and bump `generation`, so any
+ * in-flight loop discards whatever it acquires. Status is a pure projection of this state.
+ *
+ * @internal
+ */
 export function createLocalMic(config: LocalMicConfig): LocalMic {
   const {
     room,
@@ -150,628 +182,416 @@ export function createLocalMic(config: LocalMicConfig): LocalMic {
   } = config
   const audio = config.audio ?? defaultMicAudioAdapter
 
-  let selectedDeviceId = config.initialDeviceId
-  let selectedDeviceExact = config.initialDeviceExact
-  let micStatus: MicStatus = 'off'
-  let micError: MicError | null = null
-  let micStopReason: MicStopReason | null = null
+  const intent = {
+    on: false,
+    muted: false,
+    deviceId: config.initialDeviceId,
+    exact: config.initialDeviceExact
+  }
+  let active: ActiveMic | null = null
+  let error: MicError | null = null
+  let stopReason: MicStopReason | null = null
+  let reportedDeviceId = config.initialDeviceId
+  let loop: Promise<MicStatus> | null = null
+  let generation = 0
+  // Wakes a loop blocked in getUserMedia() when the intent it is acquiring for changes, so a
+  // superseding switchDevice()/stopMic() never waits for a slow or hung permission prompt.
+  let wakeLoop: () => void = () => {}
+  // Acquired tracks not yet active (being handed to the room, possibly already on the wire):
+  // mute applies to them immediately and stopMic()/close() stop them synchronously.
+  const pendingTracks = new Set<MediaStreamTrack>()
   let closed = false
-
-  let localStream: MediaStream | null = null
-  let localTrackCleanups: Array<() => void> = []
-  const pendingSwapTracks = new Set<MediaStreamTrack>()
-  let micEpoch = 0
-  let switchEpoch = 0
-  let inFlightSwitches = 0
-  let desiredMuted = false
-  let inFlightMic: Promise<MicStatus> | null = null
-  let swapQueue: Promise<void> = Promise.resolve()
 
   let audioSessionSwitched = false
   let prevAudioSessionType: string | null = null
 
-  const buildConstraints = (deviceOverride: string | null, exact: boolean) =>
-    buildAudioConstraints(baseConstraints, deviceOverride, exact)
+  const status = (): MicStatus => {
+    if (closed) return 'off'
+    if (active) return intent.muted ? 'muted' : 'live'
+    if (intent.on && loop) return 'requesting'
+    return error ? 'error' : 'off'
+  }
+
+  const deviceChangePending = (): boolean =>
+    active !== null && (active.requestedId !== intent.deviceId || active.exact !== intent.exact)
 
   function restoreAudioSession(): void {
     if (!audioSessionSwitched) return
     audioSessionSwitched = false
     const prev = prevAudioSessionType
     prevAudioSessionType = null
-    if (prev === null) return
     const session = audio.getAudioSession()
-    if (session && session.type === 'play-and-record') {
+    if (prev !== null && session && session.type === 'play-and-record') {
       try {
         session.type = prev
       } catch {
-        // Ignore restricted audioSession writes.
+        // Restricted audioSession writes are not fatal.
       }
     }
   }
 
   function switchAudioSessionForMic(): void {
     const session = audio.getAudioSession()
-    if (!session || session.type === 'play-and-record') return
+    if (audioSessionSwitched || !session || session.type === 'play-and-record') return
     const prev = session.type
     try {
       session.type = 'play-and-record'
-      if (session.type === 'play-and-record') {
-        audioSessionSwitched = true
-        prevAudioSessionType = prev
-      }
     } catch {
-      // Ignore unsupported audioSession writes.
-    }
-  }
-
-  function teardownLocalStream(
-    detachFromRoom: boolean,
-    reason: MicStopReason | null = null
-  ): boolean {
-    const hadActiveOrPending = Boolean(localStream) || micStatus !== 'off'
-    let changed = false
-    for (const cleanup of localTrackCleanups) cleanup()
-    localTrackCleanups = []
-    for (const track of pendingSwapTracks) {
-      track.enabled = false
-      track.stop()
-    }
-    pendingSwapTracks.clear()
-
-    if (localStream) {
-      const stream = localStream
-      localStream = null
-      if (detachFromRoom && !isRoomClosed(room)) {
-        try {
-          room.removeStream(stream, targetPeer)
-        } catch {
-          // Ignore if room closed concurrently.
-        }
-      }
-      try {
-        for (const track of stream.getTracks()) track.stop()
-      } catch {
-        // Ignore broken custom MediaStream.getTracks() during teardown.
-      }
-      changed = true
-    }
-    if (micStatus !== 'off') {
-      micStatus = 'off'
-      changed = true
-    }
-    if (micError !== null) {
-      micError = null
-      changed = true
-    }
-    if (reason !== null && hadActiveOrPending && micStopReason !== reason) {
-      micStopReason = reason
-      changed = true
-    }
-    if (reason === 'stopped') {
-      desiredMuted = false
-    }
-    onLocalStream(null, { isLive: false })
-    restoreAudioSession()
-    return changed
-  }
-
-  function bindLocalTrackEnded(stream: MediaStream): void {
-    for (const cleanup of localTrackCleanups) cleanup()
-    localTrackCleanups = []
-    for (const track of pendingSwapTracks) {
-      track.enabled = false
-      track.stop()
-    }
-    pendingSwapTracks.clear()
-    const onTrackEnded = () => {
-      if (closed || localStream !== stream) return
-      const changed = teardownLocalStream(true, 'ended')
-      if (changed) onChange()
-    }
-    for (const track of stream.getAudioTracks()) {
-      track.addEventListener('ended', onTrackEnded, { once: true })
-      localTrackCleanups.push(() => track.removeEventListener('ended', onTrackEnded))
-    }
-  }
-
-  function failMic(error: MicError): MicStatus {
-    restoreAudioSession()
-    micStatus = 'error'
-    micError = error
-    micStopReason = null
-    onChange()
-    return closed ? 'off' : micStatus
-  }
-
-  function applySoftMute(muted: boolean): void {
-    if (closed) return
-    const next = Boolean(muted)
-    if (!localStream) {
-      if (inFlightSwitches > 0) {
-        desiredMuted = next
-      }
       return
     }
-    desiredMuted = next
-    const nextStatus: MicStatus = next ? 'muted' : 'live'
-    if (micStatus === nextStatus) return
-    for (const track of localStream.getAudioTracks()) {
-      track.enabled = !next
+    if (session.type === 'play-and-record') {
+      audioSessionSwitched = true
+      prevAudioSessionType = prev
     }
-    for (const track of pendingSwapTracks) {
-      track.enabled = !next
+  }
+
+  function stopPendingTracks(): void {
+    for (const track of pendingTracks) {
+      track.enabled = false
+      track.stop()
     }
-    micStatus = nextStatus
-    micError = null
-    onLocalStream(localStream, { isLive: !next })
+    pendingTracks.clear()
+  }
+
+  /** Unpublish (unless the room is going away) and stop the active track. */
+  function releaseActive(detachFromRoom: boolean): void {
+    const current = active
+    if (!current) return
+    active = null
+    current.unbind()
+    if (detachFromRoom && !isRoomClosed(room)) room.removeStream(current.stream, targetPeer)
+    stopStream(current.stream)
+    current.track.stop()
+    onLocalStream(null, { isLive: false })
+  }
+
+  function setActive(
+    next: Omit<ActiveMic, 'unbind'>,
+    resolvedId: string | null,
+    firstPublish: boolean
+  ) {
+    const onEnded = () => handleTrackEnded(next.track)
+    next.track.addEventListener('ended', onEnded, { once: true })
+    active = {
+      ...next,
+      unbind: () => next.track.removeEventListener('ended', onEnded)
+    }
+    reportedDeviceId = next.requestedId ?? resolvedId
+    error = null
+    stopReason = null
+    onLocalStream(next.stream, {
+      isLive: !intent.muted,
+      rebindAnalyser: true,
+      ...(firstPublish ? { unlock: true } : {})
+    })
+    // The track may have ended while the room was publishing it; 'ended' will not fire again.
+    if (next.track.readyState === 'ended') handleTrackEnded(next.track)
+  }
+
+  function handleTrackEnded(track: MediaStreamTrack): void {
+    if (closed || active?.track !== track) return
+    const switching = deviceChangePending() && loop !== null
+    releaseActive(true)
+    if (!switching) {
+      intent.on = false
+      stopReason = 'ended'
+      restoreAudioSession()
+    }
     onChange()
   }
 
-  function acquireMic(): Promise<MicStatus> {
-    if (closed) return Promise.resolve('off')
-    if (inFlightMic) return inFlightMic
-
+  async function requestStream(
+    requestedId: string | null,
+    exact: boolean,
+    initial: boolean
+  ): Promise<{ readonly stream: MediaStream; readonly fellBack: boolean }> {
     const getUserMedia = audio.getUserMedia
-    if (!getUserMedia) {
-      return Promise.resolve(
-        failMic(
-          Object.freeze({
-            code: 'insecure-context',
-            message: 'Microphone access requires HTTPS or localhost'
-          })
-        )
-      )
-    }
-
-    const epoch = ++micEpoch
-    desiredMuted = false
-    const requestedDeviceId = selectedDeviceId
-    const requestedDeviceExact = selectedDeviceExact
-    micStatus = 'requesting'
-    micError = null
-    micStopReason = null
-    switchAudioSessionForMic()
-
-    let initialGum: Promise<MediaStream>
+    if (!getUserMedia) throw insecureContextError
     try {
-      initialGum = Promise.resolve(
-        getUserMedia({
-          audio: buildConstraints(requestedDeviceId, requestedDeviceExact)
-        })
-      )
+      const stream = await getUserMedia({
+        audio: buildAudioConstraints(baseConstraints, requestedId, exact)
+      })
+      return { stream, fellBack: false }
     } catch (err) {
-      initialGum = Promise.reject(err)
+      const canFallBack =
+        initial &&
+        fallbackToDefaultOnNotFound &&
+        requestedId !== null &&
+        classifyMicError(err).code === 'not-found'
+      if (!canFallBack) throw err
+      const stream = await getUserMedia({
+        audio: buildAudioConstraints(baseConstraints, null, false)
+      })
+      return { stream, fellBack: true }
     }
+  }
 
-    let promise!: Promise<MicStatus>
-    const clearInFlight = () => {
-      if (inFlightMic === promise) inFlightMic = null
-    }
-
-    promise = (async (): Promise<MicStatus> => {
-      let stream: MediaStream
-      let fellBackToDefault = false
+  /** Swap the active track (or publish fresh). Returns false if the result was discarded. */
+  async function publish(
+    gen: number,
+    stream: MediaStream,
+    track: MediaStreamTrack,
+    requestedId: string | null,
+    exact: boolean
+  ): Promise<boolean> {
+    const previous = active
+    if (previous) {
       try {
-        stream = await initialGum
+        await room.replaceStreamTrack(previous.stream, previous.track, track)
       } catch (err) {
-        if (closed || epoch !== micEpoch) {
-          clearInFlight()
-          return 'off'
-        }
-        const classified = classifyMicError(err)
-        if (
-          fallbackToDefaultOnNotFound &&
-          requestedDeviceId !== null &&
-          classified.code === 'not-found'
-        ) {
-          try {
-            stream = await getUserMedia({ audio: buildConstraints(null, false) })
-            fellBackToDefault = true
-          } catch (fallbackErr) {
-            clearInFlight()
-            if (closed || epoch !== micEpoch) return 'off'
-            return failMic(classifyMicError(fallbackErr))
-          }
-        } else {
-          clearInFlight()
-          return failMic(classified)
-        }
+        if (active === previous) throw err
       }
-
-      if (closed || epoch !== micEpoch || isRoomClosed(room)) {
-        try {
-          for (const track of stream.getTracks()) track.stop()
-        } catch {
-          // Ignore broken custom MediaStream.getTracks() during teardown.
-        }
-        clearInFlight()
-        if (!closed && epoch === micEpoch) {
-          return failMic(Object.freeze({ code: 'room-closed', message: 'Room is closed' }))
-        }
-        return 'off'
+      if (closed || gen !== generation || !intent.on) return false
+      if (active === previous) {
+        previous.unbind()
+        previous.track.stop()
+        previous.stream.removeTrack(previous.track)
+        previous.stream.addTrack(track)
+        active = null
+        setActive(
+          { stream: previous.stream, track, requestedId, exact },
+          trackDeviceId(track),
+          false
+        )
+        return true
       }
+      // The previous track ended while the swap was in flight and was unpublished; publish fresh.
+    }
+    if (isRoomClosed(room)) throw roomClosedError
+    room.addStream(stream, {
+      ...(targetPeer !== undefined ? { to: targetPeer } : {}),
+      tag: streamTag
+    })
+    setActive({ stream, track, requestedId, exact }, trackDeviceId(track), previous === null)
+    return true
+  }
 
+  async function runLoop(gen: number): Promise<void> {
+    const stale = () => closed || gen !== generation
+    for (;;) {
+      if (stale() || !intent.on) return
+      if (active && !deviceChangePending()) return
+      const requestedId = intent.deviceId
+      const exact = intent.exact
+      const superseded = () => intent.deviceId !== requestedId || intent.exact !== exact
+      const initial = active === null
+      const woken = new Promise<'woken'>((resolve) => {
+        wakeLoop = () => resolve('woken')
+      })
+      const request = requestStream(requestedId, exact, initial)
+      let acquired: { readonly stream: MediaStream; readonly fellBack: boolean }
       try {
-        room.addStream(stream, {
-          ...(targetPeer !== undefined ? { to: targetPeer } : {}),
-          tag: streamTag
-        })
-      } catch {
-        try {
-          for (const track of stream.getTracks()) track.stop()
-        } catch {
-          // Ignore broken custom MediaStream.getTracks() during teardown.
+        const outcome = await Promise.race([request, woken])
+        if (outcome === 'woken') {
+          request.then(({ stream }) => stopStream(stream)).catch(() => {})
+          continue
         }
-        clearInFlight()
-        return failMic(Object.freeze({ code: 'room-closed', message: 'Room is closed' }))
+        acquired = outcome
+      } catch (err) {
+        if (stale()) return
+        if (superseded()) continue
+        error = err === insecureContextError ? insecureContextError : classifyMicError(err)
+        if (active) {
+          // A failed live switch keeps the current device.
+          intent.deviceId = active.requestedId
+          intent.exact = active.exact
+        } else {
+          intent.on = false
+          restoreAudioSession()
+        }
+        return
       }
-
-      localStream = stream
-      const actualDeviceId = stream.getAudioTracks()[0]?.getSettings?.().deviceId
-      const resolvedActual =
-        typeof actualDeviceId === 'string' && actualDeviceId.length > 0 ? actualDeviceId : null
-      if (fellBackToDefault) {
-        selectedDeviceId = resolvedActual
-        selectedDeviceExact = false
-      } else {
-        selectedDeviceId = requestedDeviceId ?? resolvedActual
+      const { stream, fellBack } = acquired
+      if (stale() || !intent.on || superseded()) {
+        stopStream(stream)
+        continue
       }
-      micStatus = 'live'
-      micError = null
-      clearInFlight()
-
-      bindLocalTrackEnded(stream)
-      onLocalStream(stream, { isLive: true, rebindAnalyser: true, unlock: true })
-      if (!closed && epoch === micEpoch && localStream === stream) {
-        onChange()
+      const track = stream.getAudioTracks()[0]
+      for (const extra of stream.getTracks()) if (extra !== track) extra.stop()
+      if (!track || track.readyState === 'ended') {
+        stopStream(stream)
+        error = classifyMicError(null)
+        if (active) {
+          intent.deviceId = active.requestedId
+          intent.exact = active.exact
+        } else {
+          intent.on = false
+          restoreAudioSession()
+        }
+        return
       }
-      return closed ? 'off' : micStatus
-    })()
+      track.enabled = !intent.muted
+      pendingTracks.add(track)
+      let resolvedRequest = requestedId
+      let resolvedExact = exact
+      if (fellBack) {
+        resolvedRequest = trackDeviceId(track)
+        resolvedExact = false
+        intent.deviceId = resolvedRequest
+        intent.exact = false
+      }
+      let published: boolean
+      try {
+        published = await publish(gen, stream, track, resolvedRequest, resolvedExact)
+      } catch (err) {
+        pendingTracks.delete(track)
+        track.stop()
+        if (stale()) return
+        if (active && !isRoomClosed(room)) {
+          // The room refused the swap (e.g. the new track ended): keep the current device.
+          error = classifyMicError(err)
+          intent.deviceId = active.requestedId
+          intent.exact = active.exact
+          return
+        }
+        releaseActive(true)
+        intent.on = false
+        error = isRoomClosed(room) ? roomClosedError : classifyMicError(err)
+        restoreAudioSession()
+        return
+      }
+      pendingTracks.delete(track)
+      if (!published) {
+        track.stop()
+        continue
+      }
+      onChange()
+    }
+  }
 
-    inFlightMic = promise
-    void promise.finally(clearInFlight)
+  function drive(): Promise<MicStatus> {
+    if (!loop) {
+      const gen = generation
+      const current: Promise<MicStatus> = runLoop(gen).then(
+        () => {
+          if (loop === current) loop = null
+          // A command issued between runLoop()'s last check and here (e.g. from a change
+          // listener) found this loop still set and joined it: honour its intent now.
+          if (!closed && gen === generation && intent.on && (!active || deviceChangePending())) {
+            return drive()
+          }
+          onChange()
+          return status()
+        },
+        (err: unknown) => {
+          if (loop === current) {
+            loop = null
+            if (!closed && gen === generation && !active) {
+              intent.on = false
+              error = classifyMicError(err)
+              restoreAudioSession()
+            }
+            onChange()
+          }
+          return status()
+        }
+      )
+      loop = current
+    }
+    return loop
+  }
+
+  function setMuted(muted: boolean): void {
+    if (closed) return
+    const next = Boolean(muted)
+    if (intent.muted === next) return
+    intent.muted = next
+    for (const track of pendingTracks) track.enabled = !next
+    if (active) {
+      active.track.enabled = !next
+      onLocalStream(active.stream, { isLive: !next })
+    }
     onChange()
-    return promise
+  }
+
+  function startMic(): Promise<MicStatus> {
+    if (closed) return Promise.resolve('off')
+    setMuted(false)
+    if (intent.on) return loop ?? Promise.resolve(status())
+    if (!audio.getUserMedia) {
+      error = insecureContextError
+      stopReason = null
+      onChange()
+      return Promise.resolve(status())
+    }
+    intent.on = true
+    error = null
+    stopReason = null
+    switchAudioSessionForMic()
+    const result = drive()
+    onChange()
+    return result
   }
 
   return {
     get status() {
-      return micStatus
+      return status()
     },
     get error() {
-      return micError
+      return closed ? null : error
     },
     get stopReason() {
-      return micStopReason
+      return stopReason
     },
     get deviceId() {
-      return selectedDeviceId
+      return reportedDeviceId
     },
     toggleMic() {
-      if (closed) return Promise.resolve('off')
-      if (inFlightMic) return inFlightMic
-      if (localStream) {
-        applySoftMute(micStatus === 'live')
-        return Promise.resolve(micStatus)
+      const current = status()
+      if (current === 'live' || current === 'muted') {
+        setMuted(current === 'live')
+        return Promise.resolve(status())
       }
-      return acquireMic()
+      if (current === 'requesting') return loop!
+      return startMic()
     },
-    startMic() {
-      if (closed) return Promise.resolve('off')
-      if (inFlightMic) return inFlightMic
-      if (localStream) {
-        applySoftMute(false)
-        return Promise.resolve(closed ? 'off' : micStatus)
-      }
-      return acquireMic()
-    },
-    setMuted: applySoftMute,
+    startMic,
+    setMuted,
     stopMic() {
       if (closed) return
-      const wasRequesting = inFlightMic !== null
-      micEpoch++
-      switchEpoch++
-      inFlightMic = null
-      const changed = teardownLocalStream(true, 'stopped')
-      if (changed || wasRequesting) onChange()
+      const wasOn = intent.on || active !== null
+      generation++
+      wakeLoop()
+      loop = null
+      intent.on = false
+      intent.muted = false
+      stopPendingTracks()
+      releaseActive(true)
+      restoreAudioSession()
+      const changed = wasOn || error !== null
+      error = null
+      if (wasOn) stopReason = 'stopped'
+      if (changed) onChange()
     },
     async switchDevice(deviceId?: string | null) {
-      const nextDeviceId = normalizeDeviceIdArg(deviceId)
+      const next = normalizeDeviceIdArg(deviceId)
       if (closed) return 'off'
-      if (inFlightMic !== null) {
-        micEpoch++
-        switchEpoch++
-        inFlightMic = null
-        selectedDeviceId = nextDeviceId
-        selectedDeviceExact = nextDeviceId !== null
-        return acquireMic()
+      const changedDevice = intent.deviceId !== next || intent.exact !== (next !== null)
+      intent.deviceId = next
+      intent.exact = next !== null
+      if (changedDevice) wakeLoop()
+      if (!intent.on) {
+        const changed = reportedDeviceId !== next || error !== null || stopReason !== null
+        reportedDeviceId = next
+        error = null
+        stopReason = null
+        if (changed) onChange()
+        return status()
       }
-      if (!localStream || (micStatus !== 'live' && micStatus !== 'muted')) {
-        // Supersede any earlier in-flight switchDevice() so it cannot later auto-publish
-        // over this explicit pre-selection in the 'off'/'error' state.
-        switchEpoch++
-        const hadError = micStatus === 'error' || micError !== null
-        const hadStopReason = micStopReason !== null
-        const deviceChanged = selectedDeviceId !== nextDeviceId
-        selectedDeviceId = nextDeviceId
-        selectedDeviceExact = nextDeviceId !== null
-        if (hadError) {
-          micStatus = 'off'
-          micError = null
-        }
-        if (hadStopReason) micStopReason = null
-        if (hadError || hadStopReason || deviceChanged) onChange()
-        return micStatus
-      }
-      const getUserMedia = audio.getUserMedia
-      if (!getUserMedia) {
-        micError = Object.freeze({
-          code: 'insecure-context',
-          message: 'Microphone access requires HTTPS or localhost'
-        })
-        onChange()
-        return micStatus
-      }
-      if (typeof room.replaceStreamTrack !== 'function') {
-        throw new TypeError('Room instance does not support replaceStreamTrack')
-      }
-
-      const epoch = micEpoch
-      const sEpoch = ++switchEpoch
-      const isCancelled = () =>
-        closed || epoch !== micEpoch || sEpoch !== switchEpoch || isRoomClosed(room)
-
-      inFlightSwitches++
-      let switchFinished = false
-      const finishSwitch = () => {
-        if (switchFinished) return
-        switchFinished = true
-        inFlightSwitches--
-      }
-      try {
-        let newStream: MediaStream
-        try {
-          newStream = await getUserMedia({
-            audio: buildConstraints(nextDeviceId, nextDeviceId !== null)
-          })
-        } catch (err) {
-          finishSwitch()
-          if (closed) return 'off'
-          if (epoch !== micEpoch || sEpoch !== switchEpoch) return micStatus
-          micError = classifyMicError(err)
-          onChange()
-          return closed ? 'off' : micStatus
-        }
-
-        if (isCancelled()) {
-          finishSwitch()
-          for (const t of newStream.getTracks()) t.stop()
-          return closed ? 'off' : micStatus
-        }
-
-        let resultStatus: MicStatus = micStatus
-        const runSwap = swapQueue.then(async () => {
-          if (isCancelled()) {
-            for (const t of newStream.getTracks()) t.stop()
-            resultStatus = closed ? 'off' : micStatus
-            return
-          }
-          const audioTracks = newStream.getAudioTracks()
-          const newTrack = audioTracks[0]
-          for (const extra of newStream.getTracks()) {
-            if (extra !== newTrack) extra.stop()
-          }
-          if (!newTrack) {
-            resultStatus = micStatus
-            return
-          }
-
-          // If an intermediate track ended while this newer switchDevice() was in flight (without
-          // an explicit stopMic()/close(), so micEpoch is unchanged), localStream was torn down to
-          // null. Publish this newly acquired working stream directly so the latest device selection
-          // succeeds instead of leaving the mic stuck in 'off'.
-          if (!localStream) {
-            if (newTrack.readyState === 'ended') {
-              try {
-                newTrack.stop()
-              } catch {}
-              resultStatus = micStatus
-              return
-            }
-            newTrack.enabled = !desiredMuted
-            switchAudioSessionForMic()
-            try {
-              room.addStream(newStream, {
-                ...(targetPeer !== undefined ? { to: targetPeer } : {}),
-                tag: streamTag
-              })
-            } catch (err) {
-              try {
-                newTrack.stop()
-              } catch {}
-              finishSwitch()
-              resultStatus = failMic(classifyMicError(err))
-              return
-            }
-            localStream = newStream
-            const actualDeviceId = newTrack.getSettings?.().deviceId
-            selectedDeviceId =
-              nextDeviceId ??
-              (typeof actualDeviceId === 'string' && actualDeviceId.length > 0
-                ? actualDeviceId
-                : null)
-            selectedDeviceExact = nextDeviceId !== null
-            micStatus = desiredMuted ? 'muted' : 'live'
-            micError = null
-            micStopReason = null
-            finishSwitch()
-            bindLocalTrackEnded(newStream)
-            onLocalStream(newStream, { isLive: !desiredMuted, rebindAnalyser: true, unlock: true })
-            if (!closed && epoch === micEpoch && localStream === newStream) {
-              onChange()
-            }
-            resultStatus = closed ? 'off' : micStatus
-            return
-          }
-
-          const targetStream = localStream
-          const oldTrack = targetStream.getAudioTracks()[0]
-          if (!oldTrack) {
-            newTrack.stop()
-            resultStatus = micStatus
-            return
-          }
-          newTrack.enabled = micStatus === 'live'
-          pendingSwapTracks.add(newTrack)
-          for (const cleanup of localTrackCleanups) cleanup()
-          localTrackCleanups = []
-
-          try {
-            await room.replaceStreamTrack(targetStream, oldTrack, newTrack)
-          } catch (err) {
-            pendingSwapTracks.delete(newTrack)
-            const stillRegistered = isRoomStreamRegistered(room, targetStream, targetPeer)
-            let hasOldTrack = false
-            let hasNewTrack = false
-            let hasLiveAudioTrack = false
-            let hasEndedAudioTrack = false
-            try {
-              const tracksNow = targetStream.getTracks()
-              hasOldTrack = tracksNow.includes(oldTrack)
-              hasNewTrack = tracksNow.includes(newTrack)
-              const audioNow = targetStream.getAudioTracks()
-              hasLiveAudioTrack = audioNow.some((t) => t.readyState !== 'ended')
-              hasEndedAudioTrack = audioNow.length > 0 && !hasLiveAudioTrack
-            } catch {
-              hasOldTrack = false
-              hasNewTrack = false
-              hasLiveAudioTrack = false
-              hasEndedAudioTrack = false
-            }
-
-            if (!closed && epoch === micEpoch && localStream === targetStream) {
-              if (!stillRegistered || (!hasLiveAudioTrack && !hasEndedAudioTrack)) {
-                // Room unregistered the corrupted publication (or local stream lost its audio track):
-                // tear down local mic state, stop all captured tracks, and transition to 'error' so
-                // callers see the mic is no longer publishing and can call startMic() again cleanly.
-                teardownLocalStream(stillRegistered, null)
-                if (!hasOldTrack) {
-                  try {
-                    oldTrack.stop()
-                  } catch {}
-                }
-                if (!hasNewTrack) {
-                  try {
-                    newTrack.stop()
-                  } catch {}
-                }
-                finishSwitch()
-                failMic(classifyMicError(err))
-              } else if (hasEndedAudioTrack) {
-                // The restored original track ended while replaceStreamTrack() was in flight and
-                // localTrackCleanups was detached: run the standard hardware-ended transition so
-                // callers leave 'live'/'muted', clear the stream, and can re-acquire via startMic().
-                teardownLocalStream(true, 'ended')
-                if (!hasOldTrack) {
-                  try {
-                    oldTrack.stop()
-                  } catch {}
-                }
-                if (!hasNewTrack) {
-                  try {
-                    newTrack.stop()
-                  } catch {}
-                }
-                finishSwitch()
-                onChange()
-              } else {
-                if (!hasOldTrack) {
-                  try {
-                    oldTrack.stop()
-                  } catch {}
-                }
-                try {
-                  newTrack.stop()
-                } catch {}
-                bindLocalTrackEnded(targetStream)
-                if (sEpoch === switchEpoch || micError === null) {
-                  micError = classifyMicError(err)
-                }
-                finishSwitch()
-                onChange()
-              }
-            } else {
-              if (!stillRegistered || !hasOldTrack) {
-                try {
-                  oldTrack.stop()
-                } catch {}
-              }
-              try {
-                newTrack.stop()
-              } catch {}
-            }
-            resultStatus = closed ? 'off' : micStatus
-            return
-          }
-
-          pendingSwapTracks.delete(newTrack)
-          // oldTrack has been removed from targetStream; always release hardware even if cancelled mid-await.
-          oldTrack.stop()
-
-          if (closed || epoch !== micEpoch || localStream !== targetStream) {
-            newTrack.enabled = false
-            newTrack.stop()
-            resultStatus = closed ? 'off' : micStatus
-            return
-          }
-          // Re-apply current mute state in case mute/unmute toggled concurrently with swap completion.
-          newTrack.enabled = micStatus === 'live'
-
-          // Always verify newTrack is still live even when a newer switchDevice() bumped switchEpoch:
-          // that newer request may fail getUserMedia() and never enter swapQueue, so skipping this
-          // check would strand the controller in 'live' with an ended track.
-          if (newTrack.readyState === 'ended') {
-            teardownLocalStream(true, 'ended')
-            finishSwitch()
-            onChange()
-            resultStatus = closed ? 'off' : micStatus
-            return
-          }
-
-          // Track B is now the live track in targetStream and on the wire; always rebind listeners,
-          // update the analyser, and record its actual deviceId even if a newer switchDevice() is
-          // pending or already failed getUserMedia(). Only clear micError if no newer request exists
-          // so a newer request's getUserMedia() error (e.g. NotFoundError) is preserved.
-          const actualDeviceId = newTrack.getSettings?.().deviceId
-          selectedDeviceId =
-            nextDeviceId ??
-            (typeof actualDeviceId === 'string' && actualDeviceId.length > 0
-              ? actualDeviceId
-              : null)
-          selectedDeviceExact = nextDeviceId !== null
-          if (sEpoch === switchEpoch) {
-            micError = null
-          }
-          finishSwitch()
-          bindLocalTrackEnded(targetStream)
-          onLocalStream(targetStream, { isLive: micStatus === 'live', rebindAnalyser: true })
-          onChange()
-          resultStatus = closed ? 'off' : micStatus
-        })
-        swapQueue = runSwap.catch(() => {})
-        await runSwap
-        return resultStatus
-      } finally {
-        finishSwitch()
-      }
+      error = null
+      onChange()
+      return drive()
     },
     close(roomClosing: boolean) {
       if (closed) return
       closed = true
-      micEpoch++
-      switchEpoch++
-      inFlightMic = null
-      teardownLocalStream(!roomClosing, 'stopped')
+      generation++
+      wakeLoop()
+      loop = null
+      intent.on = false
+      stopPendingTracks()
+      releaseActive(!roomClosing)
+      restoreAudioSession()
     }
   }
 }

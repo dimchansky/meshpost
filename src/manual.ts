@@ -2,7 +2,7 @@ import {
   createReplayGuard,
   fromBase64Url,
   openEnvelope,
-  resolveRoomCrypto,
+  acquireRoomCrypto,
   sealEnvelope,
   toBase64Url,
   type ReplayGuard
@@ -115,7 +115,8 @@ export function manualSignaling(outgoing: (to: string, text: string) => void): M
 
   const signaling: Signaling = (d) => {
     if (activeSession) throw new Error('Manual adapter already in use')
-    const roomCrypto = resolveRoomCrypto(d)
+    const cryptoLease = acquireRoomCrypto(d)
+    const roomCrypto = cryptoLease.roomCrypto
     const keyPromise = roomCrypto ? roomCrypto.deriveManualKey() : undefined
 
     const session: ManualSessionState = {
@@ -216,6 +217,7 @@ export function manualSignaling(outgoing: (to: string, text: string) => void): M
         session.known.clear()
         session.sentNeed.clear()
         session.pendingNeed.clear()
+        cryptoLease.release()
       }
     }
   }

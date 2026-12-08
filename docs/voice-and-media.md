@@ -37,22 +37,30 @@ stopBtn.addEventListener('click', () => voice.stopMic())
 autoplayBanner.addEventListener('click', () => voice.unlockAudio())
 ```
 
-`voice.close()` runs automatically when `room.leave()` is called — you do not need to close it manually unless you tear down voice while staying in the room. Multiple synchronous state mutations triggered inside an `onChange()` callback may coalesce into a single subsequent snapshot containing the latest state.
+`voice.close()` runs automatically when `room.leave()` is called — you do not need to close it manually unless you tear down voice while staying in the room.
+
+`onChange()` is **asynchronous and coalesced**: listeners run on a microtask after the change with a snapshot of the committed state at that moment, so several changes made in one task produce one call and a listener never sees a half-applied transition. Changes made inside a listener are delivered as a follow-up call on the next macrotask (later listeners of the same call still receive the earlier snapshot). Nothing is delivered after `close()`. `voice.getSnapshot()` and the `voice.*` properties are always synchronous and current. _(Breaking in `0.8.0`: listeners used to run synchronously inside each mutation.)_
 
 ---
 
 ## 2. Three-state microphone lifecycle
 
-| Action                                                      | Transition                                     | WebRTC impact                                                                                                                                 |
-| ----------------------------------------------------------- | ---------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------- |
-| `voice.toggleMic()` (first call) or `voice.startMic()`      | `'off' \| 'error'` → `'requesting'` → `'live'` | Acquires mic via `getUserMedia` and calls `room.addStream(stream, { tag: 'voice' })`. Concurrent calls while `'requesting'` coalesce.         |
-| `voice.toggleMic()` (when live) or `voice.setMuted(true)`   | `'live'` → `'muted'`                           | Sets `track.enabled = false` (**zero renegotiation**, instant toggle).                                                                        |
-| `voice.toggleMic()` (when muted) or `voice.setMuted(false)` | `'muted'` → `'live'`                           | Sets `track.enabled = true` (**zero renegotiation**).                                                                                         |
-| `voice.stopMic()`                                           | any → `'off'`                                  | Detaches stream (`room.removeStream`), cancels any pending `getUserMedia`, and calls `track.stop()` so the OS microphone indicator turns off. |
+| Action                                                      | Transition                                     | WebRTC impact                                                                                                                                                                                                                                                                                     |
+| ----------------------------------------------------------- | ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `voice.toggleMic()` (first call) or `voice.startMic()`      | `'off' \| 'error'` → `'requesting'` → `'live'` | Acquires mic via `getUserMedia` and calls `room.addStream(stream, { tag: 'voice' })`. Concurrent calls while `'requesting'` coalesce.                                                                                                                                                             |
+| `voice.toggleMic()` (when live) or `voice.setMuted(true)`   | `'live'` → `'muted'`                           | Sets `track.enabled = false` (**zero renegotiation**, instant toggle).                                                                                                                                                                                                                            |
+| `voice.toggleMic()` (when muted) or `voice.setMuted(false)` | `'muted'` → `'live'`                           | Sets `track.enabled = true` (**zero renegotiation**).                                                                                                                                                                                                                                             |
+| `voice.stopMic()`                                           | any → `'off'`                                  | Synchronously calls `track.stop()` on every acquired track (active or still being swapped in) so the OS microphone indicator turns off, unpublishes the stream (`room.removeStream`, applied per link asynchronously), and abandons any pending `getUserMedia` (its track is stopped on arrival). |
 
 If capture fails, `micStatus` becomes `'error'` and `micError` contains `{ code, message }` where `code` is `'permission-denied' | 'not-found' | 'in-use' | 'insecure-context' | 'room-closed' | 'unknown'`.
 
-In plain `'off'` / `'error'` states with no pending `switchDevice()`, `voice.setMuted()` is a no-op. If the previous microphone track ends while an in-flight `switchDevice()` is still awaiting a replacement track, `voice.setMuted(true/false)` remembers the latest mute state and applies `track.enabled` before `room.addStream()` publishes the replacement.
+Mute and start semantics:
+
+- `setMuted()` always records the mute intent, including while `'requesting'` or mid-switch: the new track starts with `track.enabled` set accordingly, so `setMuted(true)` during the permission prompt keeps the mic silent once it goes live (status `'muted'`). An in-flight `switchDevice()` replacement track is muted or unmuted immediately as well.
+- `startMic()` means "I want to be live": it clears the mute intent (unmuting a `'muted'` mic or a pending request). `toggleMic()` while `'requesting'` changes nothing and returns the pending request.
+- In plain `'off'` / `'error'`, `setMuted()` has no lasting effect: the next `startMic()` starts unmuted. `stopMic()` also resets the mute intent.
+- `stopMic()` (or a superseding `switchDevice()`) abandons a pending `getUserMedia()`: a track that arrives late is stopped immediately and never published.
+- If the hardware track ends (device unplugged, permission revoked), `micStatus` becomes `'off'` with `micStopReason: 'ended'`, unless a `switchDevice()` is pending (see [section 4](#4-microphone-device-picker--hot-switching)).
 
 ---
 
@@ -68,7 +76,7 @@ Browsers often block remote `<audio autoplay>` playback until the user interacts
 
 ## 4. Microphone device picker & hot-switching
 
-Use the tree-shakeable `listAudioInputs()` and `onAudioInputsChange()` helpers to populate a `<select>` both before and during a call, and hot-swap live microphones via `voice.switchDevice()` (using `room.replaceStreamTrack()` with zero SDP renegotiation while the current stream remains attached; if the previous stream was already detached after its track ended mid-switch, recovery re-publishes via `room.addStream()` with in-band SDP renegotiation for connected peers).
+Use the tree-shakeable `listAudioInputs()` and `onAudioInputsChange()` helpers to populate a `<select>` both before and during a call, and hot-swap live microphones via `voice.switchDevice()` (using `room.replaceStreamTrack()` with zero SDP renegotiation while the current stream stays published).
 
 ```ts
 import {
@@ -120,9 +128,8 @@ let switchSeq = 0
 micSelect.addEventListener('change', async () => {
   const seq = ++switchSeq
   const nextId = micSelect.value || null
-  // When 'live' or 'muted', swaps the active track via room.replaceStreamTrack() without SDP renegotiation
-  // (or re-publishes via room.addStream() with in-band SDP renegotiation if the prior stream already ended).
-  // When 'off', updates voice.deviceId immediately (cancelling any earlier in-flight switch and clearing micStopReason).
+  // When 'live' or 'muted', swaps the active track via room.replaceStreamTrack() without SDP renegotiation.
+  // When 'off' or 'error', only pre-selects voice.deviceId for the next startMic() (clearing micError and micStopReason).
   await voice.switchDevice(nextId)
   // Ignore superseded change events so an earlier switch settling later never overwrites a newer choice.
   if (seq !== switchSeq) return
@@ -131,7 +138,7 @@ micSelect.addEventListener('change', async () => {
     voice.micStopReason !== null ||
     (nextId !== null && voice.deviceId !== nextId)
   ) {
-    // Switch did not apply (error, hardware mic ended mid-switch, or cancelled) — restore the
+    // Switch did not apply (error, hardware mic ended, or superseded) — restore the
     // selector to voice.deviceId (note that micStatus may be 'error' or 'off' with no active mic)
     // and do not overwrite the saved preference.
     micSelect.value = voice.deviceId ?? ''
@@ -145,7 +152,10 @@ Key details:
 
 - `listAudioInputs()` safely returns `[]` on non-DOM runtimes or if `enumerateDevices()` rejects, filters to `kind === 'audioinput'` entries with non-empty `deviceId`, deduplicates by `deviceId`, and trims labels (if you render a separate `"Default microphone"` option in your UI, you can filter synthetic `'default'` / `'communications'` aliases when real hardware devices are present, as in [examples/playground/voice.js](../examples/playground/voice.js)).
 - `fallbackToDefaultOnNotFound: true` applies **only** to initial mic acquisition (`startMic()` / `toggleMic()`). An explicit live `switchDevice(brokenId)` still reports `'not-found'` so your UI can inform the user.
-- Calling `voice.switchDevice(nextId)` while `micStatus === 'requesting'` supersedes the in-flight acquisition and starts requesting `nextId`; the promise returned by the superseded `startMic()` / `toggleMic()` call may resolve to `'off'` even after the replacement device becomes `'live'`.
+- Calling `voice.switchDevice(nextId)` while `micStatus === 'requesting'` abandons the pending `getUserMedia()` (its late track is stopped and never published) and starts requesting `nextId`. The superseded `startMic()` / `toggleMic()` / `switchDevice()` promise resolves with the final settled status, not necessarily `'off'`.
+- A failed live switch (for example `'not-found'`) keeps the current device live and sets `micError`. If the room refuses the swap (for example, the new track already ended), the current device also stays.
+- If the active track ends while a switch is pending, `micStatus` becomes `'requesting'` and the new device is published as a fresh stream via `room.addStream()` (in-band SDP renegotiation; peers see `onPeerStreamEnd` for the old stream and `onPeerStream` for the new one).
+- In `'off'` / `'error'`, `switchDevice()` only pre-selects the device for the next `startMic()`.
 - To restore the system default microphone, call `voice.switchDevice(null)` or `voice.switchDevice()`.
 
 ---
@@ -201,6 +211,10 @@ async function swapVideoTrack(stream: MediaStream, newTrack: MediaStreamTrack) {
   const [oldTrack] = stream.getVideoTracks()
   if (!oldTrack) return
   await room.replaceStreamTrack(stream, oldTrack, newTrack)
+  // Room publishes its own snapshot and never edits `stream`; update your local preview yourself
+  // (this also keeps the next swap's oldTrack in sync with the published snapshot).
+  stream.removeTrack(oldTrack)
+  stream.addTrack(newTrack)
   oldTrack.stop() // room.replaceStreamTrack() never stops oldTrack for you
 }
 
@@ -209,6 +223,8 @@ async function swapVideoTrack(stream: MediaStream, newTrack: MediaStreamTrack) {
 room.removeStream(screenStream)
 for (const track of screenStream.getTracks()) track.stop() // room.removeStream() never stops local tracks
 ```
+
+`room.addStream()` snapshots the stream's tracks on its first call; tracks you add to the `MediaStream` later are not sent. `addStream()` / `removeStream()` apply asynchronously on each peer link, and `replaceStreamTrack()` resolves once every link has converged (a link that cannot converge is dropped with `'media-error'` and reconnected). See [behavior.md](./behavior.md#media-streams-addstream-removestream-replacestreamtrack) for the full contract.
 
 If your app mixes untagged legacy streams with `createVoice()`, set `strictStreamTag: true` on `createVoice()` so only streams explicitly tagged with `streamTag` (`'voice'`) are played by the voice controller.
 
@@ -226,12 +242,12 @@ If your app mixes untagged legacy streams with `createVoice()`, set `strictStrea
 
 ### Microphone capture vs. transmission states
 
-| State / API call                                                                         | Hardware mic capturing?         | Sending over WebRTC?                                   | Notes                                                                                                                                                                                                                                                                                                                                                                                     |
-| ---------------------------------------------------------------------------------------- | ------------------------------- | ------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Live** (`startMic()` / `setMuted(false)`)                                              | Yes (OS indicator on)           | Yes (live audio RTP)                                   | Active voice transmission.                                                                                                                                                                                                                                                                                                                                                                |
-| **Soft-muted** (`setMuted(true)` / `toggleMic()`)                                        | **Yes** (OS indicator stays on) | Silence frames (`track.enabled = false`)               | Instant toggle with zero SDP renegotiation; hardware remains open.                                                                                                                                                                                                                                                                                                                        |
-| **Detached** (`room.removeStream(stream)` / `room.removeStream(stream, { to: peerId })`) | Depends on caller               | **No** (once all registrations for a peer are cleared) | Removes RTP senders once neither a broadcast nor a targeted registration keeps `stream` active for that peer. `room.removeStream(stream)` clears only the broadcast registration; if the stream was also published with `addStream(stream, { to: peerId })`, that peer keeps receiving until `room.removeStream(stream, { to: peerId })` is called too. Does **not** call `track.stop()`. |
-| **Released** (`voice.stopMic()` / `voice.close()`)                                       | **No** (OS indicator off)       | **No**                                                 | Detaches stream **and** calls `track.stop()`, releasing hardware access.                                                                                                                                                                                                                                                                                                                  |
+| State / API call                                                                         | Hardware mic capturing?         | Sending over WebRTC?                                   | Notes                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| ---------------------------------------------------------------------------------------- | ------------------------------- | ------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| **Live** (`startMic()` / `setMuted(false)`)                                              | Yes (OS indicator on)           | Yes (live audio RTP)                                   | Active voice transmission.                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
+| **Soft-muted** (`setMuted(true)` / `toggleMic()`)                                        | **Yes** (OS indicator stays on) | Silence frames (`track.enabled = false`)               | Instant toggle with zero SDP renegotiation; hardware remains open.                                                                                                                                                                                                                                                                                                                                                                                                                                     |
+| **Detached** (`room.removeStream(stream)` / `room.removeStream(stream, { to: peerId })`) | Depends on caller               | **No** (once all registrations for a peer are cleared) | Removes RTP senders (asynchronously, on each link's queue) once neither a broadcast nor a targeted registration keeps `stream` active for that peer; use `track.enabled = false` or `track.stop()` to cut media instantly. `room.removeStream(stream)` clears only the broadcast registration; if the stream was also published with `addStream(stream, { to: peerId })`, that peer keeps receiving until `room.removeStream(stream, { to: peerId })` is called too. Does **not** call `track.stop()`. |
+| **Released** (`voice.stopMic()` / `voice.close()`)                                       | **No** (OS indicator off)       | **No**                                                 | Detaches stream **and** calls `track.stop()`, releasing hardware access.                                                                                                                                                                                                                                                                                                                                                                                                                               |
 
 See [SECURITY.md](../SECURITY.md) for the complete threat model.
 
