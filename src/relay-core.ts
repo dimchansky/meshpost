@@ -443,7 +443,17 @@ export function createRelayPool(config: RelayPoolConfig): RelayPool {
     allSockets.add(ws)
     let ready = false
     let cleaned = false
-    const abort = () => safeCloseSocket(ws)
+    // Terminal for this socket: close it and run the cleanup/reconnect path right away. Browsers
+    // follow a failed connection with a 'close' event, but Node's built-in WebSocket does not
+    // (and close() while connecting re-fires 'error'), so never wait for 'close' here.
+    let aborted = false
+    const abort = () => {
+      if (aborted) return
+      aborted = true
+      ws.onerror = null
+      safeCloseSocket(ws)
+      cleanup()
+    }
 
     let handshakeTimer: ReturnType<typeof setTimeout> | undefined = setTimeout(() => {
       if (handshakeTimer !== undefined) handshakeTimers.delete(handshakeTimer)
@@ -464,7 +474,8 @@ export function createRelayPool(config: RelayPoolConfig): RelayPool {
       isInitial,
       abort,
       markReady() {
-        if (closed || ready) return
+        // A frame parsed after an abort in the same chunk must not revive a cleaned-up socket.
+        if (closed || ready || aborted || cleaned) return
         ready = true
         clearHandshakeTimer()
         attempt = 0
@@ -475,7 +486,7 @@ export function createRelayPool(config: RelayPoolConfig): RelayPool {
       }
     })
 
-    const cleanup = () => {
+    function cleanup() {
       if (cleaned) return
       cleaned = true
       clearHandshakeTimer()

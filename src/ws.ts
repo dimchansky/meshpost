@@ -361,12 +361,18 @@ function createWsSignaling(url: string, options: WsSignalingOptions, optional: b
         }
       }
 
+      // Browsers follow a failed connection with 'close'; Node's built-in WebSocket does not (and
+      // close() while connecting re-fires 'error'), so an error is handled as the close itself.
       socket.onerror = () => {
         if (ws !== socket) return
+        socket.onerror = null
         safeCloseSocket(socket)
+        handleClosed(undefined)
       }
 
-      socket.onclose = (event) => {
+      socket.onclose = (event) => handleClosed(event)
+
+      function handleClosed(event: { readonly code?: unknown } | undefined) {
         if (ws !== socket) return
         ws = undefined
         clearTimers()
