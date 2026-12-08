@@ -1,72 +1,299 @@
 // Shared local-substitutable fakes for unit tests (deterministic, Node 22, no network):
-// - createFakeWebRtcHub: RTCPeerConnection/RTCDataChannel simulator with fault injection
-//   (opts.faults), wire interception (opts.onWireMessage), delivery delays (opts.delayMs),
-//   channel open order/staggering (opts.openOrder, opts.staggerOpenMs) and certificate reuse
-//   (opts.nextCertIndex).
+// - createFakeWebRtcHub: spec-faithful RTCPeerConnection/RTCDataChannel simulator (see below).
 // - createMemoryBus / createPlaintextMemoryBus: in-memory signaling adapters.
 // - createFakeBroadcastChannelEnv: BroadcastChannel with structured-clone delivery.
 // - createFakeWebSocketClass: client WebSocket for signaling adapters.
 // Keep one fake per browser API here; suites must not fork their own copies.
+
+// ---------------------------------------------------------------------------------------------
+// createFakeWebRtcHub: an in-process RTCPeerConnection pair simulator that follows WebRTC 1.0
+// (https://www.w3.org/TR/webrtc/) and JSEP (RFC 8829) wherever the library depends on browser
+// behaviour, so that passing unit tests are a strong predictor of passing browser e2e tests:
+// - Unified Plan transceivers with mids, directions (direction / currentDirection /
+//   [[FiredDirection]]) and SDP m-sections (`m=audio` / `m=video`, `a=msid:<stream> <track>`).
+//   removeTrack() keeps the m-section (direction loses "send", the msid goes away).
+// - The receiving side gets its OWN remote MediaStream / MediaStreamTrack objects (one stream per
+//   msid stream id per connection, one receiver track per transceiver); `ontrack` fires only for
+//   transceivers that start receiving in a description, in m-section order.
+// - Strict signaling state machine (InvalidStateError / OperationError like browsers), operations
+//   chain, close() semantics (no events locally; the peer only learns via its data channels).
+// - RTCDataChannel init options, async close (closing -> closed), bufferedAmount accounting with
+//   asynchronous drain and `bufferedamountlow`.
+//
+// Test-only extras (not part of the browser API) are prefixed with `_` or documented below:
+// sender.stream / sender.replaced, pc.addTrackCalls / createdOffers / rollbacks, pc._config,
+// pc._getChannel(id), dc.sentFrames, remoteTrack._source (the sending track it carries).
+//
+// opts:
+// - faults?.{addTrack,removeTrack,replaceTrack,createOffer,setLocalDescription,
+//   setRemoteDescription}(pc): 'throw' makes the operation throw / reject; removeTrack 'silent'
+//   leaves the track on the sender.
+// - onWireMessage(label, payload, peerChannel, channel): return false to drop, a value to replace.
+// - delayMs(label, payload, channel): per-message delivery delay (ordered channels stay ordered).
+// - openOrder: negotiated channel ids in the order their `open` fires (default: ascending ids).
+// - staggerOpenMs: delay between consecutive channel opens.
+// - nextCertIndex(): certificate (DTLS fingerprint) index for the next connection.
+// - drainDelayMs: when queued bytes leave bufferedAmount (default: next macrotask).
+// - remoteCloseDelayMs: how long after pc.close() the peer's data channels close (default 0).
+// hub helpers:
+// - hub.kill(pc): ICE/DTLS failure on that side only: connectionState 'failed' (event fires),
+//   nothing is delivered any more in either direction, the peer is NOT notified.
+// - hub.vanish(pc, { channelCloseDelayMs }): the endpoint disappears (tab closed / crashed): pc is
+//   closed without local events; the peer only learns later, via its data channels closing.
+// - hub.peerOf(pc): the connection pc is paired with (by DTLS fingerprint), or null.
+// ---------------------------------------------------------------------------------------------
+
+const domError = (name, message) => new DOMException(message, name)
+
+const hasSend = (d) => d === 'sendrecv' || d === 'sendonly'
+const hasRecv = (d) => d === 'sendrecv' || d === 'recvonly'
+const directionOf = (send, recv) =>
+  send && recv ? 'sendrecv' : send ? 'sendonly' : recv ? 'recvonly' : 'inactive'
+/** JSEP: the direction from the other endpoint's point of view. */
+const reverseDirection = (d) => directionOf(hasRecv(d), hasSend(d))
+const intersectDirection = (a, b) => directionOf(hasSend(a) && hasSend(b), hasRecv(a) && hasRecv(b))
+
+const byteLengthOf = (data) => {
+  if (typeof data === 'string') return Buffer.byteLength(data, 'utf8')
+  if (data instanceof ArrayBuffer) return data.byteLength
+  if (ArrayBuffer.isView(data)) return data.byteLength
+  if (typeof Blob === 'function' && data instanceof Blob) return data.size
+  return 0
+}
+
+/** Minimal EventTarget with `on<type>` handler attributes, `once` and removeEventListener. */
+class FakeEventTarget {
+  #listeners = new Map()
+  addEventListener(type, fn, o) {
+    if (typeof fn !== 'function') return
+    const list = this.#listeners.get(type) ?? []
+    if (list.some((l) => l.fn === fn)) return
+    list.push({ fn, once: Boolean(typeof o === 'object' && o?.once) })
+    this.#listeners.set(type, list)
+  }
+  removeEventListener(type, fn) {
+    const list = this.#listeners.get(type)
+    if (!list) return
+    const idx = list.findIndex((l) => l.fn === fn)
+    if (idx >= 0) list.splice(idx, 1)
+  }
+  dispatchEvent(event) {
+    this._dispatch(event.type, event)
+    return true
+  }
+  _dispatch(type, props = {}) {
+    const event = { type, target: this, currentTarget: this, ...props }
+    for (const item of [...(this.#listeners.get(type) ?? [])]) {
+      if (item.once) this.removeEventListener(type, item.fn)
+      item.fn.call(this, event)
+    }
+    this[`on${type}`]?.call(this, event)
+  }
+}
+
+/** A receiver-side MediaStreamTrack (RTCRtpReceiver.track). */
+class FakeRemoteTrack extends FakeEventTarget {
+  static #seq = 0
+  label = ''
+  enabled = true
+  // webrtc-pc: a receiver track is created muted; it unmutes when media (RTP) arrives.
+  muted = true
+  readyState = 'live'
+  onended = null
+  onmute = null
+  onunmute = null
+  contentHint = ''
+  constructor(kind, resolveSource) {
+    super()
+    this.kind = kind
+    // webrtc-pc: the receiver track id is generated, not taken from the remote msid.
+    this.id = `remote-${kind}-${++FakeRemoteTrack.#seq}`
+    Object.defineProperty(this, '_source', { get: resolveSource, enumerable: false })
+  }
+  stop() {
+    // mediacapture-main: stop() ends the track without firing 'ended'.
+    this.readyState = 'ended'
+  }
+  getSettings() {
+    return {}
+  }
+  getConstraints() {
+    return {}
+  }
+  _setMuted(muted) {
+    if (this.readyState === 'ended' || this.muted === muted) return
+    this.muted = muted
+    this._dispatch(muted ? 'mute' : 'unmute')
+  }
+  /** The UA ended the track (no 'ended' event for RTCPeerConnection.close()). */
+  _end() {
+    this.readyState = 'ended'
+  }
+}
+
+/** A MediaStream. Script add/removeTrack fire no events; UA changes fire addtrack/removetrack. */
+export class FakeMediaStream extends FakeEventTarget {
+  static #seq = 0
+  onaddtrack = null
+  onremovetrack = null
+  #tracks = []
+  constructor(idOrTracks, tracks) {
+    super()
+    if (typeof idOrTracks === 'string') {
+      this.id = idOrTracks
+      this.#tracks = [...(tracks ?? [])]
+    } else {
+      this.id = `stream-${++FakeMediaStream.#seq}`
+      this.#tracks = [...(idOrTracks ?? [])]
+    }
+  }
+  get active() {
+    return this.#tracks.some((t) => t.readyState !== 'ended')
+  }
+  getTracks() {
+    return [...this.#tracks]
+  }
+  getAudioTracks() {
+    return this.#tracks.filter((t) => t.kind === 'audio')
+  }
+  getVideoTracks() {
+    return this.#tracks.filter((t) => t.kind === 'video')
+  }
+  getTrackById(id) {
+    return this.#tracks.find((t) => t.id === id) ?? null
+  }
+  addTrack(track) {
+    if (!this.#tracks.includes(track)) this.#tracks.push(track)
+  }
+  removeTrack(track) {
+    const idx = this.#tracks.indexOf(track)
+    if (idx >= 0) this.#tracks.splice(idx, 1)
+  }
+  _uaAddTrack(track) {
+    if (this.#tracks.includes(track)) return
+    this.#tracks.push(track)
+    this._dispatch('addtrack', { track })
+  }
+  _uaRemoveTrack(track) {
+    const idx = this.#tracks.indexOf(track)
+    if (idx < 0) return
+    this.#tracks.splice(idx, 1)
+    this._dispatch('removetrack', { track })
+  }
+}
+
+/** Parse the subset of SDP this fake produces (and tolerates appended/munged lines). */
+function parseSdp(sdp) {
+  const lines = sdp.split(/\r?\n/)
+  const sections = []
+  let current = null
+  let fingerprint = null
+  for (const line of lines) {
+    if (line.startsWith('m=')) {
+      const [kind, port] = line.slice(2).split(' ')
+      current = { kind, port: Number(port), mid: null, direction: 'sendrecv', msids: [] }
+      sections.push(current)
+      continue
+    }
+    if (!fingerprint) {
+      const fp = /^a=fingerprint:sha-256 ([0-9a-f:]+)/i.exec(line)
+      if (fp) fingerprint = fp[1]
+    }
+    if (!current) continue
+    if (line.startsWith('a=mid:')) current.mid = line.slice(6).trim()
+    else if (/^a=(sendrecv|sendonly|recvonly|inactive)$/.test(line))
+      current.direction = line.slice(2)
+    else if (line.startsWith('a=msid:')) {
+      const [streamId, trackId] = line.slice(7).trim().split(' ')
+      current.msids.push([streamId, trackId ?? ''])
+    }
+  }
+  sections.forEach((s, i) => {
+    s.mid ??= String(i)
+    // RFC 8866: a rejected m-section (port 0) is inactive.
+    if (s.port === 0) s.direction = 'inactive'
+  })
+  return { sections, fingerprint }
+}
+
+const codecLine = { audio: '111 opus/48000/2', video: '96 VP8/90000' }
 
 export function createFakeWebRtcHub(opts = {}) {
   let nextPcId = 1
   const pcsByFp = new Map()
   const allPcs = new Set()
 
-  class FakeDataChannel {
+  class FakeDataChannel extends FakeEventTarget {
     readyState = 'connecting'
-    binaryType = 'arraybuffer'
+    binaryType = 'blob' // Firefox default (Chromium/WebKit use 'arraybuffer'); the library sets it.
     bufferedAmount = 0
     bufferedAmountLowThreshold = 0
     onopen = null
     onclose = null
+    onclosing = null
     onerror = null
     onmessage = null
     onbufferedamountlow = null
-    #listeners = new Map()
     #peer = null
+    #sendQueue = Promise.resolve()
     sentFrames = []
-    constructor(label, init = {}) {
+    constructor(pc, label, init) {
+      super()
+      this._pc = pc
       this.label = label
-      this.id = init.id ?? 0
+      this.ordered = init.ordered ?? true
+      this.maxRetransmits = init.maxRetransmits ?? null
+      this.maxPacketLifeTime = init.maxPacketLifeTime ?? null
+      this.protocol = init.protocol ?? ''
+      this.negotiated = Boolean(init.negotiated)
+      this.id = init.id ?? null
+    }
+    get _peer() {
+      return this.#peer
     }
     _link(other) {
       this.#peer = other
     }
-    _open() {
-      if (this.readyState !== 'connecting') return
+    _markOpen() {
+      if (this.readyState !== 'connecting') return false
       this.readyState = 'open'
-      this.onopen?.()
+      return true
     }
-    addEventListener(type, fn, o) {
-      const set = this.#listeners.get(type) ?? new Set()
-      set.add({ fn, once: Boolean(o?.once) })
-      this.#listeners.set(type, set)
-    }
-    #sendQueue = Promise.resolve()
     send(data) {
-      if (this.readyState !== 'open') throw new Error('Channel not open')
-      const payload =
-        data instanceof Uint8Array
-          ? data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength)
-          : data
+      // webrtc-pc: send() throws InvalidStateError unless the channel is "open".
+      if (this.readyState !== 'open') throw domError('InvalidStateError', 'Channel not open')
+      const size = byteLengthOf(data)
+      const max = this._pc.sctp?.maxMessageSize
+      if (max && size > max) throw new TypeError('Message too large')
+      let payload = data
+      if (data instanceof ArrayBuffer) payload = data.slice(0)
+      else if (ArrayBuffer.isView(data)) {
+        payload = data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength)
+      }
       this.sentFrames.push(payload)
+      // bufferedAmount grows synchronously and drains later (when the SCTP stack sends it).
+      this.bufferedAmount += size
+      setTimeout(() => this.#drain(size), opts.drainDelayMs ?? 0)
       const peer = this.#peer
       if (!peer || peer.readyState !== 'open') return
       const deliver = () => {
-        if (peer.readyState !== 'open') return
+        if (peer.readyState !== 'open' || this._pc._dead || peer._pc._dead) return
+        let out = payload
         if (opts.onWireMessage) {
           const override = opts.onWireMessage(this.label, payload, peer, this)
           if (override === false) return
-          peer.onmessage?.({ data: override !== undefined ? override : payload })
-          return
+          if (override !== undefined) out = override
         }
-        peer.onmessage?.({ data: payload })
+        if (out instanceof ArrayBuffer) {
+          out = out.slice(0)
+          if (peer.binaryType === 'blob' && typeof Blob === 'function') out = new Blob([out])
+        }
+        peer._dispatch('message', { data: out })
       }
       if (opts.delayMs) {
         const ms = opts.delayMs(this.label, payload, this)
-        if (this.id === 1) {
-          // Preserve strict SCTP ordered delivery on stream 1 (reliable).
+        if (this.ordered) {
+          // Preserve SCTP ordered delivery.
           this.#sendQueue = this.#sendQueue.then(
             () =>
               new Promise((resolve) =>
@@ -83,193 +310,860 @@ export function createFakeWebRtcHub(opts = {}) {
         queueMicrotask(deliver)
       }
     }
+    #drain(size) {
+      // webrtc-pc: bufferedAmount does not decrease once the channel is closed.
+      if (this.readyState === 'closed') return
+      const before = this.bufferedAmount
+      this.bufferedAmount = Math.max(0, before - size)
+      if (
+        before > this.bufferedAmountLowThreshold &&
+        this.bufferedAmount <= this.bufferedAmountLowThreshold
+      ) {
+        this._dispatch('bufferedamountlow')
+      }
+    }
     close() {
+      // webrtc-pc: close() moves to "closing"; queued data is still sent, then both ends close
+      // asynchronously and fire 'close'.
+      if (this.readyState === 'closing' || this.readyState === 'closed') return
+      this.readyState = 'closing'
+      const peer = this.#peer
+      void this.#sendQueue.then(() =>
+        setTimeout(() => {
+          this._finishClose()
+          if (peer && !this._pc._dead && !peer._pc._dead) peer._remoteClosing()
+        }, 0)
+      )
+    }
+    _remoteClosing() {
+      if (this.readyState === 'closed') return
+      if (this.readyState !== 'closing') {
+        this.readyState = 'closing'
+        this._dispatch('closing')
+      }
+      this._finishClose()
+    }
+    _finishClose() {
       if (this.readyState === 'closed') return
       this.readyState = 'closed'
-      const set = this.#listeners.get('close')
-      if (set) {
-        for (const item of [...set]) {
-          if (item.once) set.delete(item)
-          item.fn()
-        }
-      }
-      this.onclose?.()
-      if (this.#peer && this.#peer.readyState !== 'closed') {
-        const remote = this.#peer
-        queueMicrotask(() => remote.close())
-      }
+      this._dispatch('close')
+    }
+    /** RTCPeerConnection.close(): the channel is closed abruptly, no events fire. */
+    _abort() {
+      this.readyState = 'closed'
     }
   }
 
-  class FakeRTCPeerConnection {
+  class FakeRtpSender {
+    replaced = []
+    constructor(pc, transceiver, track, streams) {
+      this._pc = pc
+      this._transceiver = transceiver
+      this.track = track
+      this._streams = streams
+      this._msidTrackId = track?.id ?? ''
+    }
+    /** Test-only: the first stream passed to addTrack(). */
+    get stream() {
+      return this._streams[0]
+    }
+    get transport() {
+      return null
+    }
+    replaceTrack(next) {
+      const pc = this._pc
+      const t = this._transceiver
+      // webrtc-pc replaceTrack(): kind check and stopped check are synchronous, the swap itself
+      // goes through the operations chain; no renegotiation and no event on the remote side.
+      if (next && next.kind !== undefined && next.kind !== t.kind) {
+        return Promise.reject(new TypeError('replaceTrack() cannot change the track kind'))
+      }
+      if (pc.signalingState === 'closed' || t.stopped) {
+        return Promise.reject(domError('InvalidStateError', 'RTCPeerConnection is closed'))
+      }
+      return pc._enqueue(async () => {
+        if (opts.faults?.replaceTrack?.(pc) === 'throw') {
+          throw new Error('injected replaceTrack failure')
+        }
+        if (t.stopped) throw domError('InvalidStateError', 'Transceiver is stopped')
+        this.replaced.push(next)
+        this.track = next
+      })
+    }
+    setStreams(...streams) {
+      this._streams = streams
+    }
+    getParameters() {
+      return { encodings: [{}], codecs: [], headerExtensions: [], rtcp: {} }
+    }
+    async setParameters() {}
+    async getStats() {
+      return new Map()
+    }
+  }
+
+  class FakeRTCPeerConnection extends FakeEventTarget {
     signalingState = 'stable'
     connectionState = 'new'
+    iceConnectionState = 'new'
     iceGatheringState = 'complete'
-    localDescription = null
-    remoteDescription = null
+    pendingLocalDescription = null
+    pendingRemoteDescription = null
     currentLocalDescription = null
     currentRemoteDescription = null
     sctp = { maxMessageSize: 262144 }
     onicecandidate = null
     onicegatheringstatechange = null
     onconnectionstatechange = null
+    onsignalingstatechange = null
     ontrack = null
-    #channels = new Map()
-    #senders = []
+    ondatachannel = null
+    onnegotiationneeded = null
     addTrackCalls = 0
     createdOffers = []
     rollbacks = 0
-    constructor() {
+    _dead = false
+    #channels = new Map()
+    #transceivers = []
+    #remoteStreams = new Map()
+    /** Negotiated m-sections ({ kind, mid }) of the last stable state, in m-line order. */
+    #mlines = []
+    /** m-sections of the pending local/remote offer. */
+    #pendingSections = null
+    /** Transceivers associated / created by the pending offer (undone by rollback). */
+    #pendingAssociated = []
+    #pendingCreated = []
+    /** Descriptions this pc created: sdp -> sections with their transceivers. */
+    // webrtc-pc [[LastCreatedOffer]] / [[LastCreatedAnswer]]: only these may be applied by SLD.
+    #created = new Map()
+    #lastCreated = { offer: null, answer: null }
+    #sdpVersion = 1
+    #ops = Promise.resolve()
+    #remotePc = null
+    #unmuteWhenConnected = new Set()
+    constructor(config = {}) {
+      super()
+      validateConfig(config)
+      this._config = config
       const n = opts.nextCertIndex ? opts.nextCertIndex() : nextPcId++
       const hex = n.toString(16).padStart(2, '0')
       this._fp = Array.from({ length: 32 }, () => hex).join(':')
-      this._sdp = `v=0\r\na=fingerprint:sha-256 ${this._fp}\r\n`
       pcsByFp.set(this._fp, this)
       allPcs.add(this)
+    }
+    get localDescription() {
+      return this.pendingLocalDescription ?? this.currentLocalDescription
+    }
+    get remoteDescription() {
+      return this.pendingRemoteDescription ?? this.currentRemoteDescription
+    }
+    get _remotePc() {
+      return this.#remotePc
+    }
+    getConfiguration() {
+      return { ...this._config }
     }
     _getChannel(id) {
       return this.#channels.get(id)
     }
+    /** webrtc-pc operations chain: offer/answer/description/candidate ops run one at a time. */
+    _enqueue(fn) {
+      if (this.signalingState === 'closed') {
+        return Promise.reject(domError('InvalidStateError', 'RTCPeerConnection is closed'))
+      }
+      const p = this.#ops.then(() => {
+        if (this.signalingState === 'closed') {
+          throw domError('InvalidStateError', 'RTCPeerConnection is closed')
+        }
+        return fn()
+      })
+      this.#ops = p.catch(() => {})
+      return p
+    }
+    #setSignalingState(state) {
+      if (this.signalingState === state) return
+      this.signalingState = state
+      this._dispatch('signalingstatechange')
+    }
+    _setConnectionState(state) {
+      if (this.connectionState === state || this.connectionState === 'closed') return
+      this.connectionState = state
+      this.iceConnectionState = state === 'connecting' ? 'checking' : state
+      this._dispatch('connectionstatechange')
+      if (state === 'connected') {
+        for (const t of this.#unmuteWhenConnected) this.#scheduleUnmute(t)
+        this.#unmuteWhenConnected.clear()
+      }
+    }
+
     createDataChannel(label, init = {}) {
-      const ch = new FakeDataChannel(label, init)
+      if (this.signalingState === 'closed') {
+        throw domError('InvalidStateError', 'RTCPeerConnection is closed')
+      }
+      if (Buffer.byteLength(String(label)) > 65535) throw new TypeError('label too long')
+      if (Buffer.byteLength(String(init.protocol ?? '')) > 65535) {
+        throw new TypeError('protocol too long')
+      }
+      if (init.maxRetransmits != null && init.maxPacketLifeTime != null) {
+        throw new TypeError('maxRetransmits and maxPacketLifeTime are mutually exclusive')
+      }
+      if (init.negotiated && init.id == null) {
+        throw new TypeError('negotiated channels need an id')
+      }
+      if (init.id != null && (init.id < 0 || init.id > 65534)) {
+        throw new TypeError('id out of range')
+      }
+      if (init.id != null && this.#channels.has(init.id)) {
+        throw domError('OperationError', `data channel id ${init.id} is in use`)
+      }
+      const ch = new FakeDataChannel(this, String(label), init)
       this.#channels.set(init.id ?? label, ch)
       return ch
     }
-    // opts.faults?.{addTrack,removeTrack,replaceTrack,createOffer,setLocalDescription,
-    // setRemoteDescription}(pc) may return 'throw' (operation throws / rejects) or 'silent'
-    // (removeTrack leaves the track on the sender) to inject media failures.
-    addTrack(track, stream) {
+
+    addTrack(track, ...streams) {
       this.addTrackCalls++
-      if (opts.faults?.addTrack?.(this) === 'throw') throw new Error('injected addTrack failure')
-      if (this.#senders.some((s) => s.track === track)) {
-        // Spec: a track can have at most one sender per RTCPeerConnection.
-        const err = new Error('Track already has a sender')
-        err.name = 'InvalidAccessError'
-        throw err
+      if (this.signalingState === 'closed') {
+        throw domError('InvalidStateError', 'RTCPeerConnection is closed')
       }
+      if (opts.faults?.addTrack?.(this) === 'throw') throw new Error('injected addTrack failure')
+      streams = streams.filter(Boolean)
+      if (this.getSenders().some((s) => s.track === track)) {
+        // Spec: a track can have at most one sender per RTCPeerConnection.
+        throw domError('InvalidAccessError', 'Track already has a sender')
+      }
+      const kind = track.kind ?? 'audio'
+      // webrtc-pc addTrack(): reuse a transceiver whose sender never sent and has no track
+      // (typically created by a remote offer), otherwise create a new one (= a new m-section).
+      const reusable = this.#transceivers.find(
+        (t) => !t.stopped && t.kind === kind && t.sender.track === null && !t.everSent
+      )
+      if (reusable) {
+        const sender = reusable.sender
+        sender.track = track
+        sender._streams = streams
+        sender._msidTrackId = track.id
+        reusable.direction = directionOf(true, hasRecv(reusable.direction))
+        return sender
+      }
+      const t = this.#newTransceiver(kind, 'sendrecv', false)
+      t.sender.track = track
+      t.sender._streams = streams
+      t.sender._msidTrackId = track.id
+      return t.sender
+    }
+    #newTransceiver(kind, direction, createdByRemote) {
       const pc = this
-      const sender = {
+      const t = {
+        mid: null,
+        kind,
+        direction,
+        currentDirection: null,
+        firedDirection: null,
+        everSent: false,
+        stopped: false,
+        createdByRemote,
+        remoteStreams: [],
+        sender: null,
+        receiver: null
+      }
+      t.sender = new FakeRtpSender(this, t, null, [])
+      const track = new FakeRemoteTrack(kind, () => {
+        const remote = pc.#remotePc
+        if (!remote || t.mid === null) return null
+        return remote.#transceivers.find((x) => x.mid === t.mid)?.sender.track ?? null
+      })
+      t.receiver = {
         track,
-        stream,
-        replaced: [],
-        async replaceTrack(next) {
-          await Promise.resolve()
-          if (opts.faults?.replaceTrack?.(pc) === 'throw') {
-            throw new Error('injected replaceTrack failure')
-          }
-          if (next && this.track && next.kind !== this.track.kind) {
-            throw new TypeError('replaceTrack() cannot change the track kind')
-          }
-          this.replaced.push(next)
-          this.track = next
+        transport: null,
+        getParameters: () => ({ codecs: [], headerExtensions: [], rtcp: {} }),
+        getStats: async () => new Map(),
+        getContributingSources: () => [],
+        getSynchronizationSources: () => []
+      }
+      t.transceiver = {
+        get mid() {
+          return t.mid
+        },
+        get direction() {
+          return t.direction
+        },
+        get currentDirection() {
+          return t.currentDirection
+        },
+        sender: t.sender,
+        receiver: t.receiver,
+        get stopped() {
+          return t.stopped
         }
       }
-      this.#senders.push(sender)
-      return sender
+      this.#transceivers.push(t)
+      return t
     }
     removeTrack(sender) {
+      if (this.signalingState === 'closed') {
+        throw domError('InvalidStateError', 'RTCPeerConnection is closed')
+      }
       const fault = opts.faults?.removeTrack?.(this)
       if (fault === 'throw') throw new Error('injected removeTrack failure')
       if (fault === 'silent') return
-      // Per spec, removeTrack() nulls the sender's track synchronously; the sender (transceiver)
-      // stays in getSenders().
-      if (sender) sender.track = null
+      if (!sender || sender._pc !== this) {
+        throw domError('InvalidAccessError', 'Sender was not created by this connection')
+      }
+      const t = sender._transceiver
+      if (t.stopped || sender.track === null) return
+      // webrtc-pc removeTrack(): track becomes null synchronously, the transceiver stays (its
+      // m-section remains) and its direction drops "send".
+      sender.track = null
+      t.direction = directionOf(false, hasRecv(t.direction))
     }
     getSenders() {
-      return [...this.#senders]
+      return this.#transceivers.filter((t) => !t.stopped).map((t) => t.sender)
     }
-    async createOffer() {
-      if (opts.faults?.createOffer?.(this) === 'throw')
+    getReceivers() {
+      return this.#transceivers.filter((t) => !t.stopped).map((t) => t.receiver)
+    }
+    getTransceivers() {
+      return this.#transceivers.map((t) => t.transceiver)
+    }
+
+    #nextMid(sections) {
+      let max = -1
+      const seen = [
+        ...this.#mlines,
+        ...(this.#pendingSections ?? []),
+        ...(sections ?? []),
+        ...this.#transceivers
+      ]
+      for (const s of seen) {
+        const n = Number(s.mid)
+        if (s.mid !== null && Number.isInteger(n) && n > max) max = n
+      }
+      return String(max + 1)
+    }
+    #msidsOf(t, direction) {
+      if (!hasSend(direction)) return []
+      const s = t.sender
+      return s._streams.length > 0
+        ? s._streams.map((stream) => [stream.id, s._msidTrackId])
+        : [['-', s._msidTrackId]]
+    }
+    #buildSdp(sections) {
+      const out = [
+        'v=0',
+        `o=- ${this._fp.slice(0, 2).replace(/\W/g, '')}0000 ${this.#sdpVersion++} IN IP4 127.0.0.1`,
+        's=-',
+        't=0 0',
+        ...(sections.length ? [`a=group:BUNDLE ${sections.map((s) => s.mid).join(' ')}`] : []),
+        `a=fingerprint:sha-256 ${this._fp}`
+      ]
+      for (const s of sections) {
+        if (s.kind === 'application') {
+          out.push(
+            'm=application 9 UDP/DTLS/SCTP webrtc-datachannel',
+            `a=mid:${s.mid}`,
+            'a=sctp-port:5000',
+            `a=max-message-size:${this.sctp.maxMessageSize}`
+          )
+          continue
+        }
+        const [pt, rtpmap] = (codecLine[s.kind] ?? codecLine.audio).split(' ')
+        out.push(`m=${s.kind} 9 UDP/TLS/RTP/SAVPF ${pt}`, `a=mid:${s.mid}`, `a=${s.direction}`)
+        for (const [sid, tid] of s.msids) out.push(`a=msid:${sid} ${tid}`)
+        out.push(`a=rtpmap:${pt} ${rtpmap}`)
+      }
+      return out.join('\r\n') + '\r\n'
+    }
+
+    createOffer() {
+      return this._enqueue(() => this.#offerNow())
+    }
+    #offerNow() {
+      if (this.signalingState !== 'stable' && this.signalingState !== 'have-local-offer') {
+        // webrtc-pc 4.4.1.5: createOffer in have-remote-offer/pranswer rejects.
+        throw domError('InvalidStateError', `createOffer() in ${this.signalingState}`)
+      }
+      if (opts.faults?.createOffer?.(this) === 'throw') {
         throw new Error('injected createOffer failure')
-      const streamLines = this.#senders
-        .filter((s) => s.track !== null)
-        .map((s) => `m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=msid:${s.stream.id} ${s.track.id}`)
-        .join('\r\n')
-      const desc = { type: 'offer', sdp: this._sdp + (streamLines ? streamLines + '\r\n' : '') }
-      this.createdOffers.push(desc.sdp)
-      return desc
-    }
-    async createAnswer() {
-      const streamLines = this.#senders
-        .filter((s) => s.track !== null)
-        .map((s) => `m=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=msid:${s.stream.id} ${s.track.id}`)
-        .join('\r\n')
-      return { type: 'answer', sdp: this._sdp + (streamLines ? streamLines + '\r\n' : '') }
-    }
-    async setLocalDescription(desc) {
-      if (desc.type !== 'rollback' && opts.faults?.setLocalDescription?.(this) === 'throw') {
-        throw new Error('injected setLocalDescription failure')
       }
-      if (desc.type === 'rollback') {
-        this.rollbacks++
-        this.signalingState = 'stable'
-        return
+      // JSEP 5.2.2: keep the previously negotiated m-sections (in order), then append new ones.
+      const sections = []
+      for (const line of this.#mlines) {
+        if (line.kind === 'application') {
+          sections.push({ kind: 'application', mid: line.mid })
+          continue
+        }
+        const t = this.#transceivers.find((x) => x.mid === line.mid && !x.stopped)
+        sections.push(
+          t
+            ? {
+                kind: t.kind,
+                mid: t.mid,
+                direction: t.direction,
+                msids: this.#msidsOf(t, t.direction),
+                t
+              }
+            : { kind: line.kind, mid: line.mid, direction: 'inactive', msids: [] }
+        )
       }
-      this.localDescription = desc
-      this.currentLocalDescription = desc
-      this.signalingState = desc.type === 'offer' ? 'have-local-offer' : 'stable'
-      queueMicrotask(() => this.onicecandidate?.({ candidate: null }))
+      if (this.#channels.size > 0 && !sections.some((s) => s.kind === 'application')) {
+        sections.push({ kind: 'application', mid: this.#nextMid(sections) })
+      }
+      for (const t of this.#transceivers) {
+        if (t.stopped || sections.some((s) => s.t === t)) continue
+        // Unassociated transceivers get a new mid; ones associated only by a pending local
+        // offer (re-offer in have-local-offer) keep theirs.
+        if (t.mid !== null && !this.#pendingAssociated.includes(t)) continue
+        const mid = t.mid ?? this.#nextMid(sections)
+        sections.push({
+          kind: t.kind,
+          mid,
+          direction: t.direction,
+          msids: this.#msidsOf(t, t.direction),
+          t
+        })
+      }
+      const sdp = this.#buildSdp(sections)
+      if (this.#lastCreated.offer) this.#created.delete(this.#lastCreated.offer)
+      this.#lastCreated.offer = sdp
+      this.#created.set(sdp, sections)
+      this.createdOffers.push(sdp)
+      return { type: 'offer', sdp }
     }
-    async setRemoteDescription(desc) {
-      if (opts.faults?.setRemoteDescription?.(this) === 'throw') {
-        throw new Error('injected setRemoteDescription failure')
+
+    createAnswer() {
+      return this._enqueue(() => this.#answerNow())
+    }
+    #answerNow() {
+      if (this.signalingState !== 'have-remote-offer') {
+        throw domError('InvalidStateError', `createAnswer() in state ${this.signalingState}`)
       }
-      this.remoteDescription = desc
-      this.currentRemoteDescription = desc
-      this.signalingState = desc.type === 'offer' ? 'have-remote-offer' : 'stable'
-      const m = /a=fingerprint:sha-256 ([0-9a-f:]+)/i.exec(desc.sdp)
-      const remote = m ? pcsByFp.get(m[1]) : null
-      if (remote && remote !== this) {
-        if (desc.type === 'answer') {
-          this.connectionState = 'connected'
-          remote.connectionState = 'connected'
-          const openOrder = opts.openOrder ?? [0, 1]
-          for (const id of [0, 1]) {
-            const a = this.#channels.get(id)
-            const b = remote.#channels.get(id)
-            if (a && b) {
-              a._link(b)
-              b._link(a)
+      const sections = this.#pendingSections.map((remote) => {
+        if (remote.kind === 'application') return { kind: 'application', mid: remote.mid }
+        const t = this.#transceivers.find((x) => x.mid === remote.mid)
+        // JSEP 5.3.1: answer direction = local preference intersected with the reversed offer.
+        const direction = t
+          ? intersectDirection(t.direction, reverseDirection(remote.direction))
+          : 'inactive'
+        return {
+          kind: remote.kind,
+          mid: remote.mid,
+          direction,
+          msids: t ? this.#msidsOf(t, direction) : [],
+          t
+        }
+      })
+      const sdp = this.#buildSdp(sections)
+      if (this.#lastCreated.answer) this.#created.delete(this.#lastCreated.answer)
+      this.#lastCreated.answer = sdp
+      this.#created.set(sdp, sections)
+      return { type: 'answer', sdp }
+    }
+
+    setLocalDescription(desc) {
+      return this._enqueue(async () => {
+        if (desc?.type !== 'rollback' && opts.faults?.setLocalDescription?.(this) === 'throw') {
+          throw new Error('injected setLocalDescription failure')
+        }
+        if (!desc || desc.sdp === undefined || desc.sdp === '') {
+          // webrtc-pc: implicit description (perfect negotiation helper).
+          if (desc?.type === 'rollback') return this.#rollback()
+          const type =
+            this.signalingState === 'have-remote-offer' ||
+            this.signalingState === 'have-local-pranswer'
+              ? 'answer'
+              : 'offer'
+          desc = type === 'offer' ? this.#offerNow() : this.#answerNow()
+        }
+        if (desc.type === 'rollback') return this.#rollback()
+        if (desc.type === 'offer') {
+          if (this.signalingState !== 'stable' && this.signalingState !== 'have-local-offer') {
+            throw domError(
+              'InvalidStateError',
+              `setLocalDescription(offer) in ${this.signalingState}`
+            )
+          }
+        } else if (desc.type === 'answer' || desc.type === 'pranswer') {
+          if (
+            this.signalingState !== 'have-remote-offer' &&
+            this.signalingState !== 'have-local-pranswer'
+          ) {
+            throw domError(
+              'InvalidStateError',
+              `setLocalDescription(${desc.type}) in ${this.signalingState}`
+            )
+          }
+        } else {
+          throw new TypeError(`Unknown description type ${desc.type}`)
+        }
+        const sections = this.#created.get(desc.sdp)
+        if (!sections) {
+          // The library must not munge local SDP; browsers reject most munging anyway.
+          throw domError('InvalidModificationError', 'SDP does not match a created description')
+        }
+        if (!parseSdp(desc.sdp).fingerprint) {
+          throw domError('OperationError', 'SDP has no DTLS fingerprint')
+        }
+        const description = { type: desc.type, sdp: desc.sdp }
+        if (desc.type === 'offer') {
+          if (this.signalingState === 'have-local-offer') this.#undoPendingAssociations()
+          for (const s of sections) {
+            if (s.t && s.t.mid === null && !s.t.stopped) {
+              s.t.mid = s.mid
+              this.#pendingAssociated.push(s.t)
             }
           }
-          for (let idx = 0; idx < openOrder.length; idx++) {
-            const id = openOrder[idx]
-            const delay = opts.staggerOpenMs ? idx * opts.staggerOpenMs : 0
-            const openPair = () => {
-              const ca = this.#channels.get(id)
-              const cb = remote.#channels.get(id)
-              if (ca) ca.readyState = 'open'
-              if (cb) cb.readyState = 'open'
-              ca?.onopen?.()
-              cb?.onopen?.()
+          this.#pendingSections = sections.map(({ kind, mid }) => ({ kind, mid }))
+          this.pendingLocalDescription = description
+          this.#setSignalingState('have-local-offer')
+        } else {
+          const events = this.#newEventBatch()
+          for (const s of sections) {
+            if (!s.t) continue
+            // webrtc-pc SLD(answer): CurrentDirection/FiredDirection := answer direction; a
+            // transceiver that stops receiving loses its remote track.
+            if (hasRecv(s.t.firedDirection) && !hasRecv(s.direction)) {
+              this.#processRemovalOfRemoteTrack(s.t, events)
             }
-            if (delay > 0) setTimeout(openPair, delay)
-            else queueMicrotask(openPair)
+            s.t.currentDirection = s.direction
+            s.t.firedDirection = s.direction
+            if (hasSend(s.direction)) s.t.everSent = true
           }
+          this.currentLocalDescription = description
+          this.currentRemoteDescription = this.pendingRemoteDescription
+          this.pendingLocalDescription = null
+          this.pendingRemoteDescription = null
+          this.#mlines = this.#pendingSections.map(({ kind, mid }) => ({ kind, mid }))
+          this.#pendingSections = null
+          this.#pendingAssociated = []
+          this.#pendingCreated = []
+          this.#setSignalingState('stable')
+          this.#flushEvents(events)
         }
-        // Fire ontrack for any remote senders newly advertised in SDP.
-        for (const s of remote.#senders.filter((x) => x.track !== null)) {
-          queueMicrotask(() => {
-            if (this.connectionState !== 'closed') {
-              this.ontrack?.({ track: s.track, streams: [s.stream] })
+        queueMicrotask(() => this.onicecandidate?.({ candidate: null }))
+      })
+    }
+    #undoPendingAssociations() {
+      for (const t of this.#pendingAssociated) t.mid = null
+      this.#pendingAssociated = []
+    }
+    #rollback() {
+      if (
+        this.signalingState !== 'have-local-offer' &&
+        this.signalingState !== 'have-remote-offer'
+      ) {
+        throw domError('InvalidStateError', `rollback in ${this.signalingState}`)
+      }
+      this.rollbacks++
+      // JSEP 5.7: transceivers associated by the rolled-back offer lose their mid; transceivers it
+      // created (and that no addTrack() has claimed since) are removed.
+      this.#undoPendingAssociations()
+      for (const t of this.#pendingCreated) {
+        if (t.sender.track !== null || t.everSent) continue
+        const events = this.#newEventBatch()
+        this.#setRemoteStreams(t, [], events)
+        this.#flushEvents(events)
+        t.receiver.track._end()
+        t.stopped = true
+        this.#transceivers.splice(this.#transceivers.indexOf(t), 1)
+      }
+      this.#pendingCreated = []
+      this.#pendingSections = null
+      this.pendingLocalDescription = null
+      this.pendingRemoteDescription = null
+      this.#setSignalingState('stable')
+    }
+
+    setRemoteDescription(desc) {
+      return this._enqueue(async () => {
+        if (opts.faults?.setRemoteDescription?.(this) === 'throw') {
+          throw new Error('injected setRemoteDescription failure')
+        }
+        if (desc?.type === 'rollback') return this.#rollback()
+        if (desc?.type === 'offer') {
+          // Stricter than the current spec's implicit rollback (not in every browser): perfect
+          // negotiation must roll back explicitly before applying a colliding offer.
+          if (this.signalingState !== 'stable' && this.signalingState !== 'have-remote-offer') {
+            throw domError(
+              'InvalidStateError',
+              `setRemoteDescription(offer) in ${this.signalingState}`
+            )
+          }
+        } else if (desc?.type === 'answer' || desc?.type === 'pranswer') {
+          if (
+            this.signalingState !== 'have-local-offer' &&
+            this.signalingState !== 'have-remote-pranswer'
+          ) {
+            throw domError(
+              'InvalidStateError',
+              `setRemoteDescription(${desc.type}) in ${this.signalingState}`
+            )
+          }
+        } else {
+          throw new TypeError(`Unknown description type ${desc?.type}`)
+        }
+        if (typeof desc.sdp !== 'string') throw new TypeError('sdp must be a string')
+        const parsed = parseSdp(desc.sdp)
+        if (!parsed.fingerprint) throw domError('OperationError', 'SDP has no DTLS fingerprint')
+        const description = { type: desc.type, sdp: desc.sdp }
+        const remote = pcsByFp.get(parsed.fingerprint)
+        if (remote && remote !== this) this.#remotePc = remote
+
+        const events = this.#newEventBatch()
+        if (desc.type === 'offer') {
+          if (this.signalingState === 'have-remote-offer') this.#rollbackRemoteForReoffer()
+          const media = parsed.sections.filter((s) => s.kind === 'audio' || s.kind === 'video')
+          // Validate before mutating anything: an established mid must keep its kind.
+          for (const s of media) {
+            const t = this.#transceivers.find((x) => x.mid === s.mid)
+            if (t && t.kind !== s.kind) {
+              throw domError('InvalidAccessError', `m-section ${s.mid} changed kind`)
             }
-          })
+          }
+          for (const s of media) {
+            let t = this.#transceivers.find((x) => x.mid === s.mid)
+            if (!t) {
+              // JSEP 5.10: associate a free addTrack() transceiver of the same kind, else create one.
+              t = this.#transceivers.find(
+                (x) => x.mid === null && !x.stopped && !x.createdByRemote && x.kind === s.kind
+              )
+              if (t) {
+                t.mid = s.mid
+                this.#pendingAssociated.push(t)
+              } else {
+                t = this.#newTransceiver(s.kind, 'recvonly', true)
+                t.mid = s.mid
+                this.#pendingCreated.push(t)
+              }
+            }
+            this.#processRemoteTracks(t, reverseDirection(s.direction), s.msids, events)
+          }
+          this.#pendingSections = parsed.sections.map(({ kind, mid, direction }) => ({
+            kind,
+            mid,
+            direction
+          }))
+          this.pendingRemoteDescription = description
+          this.#setSignalingState('have-remote-offer')
+        } else {
+          for (const s of parsed.sections) {
+            if (s.kind !== 'audio' && s.kind !== 'video') continue
+            const t = this.#transceivers.find((x) => x.mid === s.mid)
+            if (!t) throw domError('OperationError', `answer has unknown mid ${s.mid}`)
+            const direction = reverseDirection(s.direction)
+            this.#processRemoteTracks(t, direction, s.msids, events)
+            t.currentDirection = direction
+            if (hasSend(direction)) t.everSent = true
+          }
+          this.currentRemoteDescription = description
+          this.currentLocalDescription = this.pendingLocalDescription
+          this.pendingLocalDescription = null
+          this.pendingRemoteDescription = null
+          this.#mlines = this.#pendingSections.map(({ kind, mid }) => ({ kind, mid }))
+          this.#pendingSections = null
+          this.#pendingAssociated = []
+          this.#pendingCreated = []
+          this.#setSignalingState('stable')
+          if (this.#remotePc && this.connectionState === 'new') this.#connect(this.#remotePc)
+        }
+        this.#flushEvents(events)
+      })
+    }
+    #rollbackRemoteForReoffer() {
+      // A second remote offer replaces the pending one (have-remote-offer -> have-remote-offer).
+      for (const t of this.#pendingAssociated) t.mid = null
+      this.#pendingAssociated = []
+    }
+
+    #newEventBatch() {
+      return { mute: [], remove: [], add: [], track: [] }
+    }
+    /** webrtc-pc "set the associated remote streams". */
+    #setRemoteStreams(t, msids, events) {
+      const ids = [...new Set(msids.map(([sid]) => sid).filter((sid) => sid && sid !== '-'))]
+      const next = ids.map((id) => {
+        let stream = this.#remoteStreams.get(id)
+        if (!stream) {
+          // One MediaStream object per stream id per connection, reused for later tracks.
+          stream = new FakeMediaStream(id)
+          this.#remoteStreams.set(id, stream)
+        }
+        return stream
+      })
+      const track = t.receiver.track
+      for (const stream of t.remoteStreams) {
+        if (!next.includes(stream)) events.remove.push([stream, track])
+      }
+      let added = false
+      for (const stream of next) {
+        if (!t.remoteStreams.includes(stream)) {
+          events.add.push([stream, track])
+          added = true
         }
       }
+      t.remoteStreams = next
+      return added
     }
-    async addIceCandidate() {}
+    /** webrtc-pc "process remote tracks" for one m-section; `direction` is our point of view. */
+    #processRemoteTracks(t, direction, msids, events) {
+      const added = this.#setRemoteStreams(t, hasRecv(direction) ? msids : [], events)
+      if (hasRecv(direction) && (!hasRecv(t.firedDirection) || added)) {
+        // Process the addition of a remote track: the track event (ontrack) fires.
+        events.track.push(t)
+      }
+      if (!hasRecv(direction) && hasRecv(t.firedDirection)) {
+        this.#processRemovalOfRemoteTrack(t, events)
+      }
+      t.firedDirection = direction
+    }
+    #processRemovalOfRemoteTrack(t, events) {
+      // The remote track leaves its streams and is muted (not ended: the transceiver lives on).
+      for (const stream of t.remoteStreams) events.remove.push([stream, t.receiver.track])
+      t.remoteStreams = []
+      if (!t.receiver.track.muted) events.mute.push(t.receiver.track)
+      this.#unmuteWhenConnected.delete(t)
+    }
+    #flushEvents(events) {
+      // webrtc-pc order: mute, removetrack, addtrack, then track events in m-section order.
+      for (const track of events.mute) track._setMuted(true)
+      for (const [stream, track] of events.remove) stream._uaRemoveTrack(track)
+      for (const [stream, track] of events.add) stream._uaAddTrack(track)
+      for (const t of events.track) {
+        if (this.signalingState === 'closed') return
+        this._dispatch('track', {
+          track: t.receiver.track,
+          streams: [...t.remoteStreams],
+          receiver: t.receiver,
+          transceiver: t.transceiver
+        })
+        if (this.connectionState === 'connected') this.#scheduleUnmute(t)
+        else this.#unmuteWhenConnected.add(t)
+      }
+    }
+    #scheduleUnmute(t) {
+      // Media starts flowing shortly after the track event once the transport is up.
+      setTimeout(() => {
+        if (this.signalingState === 'closed' || this._dead || !hasRecv(t.firedDirection)) return
+        t.receiver.track._setMuted(false)
+      }, 0)
+    }
+
+    #connect(remote) {
+      const pcs = [this, remote].filter((p) => p.signalingState !== 'closed' && !p._dead)
+      for (const p of pcs) p._setConnectionState('connecting')
+      const negotiatedIds = [...this.#channels.keys()].filter((k) => typeof k === 'number')
+      for (const id of negotiatedIds) {
+        const a = this.#channels.get(id)
+        const b = remote.#channels.get(id)
+        if (a && b) {
+          a._link(b)
+          b._link(a)
+        }
+      }
+      const openOrder = opts.openOrder ?? negotiatedIds.sort((x, y) => x - y)
+      queueMicrotask(() => {
+        for (const p of pcs) {
+          if (p.connectionState === 'connecting') p._setConnectionState('connected')
+        }
+        if (this.connectionState !== 'connected') return
+        for (let idx = 0; idx < openOrder.length; idx++) {
+          const id = openOrder[idx]
+          const delay = opts.staggerOpenMs ? idx * opts.staggerOpenMs : 0
+          const openPair = () => {
+            if (this._dead || remote._dead) return
+            const ca = this.#channels.get(id)
+            const cb = remote.#channels.get(id)
+            if (!ca || !cb || ca._peer !== cb) return
+            // Both ends are open before either 'open' handler runs, so a message sent from the
+            // first handler is not lost (a real remote end buffers until it is open).
+            const fire = [ca, cb].filter((c) => c._markOpen())
+            for (const c of fire) c._dispatch('open')
+          }
+          if (delay > 0) setTimeout(openPair, delay)
+          else queueMicrotask(openPair)
+        }
+      })
+    }
+
+    addIceCandidate(candidate) {
+      return this._enqueue(async () => {
+        if (!this.remoteDescription && candidate && candidate.candidate !== '') {
+          throw domError('InvalidStateError', 'No remote description')
+        }
+      })
+    }
     async getStats() {
       return new Map()
     }
     close() {
-      if (this.connectionState === 'closed') return
+      this._close(opts.remoteCloseDelayMs ?? 0)
+    }
+    /**
+     * webrtc-pc close(): states become 'closed' WITHOUT firing events, data channels close
+     * abruptly (no 'close' event locally), transceivers stop and receiver tracks end (no 'ended').
+     * The peer only learns via its data channels closing (SCTP ABORT) after `peerDelayMs`.
+     */
+    _close(peerDelayMs) {
+      if (this.signalingState === 'closed') return
+      this.signalingState = 'closed'
       this.connectionState = 'closed'
-      for (const ch of this.#channels.values()) ch.close()
-      this.onconnectionstatechange?.()
+      this.iceConnectionState = 'closed'
+      for (const ch of this.#channels.values()) ch._abort()
+      for (const t of this.#transceivers) {
+        t.stopped = true
+        t.currentDirection = 'stopped'
+        t.receiver.track._end()
+      }
+      const remote = this.#remotePc
+      if (remote && !this._dead && !remote._dead) {
+        setTimeout(() => remote._peerGone(this), peerDelayMs)
+      }
+    }
+    _peerGone(gone) {
+      if (this.signalingState === 'closed' || this._dead) return
+      for (const ch of this.#channels.values()) {
+        if (ch._peer?._pc === gone) ch._remoteClosing()
+      }
+      // RTP stops: remote tracks mute.
+      for (const t of this.#transceivers) t.receiver.track._setMuted(true)
     }
   }
 
-  return { FakeRTCPeerConnection, allPcs }
+  function validateConfig(config) {
+    // webrtc-pc "validate the ICE server configuration".
+    for (const server of config?.iceServers ?? []) {
+      if (!server || server.urls === undefined) throw new TypeError('iceServer.urls is required')
+      const urls = Array.isArray(server.urls) ? server.urls : [server.urls]
+      if (urls.length === 0) throw new SyntaxError('iceServer.urls is empty')
+      for (const url of urls) {
+        const m = /^(stuns?|turns?):/i.exec(String(url))
+        if (!m) throw new SyntaxError(`Invalid ICE server URL ${url}`)
+        if (
+          /^turns?$/i.test(m[1]) &&
+          (server.username === undefined || server.credential === undefined)
+        ) {
+          throw domError('InvalidAccessError', 'TURN server needs username and credential')
+        }
+      }
+    }
+  }
+
+  return {
+    FakeRTCPeerConnection,
+    FakeMediaStream,
+    allPcs,
+    peerOf(pc) {
+      return pc._remotePc ?? null
+    },
+    kill(pc) {
+      if (pc.signalingState === 'closed' || pc._dead) return
+      pc._dead = true
+      pc._setConnectionState('failed')
+    },
+    vanish(pc, { channelCloseDelayMs = 0 } = {}) {
+      pc._close(channelCloseDelayMs)
+    }
+  }
 }
 
 export function createFakeBroadcastChannelEnv() {

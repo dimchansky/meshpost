@@ -69,10 +69,11 @@ async function setupMesh({ peerCount, faults, password }) {
     publisher.leave()
     for (const r of subscribers) r.leave()
   }
-  return { publisher, subscribers, publisherPcs, mediaErrors, close }
+  return { hub, publisher, subscribers, publisherPcs, mediaErrors, close }
 }
 
-const livePcs = (pcs) => [...pcs].filter((pc) => pc.connectionState !== 'closed')
+const livePcs = (pcs) =>
+  [...pcs].filter((pc) => pc.connectionState !== 'closed' && pc.connectionState !== 'failed')
 
 /** I4: on every open publisher pc, each sending track is desired for its stream. */
 function assertNoUndesiredTransmission(pcs, model) {
@@ -112,7 +113,7 @@ function converged(pcs, model) {
 async function runRandomSchedule(seed, { faults, password } = {}) {
   const rand = prng(seed)
   const mesh = await setupMesh({ peerCount: 2, faults, password })
-  const { publisher, publisherPcs } = mesh
+  const { hub, publisher, publisherPcs } = mesh
   /** Expected broadcast publications: stream -> current track snapshot. */
   const model = new Map()
   const pending = []
@@ -158,10 +159,20 @@ async function runRandomSchedule(seed, { faults, password } = {}) {
         mesh.subscribers[0].addStream(glare)
         if (rand() < 0.5) mesh.subscribers[0].removeStream(glare)
       }
-      // Link failure mid-schedule: Room must reconnect and converge the new link.
+      // Link failure mid-schedule (ICE/DTLS failure seen by both ends): Room must reconnect and
+      // converge the new link. pc.close() would not do: it fires no events on the closing side.
+      // Modes: ICE/DTLS failure seen by both ends, or the remote peer vanishing (crashed tab) so
+      // the publisher only learns when its data channels close. (Nothing but the library closes
+      // the publisher's own pc, so it is never vanished or one-sidedly failed here.)
       if (rand() < 0.05) {
         const victim = pick(rand, livePcs(publisherPcs))
-        victim?.close()
+        const peer = victim && hub.peerOf(victim)
+        if (victim && peer) {
+          if (rand() < 0.5) {
+            hub.kill(victim)
+            hub.kill(peer)
+          } else hub.vanish(peer, { channelCloseDelayMs: 20 })
+        }
       }
       if (rand() < 0.4) await settle()
     }
