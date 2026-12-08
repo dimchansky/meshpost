@@ -1931,7 +1931,7 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
         peerAuthKeyPromise: keyPromise,
         localReclaimCommitPromise: Promise.resolve(null),
         getPendingReclaim: () => null,
-        getDesiredStreams: () => new Set(),
+        getDesiredMedia: () => new Map(),
         getStreamTag: () => undefined,
         onPublishSdp(kind, sdp) {
           if (self === idA && kind === 'offer') void linkB.start(sdp)

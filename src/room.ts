@@ -5,9 +5,9 @@ import {
   createPeerLink,
   maxTrickleCandidates,
   streamTagPattern,
-  type PeerLink,
-  type PeerLinkDropEvent
+  type PeerLink
 } from './peer-link.js'
+import { createAdmission, type AdmissionDecision, type LinkDropInfo } from './room-admission.js'
 import { createSessionReclaim } from './room-reclaim.js'
 import {
   isSignal,
@@ -305,32 +305,17 @@ const maxPeersDefault = 32
 const maxPendingPeersCap = 32
 const maxAdvertisedOverflow = 256
 const maxRejectedFull = 512
-// A link that fails media within this window after ready, this many times in a row, is treated
-// as failing deterministically: Room keeps growing its retry backoff instead of re-dialing.
-const mediaFlapWindowMs = 10_000
-const mediaFlapThreshold = 3
+// Max attempt-number jump accepted once a baseline exists (prevents attempt-space exhaustion DoS).
+const maxAttemptJump = 1024
 type Timer = ReturnType<typeof setTimeout>
 
-interface Peer {
-  readonly id: string
-  readonly addedAt: number
-  advertised: boolean
-  receivedSignal: boolean
+/** Per-peer connection state owned by Room; admission policy lives in `room-admission.ts`. */
+interface Conn {
+  link?: PeerLink
+  /** Attempt of the last accepted link (sent with `need`, baseline for incoming attempts). */
   previous: number | null
-  failures: number
-  /** `onPeerJoin` fired for the current link; `onPeerLeave` / `onPeerStreamEnd` fire only while set. */
-  joined?: boolean
-  /** When the current link became ready. */
-  readyAt?: number
-  /** Consecutive media-error drops that each happened soon after ready (a deterministic failure). */
-  mediaFailures?: number
-  /** While flapping: until when remote re-dials are ignored (no later than our own retry fires). */
-  mediaBackoffUntil?: number
-  iceFailedReported?: boolean
-  authFailedReported?: boolean
   earlyIce?: { attempt: number; candidates: IceCandidatePayload[] }
   retry?: Timer
-  link?: PeerLink
 }
 
 interface Publication {
@@ -441,9 +426,7 @@ export function joinRoom(name: string, options: RoomOptions): Room {
     }) ?? false
 
   const self = randomUuid()
-  const peers = new Map<string, Peer>()
-  const advertisedOverflow = new Set<string>()
-  const rejectedFull = new Set<string>()
+  const conns = new Map<string, Conn>()
   const joins = createListeners<[string]>()
   const leaves = createListeners<[string]>()
   const packets = createListeners<[string, Uint8Array, Delivery]>()
@@ -466,9 +449,7 @@ export function joinRoom(name: string, options: RoomOptions): Room {
     roomCrypto,
     isStopped: () => stopped,
     sendUnloadLeaveNotices() {
-      for (const peer of peers.values()) {
-        peer.link?.sendUnloadLeave()
-      }
+      for (const conn of conns.values()) conn.link?.sendUnloadLeave()
     }
   })
 
@@ -497,8 +478,8 @@ export function joinRoom(name: string, options: RoomOptions): Room {
 
   const syncLinks = async (): Promise<void> => {
     const pending: Promise<void>[] = []
-    for (const peer of peers.values()) {
-      if (peer.link) pending.push(peer.link.syncMedia())
+    for (const conn of conns.values()) {
+      if (conn.link) pending.push(conn.link.syncMedia())
     }
     await Promise.all(pending)
   }
@@ -521,221 +502,126 @@ export function joinRoom(name: string, options: RoomOptions): Room {
     return typeof signaling.canReach === 'function' ? signaling.canReach(id) : state === 'online'
   }
 
-  const countPeers = () => {
-    let readyCount = 0
-    let pendingCount = 0
-    for (const p of peers.values()) {
-      if (p.link?.ready) readyCount++
-      else pendingCount++
+  const admission = createAdmission({
+    self,
+    maxPeers,
+    maxPendingPeers,
+    maxOverflow: maxAdvertisedOverflow,
+    maxRejectedFull,
+    canReach: canReachPeer,
+    isSuperseded: (id) => reclaim.isSuperseded(id),
+    now: Date.now,
+    random: Math.random
+  })
+
+  const connOf = (id: string): Conn => {
+    let conn = conns.get(id)
+    if (!conn) {
+      conn = { previous: null }
+      conns.set(id, conn)
     }
-    return { readyCount, pendingCount }
+    return conn
   }
 
-  const markRejectedFull = (id: string): boolean => {
-    if (rejectedFull.has(id)) return false
-    if (rejectedFull.size >= maxRejectedFull) {
-      const oldest = rejectedFull.values().next().value
-      if (oldest !== undefined) rejectedFull.delete(oldest)
-    }
-    rejectedFull.add(id)
-    return true
+  const clearRetry = (conn: Conn) => {
+    clearTimeout(conn.retry)
+    delete conn.retry
   }
 
-  const queueOverflow = (id: string) => {
-    if (advertisedOverflow.has(id)) {
-      advertisedOverflow.delete(id)
-      advertisedOverflow.add(id)
-      return
-    }
-    if (advertisedOverflow.size >= maxAdvertisedOverflow) {
-      const oldest = advertisedOverflow.values().next().value
-      if (oldest !== undefined) advertisedOverflow.delete(oldest)
-    }
-    advertisedOverflow.add(id)
-  }
-
-  const findEvictablePendingPeer = (
-    allowFailingSignaled: boolean,
-    allowAnyPending = false,
-    excludeId?: string
-  ): Peer | undefined => {
-    let bestSilent: Peer | undefined
-    let bestFailing: Peer | undefined
-    let bestOther: Peer | undefined
-    for (const p of peers.values()) {
-      if (p.link?.ready || p.id === excludeId) continue
-      if (!p.receivedSignal) {
-        if (
-          !bestSilent ||
-          p.failures > bestSilent.failures ||
-          (p.failures === bestSilent.failures && p.addedAt < bestSilent.addedAt)
-        ) {
-          bestSilent = p
+  function apply(decisions: readonly AdmissionDecision[]) {
+    for (const d of decisions) {
+      if (stopped) return
+      switch (d.type) {
+        case 'connect':
+          startLink(d.id, ++nextAttempt)
+          break
+        case 'send-need':
+          signaling?.send(d.id, { kind: 'need', previous: conns.get(d.id)?.previous ?? null })
+          break
+        case 'schedule-retry': {
+          const conn = connOf(d.id)
+          // A synchronously delivered signal may already have started a link in this batch.
+          if (conn.link) break
+          clearRetry(conn)
+          conn.retry = setTimeout(() => {
+            if (conn.retry === undefined) return
+            delete conn.retry
+            apply(admission.retryFired(d.id))
+          }, d.delayMs)
+          break
         }
-      } else if (allowFailingSignaled && p.failures > 0) {
-        if (
-          !bestFailing ||
-          p.failures > bestFailing.failures ||
-          (p.failures === bestFailing.failures && p.addedAt < bestFailing.addedAt)
-        ) {
-          bestFailing = p
+        case 'cancel-retry': {
+          const conn = conns.get(d.id)
+          if (conn) clearRetry(conn)
+          break
         }
-      } else if (allowAnyPending) {
-        if (
-          !bestOther ||
-          p.failures > bestOther.failures ||
-          (p.failures === bestOther.failures && p.addedAt < bestOther.addedAt)
-        ) {
-          bestOther = p
+        case 'evict': {
+          // Never-joined peer: close its link without a leave notice or events.
+          const conn = conns.get(d.id)
+          if (!conn) break
+          clearRetry(conn)
+          conns.delete(d.id)
+          conn.link?.close({ flushLeave: false })
+          break
         }
+        case 'forget': {
+          const conn = conns.get(d.id)
+          if (conn && !conn.link) {
+            clearRetry(conn)
+            conns.delete(d.id)
+          }
+          break
+        }
+        case 'report':
+          errors.fire({ code: d.code, peerId: d.id, message: d.message })
+          break
       }
     }
-    return bestSilent ?? bestFailing ?? bestOther
   }
 
-  const evictPendingPeer = (victim: Peer) => {
-    clearTimeout(victim.retry)
-    delete victim.retry
-    const victimLink = victim.link
-    if (victimLink) {
-      delete victim.link
-      victimLink.close({ flushLeave: false })
-    }
-    peers.delete(victim.id)
-    if (victim.advertised) queueOverflow(victim.id)
-  }
-
-  const enforcePendingQuota = (excludeId?: string) => {
-    while (countPeers().pendingCount > maxPendingPeers) {
-      const victim =
-        findEvictablePendingPeer(true, true, excludeId) ?? findEvictablePendingPeer(true, true)
-      if (!victim) break
-      evictPendingPeer(victim)
-    }
-  }
-
-  const promoteFromOverflow = () => {
-    if (stopped || advertisedOverflow.size === 0) return
-    let { readyCount, pendingCount } = countPeers()
-    if (readyCount >= maxPeers) return
-    for (const id of [...advertisedOverflow]) {
-      // Promote no more peers than there are free ready slots, so promotion itself cannot
-      // overshoot maxPeers and bounce the losers back with another 'room-full'.
-      if (pendingCount >= maxPendingPeers || readyCount + pendingCount >= maxPeers) break
-      advertisedOverflow.delete(id)
-      if (id === self || peers.has(id) || reclaim.isSuperseded(id)) continue
-      rejectedFull.delete(id)
-      const peer: Peer = {
-        id,
-        addedAt: Date.now(),
-        advertised: true,
-        receivedSignal: false,
-        previous: null,
-        failures: 0
-      }
-      peers.set(id, peer)
-      pendingCount++
-      discover(peer)
-    }
-  }
-
-  function retry(peer: Peer) {
-    if (stopped || !canReachPeer(peer.id) || !peer.advertised || peer.retry || peer.link) return
-    const base = Math.min(8000, 350 * 2 ** Math.min(peer.failures++, 5))
-    const delay = Math.round(base * (0.75 + Math.random() * 0.5))
-    peer.retry = setTimeout(() => {
-      delete peer.retry
-      discover(peer)
-    }, delay)
-  }
-
-  function finishDrop(
-    peer: Peer,
+  /** The link is gone (dropped by itself or closed by us): fire leave events, then re-plan. */
+  function linkGone(
+    id: string,
+    link: PeerLink,
     endedStreams: ReadonlyArray<readonly [MediaStream, PeerStreamMeta]>,
-    wasReady: boolean,
-    shouldRetry: boolean,
-    error?: PeerLinkDropEvent['error']
+    info: LinkDropInfo
   ) {
-    const wasJoined = peer.joined === true
-    peer.joined = false
-    if (!peer.advertised) peers.delete(peer.id)
-    if (wasJoined) {
-      for (const [stream, meta] of endedStreams) {
-        peerStreamEndListeners.fire(peer.id, stream, meta)
-      }
-      leaves.fire(peer.id)
+    const conn = conns.get(id)
+    if (!conn || conn.link !== link) return
+    delete conn.link
+    if (link.accepted) conn.previous = link.attempt
+    if (conn.earlyIce?.attempt === link.attempt) delete conn.earlyIce
+    // onPeerJoin fired exactly when admission marked the link ready (join before leave).
+    if (admission.isReady(id)) {
+      for (const [stream, meta] of endedStreams) peerStreamEndListeners.fire(id, stream, meta)
+      leaves.fire(id)
     }
-    // A ready peer transitioning back to pending must never push pendingCount above maxPendingPeers.
-    if (wasReady && !stopped && peer.advertised) enforcePendingQuota(peer.id)
-    if (
-      !stopped &&
-      !wasReady &&
-      peer.advertised &&
-      !peer.receivedSignal &&
-      advertisedOverflow.size > 0
-    ) {
-      // Rotate out silent/unresponsive pending peers when waiting peers exist in overflow.
-      clearTimeout(peer.retry)
-      delete peer.retry
-      peers.delete(peer.id)
-      queueOverflow(peer.id)
-      promoteFromOverflow()
-    } else if (shouldRetry && peers.has(peer.id)) {
-      retry(peer)
-    }
-    if (!stopped && (!peer.advertised || wasReady)) {
-      promoteFromOverflow()
-    }
-    if (!stopped && !wasReady && error) {
-      const flag = error.code === 'ice-failed' ? 'iceFailedReported' : 'authFailedReported'
-      if (!peer[flag]) {
-        peer[flag] = true
-        errors.fire({ code: error.code, peerId: peer.id, message: error.message })
-      }
-    }
+    if (!stopped) apply(admission.linkDropped(id, info))
   }
 
-  function drop(peer: Peer, link: PeerLink, flushLeave = false, shouldRetry = true) {
-    if (peer.link !== link) return
-    delete peer.link
-    const wasReady = link.ready
-    if (link.accepted) peer.previous = link.attempt
-    if (peer.earlyIce?.attempt === link.attempt) delete peer.earlyIce
-    const endedStreams = link.close({ flushLeave })
-    finishDrop(peer, endedStreams, wasReady, shouldRetry)
+  function drop(id: string, link: PeerLink, flushLeave: boolean, shouldRetry: boolean) {
+    if (conns.get(id)?.link !== link) return
+    linkGone(id, link, link.close({ flushLeave }), { shouldRetry })
   }
 
-  const countOtherPendingLinks = (excludeId: string): number => {
-    let count = 0
-    for (const p of peers.values()) {
-      if (p.link && !p.link.ready && p.id !== excludeId) count++
-    }
-    return count
-  }
+  const acceptsAttempt = (baseline: number, attempt: number) =>
+    attempt > baseline && (baseline === 0 || attempt - baseline <= maxAttemptJump)
 
-  // After a media-error drop the local backoff decides when to reconnect: the remote side sees an
-  // ordinary drop and would otherwise re-dial immediately, turning a deterministic media failure
-  // into endless join/leave churn.
-  const isMediaFlapping = (peer: Peer): boolean => (peer.mediaFailures ?? 0) >= mediaFlapThreshold
-
-  const inMediaBackoff = (peer: Peer): boolean =>
-    peer.mediaBackoffUntil !== undefined && Date.now() < peer.mediaBackoffUntil
-
-  function negotiate(peer: Peer, attempt: number, remoteOffer?: string) {
-    if (stopped || !peer.advertised || !signaling || !peers.has(peer.id)) return
-    if (countOtherPendingLinks(peer.id) >= maxPendingPeers) {
-      enforcePendingQuota(peer.id)
-      if (!peers.has(peer.id) || countOtherPendingLinks(peer.id) >= maxPendingPeers) return
-    }
-    clearTimeout(peer.retry)
-    delete peer.retry
+  function startLink(id: string, attempt: number, remoteOffer?: string) {
+    if (stopped || !signaling) return
+    const gate = admission.linkStarting(id)
+    apply(gate.decisions)
+    if (!gate.allowed || stopped) return
+    const conn = connOf(id)
+    clearRetry(conn)
+    const isCurrent = () => !stopped && conns.get(id)?.link === link
     let link: PeerLink | undefined
     try {
       link = createPeerLink({
         appId,
         roomName: name,
         self,
-        peerId: peer.id,
+        peerId: id,
         attempt,
         PeerConnection: PeerConnection!,
         rtcConfig,
@@ -749,194 +635,101 @@ export function joinRoom(name: string, options: RoomOptions): Room {
         peerAuthKeyPromise,
         localReclaimCommitPromise: reclaim.localCommitPromise,
         getPendingReclaim: reclaim.getPendingReclaim,
-        getDesiredMedia: () => desiredMediaFor(peer.id),
+        getDesiredMedia: () => desiredMediaFor(id),
         getStreamTag: (stream) => publications.get(stream)?.tag,
         onPublishSdp(kind, sdp) {
-          return Boolean(signaling?.send(peer.id, { kind, attempt, sdp }))
+          return Boolean(signaling?.send(id, { kind, attempt, sdp }))
         },
         onSendIce(candidates) {
-          signaling?.send(peer.id, { kind: 'ice', attempt, candidates })
+          signaling?.send(id, { kind: 'ice', attempt, candidates })
         },
         onReclaim(reclaimMatch) {
-          if (stopped || peer.link !== link) return false
-          const oldPeer = peers.get(reclaimMatch.id)
-          const oldLink = oldPeer?.link
-          if (oldPeer && oldLink?.reclaimCommit && oldLink.reclaimCommit === reclaimMatch.commit) {
-            reclaim.markSuperseded(oldPeer.id)
-            oldPeer.advertised = false
-            clearTimeout(oldPeer.retry)
-            delete oldPeer.retry
-            drop(oldPeer, oldLink, false, false)
+          if (!isCurrent()) return false
+          const oldLink = conns.get(reclaimMatch.id)?.link
+          if (oldLink?.reclaimCommit && oldLink.reclaimCommit === reclaimMatch.commit) {
+            reclaim.markSuperseded(reclaimMatch.id)
+            apply(admission.superseded(reclaimMatch.id))
+            drop(reclaimMatch.id, oldLink, false, false)
           }
-          return !stopped && peer.link === link
+          return isCurrent()
         },
         onReady() {
-          if (stopped || peer.link !== link) return
-          if (countPeers().readyCount > maxPeers) {
-            // Never joined: close without a leave notice (which would make the remote stop
-            // accepting our signals until its roster changes) and without onPeerLeave, and park
-            // the peer in overflow so it is promoted when a slot frees. Unlike the roster path,
-            // queue even while ready-full: promotion is the only way back for this peer.
-            delete peer.link
-            clearTimeout(peer.retry)
-            delete peer.retry
-            link!.close({ flushLeave: false })
-            peers.delete(peer.id)
-            if (!peer.advertised) return
-            queueOverflow(peer.id)
-            if (markRejectedFull(peer.id)) {
-              errors.fire({
-                code: 'room-full',
-                peerId: peer.id,
-                message: 'Room reached maxPeers limit'
-              })
-            }
-            return
-          }
-          // A link that keeps failing media right after the handshake keeps its backoff growing.
-          if (!isMediaFlapping(peer)) peer.failures = 0
-          peer.readyAt = Date.now()
-          peer.iceFailedReported = false
-          peer.authFailedReported = false
-          peer.joined = true
-          joins.fire(peer.id)
+          if (!isCurrent()) return
+          const verdict = admission.linkReady(id)
+          // A rejected link (room full) is closed by the 'evict' decision, never joined.
+          apply(verdict.decisions)
+          if (verdict.join && isCurrent()) joins.fire(id)
         },
         onDrop(event) {
-          if (peer.link !== link) return
-          delete peer.link
-          const wasReady = link!.ready
-          if (link!.accepted) peer.previous = link!.attempt
-          if (peer.earlyIce?.attempt === link!.attempt) delete peer.earlyIce
-          if (event.remoteLeave) peer.advertised = false
-          if (!event.mediaFailure) peer.mediaFailures = 0
-          else if (wasReady && Date.now() - (peer.readyAt ?? 0) < mediaFlapWindowMs) {
-            peer.mediaFailures = (peer.mediaFailures ?? 0) + 1
-          } else peer.mediaFailures = 1
-          // Ignore the remote's immediate re-dial for (at least) the minimum jittered delay of our
-          // own retry, which then reconnects; the window always expires, so it cannot lock out.
-          delete peer.mediaBackoffUntil
-          if (isMediaFlapping(peer)) {
-            peer.mediaBackoffUntil =
-              Date.now() + 0.75 * Math.min(8000, 350 * 2 ** Math.min(peer.failures, 5))
-          }
-          finishDrop(peer, event.endedStreams, wasReady, event.shouldRetry, event.error)
+          linkGone(id, link!, event.endedStreams, {
+            shouldRetry: event.shouldRetry,
+            mediaFailure: event.mediaFailure === true,
+            ...(event.remoteLeave ? { remoteLeave: true } : {}),
+            ...(event.error ? { error: event.error } : {})
+          })
         },
         onPacket(bytes, delivery) {
-          if (!stopped && peer.link === link) packets.fire(peer.id, bytes, delivery)
+          if (isCurrent()) packets.fire(id, bytes, delivery)
         },
         onDrain(delivery) {
-          if (!stopped && peer.link === link) drains.fire(peer.id, delivery)
+          if (isCurrent()) drains.fire(id, delivery)
         },
         onStream(stream, meta) {
-          if (!stopped && peer.link === link) peerStreamListeners.fire(peer.id, stream, meta)
+          if (isCurrent()) peerStreamListeners.fire(id, stream, meta)
         },
         onStreamEnd(stream, meta) {
-          if (!stopped && peer.link === link) peerStreamEndListeners.fire(peer.id, stream, meta)
+          if (isCurrent()) peerStreamEndListeners.fire(id, stream, meta)
         },
         onMediaError(message) {
-          if (!stopped && peer.link === link) {
-            errors.fire({ code: 'media-error', peerId: peer.id, message })
-          }
+          if (isCurrent()) errors.fire({ code: 'media-error', peerId: id, message })
         }
       })
     } catch {
-      retry(peer)
+      apply(admission.linkFailed(id))
       return
     }
-    peer.link = link
+    conn.link = link
     let earlyCandidates: readonly IceCandidatePayload[] | undefined
-    if (remoteOffer !== undefined && peer.earlyIce?.attempt === attempt) {
-      earlyCandidates = peer.earlyIce.candidates
-      delete peer.earlyIce
+    if (remoteOffer !== undefined && conn.earlyIce?.attempt === attempt) {
+      earlyCandidates = conn.earlyIce.candidates
+      delete conn.earlyIce
     }
     void link.start(remoteOffer, earlyCandidates)
   }
 
-  function discover(peer: Peer) {
-    if (
-      stopped ||
-      !signaling ||
-      !peer.advertised ||
-      !canReachPeer(peer.id) ||
-      peer.link ||
-      peer.retry
-    )
-      return
-    if (self < peer.id) negotiate(peer, ++nextAttempt)
-    else {
-      signaling.send(peer.id, { kind: 'need', previous: peer.previous })
-      retry(peer)
-    }
-  }
-
   function receive(id: string, signal: Signal) {
     if (!isSignal(signal) || stopped) return
-    let peer = peers.get(id)
-    if (!peer && advertisedOverflow.has(id) && id !== self && !reclaim.isSuperseded(id)) {
-      const { readyCount, pendingCount } = countPeers()
-      if (readyCount < maxPeers) {
-        if (pendingCount >= maxPendingPeers) {
-          const victim = findEvictablePendingPeer(true)
-          if (victim) evictPendingPeer(victim)
-        }
-        if (countPeers().pendingCount < maxPendingPeers) {
-          advertisedOverflow.delete(id)
-          rejectedFull.delete(id)
-          peer = {
-            id,
-            addedAt: Date.now(),
-            advertised: true,
-            receivedSignal: true,
-            previous: null,
-            failures: 0
-          }
-          peers.set(id, peer)
-        }
-      }
-    }
-    if (!peer?.advertised) return
-    peer.receivedSignal = true
-    const link = peer.link
+    apply(admission.signalReceived(id))
+    if (stopped || !admission.isActive(id)) return
+    const conn = connOf(id)
+    const link = conn.link
     if (signal.kind === 'need') {
       if (self >= id) return
-      if (link) {
-        if (signal.previous === link.attempt) {
-          drop(peer, link, false, false)
-          discover(peer)
-        } else {
-          link.resendOfferIfPending()
-        }
-      } else if (!inMediaBackoff(peer)) {
-        clearTimeout(peer.retry)
-        delete peer.retry
-        discover(peer)
+      if (!link) {
+        apply(admission.needReceived(id))
+      } else if (signal.previous === link.attempt) {
+        drop(id, link, false, false)
+        apply(admission.dial(id))
+      } else {
+        link.resendOfferIfPending()
       }
     } else if (signal.kind === 'offer') {
-      const baseline = link?.attempt ?? peer.previous ?? 0
-      if (self <= id || signal.attempt <= baseline) return
-      if (!link && inMediaBackoff(peer)) return
-      // Reject extreme attempt jumps once a baseline exists to prevent attempt-space exhaustion DoS.
-      if (baseline > 0 && signal.attempt - baseline > 1024) return
-      if (link) drop(peer, link, false, false)
-      negotiate(peer, signal.attempt, prepareRemoteSdp(signal))
+      const baseline = link?.attempt ?? conn.previous ?? 0
+      if (self <= id || !acceptsAttempt(baseline, signal.attempt)) return
+      if (!link && admission.inMediaBackoff(id)) return
+      if (link) drop(id, link, false, false)
+      startLink(id, signal.attempt, prepareRemoteSdp(signal))
     } else if (signal.kind === 'ice') {
       if (link && signal.attempt === link.attempt) {
         link.addRemoteCandidates(prepareRemoteCandidates(signal))
-      } else {
-        const baseline = link?.attempt ?? peer.previous ?? 0
-        if (
-          self > id &&
-          signal.attempt > baseline &&
-          (baseline === 0 || signal.attempt - baseline <= 1024)
-        ) {
-          if (!peer.earlyIce || signal.attempt > peer.earlyIce.attempt) {
-            peer.earlyIce = { attempt: signal.attempt, candidates: [] }
-          }
-          if (peer.earlyIce.attempt === signal.attempt) {
-            for (const item of prepareRemoteCandidates(signal)) {
-              if (peer.earlyIce.candidates.length >= maxTrickleCandidates) break
-              peer.earlyIce.candidates.push(item)
-            }
+      } else if (self > id && acceptsAttempt(link?.attempt ?? conn.previous ?? 0, signal.attempt)) {
+        if (!conn.earlyIce || signal.attempt > conn.earlyIce.attempt) {
+          conn.earlyIce = { attempt: signal.attempt, candidates: [] }
+        }
+        if (conn.earlyIce.attempt === signal.attempt) {
+          for (const item of prepareRemoteCandidates(signal)) {
+            if (conn.earlyIce.candidates.length >= maxTrickleCandidates) break
+            conn.earlyIce.candidates.push(item)
           }
         }
       }
@@ -954,23 +747,9 @@ export function joinRoom(name: string, options: RoomOptions): Room {
     status(next, reason) {
       if (stopped || next === state) return
       state = next
-      if (next !== 'online') {
-        for (const peer of peers.values()) {
-          if (!canReachPeer(peer.id)) {
-            clearTimeout(peer.retry)
-            delete peer.retry
-          }
-        }
-      }
+      if (next !== 'online') apply(admission.reachabilityLost())
       status.fire(next, reason)
-      if (!stopped && state === 'online') {
-        for (const peer of peers.values()) {
-          if (peer.advertised && !peer.link && !peer.retry) {
-            peer.failures = 0
-            discover(peer)
-          }
-        }
-      }
+      if (!stopped && state === 'online') apply(admission.resume())
     },
     error(code, message) {
       if (
@@ -995,51 +774,7 @@ export function joinRoom(name: string, options: RoomOptions): Room {
       for (const id of ids) {
         if (!reclaim.isSuperseded(id)) present.add(id)
       }
-      for (const id of [...advertisedOverflow]) {
-        if (!present.has(id) || peers.has(id)) advertisedOverflow.delete(id)
-      }
-      for (const id of [...rejectedFull]) {
-        if (!present.has(id) || peers.has(id)) rejectedFull.delete(id)
-      }
-      for (const peer of peers.values()) {
-        peer.advertised = present.has(peer.id)
-        if (!peer.advertised) {
-          clearTimeout(peer.retry)
-          delete peer.retry
-          if (!peer.link) peers.delete(peer.id)
-        }
-      }
-      let { readyCount, pendingCount } = countPeers()
-      const newlyRejected: string[] = []
-      for (const id of present) {
-        if (id === self) continue
-        let peer = peers.get(id)
-        if (!peer) {
-          if (readyCount >= maxPeers || pendingCount >= maxPendingPeers) {
-            if (readyCount < maxPeers) queueOverflow(id)
-            if (markRejectedFull(id)) {
-              newlyRejected.push(id)
-            }
-            continue
-          }
-          advertisedOverflow.delete(id)
-          peer = {
-            id,
-            addedAt: Date.now(),
-            advertised: true,
-            receivedSignal: false,
-            previous: null,
-            failures: 0
-          }
-          peers.set(id, peer)
-          pendingCount++
-        }
-        discover(peer)
-      }
-      for (const id of newlyRejected) {
-        if (stopped) return
-        errors.fire({ code: 'room-full', peerId: id, message: 'Room reached maxPeers limit' })
-      }
+      apply(admission.roster(present))
     }
   }
   if (roomCrypto) attachRoomCrypto(rootDiscovery, roomCrypto)
@@ -1054,10 +789,10 @@ export function joinRoom(name: string, options: RoomOptions): Room {
 
   useTrickle = signaling.trickle === true
 
-  for (const peer of peers.values()) discover(peer)
+  apply(admission.resume())
 
   const closeHooks = new Set<() => void>()
-  const connected = () => [...peers.values()].filter((p) => p.link?.ready).map((p) => p.id)
+  const connected = () => [...conns].filter(([, c]) => c.link?.ready).map(([id]) => id)
 
   const room: Room = {
     id: self,
@@ -1070,7 +805,7 @@ export function joinRoom(name: string, options: RoomOptions): Room {
     },
     peerUserId(peerId) {
       if (stopped || peerId === self) return null
-      const link = peers.get(peerId)?.link
+      const link = conns.get(peerId)?.link
       return link?.ready ? link.userId : null
     },
     onPacket: packets.add,
@@ -1145,7 +880,7 @@ export function joinRoom(name: string, options: RoomOptions): Room {
     },
     async getStats(peerId) {
       if (stopped || peerId === self) return null
-      return (await peers.get(peerId)?.link?.getStats()) ?? null
+      return (await conns.get(peerId)?.link?.getStats()) ?? null
     },
     send(bytes, { to, delivery = 'unreliable' } = {}) {
       if (stopped) throw new Error('Room is closed')
@@ -1155,7 +890,7 @@ export function joinRoom(name: string, options: RoomOptions): Room {
       const result = new Map<string, SendResult>()
       const targets = to === undefined ? connected() : [to]
       for (const id of targets) {
-        const link = peers.get(id)?.link
+        const link = conns.get(id)?.link
         result.set(id, link ? link.send(bytes, delivery) : 'unavailable')
       }
       return result
@@ -1176,15 +911,11 @@ export function joinRoom(name: string, options: RoomOptions): Room {
       reclaim.cleanup()
       roomCrypto?.dispose()
       signaling?.close()
-      for (const peer of peers.values()) {
-        peer.advertised = false
-        clearTimeout(peer.retry)
-        delete peer.retry
-        if (peer.link) drop(peer, peer.link, true, false)
+      for (const [id, conn] of [...conns]) {
+        clearRetry(conn)
+        if (conn.link) drop(id, conn.link, true, false)
       }
-      peers.clear()
-      advertisedOverflow.clear()
-      rejectedFull.clear()
+      conns.clear()
       publications.clear()
       if (!wasClosed) status.fire('closed')
       for (const group of [
@@ -1216,12 +947,9 @@ export function joinRoom(name: string, options: RoomOptions): Room {
     getRemoteStreams() {
       const out: Array<[string, MediaStream, PeerStreamMeta]> = []
       if (stopped) return out
-      for (const peer of peers.values()) {
-        const link = peer.link
-        if (!link?.ready) continue
-        for (const [stream, meta] of link.getRemoteStreams()) {
-          out.push([peer.id, stream, meta])
-        }
+      for (const [id, conn] of conns) {
+        if (!conn.link?.ready) continue
+        for (const [stream, meta] of conn.link.getRemoteStreams()) out.push([id, stream, meta])
       }
       return out
     }
