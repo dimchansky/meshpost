@@ -4128,6 +4128,179 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
           roomOvlB.leave()
         }
       }
+
+      // --- Outcome 6: Overlapping switchDevice('mic-B') + available switchDevice('mic-C') when B ends
+      //                before B's swap returns -> C MUST be published ('live', deviceId='mic-C', receiver active on C),
+      //                while explicit stopMic() still cancels an in-flight C! ---
+      for (const explicitStop of [false, true]) {
+        const bus6 = createPlaintextMemoryBus()
+        const senderPcs6 = []
+        class TrackedPC6 extends hub.FakeRTCPeerConnection {
+          constructor(cfg) {
+            super(cfg)
+            this._senders = []
+            senderPcs6.push(this)
+          }
+          addTrack(track, stream) {
+            const s = super.addTrack(track, stream)
+            this._senders.push(s)
+            return s
+          }
+        }
+        const room6A = joinRoom(`voice-ovl-okC-${explicitStop}`, {
+          password: `voice-ovl-okC-secret-${explicitStop}`,
+          RTCPeerConnection: TrackedPC6,
+          signaling: bus6.signaling()
+        })
+        const room6B = joinRoom(`voice-ovl-okC-${explicitStop}`, {
+          password: `voice-ovl-okC-secret-${explicitStop}`,
+          RTCPeerConnection: hub.FakeRTCPeerConnection,
+          signaling: bus6.signaling()
+        })
+        const rx6Streams = []
+        room6B.onPeerStream((_p, st, meta) =>
+          rx6Streams.push({
+            id: st.id,
+            tag: meta.tag ?? null,
+            tracks: st.getTracks().map((t) => t.id)
+          })
+        )
+        const voice6 = createVoice(room6A, {
+          deviceId: 'mic-A',
+          speakingDetection: false,
+          autoUnlock: false
+        })
+
+        try {
+          await waitFor(() => room6A.peers.includes(room6B.id) && room6B.peers.includes(room6A.id))
+          const makeTrack6 = (id, deviceId) => {
+            const listeners = new Map()
+            return {
+              id,
+              kind: 'audio',
+              enabled: true,
+              readyState: 'live',
+              stopCalls: 0,
+              getSettings: () => ({ deviceId }),
+              addEventListener(type, fn) {
+                const set = listeners.get(type) ?? new Set()
+                set.add(fn)
+                listeners.set(type, set)
+              },
+              removeEventListener(type, fn) {
+                listeners.get(type)?.delete(fn)
+              },
+              stop() {
+                this.stopCalls++
+                this.readyState = 'ended'
+              },
+              emitHardwareEnded() {
+                this.readyState = 'ended'
+                for (const fn of [...(listeners.get('ended') ?? [])]) fn()
+              }
+            }
+          }
+          const makeStream6 = (id, tr) => {
+            const list = [tr]
+            return {
+              id,
+              getTracks: () => [...list],
+              getAudioTracks: () => list.filter((t) => t.kind === 'audio'),
+              addTrack(t) {
+                if (!list.includes(t)) list.push(t)
+              },
+              removeTrack(t) {
+                const i = list.indexOf(t)
+                if (i >= 0) list.splice(i, 1)
+              }
+            }
+          }
+
+          const tA = makeTrack6(`okC-A-${explicitStop}`, 'mic-A')
+          const tB = makeTrack6(`okC-B-${explicitStop}`, 'mic-B')
+          const tC = makeTrack6(`okC-C-${explicitStop}`, 'mic-C')
+          const sA = makeStream6(`s-okC-A-${explicitStop}`, tA)
+          const sB = makeStream6(`s-okC-B-${explicitStop}`, tB)
+          const sC = makeStream6(`s-okC-C-${explicitStop}`, tC)
+
+          getUserMediaImpl = async (constraints) => {
+            const req = constraints?.audio?.deviceId?.exact ?? constraints?.audio?.deviceId?.ideal
+            if (req === 'mic-A') return sA
+            if (req === 'mic-B') return sB
+            if (req === 'mic-C') return sC
+            throw new Error('unexpected device ' + req)
+          }
+
+          assert.equal(await voice6.startMic(), 'live')
+
+          const origReplace6 = room6A.replaceStreamTrack.bind(room6A)
+          let notifyApplied6 = null
+          const applied6P = new Promise((r) => (notifyApplied6 = r))
+          let releaseB6 = null
+          room6A.replaceStreamTrack = async (st, oldT, newT) => {
+            await origReplace6(st, oldT, newT)
+            if (newT === tB) {
+              notifyApplied6()
+              await new Promise((r) => (releaseB6 = r))
+            }
+          }
+
+          const swapBP = voice6.switchDevice('mic-B')
+          await applied6P
+
+          // Start switchDevice('mic-C') which succeeds getUserMedia() with live track C and queues behind B!
+          const swapCP = voice6.switchDevice('mic-C')
+          await new Promise((r) => setTimeout(r, 15))
+
+          // Intermediate B ends before B's swap returns; optionally also test explicit stopMic()!
+          tB.emitHardwareEnded()
+          if (explicitStop) {
+            voice6.stopMic()
+          }
+          releaseB6()
+
+          const [, statusC] = await Promise.all([swapBP, swapCP])
+          const liveTracksOnSender = senderPcs6
+            .flatMap((pc) => pc._senders)
+            .map((s) => s.track?.id)
+            .filter(Boolean)
+
+          if (!explicitStop) {
+            assert.equal(statusC, 'live')
+            assert.equal(voice6.micStatus, 'live')
+            assert.equal(voice6.deviceId, 'mic-C')
+            assert.equal(voice6.micStopReason, null)
+            assert.equal(voice6.micError, null)
+            assert.equal(tA.stopCalls, 1)
+            assert.ok(tB.stopCalls >= 1)
+            assert.equal(tC.stopCalls, 0, 'available track C must stay live and published')
+            assert.deepEqual(
+              liveTracksOnSender,
+              [tC.id],
+              'sender PC must actively transmit track C'
+            )
+            await waitFor(() =>
+              rx6Streams.some(
+                (e) => e.id === sC.id && e.tag === 'voice' && e.tracks.includes(tC.id)
+              )
+            )
+          } else {
+            assert.equal(statusC, 'off')
+            assert.equal(voice6.micStatus, 'off')
+            assert.equal(voice6.micStopReason, 'stopped')
+            assert.equal(tC.stopCalls, 1, 'explicit stopMic() must still cancel and stop C')
+            assert.deepEqual(
+              liveTracksOnSender,
+              [],
+              'no track may transmit after explicit stopMic()'
+            )
+          }
+        } finally {
+          voice6.close()
+          room6A.leave()
+          room6B.leave()
+        }
+      }
     } finally {
       if (origNavigatorDesc) {
         Object.defineProperty(globalThis, 'navigator', origNavigatorDesc)

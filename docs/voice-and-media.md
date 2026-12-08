@@ -107,11 +107,16 @@ voice.onChange(
   { signal: ac.signal }
 )
 
+let switchSeq = 0
+
 micSelect.addEventListener('change', async () => {
+  const seq = ++switchSeq
   const nextId = micSelect.value || null
   // When 'live' or 'muted', swaps the track via room.replaceStreamTrack() with zero SDP renegotiation.
   // When 'off', updates voice.deviceId immediately (clearing any prior micStopReason) for the next startMic().
   await voice.switchDevice(nextId)
+  // Ignore superseded change events so an earlier switch settling later never overwrites a newer choice.
+  if (seq !== switchSeq) return
   if (
     voice.micError ||
     voice.micStopReason !== null ||

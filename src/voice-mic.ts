@@ -162,6 +162,7 @@ export function createLocalMic(config: LocalMicConfig): LocalMic {
   const pendingSwapTracks = new Set<MediaStreamTrack>()
   let micEpoch = 0
   let switchEpoch = 0
+  let desiredMuted = false
   let inFlightMic: Promise<MicStatus> | null = null
   let swapQueue: Promise<void> = Promise.resolve()
 
@@ -245,6 +246,9 @@ export function createLocalMic(config: LocalMicConfig): LocalMic {
       micStopReason = reason
       changed = true
     }
+    if (reason === 'stopped') {
+      desiredMuted = false
+    }
     onLocalStream(null, { isLive: false })
     restoreAudioSession()
     return changed
@@ -281,6 +285,7 @@ export function createLocalMic(config: LocalMicConfig): LocalMic {
   function applySoftMute(muted: boolean): void {
     if (closed || !localStream) return
     const next = Boolean(muted)
+    desiredMuted = next
     const nextStatus: MicStatus = next ? 'muted' : 'live'
     if (micStatus === nextStatus) return
     for (const track of localStream.getAudioTracks()) {
@@ -312,6 +317,7 @@ export function createLocalMic(config: LocalMicConfig): LocalMic {
     }
 
     const epoch = ++micEpoch
+    desiredMuted = false
     const requestedDeviceId = selectedDeviceId
     const requestedDeviceExact = selectedDeviceExact
     micStatus = 'requesting'
@@ -482,8 +488,8 @@ export function createLocalMic(config: LocalMicConfig): LocalMic {
 
       const epoch = micEpoch
       const sEpoch = ++switchEpoch
-      const isStale = () =>
-        closed || epoch !== micEpoch || sEpoch !== switchEpoch || !localStream || isRoomClosed(room)
+      const isCancelled = () =>
+        closed || epoch !== micEpoch || sEpoch !== switchEpoch || isRoomClosed(room)
 
       let newStream: MediaStream
       try {
@@ -498,14 +504,14 @@ export function createLocalMic(config: LocalMicConfig): LocalMic {
         return micStatus
       }
 
-      if (isStale()) {
+      if (isCancelled()) {
         for (const t of newStream.getTracks()) t.stop()
         return closed ? 'off' : micStatus
       }
 
       let resultStatus: MicStatus = micStatus
       const runSwap = swapQueue.then(async () => {
-        if (isStale()) {
+        if (isCancelled()) {
           for (const t of newStream.getTracks()) t.stop()
           resultStatus = closed ? 'off' : micStatus
           return
@@ -515,10 +521,59 @@ export function createLocalMic(config: LocalMicConfig): LocalMic {
         for (const extra of newStream.getTracks()) {
           if (extra !== newTrack) extra.stop()
         }
-        const targetStream = localStream!
+        if (!newTrack) {
+          resultStatus = micStatus
+          return
+        }
+
+        // If an intermediate track ended while this newer switchDevice() was in flight (without
+        // an explicit stopMic()/close(), so micEpoch is unchanged), localStream was torn down to
+        // null. Publish this newly acquired working stream directly so the latest device selection
+        // succeeds instead of leaving the mic stuck in 'off'.
+        if (!localStream) {
+          if (newTrack.readyState === 'ended') {
+            try {
+              newTrack.stop()
+            } catch {}
+            resultStatus = micStatus
+            return
+          }
+          newTrack.enabled = !desiredMuted
+          switchAudioSessionForMic()
+          try {
+            room.addStream(newStream, {
+              ...(targetPeer !== undefined ? { to: targetPeer } : {}),
+              tag: streamTag
+            })
+          } catch (err) {
+            try {
+              newTrack.stop()
+            } catch {}
+            resultStatus = failMic(classifyMicError(err))
+            return
+          }
+          localStream = newStream
+          const actualDeviceId = newTrack.getSettings?.().deviceId
+          selectedDeviceId =
+            nextDeviceId ??
+            (typeof actualDeviceId === 'string' && actualDeviceId.length > 0
+              ? actualDeviceId
+              : null)
+          selectedDeviceExact = nextDeviceId !== null
+          micStatus = desiredMuted ? 'muted' : 'live'
+          micError = null
+          micStopReason = null
+          bindLocalTrackEnded(newStream)
+          onLocalStream(newStream, { isLive: !desiredMuted, rebindAnalyser: true, unlock: true })
+          onChange()
+          resultStatus = micStatus
+          return
+        }
+
+        const targetStream = localStream
         const oldTrack = targetStream.getAudioTracks()[0]
-        if (!newTrack || !oldTrack) {
-          newTrack?.stop()
+        if (!oldTrack) {
+          newTrack.stop()
           resultStatus = micStatus
           return
         }
