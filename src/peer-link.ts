@@ -1,6 +1,7 @@
 import { parseIncomingStreamTags, streamTagPattern } from './stream-tags.js'
 import { extractUniqueDtlsFingerprint, type PeerIdentity } from './identity.js'
 import { createLinkHandshake, type HandshakeResult } from './link-handshake.js'
+import { createLocalSenders } from './local-senders.js'
 import { createRemoteStreams } from './remote-streams.js'
 import type {
   Delivery,
@@ -205,16 +206,9 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
   let rtcQueue: Promise<void> = Promise.resolve()
   let rtcPending = 0
   let renegotiateQueued = false
-  const pendingStreamEnds = new Set<string>()
-  const senders = new Map<MediaStream, RTCRtpSender[]>()
   let syncWaiters: Array<() => void> = []
   let syncQueued = false
-  // Senders were added/removed since the last renegotiation (possibly before ready).
-  let senderSetDirty = false
-  // Tag each stream was announced with to this peer; streams re-tagged since are ended first and
-  // re-added only after their stream-end went out (see planSenders).
-  const announcedTags = new Map<MediaStream, string | undefined>()
-  const awaitingStreamEnd = new Set<MediaStream>()
+  const localSenders = createLocalSenders({ port: pc, getDesiredMedia, getStreamTag })
   const remotes = createRemoteStreams({ onStream, onStreamEnd, isClosed: () => closed })
 
   let deadline: Timer | undefined
@@ -236,18 +230,6 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
     grace = undefined
   }
 
-  const collectStreamTags = (): Record<string, string> | undefined => {
-    let out: Record<string, string> | undefined
-    for (const stream of senders.keys()) {
-      const tag = getStreamTag(stream)
-      if (tag !== undefined) {
-        out ??= {}
-        out[stream.id] = tag
-      }
-    }
-    return out
-  }
-
   const sendRtcControl = (payload: object): boolean => {
     if (closed || !ready || !isAuthenticated() || channels.reliable.readyState !== 'open')
       return false
@@ -256,32 +238,6 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
       return true
     } catch {
       return false
-    }
-  }
-
-  const addSender = (stream: MediaStream, track: MediaStreamTrack) => {
-    const sender = pc.addTrack(track, stream)
-    const list = senders.get(stream)
-    if (list) list.push(sender)
-    else {
-      senders.set(stream, [sender])
-      announcedTags.set(stream, getStreamTag(stream))
-    }
-    pendingStreamEnds.delete(stream.id)
-  }
-
-  const removeSender = (stream: MediaStream, sender: RTCRtpSender) => {
-    pc.removeTrack(sender)
-    if (sender.track !== null) {
-      throw new Error('RTCPeerConnection.removeTrack() did not stop the sender')
-    }
-    const list = senders.get(stream)
-    const idx = list ? list.indexOf(sender) : -1
-    if (idx >= 0) list!.splice(idx, 1)
-    if (list && list.length === 0) {
-      senders.delete(stream)
-      announcedTags.delete(stream)
-      pendingStreamEnds.add(stream.id)
     }
   }
 
@@ -296,92 +252,6 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
     dropInternal({ shouldRetry: true, mediaFailure: true })
   }
 
-  interface SenderPlan {
-    readonly remove: Array<readonly [MediaStream, RTCRtpSender]>
-    readonly replace: Array<readonly [RTCRtpSender, MediaStreamTrack]>
-    readonly add: Array<readonly [MediaStream, MediaStreamTrack]>
-  }
-
-  // Pure diff between current senders and the desired snapshot. Same-kind stale/missing pairs
-  // become replaceTrack() swaps (no renegotiation); everything else is removeTrack()/addTrack().
-  const planSenders = (
-    desired: ReadonlyMap<MediaStream, readonly MediaStreamTrack[]>
-  ): SenderPlan => {
-    const plan: SenderPlan = { remove: [], replace: [], add: [] }
-    for (const [stream, list] of senders) {
-      if (desired.has(stream)) continue
-      for (const sender of list) plan.remove.push([stream, sender])
-    }
-    for (const [stream, tracks] of desired) {
-      const list = senders.get(stream) ?? []
-      if (list.length > 0 && announcedTags.get(stream) !== getStreamTag(stream)) {
-        // Re-tagged (removed and re-added with another tag): end the stream for the peer first,
-        // then publish it again under the new tag once that stream-end has been sent.
-        for (const sender of list) plan.remove.push([stream, sender])
-        awaitingStreamEnd.add(stream)
-        continue
-      }
-      if (awaitingStreamEnd.has(stream)) continue
-      const covered = new Set<MediaStreamTrack>()
-      const stale: RTCRtpSender[] = []
-      for (const sender of list) {
-        const track = sender.track
-        if (track && tracks.includes(track) && !covered.has(track)) covered.add(track)
-        else stale.push(sender)
-      }
-      const missing = tracks.filter((t) => !covered.has(t))
-      for (const sender of stale) {
-        const idx = missing.findIndex((t) => t.kind === sender.track?.kind)
-        if (idx >= 0) plan.replace.push([sender, missing.splice(idx, 1)[0]!])
-        else plan.remove.push([stream, sender])
-      }
-      for (const track of missing) plan.add.push([stream, track])
-    }
-    return plan
-  }
-
-  const maxSyncPasses = 8
-
-  const sameDesired = (
-    a: ReadonlyMap<MediaStream, readonly MediaStreamTrack[]>,
-    b: ReadonlyMap<MediaStream, readonly MediaStreamTrack[]>
-  ): boolean => {
-    if (a.size !== b.size) return false
-    for (const [stream, tracks] of a) if (b.get(stream) !== tracks) return false
-    return true
-  }
-
-  // Idempotent convergence: re-read the desired snapshot after every await so that changes made
-  // meanwhile are picked up; a link that still differs after maxSyncPasses is dropped (I3/I4).
-  // Before ready (open rooms only: the 0-RTT offerer may already carry media) only removals and
-  // same-kind swaps are applied, so nothing undesired keeps flowing; additions wait for ready.
-  const convergeSenders = async () => {
-    let previous: ReadonlyMap<MediaStream, readonly MediaStreamTrack[]> | null = null
-    for (let pass = 0; ; pass++) {
-      if (closed) return
-      const desired = getDesiredMedia()
-      // Only passes that re-plan an unchanged snapshot count toward the limit, so a burst of
-      // legitimate publication changes is never mistaken for a failure to converge.
-      if (previous && !sameDesired(previous, desired)) pass = 0
-      previous = desired
-      const plan = planSenders(desired)
-      if (!ready) plan.add.length = 0
-      if (plan.remove.length === 0 && plan.replace.length === 0 && plan.add.length === 0) break
-      if (pass >= maxSyncPasses) {
-        failMedia('Media senders did not converge')
-        return
-      }
-      for (const [stream, sender] of plan.remove) removeSender(stream, sender)
-      await Promise.all(plan.replace.map(([sender, track]) => sender.replaceTrack(track)))
-      if (closed) return
-      // Adds go last: a track swapped out of one stream may be re-published in another, and a
-      // track can only have one sender per connection, so its old sender must release it first.
-      for (const [stream, track] of plan.add) addSender(stream, track)
-      senderSetDirty ||= plan.remove.length > 0 || plan.add.length > 0
-    }
-    if (ready && (senderSetDirty || pendingStreamEnds.size > 0)) enqueueRenegotiate()
-  }
-
   const requestSync = () => {
     if (closed || syncQueued || (!ready && requirePeerAuth)) return
     syncQueued = true
@@ -390,7 +260,11 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
       const waiters = syncWaiters
       syncWaiters = []
       try {
-        await convergeSenders()
+        const result = await localSenders.converge({ canAdd: () => ready, isClosed: () => closed })
+        if (result === 'not-converged') failMedia('Media senders did not converge')
+        else if (result === 'converged' && ready && localSenders.needsRenegotiation) {
+          enqueueRenegotiate()
+        }
       } catch {
         failMedia('Failed to update media senders')
       } finally {
@@ -426,7 +300,7 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
     identity,
     localReclaimCommitPromise,
     getPendingReclaim,
-    getLocalStreamTags: () => collectStreamTags(),
+    getLocalStreamTags: () => localSenders.streamTags(),
     readFingerprints: readCurrentFingerprints,
     send(frame) {
       if (channels.reliable.readyState !== 'open') return false
@@ -466,7 +340,7 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
           failAuth(localBinding)
           return
         }
-        const tags = collectStreamTags()
+        const tags = localSenders.streamTags()
         if (
           !sendRtcControl({
             kind: 'offer',
@@ -484,15 +358,9 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
             failMedia('Media offer was not answered')
           }
         }, answerTimeoutMs)
-        for (const id of pendingStreamEnds) {
-          sendRtcControl({ kind: 'stream-end', id })
-        }
-        pendingStreamEnds.clear()
-        senderSetDirty = false
-        if (awaitingStreamEnd.size > 0) {
-          awaitingStreamEnd.clear()
-          requestSync()
-        }
+        const { endedStreamIds, resync } = localSenders.offerSent()
+        for (const id of endedStreamIds) sendRtcControl({ kind: 'stream-end', id })
+        if (resync) requestSync()
       } catch {
         failMedia('Failed to negotiate media tracks')
       }
@@ -560,7 +428,7 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
               failAuth(answerBinding)
               return
             }
-            const answerTags = collectStreamTags()
+            const answerTags = localSenders.streamTags()
             sendRtcControl({
               kind: 'answer',
               sdp: pc.localDescription.sdp,
@@ -618,13 +486,10 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
       pc.close()
     }
     const endedStreams = remotes.clear()
-    senders.clear()
-    announcedTags.clear()
-    awaitingStreamEnd.clear()
+    localSenders.clear()
     const waiters = syncWaiters
     syncWaiters = []
     for (const resolve of waiters) resolve()
-    pendingStreamEnds.clear()
     pendingCandidates.length = 0
     early.length = 0
     earlyRtc.length = 0
@@ -682,9 +547,7 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
   // A failure here is left for that pass, which converges or drops the link.
   if (!requirePeerAuth && self < peerId) {
     try {
-      for (const [stream, tracks] of getDesiredMedia()) {
-        for (const track of tracks) addSender(stream, track)
-      }
+      localSenders.attachInitial()
     } catch {
       // Converged (or dropped) by the post-ready syncMedia() pass.
     }
