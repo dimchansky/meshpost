@@ -1726,7 +1726,9 @@ test('ListenOptions ({ once, signal }) on Room and Channel subscriptions', async
 test('room.onError reports room-full, ice-failed, decrypt-failed, and signaling-error with deduplication', async ({
   context
 }) => {
-  // 1. room-full deduplication & re-emission after peer leaves and re-enters roster
+  // 1. A full PENDING quota is not room-full: p1 only holds the single pending slot (it never
+  //    connects), so p2 waits for a slot instead of being told the room is full. (room-full with
+  //    real links and its dedupe are covered by the maxPeers test and tests/unit/room-admission.)
   const page = await context.newPage()
   await page.goto(origin)
   await page.addScriptTag({ content: library })
@@ -1746,16 +1748,13 @@ test('room.onError reports room-full, ice-failed, decrypt-failed, and signaling-
     const p1 = '00000000-0000-4000-8000-000000000001'
     const p2 = '00000000-0000-4000-8000-000000000002'
     rosterFn([p1, p2])
-    rosterFn([p1, p2]) // duplicate roster should not spam room-full
+    rosterFn([p1, p2])
     rosterFn([p1]) // p2 leaves roster
-    rosterFn([p1, p2]) // p2 re-enters -> emits once more
+    rosterFn([p1, p2]) // p2 re-enters
     room.leave()
     return errors
   })
-  expect(roomFullResult.map((e) => [e.code, e.peerId])).toEqual([
-    ['room-full', '00000000-0000-4000-8000-000000000002'],
-    ['room-full', '00000000-0000-4000-8000-000000000002']
-  ])
+  expect(roomFullResult.map((e) => [e.code, e.peerId])).toEqual([])
 
   // 2. ice-failed emitted once on handshakeTimeoutMs expiry (not spammed across retries)
   const iceFailedResult = await page.evaluate(async () => {
