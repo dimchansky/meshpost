@@ -237,10 +237,13 @@ describe('Cryptographic test vectors, HKDF domain separation, and single-PBKDF2 
           WebSocket: DummyWs
         })
       })
-      await new Promise((r) => setTimeout(r, 80))
+      // Wait for key derivation (PBKDF2 is slow under load) rather than a fixed delay.
+      const findWs = () => sockets.find((s) => s.url.startsWith('wss://ws.example/ws'))
+      await waitFor(() => findWs() !== undefined, 10_000)
+      await new Promise((r) => setTimeout(r, 50))
       assert.equal(pbkdf2Calls, 1, 'PBKDF2 must run exactly once for the whole room')
       // Verify default privateTopic: true took effect on WS URL (p2_ prefix)
-      const wsSock = sockets.find((s) => s.url.startsWith('wss://ws.example/ws'))
+      const wsSock = findWs()
       assert.ok(wsSock, 'expected WS socket to connect after key derivation')
       assert.match(wsSock.url, /[?&]room=p2_[0-9a-f]{32}/)
       room.leave()
@@ -1602,42 +1605,45 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
       let linkB
 
       const baseCfg = (self, peerId, drops, setReady) => ({
-        appId: 'iso-app',
-        roomName: 'iso-room',
-        self,
+        env: {
+          appId: 'iso-app',
+          roomName: 'iso-room',
+          self,
+          PeerConnection: hub.FakeRTCPeerConnection,
+          rtcConfig: { iceServers: [] },
+          useTrickle: true,
+          needsRelay: false,
+          hasTurn: false,
+          timeoutMs: 250,
+          gatherTimeoutMs: 100,
+          extendedGatherMs: 100,
+          identity: undefined,
+          peerAuthKeyPromise: keyPromise,
+          localReclaimCommitPromise: Promise.resolve(null),
+          getPendingReclaim: () => null
+        },
         peerId,
         attempt: 1,
-        PeerConnection: hub.FakeRTCPeerConnection,
-        rtcConfig: { iceServers: [] },
-        useTrickle: true,
-        needsRelay: false,
-        hasTurn: false,
-        timeoutMs: 250,
-        gatherTimeoutMs: 100,
-        extendedGatherMs: 100,
-        identity: undefined,
-        peerAuthKeyPromise: keyPromise,
-        localReclaimCommitPromise: Promise.resolve(null),
-        getPendingReclaim: () => null,
-        getDesiredMedia: () => new Map(),
-        getStreamTag: () => undefined,
-        onPublishSdp(kind, sdp) {
-          if (self === idA && kind === 'offer') void linkB.start(sdp)
-          else if (self === idB && kind === 'answer') linkA.applyAnswer(sdp)
-          return true
-        },
-        onSendIce() {},
-        onReclaim: () => true,
-        onReady() {
-          setReady()
-          onLinkReady?.(self)
-        },
-        onDrop: (ev) => drops.push(ev),
-        onPacket() {},
-        onDrain() {},
-        onStream() {},
-        onStreamEnd() {},
-        onMediaError() {}
+        media: { getDesiredMedia: () => new Map(), getStreamTag: () => undefined },
+        events: {
+          onPublishSdp(kind, sdp) {
+            if (self === idA && kind === 'offer') void linkB.start(sdp)
+            else if (self === idB && kind === 'answer') linkA.applyAnswer(sdp)
+            return true
+          },
+          onSendIce() {},
+          onReclaim: () => true,
+          onReady() {
+            setReady()
+            onLinkReady?.(self)
+          },
+          onDrop: (ev) => drops.push(ev),
+          onPacket() {},
+          onDrain() {},
+          onStream() {},
+          onStreamEnd() {},
+          onMediaError() {}
+        }
       })
 
       linkA = createPeerLink(baseCfg(idA, idB, dropsA, () => (readyA = true)))

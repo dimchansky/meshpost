@@ -5,7 +5,8 @@ import {
   createPeerLink,
   maxTrickleCandidates,
   streamTagPattern,
-  type PeerLink
+  type PeerLink,
+  type PeerLinkEnvironment
 } from './peer-link.js'
 import { createAdmission, type AdmissionDecision, type LinkDropInfo } from './room-admission.js'
 import { createSessionReclaim } from './room-reclaim.js'
@@ -607,6 +608,27 @@ export function joinRoom(name: string, options: RoomOptions): Room {
   const acceptsAttempt = (baseline: number, attempt: number) =>
     attempt > baseline && (baseline === 0 || attempt - baseline <= maxAttemptJump)
 
+  const linkEnv: PeerLinkEnvironment = {
+    appId,
+    roomName: name,
+    self,
+    PeerConnection,
+    rtcConfig,
+    // Live: the signaling adapter decides trickle after the room exists. Never copy this object.
+    get useTrickle() {
+      return useTrickle
+    },
+    needsRelay,
+    hasTurn,
+    timeoutMs: timeout,
+    gatherTimeoutMs: gatherTimeout,
+    extendedGatherMs: extendedGather,
+    identity,
+    peerAuthKeyPromise,
+    localReclaimCommitPromise: reclaim.localCommitPromise,
+    getPendingReclaim: reclaim.getPendingReclaim
+  }
+
   function startLink(id: string, attempt: number, remoteOffer?: string) {
     if (stopped || !signaling) return
     const gate = admission.linkStarting(id)
@@ -618,70 +640,60 @@ export function joinRoom(name: string, options: RoomOptions): Room {
     let link: PeerLink | undefined
     try {
       link = createPeerLink({
-        appId,
-        roomName: name,
-        self,
+        env: linkEnv,
         peerId: id,
         attempt,
-        PeerConnection: PeerConnection!,
-        rtcConfig,
-        useTrickle,
-        needsRelay,
-        hasTurn,
-        timeoutMs: timeout,
-        gatherTimeoutMs: gatherTimeout,
-        extendedGatherMs: extendedGather,
-        identity,
-        peerAuthKeyPromise,
-        localReclaimCommitPromise: reclaim.localCommitPromise,
-        getPendingReclaim: reclaim.getPendingReclaim,
-        getDesiredMedia: () => desiredMediaFor(id),
-        getStreamTag: (stream) => publications.get(stream)?.tag,
-        onPublishSdp(kind, sdp) {
-          return Boolean(signaling?.send(id, { kind, attempt, sdp }))
+        media: {
+          getDesiredMedia: () => desiredMediaFor(id),
+          getStreamTag: (stream) => publications.get(stream)?.tag
         },
-        onSendIce(candidates) {
-          signaling?.send(id, { kind: 'ice', attempt, candidates })
-        },
-        onReclaim(reclaimMatch) {
-          if (!isCurrent()) return false
-          const oldLink = conns.get(reclaimMatch.id)?.link
-          if (oldLink?.reclaimCommit && oldLink.reclaimCommit === reclaimMatch.commit) {
-            reclaim.markSuperseded(reclaimMatch.id)
-            apply(admission.superseded(reclaimMatch.id))
-            drop(reclaimMatch.id, oldLink, false, false)
+        events: {
+          onPublishSdp(kind, sdp) {
+            return Boolean(signaling?.send(id, { kind, attempt, sdp }))
+          },
+          onSendIce(candidates) {
+            signaling?.send(id, { kind: 'ice', attempt, candidates })
+          },
+          onReclaim(reclaimMatch) {
+            if (!isCurrent()) return false
+            const oldLink = conns.get(reclaimMatch.id)?.link
+            if (oldLink?.reclaimCommit && oldLink.reclaimCommit === reclaimMatch.commit) {
+              reclaim.markSuperseded(reclaimMatch.id)
+              apply(admission.superseded(reclaimMatch.id))
+              drop(reclaimMatch.id, oldLink, false, false)
+            }
+            return isCurrent()
+          },
+          onReady() {
+            if (!isCurrent()) return
+            const verdict = admission.linkReady(id)
+            // A rejected link (room full) is closed by the 'evict' decision, never joined.
+            apply(verdict.decisions)
+            if (verdict.join && isCurrent()) joins.fire(id)
+          },
+          onDrop(event) {
+            linkGone(id, link!, event.endedStreams, {
+              shouldRetry: event.shouldRetry,
+              mediaFailure: event.mediaFailure === true,
+              ...(event.remoteLeave ? { remoteLeave: true } : {}),
+              ...(event.error ? { error: event.error } : {})
+            })
+          },
+          onPacket(bytes, delivery) {
+            if (isCurrent()) packets.fire(id, bytes, delivery)
+          },
+          onDrain(delivery) {
+            if (isCurrent()) drains.fire(id, delivery)
+          },
+          onStream(stream, meta) {
+            if (isCurrent()) peerStreamListeners.fire(id, stream, meta)
+          },
+          onStreamEnd(stream, meta) {
+            if (isCurrent()) peerStreamEndListeners.fire(id, stream, meta)
+          },
+          onMediaError(message) {
+            if (isCurrent()) errors.fire({ code: 'media-error', peerId: id, message })
           }
-          return isCurrent()
-        },
-        onReady() {
-          if (!isCurrent()) return
-          const verdict = admission.linkReady(id)
-          // A rejected link (room full) is closed by the 'evict' decision, never joined.
-          apply(verdict.decisions)
-          if (verdict.join && isCurrent()) joins.fire(id)
-        },
-        onDrop(event) {
-          linkGone(id, link!, event.endedStreams, {
-            shouldRetry: event.shouldRetry,
-            mediaFailure: event.mediaFailure === true,
-            ...(event.remoteLeave ? { remoteLeave: true } : {}),
-            ...(event.error ? { error: event.error } : {})
-          })
-        },
-        onPacket(bytes, delivery) {
-          if (isCurrent()) packets.fire(id, bytes, delivery)
-        },
-        onDrain(delivery) {
-          if (isCurrent()) drains.fire(id, delivery)
-        },
-        onStream(stream, meta) {
-          if (isCurrent()) peerStreamListeners.fire(id, stream, meta)
-        },
-        onStreamEnd(stream, meta) {
-          if (isCurrent()) peerStreamEndListeners.fire(id, stream, meta)
-        },
-        onMediaError(message) {
-          if (isCurrent()) errors.fire({ code: 'media-error', peerId: id, message })
         }
       })
     } catch {

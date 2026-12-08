@@ -43,15 +43,18 @@ export interface PeerLinkDropEvent {
   readonly error?: { readonly code: 'ice-failed' | 'auth-failed'; readonly message: string }
 }
 
-/** @internal */
-export interface PeerLinkConfig {
+/**
+ * Per-room settings shared by every link of a room (built once by `Room`).
+ *
+ * @internal
+ */
+export interface PeerLinkEnvironment {
   readonly appId: string
   readonly roomName: string
   readonly self: string
-  readonly peerId: string
-  readonly attempt: number
   readonly PeerConnection: RTCPeerConnectionConstructor
   readonly rtcConfig: RTCConfiguration
+  /** Read when a link starts (the signaling adapter decides it after the room is created). */
   readonly useTrickle: boolean
   readonly needsRelay: boolean
   readonly hasTurn: boolean
@@ -65,9 +68,17 @@ export interface PeerLinkConfig {
     | Promise<{ readonly id: string; readonly secret: string } | null>
     | { readonly id: string; readonly secret: string }
     | null
-  /** Desired local media for this link: stream handle -> tracks Room wants this link to send. */
+}
+
+/** @internal Local media the link should send (owned by `Room`). */
+export interface PeerLinkMedia {
+  /** Stream handle -> tracks Room wants this link to send. */
   readonly getDesiredMedia: () => ReadonlyMap<MediaStream, readonly MediaStreamTrack[]>
   readonly getStreamTag: (stream: MediaStream) => string | undefined
+}
+
+/** @internal What the link reports back to `Room`. */
+export interface PeerLinkEvents {
   readonly onPublishSdp: (kind: 'offer' | 'answer', sdp: string) => boolean
   readonly onSendIce: (candidates: IceCandidatePayload[]) => void
   readonly onReclaim: (reclaimMatch: { readonly id: string; readonly commit: string }) => boolean
@@ -78,6 +89,15 @@ export interface PeerLinkConfig {
   readonly onStream: (stream: MediaStream, meta: PeerStreamMeta) => void
   readonly onStreamEnd: (stream: MediaStream, meta: PeerStreamMeta) => void
   readonly onMediaError: (message: string) => void
+}
+
+/** @internal */
+export interface PeerLinkConfig {
+  readonly env: PeerLinkEnvironment
+  readonly peerId: string
+  readonly attempt: number
+  readonly media: PeerLinkMedia
+  readonly events: PeerLinkEvents
 }
 
 /** @internal */
@@ -110,12 +130,11 @@ export interface PeerLink {
 
 /** @internal */
 export function createPeerLink(config: PeerLinkConfig): PeerLink {
+  const { env, peerId, attempt, media, events } = config
   const {
     appId,
     roomName,
     self,
-    peerId,
-    attempt,
     PeerConnection,
     rtcConfig,
     useTrickle,
@@ -127,9 +146,10 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
     identity,
     peerAuthKeyPromise,
     localReclaimCommitPromise,
-    getPendingReclaim,
-    getDesiredMedia,
-    getStreamTag,
+    getPendingReclaim
+  } = env
+  const { getDesiredMedia, getStreamTag } = media
+  const {
     onPublishSdp,
     onSendIce,
     onReclaim,
@@ -140,7 +160,7 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
     onStream,
     onStreamEnd,
     onMediaError
-  } = config
+  } = events
 
   const pc = new PeerConnection(rtcConfig)
   // Fixed stream IDs let both endpoints create identical channels without glare.
