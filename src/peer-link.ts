@@ -124,14 +124,6 @@ export interface PeerLinkEnvironment {
     | null
 }
 
-/** @internal Local media the link should send (owned by `Room`). */
-export interface PeerLinkMedia {
-  /** Stream handle -> what Room wants this link to send for it (tag + tracks by slot). */
-  readonly getDesiredMedia: () => DesiredMedia
-  /** Attach media to the initial offer (open rooms, initial offerer). @default true */
-  readonly zeroRtt?: boolean
-}
-
 /** @internal What the link reports back to `Room`. */
 export interface PeerLinkEvents {
   readonly onPublishSdp: (kind: 'offer' | 'answer', sdp: string) => boolean
@@ -151,7 +143,10 @@ export interface PeerLinkConfig {
   readonly env: PeerLinkEnvironment
   readonly peerId: string
   readonly attempt: number
-  readonly media: PeerLinkMedia
+  /** Local media (owned by Room): stream handle -> its tag + tracks by slot for this link. */
+  readonly getDesiredMedia: () => DesiredMedia
+  /** Attach media to the initial offer (open rooms, initial offerer only). */
+  readonly zeroRtt: boolean
   readonly events: PeerLinkEvents
 }
 
@@ -187,7 +182,7 @@ export interface PeerLink {
 
 /** @internal */
 export function createPeerLink(config: PeerLinkConfig): PeerLink {
-  const { env, peerId, attempt, media, events } = config
+  const { env, peerId, attempt, getDesiredMedia, zeroRtt, events } = config
   const {
     appId,
     roomName,
@@ -205,7 +200,6 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
     localReclaimCommitPromise,
     getPendingReclaim
   } = env
-  const { getDesiredMedia } = media
   const {
     onPublishSdp,
     onSendIce,
@@ -682,7 +676,7 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
   // In password-protected rooms, never attach real media before mutual PeerLink auth completes:
   // the post-ready syncMedia() pass attaches desired media via in-band renegotiation.
   // A failure here is left for that pass, which converges or drops the link.
-  if (!requirePeerAuth && self < peerId && media.zeroRtt !== false) {
+  if (!requirePeerAuth && self < peerId && zeroRtt) {
     try {
       initialMedia = localSenders.attachInitial(initialOfferMediaChars)
     } catch {

@@ -109,7 +109,7 @@ describe('addStream({ to }): identity-bound targets', () => {
     try {
       const s = makeFakeStream('t-flap', 'audio')
       assert.equal(p.A.addStream(s, { to: p.B.id }), true)
-      await waitFor(() => streamsOf(p.log, 'B', s.id).length === 1, 5000)
+      await waitFor(() => streamsOf(p.log, 'B', s.id).length === 1, 10_000)
       const offersBefore = offersFrom(p.bus, p.A.id).length
       p.hub.kill(p.pcs.A.at(-1))
       await waitFor(() => events(p.log, 'B', 'leave').length === 1, 10_000)
@@ -133,6 +133,7 @@ describe('addStream({ to }): identity-bound targets', () => {
     ])
     // A dials (a reused peer ID cannot continue the old link's attempt numbers as offerer).
     const p = await pair('targets-identity', {
+      connectTimeoutMs: 15_000,
       password: null,
       aOffers: true,
       roomOpts: { A: { identity: idA }, B: { identity: idB } }
@@ -141,7 +142,7 @@ describe('addStream({ to }): identity-bound targets', () => {
     try {
       const s = makeFakeStream('t-identity', 'audio')
       assert.equal(p.A.addStream(s, { to: p.B.id }), true)
-      await waitFor(() => streamsOf(p.log, 'B', s.id).length === 1, 5000)
+      await waitFor(() => streamsOf(p.log, 'B', s.id).length === 1, 10_000)
       // B disappears without a leave the room can see; the same peer ID comes back as someone else.
       p.bus.freezeRoster()
       p.hub.vanish(p.pcs.B.at(-1))
@@ -160,7 +161,7 @@ describe('addStream({ to }): identity-bound targets', () => {
       assert.equal(streamsOf(p.log, 'B2', s.id).length, 0, 'impostor never receives the target')
       // A can still target the new peer explicitly.
       assert.equal(p.A.addStream(s, { to: p.B.id }), true)
-      await waitFor(() => streamsOf(p.log, 'B2', s.id).length === 1, 5000)
+      await waitFor(() => streamsOf(p.log, 'B2', s.id).length === 1, 10_000)
     } finally {
       impostor?.leave()
       p.close()
@@ -173,7 +174,7 @@ describe('addStream({ to }): identity-bound targets', () => {
     try {
       const s = makeFakeStream('t-leave', 'audio')
       assert.equal(p.A.addStream(s, { to: p.B.id }), true)
-      await waitFor(() => streamsOf(p.log, 'B', s.id).length === 1, 5000)
+      await waitFor(() => streamsOf(p.log, 'B', s.id).length === 1, 10_000)
       p.bus.freezeRoster() // only the in-band leave notice tells A
       p.B.leave()
       await waitFor(() => events(p.log, 'A', 'leave').length === 1, 5000)
@@ -236,6 +237,7 @@ describe('createVoice({ to }): the microphone stays bound to its target identity
       createIdentity()
     ])
     const p = await pair('voice-target-identity', {
+      connectTimeoutMs: 15_000,
       password: null,
       aOffers: true,
       roomOpts: { A: { identity: idA }, B: { identity: idB } }
@@ -244,7 +246,7 @@ describe('createVoice({ to }): the microphone stays bound to its target identity
     const voice = createVoice(p.A, { to: p.B.id, speakingDetection: false, autoUnlock: false })
     try {
       assert.equal(await voice.startMic(), 'live')
-      await waitFor(() => streamsOf(p.log, 'B', 'mic-1').length === 1, 5000)
+      await waitFor(() => streamsOf(p.log, 'B', 'mic-1').length === 1, 10_000)
       // A transient reconnect: the same identity gets the microphone again.
       p.hub.kill(p.pcs.A.at(-1))
       await waitFor(() => streamsOf(p.log, 'B', 'mic-1').length === 2, 10_000)

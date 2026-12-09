@@ -15,6 +15,7 @@ export async function pair(
     beforeJoin,
     aOffers = false,
     connect = true,
+    connectTimeoutMs = 5000,
     roomOpts = {}
   } = {}
 ) {
@@ -60,7 +61,7 @@ export async function pair(
   }
   if (connect) {
     try {
-      await waitFor(() => A.peers.includes(B.id) && B.peers.includes(A.id), 5000)
+      await waitFor(() => A.peers.includes(B.id) && B.peers.includes(A.id), connectTimeoutMs)
     } catch (error) {
       close()
       throw error

@@ -24,8 +24,6 @@ const decoder = new TextDecoder()
 /** @internal */
 export const maxDecryptQueueDepth = 64
 
-type SignalingKeys = DerivedSignalingKeys
-
 /** @internal */
 export function safeCloseSocket(ws: WebSocket | undefined): void {
   if (!ws) return
@@ -126,11 +124,11 @@ export function resolveSessionPassword(
 
 /** @internal */
 export function startKeyDerivation(options: {
-  readonly keysPromise: Promise<SignalingKeys> | undefined
+  readonly keysPromise: Promise<DerivedSignalingKeys> | undefined
   readonly privateTopic: boolean
   readonly isClosed: () => boolean
   readonly onResolvedKey: (key: CryptoKey) => void
-  readonly onPrivateKeys?: (keys: SignalingKeys) => void
+  readonly onPrivateKeys?: (keys: DerivedSignalingKeys) => void
   readonly onConnect: () => void
   readonly onError: () => void
 }): void {
@@ -161,7 +159,7 @@ export function startKeyDerivation(options: {
 
 /** @internal */
 export interface RelayEnvelope {
-  readonly keysPromise: Promise<SignalingKeys> | undefined
+  readonly keysPromise: Promise<DerivedSignalingKeys> | undefined
   readonly isEncrypted: boolean
   readonly setResolvedKey: (key: CryptoKey) => void
   readonly sealJson: (
@@ -365,7 +363,7 @@ export interface RelayPoolConfig {
   readonly createSocket: (url: string) => WebSocket
   readonly attachSocket: (ws: WebSocket, controls: RelaySocketControls) => () => void
   readonly onReady: (ws: WebSocket, isInitial: boolean) => void
-  readonly onPrivateKeys?: (keys: SignalingKeys) => void
+  readonly onPrivateKeys?: (keys: DerivedSignalingKeys) => void
   readonly onSweep?: (now: number, hasReadySockets: boolean) => void
   readonly sendSignal: (to: string, signal: Signal) => void
   readonly onClose: (allSockets: readonly WebSocket[], readySockets: readonly WebSocket[]) => void

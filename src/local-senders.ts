@@ -159,8 +159,6 @@ export interface DesiredStream {
 /** @internal Stream handle -> desired content. */
 export type DesiredMedia = ReadonlyMap<MediaStream, DesiredStream>
 
-type Desired = DesiredMedia
-
 interface SenderPlan {
   /** Senders to detach (removeTrack). */
   readonly remove: Array<readonly [MediaStream, RTCRtpSender]>
@@ -186,7 +184,7 @@ type AddStep = readonly [
   reuse: readonly [RTCRtpSender, IdleSender] | null
 ]
 
-const sameDesired = (a: Desired, b: Desired): boolean => {
+const sameDesired = (a: DesiredMedia, b: DesiredMedia): boolean => {
   if (a.size !== b.size) return false
   for (const [stream, media] of a) if (b.get(stream) !== media) return false
   return true
@@ -195,7 +193,7 @@ const sameDesired = (a: Desired, b: Desired): boolean => {
 /** @internal */
 export function createLocalSenders(config: {
   readonly port: SenderPort
-  readonly getDesiredMedia: () => Desired
+  readonly getDesiredMedia: () => DesiredMedia
 }): LocalSenders {
   const { port, getDesiredMedia } = config
   /** Stream -> slot -> sender. */
@@ -321,7 +319,7 @@ export function createLocalSenders(config: {
   // 3. a remaining slot reuses any same-kind leftover sender; every other sender is removed and
   //    every still uncovered slot is added.
   // Concurrent swaps across streams may briefly put one track on two senders; that is allowed.
-  const planSenders = (desired: Desired): SenderPlan => {
+  const planSenders = (desired: DesiredMedia): SenderPlan => {
     const plan: SenderPlan = { remove: [], layout: [], replace: [], add: [], retag: [] }
     for (const [stream, slots] of senders) {
       if (desired.has(stream)) continue
@@ -377,7 +375,7 @@ export function createLocalSenders(config: {
 
   return {
     async converge({ canAdd, isClosed }) {
-      let previous: Desired | null = null
+      let previous: DesiredMedia | null = null
       for (let pass = 0; ; pass++) {
         if (isClosed()) return 'closed'
         const desired = getDesiredMedia()

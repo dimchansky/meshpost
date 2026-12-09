@@ -1643,7 +1643,8 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
         },
         peerId,
         attempt: 1,
-        media: { getDesiredMedia: () => new Map() },
+        getDesiredMedia: () => new Map(),
+        zeroRtt: true,
         events: {
           onPublishSdp(kind, sdp) {
             if (self === idA && kind === 'offer') void linkB.start(sdp)

@@ -778,7 +778,8 @@ export function joinRoom(name: string, options: RoomOptions): Room {
         env: linkEnv,
         peerId: id,
         attempt,
-        media: { getDesiredMedia: () => desiredMediaFor(id), zeroRtt: !conn.zeroRttOff },
+        getDesiredMedia: () => desiredMediaFor(id),
+        zeroRtt: !conn.zeroRttOff,
         events: {
           onPublishSdp(kind, sdp) {
             // Receivers drop larger descriptions; retry without 0-RTT media (which drops this link).
