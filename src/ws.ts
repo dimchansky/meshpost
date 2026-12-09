@@ -3,7 +3,6 @@ import { createReplayGuard, fromBase64Url, acquireRoomCrypto, toBase64Url } from
 import { createErrorThrottle } from './presence.js'
 import { createSignalCipher } from './signal-cipher.js'
 import {
-  maxDecryptQueueDepth,
   normalizeWsRelayUrl,
   resolveSessionPassword,
   resolveSessionWebSocket,
@@ -11,7 +10,13 @@ import {
   startKeyDerivation,
   validateCommonSignalingOptions
 } from './relay-core.js'
-import { validatePositiveTimeout } from './limits.js'
+import {
+  maxDecryptQueueDepth,
+  maxEncryptQueueDepth,
+  reconnectDelayMs,
+  validatePositiveTimeout,
+  wsReconnectBackoff
+} from './limits.js'
 import {
   isSignal,
   isUuid,
@@ -60,7 +65,8 @@ const wsOpen = 1
 const defaultOptionalHandshakeTimeoutMs = 4_000
 const maxFrameBytes = 128 * 1024
 const maxPeers = 256
-const maxEncryptQueueDepth = 128
+/** Roster frames are dropped while this many decrypts are already queued (slack over the cap). */
+const maxQueuedRecv = maxDecryptQueueDepth + 8
 const defaultHandshakeTimeoutMs = 10_000
 const defaultPingIntervalMs = 25_000
 const errorCloseFallbackMs = 2_000
@@ -195,8 +201,7 @@ function createWsSignaling(url: string, options: WsSignalingOptions, optional: b
 
     const scheduleReconnect = () => {
       if (closed || !shouldReconnect || reconnectTimer) return
-      const base = Math.min(10_000, 500 * 2 ** Math.min(attempt++, 5))
-      const delay = Math.round(base * (0.75 + Math.random() * 0.5))
+      const delay = reconnectDelayMs(attempt++, wsReconnectBackoff)
       reconnectTimer = setTimeout(() => {
         reconnectTimer = undefined
         connect()
@@ -227,6 +232,9 @@ function createWsSignaling(url: string, options: WsSignalingOptions, optional: b
         if (closed || ws !== socket || settled) return
         timedOut = true
         safeCloseSocket(socket)
+        // Do not wait for the socket to confirm: a connection stuck in CONNECTING may never fire
+        // 'close' or 'error', which would leave signaling offline with no reconnect scheduled.
+        handleClosed(undefined)
       }, handshakeTimeoutMs)
 
       socket.onopen = () => {
@@ -295,7 +303,7 @@ function createWsSignaling(url: string, options: WsSignalingOptions, optional: b
         }
 
         if (msg.type === 'roster' && Array.isArray(msg.peers)) {
-          if (pendingTotalRecvCount >= maxDecryptQueueDepth + 8) return
+          if (pendingTotalRecvCount >= maxQueuedRecv) return
           const peersSnapshot = [...msg.peers]
           const targetSocket = socket
           pendingTotalRecvCount++

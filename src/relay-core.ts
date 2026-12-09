@@ -6,6 +6,7 @@ import {
   type DerivedSignalingKeys,
   type SignalingCryptoTransport
 } from './crypto.js'
+import { maxDecryptQueueDepth, reconnectDelayMs, relayReconnectBackoff } from './limits.js'
 import { createErrorThrottle, type RelayMessage } from './presence.js'
 import { createSignalCipher, type SignalingScope } from './signal-cipher.js'
 import {
@@ -20,9 +21,6 @@ const leaseSweepIntervalMs = 5_000
 const byeFlushTimeoutMs = 250
 const encoder = new TextEncoder()
 const decoder = new TextDecoder()
-
-/** @internal */
-export const maxDecryptQueueDepth = 64
 
 /** @internal */
 export function safeCloseSocket(ws: WebSocket | undefined): void {
@@ -480,8 +478,7 @@ export function createRelayPool(config: RelayPoolConfig): RelayPool {
       settleInitial()
       if (wasReady || initialPending === 0) updateStatus()
       if (!closed) {
-        const base = Math.min(15_000, 1_000 * 2 ** Math.min(attempt, 4))
-        const delay = Math.round(base * (0.75 + Math.random() * 0.5))
+        const delay = reconnectDelayMs(attempt, relayReconnectBackoff)
         const timer = setTimeout(() => {
           reconnectTimers.delete(timer)
           connectUrl(url, attempt + 1, false)

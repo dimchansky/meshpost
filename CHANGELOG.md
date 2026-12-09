@@ -17,6 +17,7 @@ All notable security and API changes to `@dimchansky/meshpost` are documented he
 
 ### Fixed
 
+- **`wsSignaling` recovers from a handshake that never settles**: on `handshakeTimeoutMs` it now goes offline and schedules a reconnect itself instead of waiting for the stuck socket to fire `close`/`error` (which some runtimes never do).
 - **Open-room peers with many published tracks never connected:** the 0-RTT initial offer carried every published track (up to ~80 KB of SDP), which receivers and public relays drop, so the link timed out and retried the same offer forever. 0-RTT media now stays within a 16 KiB SDP budget (the rest follows in-band), an offer over 64 KiB is never sent, and a 0-RTT attempt that fails to connect is retried without 0-RTT media.
 - **`room.peers` matches the join/leave events:** a peer appeared in `room.peers` before its `onPeerJoin`, and a `'room-full'` listener that called `leave()` could fire `onPeerLeave` without `onPeerJoin`. `room.peerUserId()`, `room.send({ to })` and targeted media now follow the same membership.
 - **Signaling adapters in password rooms with `privateTopic: false`** connected before their keys existed; a key-derivation failure then reconnected forever while reporting `'online'` and dropping every frame. They now connect once keys are derived, and a derivation failure is terminal (`'offline'` + one `'signaling-error'`).

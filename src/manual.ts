@@ -7,12 +7,11 @@ import {
   toBase64Url,
   type ReplayGuard
 } from './crypto.js'
+import { maxDecryptQueueDepth, maxEncryptQueueDepth } from './limits.js'
 import { encodeSignalingAad, type SignalingScope } from './signal-cipher.js'
 import { isSignal, isUuid, type Discovery, type Signal, type Signaling } from './signaling.js'
 
 const maxConnectionTextChars = 128 * 1024
-const maxEncryptQueueDepth = 128
-const maxDecryptQueueDepth = 64
 const maxKnownPeers = 256
 /** Human-friendly 15-minute freshness window for copy-paste / QR manual signaling. */
 export const manualReplayWindowMs = 15 * 60_000

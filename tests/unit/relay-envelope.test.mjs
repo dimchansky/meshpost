@@ -1,7 +1,8 @@
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { createPresenceTracker } from '../../dist/presence.js'
-import { createRelayEnvelope, maxDecryptQueueDepth } from '../../dist/relay-core.js'
+import { createRelayEnvelope } from '../../dist/relay-core.js'
+import { maxDecryptQueueDepth } from '../../dist/limits.js'
 import { mqttSignaling } from '../../dist/mqtt.js'
 import { createFakeBroadcastChannelEnv, createFakeWebSocketClass } from './helpers/fake-webrtc.mjs'
 import { tabSignaling } from '../../dist/tabs.js'
@@ -362,6 +363,83 @@ describe('wsSignaling: socket errors after open', () => {
     sock.close = realClose
     t.mock.timers.tick(20_000)
     assert.equal(instances.length, 2, 'exactly one reconnect')
+  })
+  it('a handshake that never settles times out, goes offline and reconnects even if the socket stays silent', async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] })
+    const instances = []
+    class StuckWebSocket {
+      readyState = 0
+      constructor(url) {
+        this.url = url
+        instances.push(this)
+      }
+      send() {}
+      close() {
+        this.readyState = 3 // never fires 'close' or 'error'
+      }
+    }
+    const statuses = []
+    const session = wsSignaling('wss://fake-ws.test/ws', { WebSocket: StuckWebSocket })({
+      appId: 'app',
+      room: 'r',
+      self: idA,
+      roster() {},
+      receive() {},
+      status: (state, reason) => statuses.push({ state, reason })
+    })
+    t.after(() => {
+      t.mock.timers.reset()
+      session.close()
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+    assert.equal(instances.length, 1)
+    t.mock.timers.tick(10_000)
+    assert.deepEqual(statuses.at(-1), {
+      state: 'offline',
+      reason: 'WebSocket signaling handshake timed out'
+    })
+    assert.equal(instances[0].readyState, 3, 'the stuck socket was closed')
+    t.mock.timers.tick(1_000)
+    assert.equal(instances.length, 2, 'a reconnect was scheduled')
+  })
+})
+
+describe('reconnectDelayMs', () => {
+  it('grows exponentially, caps, and jitters within ±25%', async () => {
+    const { reconnectDelayMs, wsReconnectBackoff, relayReconnectBackoff } = await import(
+      '../../dist/limits.js'
+    )
+    const lo = () => 0
+    const hi = () => 0.999999
+    assert.equal(
+      reconnectDelayMs(0, wsReconnectBackoff, () => 0.5),
+      500
+    )
+    assert.equal(
+      reconnectDelayMs(1, wsReconnectBackoff, () => 0.5),
+      1_000
+    )
+    assert.equal(
+      reconnectDelayMs(100, wsReconnectBackoff, () => 0.5),
+      10_000
+    )
+    assert.equal(
+      reconnectDelayMs(0, relayReconnectBackoff, () => 0.5),
+      1_000
+    )
+    assert.equal(
+      reconnectDelayMs(100, relayReconnectBackoff, () => 0.5),
+      15_000
+    )
+    for (const policy of [wsReconnectBackoff, relayReconnectBackoff]) {
+      for (let attempt = 0; attempt < 12; attempt++) {
+        const mid = reconnectDelayMs(attempt, policy, () => 0.5)
+        assert.ok(reconnectDelayMs(attempt, policy, lo) >= Math.floor(mid * 0.75))
+        assert.ok(reconnectDelayMs(attempt, policy, hi) <= Math.ceil(mid * 1.25))
+        assert.ok(mid <= policy.maxMs)
+      }
+    }
   })
 })
 

@@ -1,4 +1,5 @@
 import { maxBoxBytes, minBoxBytes } from './crypto.js'
+import { maxEncryptQueueDepth } from './limits.js'
 import { createPresenceTracker, type RelayMessage } from './presence.js'
 import {
   createRelayEnvelope,
@@ -15,8 +16,6 @@ const tabsScope = (channel: string, to: string | undefined): SignalingScope => (
   ...(to ? { to } : {})
 })
 import { isUuid, namespaceHash, type Discovery, type Signaling } from './signaling.js'
-
-const maxEncryptQueueDepth = 128
 
 export interface TabSignalingOptions {
   /**

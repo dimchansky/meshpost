@@ -59,3 +59,37 @@ export function validatePositiveTimeout(value: number, errorMessage: string): vo
     throw new RangeError(errorMessage)
   }
 }
+
+/** @internal Max outbound signaling messages waiting for encryption (per relay or tab channel). */
+export const maxEncryptQueueDepth = 128
+/** @internal Max inbound signaling messages waiting for decryption. */
+export const maxDecryptQueueDepth = 64
+
+/** @internal Exponential reconnect backoff: `baseMs * 2^min(attempt, maxExponent)`, capped. */
+export interface ReconnectBackoff {
+  readonly baseMs: number
+  readonly maxMs: number
+  readonly maxExponent: number
+}
+/** @internal WebSocket signaling server reconnects. */
+export const wsReconnectBackoff: ReconnectBackoff = Object.freeze({
+  baseMs: 500,
+  maxMs: 10_000,
+  maxExponent: 5
+})
+/** @internal Public relay (MQTT, Nostr) reconnects. */
+export const relayReconnectBackoff: ReconnectBackoff = Object.freeze({
+  baseMs: 1_000,
+  maxMs: 15_000,
+  maxExponent: 4
+})
+
+/** @internal Delay before reconnect `attempt` (0-based), with ±25% jitter. */
+export function reconnectDelayMs(
+  attempt: number,
+  policy: ReconnectBackoff,
+  random: () => number = Math.random
+): number {
+  const base = Math.min(policy.maxMs, policy.baseMs * 2 ** Math.min(attempt, policy.maxExponent))
+  return Math.round(base * (0.75 + random() * 0.5))
+}
