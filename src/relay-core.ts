@@ -37,13 +37,6 @@ export function safeCloseSocket(ws: WebSocket | undefined): void {
 }
 
 /** @internal */
-export function validatePositiveTimeout(value: number, errorMessage: string): void {
-  if (!Number.isSafeInteger(value) || value <= 0 || value > 2_147_483_647) {
-    throw new RangeError(errorMessage)
-  }
-}
-
-/** @internal */
 export function normalizeWsRelayUrl(
   raw: string,
   invalidMessage: string,

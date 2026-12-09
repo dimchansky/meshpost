@@ -9,9 +9,9 @@ import {
   resolveSessionWebSocket,
   safeCloseSocket,
   startKeyDerivation,
-  validateCommonSignalingOptions,
-  validatePositiveTimeout
+  validateCommonSignalingOptions
 } from './relay-core.js'
+import { validatePositiveTimeout } from './limits.js'
 import {
   isSignal,
   isUuid,

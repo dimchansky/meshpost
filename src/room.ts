@@ -1,14 +1,14 @@
 import { attachRoomCrypto, createRoomCrypto, toBase64Url } from './crypto.js'
 import { isValidPeerIdentity, type PeerIdentity } from './identity.js'
 import { createListeners, reportAsyncError } from './listeners.js'
-import { maxSignalSdpChars, maxTracksPerPeer } from './limits.js'
 import {
-  createPeerLink,
+  maxSignalSdpChars,
+  maxTracksPerPeer,
   maxTrickleCandidates,
-  streamTagPattern,
-  type PeerLink,
-  type PeerLinkEnvironment
-} from './peer-link.js'
+  validatePositiveTimeout
+} from './limits.js'
+import { streamTagPattern } from './stream-tags.js'
+import { createPeerLink, type PeerLink, type PeerLinkEnvironment } from './peer-link.js'
 import type { DesiredStream } from './local-senders.js'
 import { createAdmission, type AdmissionDecision, type LinkDropInfo } from './room-admission.js'
 import { createSessionReclaim } from './room-reclaim.js'
@@ -315,6 +315,8 @@ export interface Room {
 
 const establishTimeout = 35_000
 const gatherTimeoutDefault = 2_500
+/** Default cap of the extended ICE gathering wait (otherwise half the handshake timeout). */
+const extendedGatherCapMs = 10_000
 const maxPeersDefault = 32
 const maxPendingPeersCap = 32
 const maxAdvertisedOverflow = 256
@@ -430,13 +432,11 @@ export function joinRoom(name: string, options: RoomOptions): Room {
   if (password !== undefined && (typeof password !== 'string' || password.length === 0))
     throw new TypeError('Invalid password')
   const timeout = options.handshakeTimeoutMs ?? establishTimeout
-  if (!Number.isSafeInteger(timeout) || timeout <= 0 || timeout > 2_147_483_647)
-    throw new RangeError('Invalid handshake timeout')
+  validatePositiveTimeout(timeout, 'Invalid handshake timeout')
   const gatherTimeout =
     options.iceGatheringTimeoutMs ??
     Math.min(gatherTimeoutDefault, Math.max(1, Math.floor(timeout / 2)))
-  if (!Number.isSafeInteger(gatherTimeout) || gatherTimeout <= 0 || gatherTimeout > 2_147_483_647)
-    throw new RangeError('Invalid ICE gathering timeout')
+  validatePositiveTimeout(gatherTimeout, 'Invalid ICE gathering timeout')
   const maxPeers = options.maxPeers ?? maxPeersDefault
   if (!Number.isSafeInteger(maxPeers) || maxPeers <= 0)
     throw new RangeError('Invalid maxPeers limit')
@@ -619,16 +619,14 @@ export function joinRoom(name: string, options: RoomOptions): Room {
 
   const extendedGather =
     options.iceGatheringTimeoutMs === undefined
-      ? Math.min(10_000, Math.floor(timeout / 2))
+      ? Math.min(extendedGatherCapMs, Math.floor(timeout / 2))
       : gatherTimeout
 
   const prepareRemoteSdp = (signal: Extract<Signal, { kind: 'offer' | 'answer' }>) =>
-    rtcConfig.iceTransportPolicy === 'relay' ? signal.sdp : withLoopbackFallback(signal).sdp
+    needsRelay ? signal.sdp : withLoopbackFallback(signal).sdp
 
   const prepareRemoteCandidates = (signal: Extract<Signal, { kind: 'ice' }>) =>
-    rtcConfig.iceTransportPolicy === 'relay'
-      ? signal.candidates
-      : withLoopbackFallback(signal).candidates
+    needsRelay ? signal.candidates : withLoopbackFallback(signal).candidates
 
   const canReachPeer = (id: string): boolean => {
     if (!signaling) return false

@@ -1,5 +1,5 @@
 // Remote stream tag metadata shared by the handshake (hello `st`) and in-band renegotiation.
-import { maxStreamsPerPeer } from './limits.js'
+import { maxStreamIdChars, maxStreamsPerPeer } from './limits.js'
 
 /** @internal */
 export const streamTagPattern = /^[a-zA-Z0-9._-]{1,32}$/
@@ -13,7 +13,7 @@ export function parseIncomingStreamTags(raw: unknown): Array<[string, string]> |
   for (const [id, tag] of entries) {
     if (
       id.length === 0 ||
-      id.length > 128 ||
+      id.length > maxStreamIdChars ||
       id === '__proto__' ||
       id === 'constructor' ||
       id === 'prototype' ||

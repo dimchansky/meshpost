@@ -1,4 +1,4 @@
-import { parseIncomingStreamTags, streamTagPattern } from './stream-tags.js'
+import { parseIncomingStreamTags } from './stream-tags.js'
 import { extractUniqueDtlsFingerprint, type PeerIdentity } from './identity.js'
 import { createLinkHandshake, type HandshakeResult } from './link-handshake.js'
 import { createLocalSenders, peerConnectionSenderPort, type DesiredMedia } from './local-senders.js'
@@ -16,25 +16,21 @@ import {
   initialOfferMediaChars,
   maxEndedStreamsPerOffer,
   maxMediaSections,
+  maxPacketBytes,
   maxRtcControlChars,
   maxRtcPendingChars,
-  maxRtcQueueDepth
+  maxRtcQueueDepth,
+  maxStreamIdChars,
+  maxTrickleCandidates
 } from './limits.js'
 
 import type { IceCandidatePayload } from './signaling.js'
-
-export { streamTagPattern }
-
-/** @internal */
-export const maxPacketBytes = 16 * 1024
 
 const bufferLimit = { unreliable: 64 * 1024, reliable: 256 * 1024 }
 const disconnectGrace = 8_000
 const answerTimeoutMs = 15_000
 const trickleBatchMs = 50
 const trickleBatchSize = 16
-/** @internal */
-export const maxTrickleCandidates = 64
 
 const leaveNotice = 'meshpost/1/leave'
 const rtcControlPrefix = 'meshpost/1/rtc:'
@@ -82,7 +78,7 @@ function parseRtcFrame(raw: string): RtcFrame | string {
   if (
     !Array.isArray(ended) ||
     ended.length > maxEndedStreamsPerOffer ||
-    !ended.every((id) => typeof id === 'string' && id.length > 0 && id.length <= 128)
+    !ended.every((id) => typeof id === 'string' && id.length > 0 && id.length <= maxStreamIdChars)
   ) {
     return 'invalid ended list'
   }

@@ -5,9 +5,9 @@ import {
   normalizeWsRelayUrl,
   resolveSessionPassword,
   resolveSessionWebSocket,
-  validateCommonSignalingOptions,
-  validatePositiveTimeout
+  validateCommonSignalingOptions
 } from './relay-core.js'
+import { validatePositiveTimeout } from './limits.js'
 import {
   namespaceHash,
   type Discovery,

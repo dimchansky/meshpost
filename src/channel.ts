@@ -1,5 +1,5 @@
 import { createListeners } from './listeners.js'
-import { maxPacketBytes } from './peer-link.js'
+import { maxPacketBytes } from './limits.js'
 import {
   isRoomClosed,
   onRoomClose,

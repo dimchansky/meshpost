@@ -2,11 +2,8 @@ import { combineSignaling, withLocalTabs, type WithLocalTabsOptions } from './co
 import { propagateRoomCrypto } from './crypto.js'
 import { mqttSignaling } from './mqtt.js'
 import { nostrSignaling } from './nostr.js'
-import {
-  normalizeWsRelayUrl,
-  validateCommonSignalingOptions,
-  validatePositiveTimeout
-} from './relay-core.js'
+import { normalizeWsRelayUrl, validateCommonSignalingOptions } from './relay-core.js'
+import { validatePositiveTimeout } from './limits.js'
 import {
   observeSignaling,
   type Discovery,

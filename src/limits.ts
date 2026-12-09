@@ -43,3 +43,19 @@ export const estimatedMediaSectionChars = { audio: 1536, video: 6144 } as const
 
 /** @internal Max size of the post-auth hello frame (identity, reclaim, stream tags). */
 export const maxHelloBytes = 4096
+
+/** @internal Max size of one application packet (`room.send()` payload). */
+export const maxPacketBytes = 16 * 1024
+/** @internal Trickled ICE candidates buffered per link before its remote description exists. */
+export const maxTrickleCandidates = 64
+/** @internal Max length of a stream id in stream-tag maps and stream-end lists. */
+export const maxStreamIdChars = 128
+/** @internal Largest delay setTimeout() honours (2^31 - 1 ms). */
+export const maxTimerDelayMs = 2_147_483_647
+
+/** @internal Throws `RangeError(errorMessage)` unless `value` is a usable timer delay. */
+export function validatePositiveTimeout(value: number, errorMessage: string): void {
+  if (!Number.isSafeInteger(value) || value <= 0 || value > maxTimerDelayMs) {
+    throw new RangeError(errorMessage)
+  }
+}

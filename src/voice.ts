@@ -2,6 +2,7 @@ import { bindAbort, createListeners, reportAsyncError } from './listeners.js'
 import { bindRoomLifecycle, getRoomRemoteStreams, type ListenOptions, type Room } from './room.js'
 import { createLocalMic, defaultAudioConstraints, normalizeDeviceIdArg } from './voice-mic.js'
 import { createRemoteAudio } from './voice-remote.js'
+import { streamTagPattern } from './stream-tags.js'
 
 const sameList = (a: readonly string[], b: readonly string[]): boolean =>
   a.length === b.length && a.every((value, i) => value === b[i])
@@ -194,7 +195,6 @@ const maxSpeakingIntervalMs = 60_000
 const defaultSpeakingThreshold = 0.03
 const defaultSpeakingIntervalMs = 180
 const defaultStreamTag = 'voice'
-const streamTagPattern = /^[a-zA-Z0-9._-]{1,32}$/
 
 /**
  * List available audio input (microphone) devices safely across browser and non-DOM runtimes.

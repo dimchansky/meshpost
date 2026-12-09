@@ -16,9 +16,9 @@ import {
   normalizeWsRelayUrl,
   resolveSessionPassword,
   resolveSessionWebSocket,
-  validateCommonSignalingOptions,
-  validatePositiveTimeout
+  validateCommonSignalingOptions
 } from './relay-core.js'
+import { validatePositiveTimeout } from './limits.js'
 import {
   namespaceHash,
   type Discovery,
@@ -58,6 +58,10 @@ const ephemeralKind = 25050
 const maxFrameChars = 128 * 1024
 const maxContentChars = 96 * 1024
 const maxSeenEventIds = 2048
+/** How long a seen event id is remembered for de-duplication. */
+const seenEventTtlMs = 120_000
+/** A subscription also asks for events this far back (tolerates relay/peer clock skew). */
+const subscriptionLookbackSec = 60
 const maxSchnorrVerifiesPerSec = 64
 const maxCreatedAtSkewSec = 120
 const defaultHandshakeTimeoutMs = 10_000
@@ -330,7 +334,7 @@ export function nostrSignaling(options: NostrSignalingOptions = {}): Signaling {
             {
               kinds: [ephemeralKind],
               '#t': [roomTag, inboxTag],
-              since: Math.floor(Date.now() / 1000) - 60
+              since: Math.floor(Date.now() / 1000) - subscriptionLookbackSec
             }
           ])
         }
@@ -394,7 +398,7 @@ export function nostrSignaling(options: NostrSignalingOptions = {}): Signaling {
       onSweep(now, hasReadySockets) {
         presence.prune(now)
         for (const [evId, at] of seenEventIds) {
-          if (now - at >= 120_000) seenEventIds.delete(evId)
+          if (now - at >= seenEventTtlMs) seenEventIds.delete(evId)
         }
         envelope.prune(now)
         if (hasReadySockets) void publishEvent({ type: 'heartbeat' })
