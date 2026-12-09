@@ -8,3 +8,4 @@ playwright-report/
 .DS_Store
 ai-context/
 .idea/
+.claude/
