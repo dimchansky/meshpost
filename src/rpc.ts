@@ -263,7 +263,7 @@ export function createRpc<Req = unknown, Res = unknown>(
     }, internalListen)
 
     channel.onPacket((from, bytes) => {
-      if (lifecycle.isClosed() || bytes.byteLength < headerBytes) return
+      if (lifecycle.check() || bytes.byteLength < headerBytes) return
       const opcode = bytes[0]!
       const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
       const reqId = view.getUint32(1)

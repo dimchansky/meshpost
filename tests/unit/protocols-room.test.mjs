@@ -1013,6 +1013,64 @@ describe('PeerState edges', () => {
   })
 })
 
+describe('a duck-typed Room that closes silently but still delivers packets', () => {
+  it('no helper calls a user callback for packets after the room closed, and each shuts down', () => {
+    const packetSubs = new Set()
+    const subscribe = (set) => (fn, opts) => {
+      if (opts?.signal?.aborted) return () => {}
+      set.add(fn)
+      const off = () => set.delete(fn)
+      opts?.signal?.addEventListener('abort', off, { once: true })
+      return off
+    }
+    const none = () => () => {}
+    let signalingState = 'online'
+    const duck = {
+      id: 'duck-leaky',
+      peers: ['peer-b'],
+      get signalingState() {
+        return signalingState
+      },
+      send: () => new Map([['peer-b', 'accepted']]),
+      onPacket: subscribe(packetSubs),
+      onPeerJoin: none,
+      onPeerLeave: none,
+      onDrain: none
+    }
+    const fired = []
+    const ch = createChannel(duck, 'leaky-ch', { delivery: 'reliable' })
+    ch.onPacket(() => fired.push('channel'))
+    const ps = createPeerState(duck, 'leaky-state')
+    ps.onChange(() => fired.push('state'))
+    const rpc = createRpc(duck, 'leaky-rpc')
+    rpc.handle(() => fired.push('rpc'))
+    const blob = createBlobChannel(duck, 'leaky-blob')
+    blob.onBlob(() => fired.push('blob'))
+    const listeners = [...packetSubs]
+    assert.ok(listeners.length > 0)
+    const probe = new Uint8Array([8, ...new TextEncoder().encode('leaky-ch'), 9])
+    for (const fn of listeners) fn('peer-b', probe, 'reliable')
+    assert.deepEqual(fired, ['channel'], 'sanity: an open room delivers')
+    fired.length = 0
+    signalingState = 'closed'
+    // Frames that would reach a listener on an open room: a channel frame of each helper name.
+    const frame = (name, payload) => {
+      const n = new TextEncoder().encode(name)
+      return new Uint8Array([n.length, ...n, ...payload])
+    }
+    const frames = [
+      frame('leaky-ch', [1, 2, 3]),
+      frame('leaky-state', [1, 0, 0, 0, 1, 0x7b, 0x7d]),
+      frame('leaky-rpc', [1, 0, 0, 0, 1, 0x22, 0x22]),
+      frame('leaky-blob', [1, 0, 0, 0, 1, 0, 0, 0, 1, 0])
+    ]
+    for (const fn of listeners) for (const f of frames) fn('peer-b', f, 'reliable')
+    assert.deepEqual(fired, [])
+    assert.equal(packetSubs.size, 0, 'every packet listener detached')
+    assert.throws(() => ps.set({}), /closed/)
+  })
+})
+
 describe('room helpers and the room lifecycle (real password Room)', () => {
   const helpersOf = (room, name) => ({
     state: createPeerState(room, `${name}-state`, { initial: { n: 0 } }),

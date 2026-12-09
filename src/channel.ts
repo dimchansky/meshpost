@@ -102,6 +102,7 @@ function getRouter(room: Room): ChannelRouter {
   }
 
   const dispatch = (from: string, bytes: Uint8Array, mode: Delivery) => {
+    if (lifecycle.check()) return
     const table = mode === 'reliable' ? reliable : unreliable
     if (table.byName.size === 0 || bytes.byteLength < 2) return
     const len = bytes[0]!

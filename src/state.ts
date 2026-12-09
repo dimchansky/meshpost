@@ -207,7 +207,7 @@ export function createPeerState<T = unknown>(
   }
 
   const handleFrame = (from: string, bytes: Uint8Array) => {
-    if (lifecycle.isClosed() || bytes.byteLength < headerBytes || !room.peers.includes(from)) return
+    if (lifecycle.check() || bytes.byteLength < headerBytes || !room.peers.includes(from)) return
     const op = bytes[0]!
     const seq = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength).getUint32(1)
     if (!isNewerSeq(seq, lastSeqByPeer.get(from))) return

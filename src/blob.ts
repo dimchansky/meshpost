@@ -267,7 +267,7 @@ export function createBlobChannel(
     room.onPeerLeave((peerId) => dropPeerTransfers(peerId), internalListen)
 
     channel.onPacket((from, bytes) => {
-      if (lifecycle.isClosed() || bytes.byteLength < abortFrameBytes) return
+      if (lifecycle.check() || bytes.byteLength < abortFrameBytes) return
       const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
       const op = bytes[0]
       const transferId = view.getUint32(1)
