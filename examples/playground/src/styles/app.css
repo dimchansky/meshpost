@@ -99,6 +99,30 @@
   display: grid;
   line-height: 1.15;
   min-width: 0;
+  /* the name gives way first when the chip runs out of room */
+  flex: 1 1 auto;
+}
+/* Never wider than its column, so its button never slides under the toolbar beside it: the
+   name gives way, then the transport badge (also shown in the room details) shrinks and goes
+   before the security and TURN badges. */
+.room-chip {
+  overflow: hidden;
+}
+.room-chip .badge {
+  flex: none;
+}
+.room-chip .badge[data-testid='room-transport'] {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* Beside the toolbar there is no room for three badges; with TURN shown, the transport badge
+   (repeated in the room details) steps aside so the room name stays readable. */
+@media (min-width: 1101px) {
+  .room-chip:has([data-testid='room-turn-badge']) [data-testid='room-transport'] {
+    display: none;
+  }
 }
 .room-chip-text strong {
   font-size: 14px;
