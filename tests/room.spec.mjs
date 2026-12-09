@@ -3188,7 +3188,7 @@ test('v0.3 createVoice: late-mount hydration, 4-stream cap, coalesced getUserMed
       const dest = ctx.createMediaStreamDestination()
       osc.connect(dest)
       window.__streams.push(dest.stream)
-      room.addStream(dest.stream)
+      room.addStream(dest.stream, { tag: 'voice' })
     }
   })
 

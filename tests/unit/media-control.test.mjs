@@ -146,8 +146,11 @@ describe('media control: the sender checks what its peer enforces', () => {
   it('targeted publications to different peers are counted per peer', async () => {
     const p = await pair('ctl-track-cap-targets')
     try {
-      for (const s of audioStreams(16, 'to-b')) p.A.addStream(s, { to: p.B.id })
-      for (const s of audioStreams(16, 'to-c')) p.A.addStream(s, { to: 'some-other-peer' })
+      for (const s of audioStreams(16, 'to-b')) assert.equal(p.A.addStream(s, { to: p.B.id }), true)
+      // Targets must be peer IDs of joined peers: others are rejected or register nothing.
+      const c = audioStreams(1, 'to-c')[0]
+      assert.throws(() => p.A.addStream(c, { to: 'some-other-peer' }), TypeError)
+      assert.equal(p.A.addStream(c, { to: crypto.randomUUID() }), false)
       assert.throws(
         () => p.A.addStream(makeFakeStream('to-b-17', 'audio'), { to: p.B.id }),
         RangeError
@@ -379,8 +382,11 @@ describe('media control: hello stays within its bound', () => {
       }
     })
     try {
-      assert.ok(helloLength > 1000, `hello ${helloLength}`)
+      // The 0-RTT budget (initialOfferMediaChars / 1536 per audio section) bounds the streams the
+      // hello announces to 10 of the 16; all of them still arrive.
+      assert.ok(helloLength > 800, `hello ${helloLength}`)
       assert.ok(helloLength <= 4096, `hello ${helloLength} > 4096`)
+      await waitFor(() => events(p.log, 'B', 'stream').length === 16, 5000)
     } finally {
       p.close()
     }

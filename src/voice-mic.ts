@@ -1,4 +1,5 @@
 import { isRoomClosed, type Room } from './room.js'
+import { reportAsyncError } from './listeners.js'
 import type { MicError, MicStatus, MicStopReason } from './voice.js'
 
 /** @internal */
@@ -198,6 +199,32 @@ export function createLocalMic(config: LocalMicConfig): LocalMic {
   let reportedDeviceId = config.initialDeviceId
   let loop: Promise<MicStatus> | null = null
   let generation = 0
+
+  // A targeted mic registers with Room only while its peer is joined (Room ends the registration
+  // when the peer leaves for good or returns under another identity): publish again on each join,
+  // but only to the identity (peerUserId) it was first published to, never to whoever returns
+  // under that peer ID.
+  let boundUserId: string | null | undefined
+  const publishTo = (stream: MediaStream): boolean => {
+    if (targetPeer === undefined) return room.addStream(stream, { tag: streamTag })
+    const userId = room.peerUserId(targetPeer)
+    if (boundUserId !== undefined && userId !== boundUserId) return false
+    const registered = room.addStream(stream, { to: targetPeer, tag: streamTag })
+    if (registered) boundUserId ??= userId
+    return registered
+  }
+  const offTargetJoin =
+    targetPeer === undefined || isRoomClosed(room)
+      ? () => {}
+      : room.onPeerJoin((id) => {
+          if (closed || id !== targetPeer || !active) return
+          if (active.track.readyState === 'ended') return
+          try {
+            publishTo(active.stream)
+          } catch (err) {
+            reportAsyncError(err)
+          }
+        })
   // Wakes a loop blocked in getUserMedia() when the intent it is acquiring for changes, so a
   // superseding switchDevice()/stopMic() never waits for a slow or hung permission prompt.
   let wakeLoop: () => void = () => {}
@@ -341,10 +368,17 @@ export function createLocalMic(config: LocalMicConfig): LocalMic {
   ): Promise<boolean> {
     const previous = active
     if (previous) {
+      let unregistered = false
       try {
         await room.replaceStreamTrack(previous.stream, previous.track, track)
       } catch (err) {
-        if (active === previous) throw err
+        // A targeted mic whose peer is not joined has no Room registration (Room's replaceStreamTrack
+        // rejects with exactly 'Stream is not published'): swap locally.
+        unregistered =
+          targetPeer !== undefined &&
+          err instanceof Error &&
+          err.message === 'Stream is not published'
+        if (active === previous && !unregistered) throw err
       }
       if (closed || gen !== generation || !intent.on) return false
       if (active === previous) {
@@ -352,6 +386,10 @@ export function createLocalMic(config: LocalMicConfig): LocalMic {
         previous.track.stop()
         previous.stream.removeTrack(previous.track)
         previous.stream.addTrack(track)
+        // The peer may have joined while the swap was in flight.
+        if (unregistered && !isRoomClosed(room) && track.readyState !== 'ended') {
+          publishTo(previous.stream)
+        }
         active = null
         setActive(
           { stream: previous.stream, track, requestedId, exact },
@@ -369,10 +407,7 @@ export function createLocalMic(config: LocalMicConfig): LocalMic {
       setActive({ stream, track, requestedId, exact }, trackDeviceId(track), previous === null)
       return true
     }
-    room.addStream(stream, {
-      ...(targetPeer !== undefined ? { to: targetPeer } : {}),
-      tag: streamTag
-    })
+    publishTo(stream)
     setActive({ stream, track, requestedId, exact }, trackDeviceId(track), previous === null)
     return true
   }
@@ -596,6 +631,7 @@ export function createLocalMic(config: LocalMicConfig): LocalMic {
     close(roomClosing: boolean) {
       if (closed) return
       closed = true
+      offTargetJoin()
       generation++
       wakeLoop()
       loop = null

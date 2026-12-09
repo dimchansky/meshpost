@@ -1,7 +1,7 @@
 import { attachRoomCrypto, createRoomCrypto, toBase64Url } from './crypto.js'
 import { isValidPeerIdentity, type PeerIdentity } from './identity.js'
 import { createListeners, reportAsyncError } from './listeners.js'
-import { maxTracksPerPeer } from './limits.js'
+import { maxSignalSdpChars, maxTracksPerPeer } from './limits.js'
 import {
   createPeerLink,
   maxTrickleCandidates,
@@ -14,6 +14,7 @@ import { createAdmission, type AdmissionDecision, type LinkDropInfo } from './ro
 import { createSessionReclaim } from './room-reclaim.js'
 import {
   isSignal,
+  isUuid,
   randomUuid,
   withLoopbackFallback,
   type Discovery,
@@ -270,8 +271,14 @@ export interface Room {
    * in another stream, or if the stream is already published with a different `tag`. Peers are updated
    * asynchronously. A published track the browser ends (`'ended'`) is unpublished automatically: dropped from the
    * stream, or the stream is unpublished with its last track.
+   *
+   * A target (`to`) must be a peer ID (`TypeError` otherwise) of a peer currently in `room.peers`; any other
+   * target registers nothing and returns `false`. A target is bound to that peer's `peerUserId()`: it survives the
+   * peer's transient reconnects, ends when the peer leaves for good, and is dropped if the peer comes back with a
+   * different `userId`. Targeted media is sent only to joined peers (never on the initial offer). Returns `true`
+   * when the stream is registered for the requested target.
    */
-  addStream(stream: MediaStream, toOrOptions?: string | AddStreamOptions): void
+  addStream(stream: MediaStream, toOrOptions?: string | AddStreamOptions): boolean
   /**
    * Remove the broadcast (`to` omitted) or one targeted (`to`) registration of a published MediaStream.
    * Peers are updated asynchronously; to cut media instantly, set `track.enabled = false` or call `track.stop()`.
@@ -323,6 +330,12 @@ interface Conn {
   previous: number | null
   earlyIce?: { attempt: number; candidates: IceCandidatePayload[] }
   retry?: Timer
+  /**
+   * The last attempt's initial offer was too large to deliver (over the signal limit locally, or a
+   * 0-RTT attempt that never connected: a relay may drop large events silently). The next attempt
+   * sends no 0-RTT media; it is attached in-band once the link is ready. Cleared on ready.
+   */
+  zeroRttOff?: boolean
 }
 
 interface Publication {
@@ -332,7 +345,8 @@ interface Publication {
    */
   media: DesiredStream
   broadcast: boolean
-  readonly targets: Set<string>
+  /** Targeted peer ID → the `peerUserId()` it was registered for (identity-bound, see addStream). */
+  readonly targets: Map<string, string | null>
 }
 
 /**
@@ -349,7 +363,7 @@ function publicationLimitExceeded(publications: Iterable<Publication>): string |
       broadcastTracks += tracks
       continue
     }
-    for (const peer of p.targets) targeted.set(peer, (targeted.get(peer) ?? 0) + tracks)
+    for (const peer of p.targets.keys()) targeted.set(peer, (targeted.get(peer) ?? 0) + tracks)
   }
   let tracks = broadcastTracks
   for (const count of targeted.values()) tracks = Math.max(tracks, broadcastTracks + count)
@@ -492,11 +506,34 @@ export function joinRoom(name: string, options: RoomOptions): Room {
   // Room-owned snapshots, so callers can never desynchronise them by mutating their MediaStream.
   // Each ready PeerLink converges its RTP senders towards desiredMediaFor(peerId) on its own queue.
   const publications = new Map<MediaStream, Publication>()
+  /**
+   * Peers whose onPeerJoin fired and whose onPeerLeave has not: exactly `room.peers`. Added right
+   * before joins.fire, removed right before the leave events.
+   */
+  const joined = new Set<string>()
+
+  /**
+   * Drop targets registered for `id` (all of them, or those whose bound userId `keep` rejects).
+   * A publication left without any audience is unpublished.
+   */
+  const pruneTargets = (id: string, keep?: (boundUserId: string | null) => boolean) => {
+    let changed = false
+    for (const [stream, publication] of [...publications]) {
+      if (!publication.targets.has(id)) continue
+      if (keep?.(publication.targets.get(id)!)) continue
+      publication.targets.delete(id)
+      changed = true
+      if (!publication.broadcast && publication.targets.size === 0) removePublication(stream)
+    }
+    if (changed) void syncLinks()
+  }
 
   const desiredMediaFor = (peerId: string): Map<MediaStream, DesiredStream> => {
     const desired = new Map<MediaStream, DesiredStream>()
     for (const [stream, publication] of publications) {
-      if (publication.broadcast || publication.targets.has(peerId)) {
+      // Targeted media only for a joined peer: never on a 0-RTT offer, i.e. never before Room
+      // has checked a returning peer's identity against the target's binding (onReady).
+      if (publication.broadcast || (joined.has(peerId) && publication.targets.has(peerId))) {
         desired.set(stream, publication.media)
       }
     }
@@ -665,6 +702,8 @@ export function joinRoom(name: string, options: RoomOptions): Room {
           if (conn && !conn.link) {
             clearRetry(conn)
             conns.delete(d.id)
+            // Gone for good: its targeted registrations end.
+            pruneTargets(d.id)
           }
           break
         }
@@ -687,11 +726,13 @@ export function joinRoom(name: string, options: RoomOptions): Room {
     delete conn.link
     if (link.accepted) conn.previous = link.attempt
     if (conn.earlyIce?.attempt === link.attempt) delete conn.earlyIce
-    // onPeerJoin fired exactly when admission marked the link ready (join before leave).
-    if (admission.isReady(id)) {
+    // Leave events exactly for a joined peer (onPeerJoin before onPeerLeave, room.peers in sync).
+    if (joined.delete(id)) {
       for (const [stream, meta] of endedStreams) peerStreamEndListeners.fire(id, stream, meta)
       leaves.fire(id)
     }
+    // A leave the peer announced is permanent: its targeted registrations end.
+    if (info.remoteLeave) pruneTargets(id)
     if (!stopped) apply(admission.linkDropped(id, info))
   }
 
@@ -733,14 +774,20 @@ export function joinRoom(name: string, options: RoomOptions): Room {
     clearRetry(conn)
     const isCurrent = () => !stopped && conns.get(id)?.link === link
     let link: PeerLink | undefined
+    let constructionDrop = false
     try {
       link = createPeerLink({
         env: linkEnv,
         peerId: id,
         attempt,
-        media: { getDesiredMedia: () => desiredMediaFor(id) },
+        media: { getDesiredMedia: () => desiredMediaFor(id), zeroRtt: !conn.zeroRttOff },
         events: {
           onPublishSdp(kind, sdp) {
+            // Receivers drop larger descriptions; retry without 0-RTT media (which drops this link).
+            if (sdp.length > maxSignalSdpChars) {
+              conn.zeroRttOff = true
+              return false
+            }
             return Boolean(signaling?.send(id, { kind, attempt, sdp }))
           },
           onSendIce(candidates) {
@@ -752,19 +799,40 @@ export function joinRoom(name: string, options: RoomOptions): Room {
             if (oldLink?.reclaimCommit && oldLink.reclaimCommit === reclaimMatch.commit) {
               reclaim.markSuperseded(reclaimMatch.id)
               apply(admission.superseded(reclaimMatch.id))
+              pruneTargets(reclaimMatch.id)
               drop(reclaimMatch.id, oldLink, false, false)
             }
             return isCurrent()
           },
           onReady() {
-            if (!isCurrent()) return
+            if (!isCurrent() || !link) return
             const verdict = admission.linkReady(id)
-            // A rejected link (room full) is closed by the 'evict' decision, never joined.
-            apply(verdict.decisions)
-            if (verdict.join && isCurrent()) joins.fire(id)
+            // A rejected link (room full) is closed by the 'evict' decision, never joined. Reports
+            // (room-full for overflow peers) fire after the join, so listeners always see room.peers
+            // consistent with the join/leave events they have received.
+            apply(verdict.decisions.filter((d) => d.type !== 'report'))
+            delete conn.zeroRttOff
+            if (verdict.join && isCurrent()) {
+              // A returning peer under another identity loses the targets bound to the old one.
+              const userId = link.userId
+              pruneTargets(id, (bound) => bound === userId)
+              joined.add(id)
+              joins.fire(id)
+            }
+            if (!stopped) apply(verdict.decisions.filter((d) => d.type === 'report'))
           },
           onDrop(event) {
-            linkGone(id, link!, event.endedStreams, {
+            // PeerLink never fires events synchronously from its constructor; a drop then would
+            // mean the link failed to start.
+            if (!link) {
+              constructionDrop = true
+              return
+            }
+            // A 0-RTT attempt that never connected: its offer may have been too large for a relay.
+            if (link.initialMedia && !link.ready && event.error?.code === 'ice-failed') {
+              conn.zeroRttOff = true
+            }
+            linkGone(id, link, event.endedStreams, {
               shouldRetry: event.shouldRetry,
               mediaFailure: event.mediaFailure === true,
               ...(event.remoteLeave ? { remoteLeave: true } : {}),
@@ -789,6 +857,10 @@ export function joinRoom(name: string, options: RoomOptions): Room {
         }
       })
     } catch {
+      apply(admission.linkFailed(id))
+      return
+    }
+    if (constructionDrop) {
       apply(admission.linkFailed(id))
       return
     }
@@ -896,7 +968,7 @@ export function joinRoom(name: string, options: RoomOptions): Room {
   apply(admission.resume())
 
   const closeHooks = new Set<() => void>()
-  const connected = () => [...conns].filter(([, c]) => c.link?.ready).map(([id]) => id)
+  const connected = () => [...joined]
 
   const room: Room = {
     id: self,
@@ -909,8 +981,7 @@ export function joinRoom(name: string, options: RoomOptions): Room {
     },
     peerUserId(peerId) {
       if (stopped || peerId === self) return null
-      const link = conns.get(peerId)?.link
-      return link?.ready ? link.userId : null
+      return joined.has(peerId) ? (conns.get(peerId)?.link?.userId ?? null) : null
     },
     onPacket: packets.add,
     onDrain: drains.add,
@@ -924,7 +995,8 @@ export function joinRoom(name: string, options: RoomOptions): Room {
       if (stopped) throw new Error('Room is closed')
       if (!isMediaStreamLike(stream)) throw new TypeError('Expected a MediaStream')
       const { to, tag } = parseStreamTarget(toOrOptions, true)
-      if (to === self) return
+      if (to !== undefined && !isUuid(to)) throw new TypeError('Invalid target peer ID')
+      if (to === self) return false
       let publication = publications.get(stream)
       const isNew = publication === undefined
       if (publication) {
@@ -935,7 +1007,7 @@ export function joinRoom(name: string, options: RoomOptions): Room {
         }
       } else {
         const tracks = [...new Set(stream.getTracks())]
-        if (tracks.length === 0) return
+        if (tracks.length === 0) return false
         for (const track of tracks) {
           if (!isMediaTrackLike(track)) throw new TypeError('Expected MediaStreamTrack items')
           if (track.readyState === 'ended') throw new Error('Cannot publish an ended track')
@@ -943,28 +1015,35 @@ export function joinRoom(name: string, options: RoomOptions): Room {
             throw new Error('Track is already published in another stream')
           }
         }
+        // Targets exist only for joined peers (bounded by maxPeers): nothing to register.
+        if (to !== undefined && !joined.has(to)) return false
         publication = {
           media: Object.freeze({ tag, tracks: Object.freeze(tracks) }),
           broadcast: false,
-          targets: new Set()
+          targets: new Map()
         }
         publications.set(stream, publication)
       }
+      // An existing target of a peer that is reconnecting stays registered (resumes on its join).
+      if (to !== undefined && !joined.has(to)) return publication.targets.has(to)
       const wasBroadcast = publication.broadcast
       const addedTarget = to !== undefined && !publication.targets.has(to)
+      const previousBinding = to !== undefined ? publication.targets.get(to) : undefined
       if (to === undefined) publication.broadcast = true
-      else publication.targets.add(to)
+      else publication.targets.set(to, conns.get(to)?.link?.userId ?? null)
       const overLimit = publicationLimitError()
       if (overLimit) {
         // Undo: the call has no effect.
         if (isNew) publications.delete(stream)
         publication.broadcast = wasBroadcast
         if (addedTarget) publication.targets.delete(to)
+        else if (to !== undefined) publication.targets.set(to, previousBinding!)
         throw new RangeError(overLimit)
       }
       // Same synchronous block as the readiness check: no track can end unobserved.
       if (isNew) for (const track of publication.media.tracks) watchTrack(track)
       void syncLinks()
+      return true
     },
     removeStream(stream, toOrOptions) {
       if (stopped || !stream) return
@@ -1040,7 +1119,7 @@ export function joinRoom(name: string, options: RoomOptions): Room {
       const result = new Map<string, SendResult>()
       const targets = to === undefined ? connected() : [to]
       for (const id of targets) {
-        const link = conns.get(id)?.link
+        const link = joined.has(id) ? conns.get(id)?.link : undefined
         result.set(id, link ? link.send(bytes, delivery) : 'unavailable')
       }
       return result
@@ -1066,6 +1145,7 @@ export function joinRoom(name: string, options: RoomOptions): Room {
         if (conn.link) drop(id, conn.link, true, false)
       }
       conns.clear()
+      joined.clear()
       for (const stream of [...publications.keys()]) removePublication(stream)
       if (!wasClosed) status.fire('closed')
       for (const group of [
@@ -1098,7 +1178,7 @@ export function joinRoom(name: string, options: RoomOptions): Room {
       const out: Array<[string, MediaStream, PeerStreamMeta]> = []
       if (stopped) return out
       for (const [id, conn] of conns) {
-        if (!conn.link?.ready) continue
+        if (!joined.has(id) || !conn.link) continue
         for (const [stream, meta] of conn.link.getRemoteStreams()) out.push([id, stream, meta])
       }
       return out

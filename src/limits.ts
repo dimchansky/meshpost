@@ -30,5 +30,16 @@ export const maxStreamsPerPeer = 32
 /** @internal Published tracks visible to one peer (bounds the m-sections a mesh link carries). */
 export const maxTracksPerPeer = 16
 
+/** @internal Max length of an offer/answer SDP in a signaling message (checked on receipt). */
+export const maxSignalSdpChars = 64 * 1024
+/**
+ * @internal Estimated SDP budget for media attached to an initial (0-RTT) offer. Public relays drop
+ * large events silently (many below 64 KiB) and a sealed envelope is ~1.35x the SDP, so the first
+ * offer stays small; streams over budget are attached in-band after the link is ready.
+ */
+export const initialOfferMediaChars = 16 * 1024
+/** @internal Conservative per-m-section SDP estimate (Chrome: ~1.2 KB audio, ~4.8 KB video). */
+export const estimatedMediaSectionChars = { audio: 1536, video: 6144 } as const
+
 /** @internal Max size of the post-auth hello frame (identity, reclaim, stream tags). */
 export const maxHelloBytes = 4096

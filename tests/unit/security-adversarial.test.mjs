@@ -398,7 +398,7 @@ describe('BroadcastChannel (tabSignaling): AEAD, privateTopic, anti-downgrade, a
         error() {}
       })
       closables.push(w2)
-      await waitFor(() => tabErrors.includes('decrypt-failed'))
+      await waitFor(() => tabErrors.includes('decrypt-failed'), 8000)
     } finally {
       for (const c of closables) c.close()
       globalThis.BroadcastChannel = prevBC

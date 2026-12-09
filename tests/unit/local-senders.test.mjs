@@ -111,7 +111,7 @@ describe('LocalSenders', () => {
     const s1 = stream('s1')
     const a = track()
     t.publish(s1, [a])
-    t.ls.attachInitial()
+    t.ls.attachInitial(Infinity)
     const b = track()
     t.publish(s1, [b])
     t.publish(stream('s2'), [track()])
@@ -304,7 +304,7 @@ describe('LocalSenders', () => {
     const t = setup()
     const s1 = stream('s1')
     t.publish(s1, [track()])
-    t.ls.attachInitial()
+    t.ls.attachInitial(Infinity)
     let ready = false
     for (const sender of t.port.all) {
       const orig = sender.replaceTrack.bind(sender)
@@ -323,8 +323,32 @@ describe('LocalSenders', () => {
     const t = setup({ addTrack: (tr) => tr.kind === 'video' })
     t.publish(stream('s1'), [track()])
     t.publish(stream('s2'), [track('video')])
-    assert.throws(() => t.ls.attachInitial(), /addTrack failed/)
+    assert.throws(() => t.ls.attachInitial(Infinity), /addTrack failed/)
     assert.equal(t.sent().length, 1)
+  })
+
+  it('attachInitial(budget) attaches whole streams in order, skipping those that do not fit', () => {
+    const t = setup()
+    const big = stream('big')
+    const small = stream('small')
+    const fits = stream('fits')
+    t.publish(fits, [track('audio')]) // 1536
+    t.publish(big, [track('video'), track('video')]) // 12288: over the remaining budget
+    t.publish(small, [track('audio'), track('video')]) // 7680: still fits
+    assert.equal(t.ls.attachInitial(10_000), true)
+    assert.deepEqual(
+      t.sent().map((s) => s.split(':')[0]),
+      ['fits', 'small', 'small']
+    )
+    assert.equal(setup().ls.attachInitial(10_000), false, 'nothing desired: nothing attached')
+    const tiny = setup()
+    tiny.publish(stream('t'), [track('audio')])
+    assert.equal(
+      tiny.ls.attachInitial(1000),
+      false,
+      'a stream larger than the budget is never 0-RTT'
+    )
+    assert.equal(tiny.sent().length, 0)
   })
 
   it('re-adding a stream before the offer cancels its pending stream-end; swaps stay clean', async () => {

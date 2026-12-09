@@ -97,7 +97,12 @@ export interface VoiceOptions {
   speakingThreshold?: number
   /** Polling interval in milliseconds (`50` to `60000`) for speaking detection. @default 180 */
   speakingIntervalMs?: number
-  /** Optional target peer ID scoping outgoing microphone audio only (`room.addStream(stream, { to })`). Incoming audio from all peers still plays. */
+  /**
+   * Optional target peer ID scoping outgoing microphone audio only (`room.addStream(stream, { to })`).
+   * Incoming audio from all peers still plays. The microphone is sent once the peer has joined, again
+   * after its reconnects, and only to the `peerUserId()` it was first sent to (never to another
+   * identity returning under the same peer ID).
+   */
   to?: string
   /**
    * Stream tag attached to outgoing microphone streams and matched on incoming streams.

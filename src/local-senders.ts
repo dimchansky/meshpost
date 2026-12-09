@@ -2,7 +2,7 @@
 // published tracks, how they converge to the desired snapshot Room publishes for this peer, which
 // streams must be announced as ended, and the re-tag sequence (end, then re-add under the new tag).
 // PeerLink owns the queue, readiness and SDP; this module owns sender state and its rules.
-import { maxEndedStreamsPerOffer } from './limits.js'
+import { estimatedMediaSectionChars, maxEndedStreamsPerOffer } from './limits.js'
 
 /**
  * @internal State of a detached sender kept for reuse:
@@ -106,8 +106,12 @@ export interface LocalSenders {
     readonly canAdd: () => boolean
     readonly isClosed: () => boolean
   }): Promise<ConvergeResult>
-  /** 0-RTT (open rooms, initial offerer): attach desired media before the first offer. */
-  attachInitial(): void
+  /**
+   * 0-RTT (open rooms, initial offerer): attach desired media before the first offer, whole streams
+   * in publication order while their estimated SDP fits `budgetChars` (a stream that does not fit is
+   * skipped; the post-ready converge attaches it). Returns whether anything was attached.
+   */
+  attachInitial(budgetChars: number): boolean
   /** Senders were added/removed or streams ended since the last offer. */
   readonly needsRenegotiation: boolean
   /**
@@ -421,10 +425,24 @@ export function createLocalSenders(config: {
       }
     },
 
-    attachInitial() {
+    attachInitial(budgetChars) {
+      let remaining = budgetChars
+      let attached = false
       for (const [stream, { tag, tracks }] of getDesiredMedia()) {
+        const cost = tracks.reduce(
+          (sum, t) =>
+            sum +
+            (t.kind === 'audio'
+              ? estimatedMediaSectionChars.audio
+              : estimatedMediaSectionChars.video),
+          0
+        )
+        if (cost > remaining) continue
+        remaining -= cost
         tracks.forEach((track, slot) => addSender(stream, slot, track, tag))
+        attached = true
       }
+      return attached
     },
 
     get needsRenegotiation() {

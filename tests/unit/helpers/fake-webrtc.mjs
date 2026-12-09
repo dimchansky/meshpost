@@ -1422,9 +1422,13 @@ export function createMemoryBus(opts = {}) {
     return {
       trickle: opts.trickle ?? true,
       send(to, signal) {
-        sentSignals.push({ from: discovery.self, to, signal })
+        // opts.maxSignalChars: a relay that silently drops larger events (send still succeeds).
+        const dropped =
+          opts.maxSignalChars !== undefined && JSON.stringify(signal).length > opts.maxSignalChars
+        sentSignals.push({ from: discovery.self, to, signal, ...(dropped ? { dropped } : {}) })
         const target = members.get(to)
         if (!target) return false
+        if (dropped) return true
         const transformed = opts.transformSignal
           ? opts.transformSignal(discovery.self, to, signal)
           : signal
@@ -1448,6 +1452,11 @@ export function createMemoryBus(opts = {}) {
     /** Stop roster rebroadcasts (members can still leave): isolates promotion from roster churn. */
     freezeRoster() {
       rosterFrozen = true
+    },
+    /** Resume roster broadcasts and send the current roster to every member. */
+    thawRoster() {
+      rosterFrozen = false
+      broadcastRoster()
     }
   }
 }

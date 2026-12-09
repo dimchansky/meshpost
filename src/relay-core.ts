@@ -143,29 +143,22 @@ export function startKeyDerivation(options: {
 }): void {
   const { keysPromise, privateTopic, isClosed, onResolvedKey, onPrivateKeys, onConnect, onError } =
     options
-  if (keysPromise && privateTopic) {
-    void keysPromise
-      .then((keys) => {
-        if (isClosed()) return
-        onResolvedKey(keys.aeadKey)
-        onPrivateKeys?.(keys)
-        onConnect()
-      })
-      .catch(() => {
-        if (isClosed()) return
-        onError()
-      })
-    return
-  }
   if (keysPromise) {
-    void keysPromise
-      .then((keys) => {
-        onResolvedKey(keys.aeadKey)
-      })
-      .catch(() => {
+    // Every frame of an encrypted room is sealed, so nothing can be sent before the key exists:
+    // connect only once it does. A derivation failure (no usable WebCrypto) is then terminal:
+    // nothing was opened, so the adapter never reports online or reconnects keyless.
+    void keysPromise.then(
+      (keys) => {
         if (isClosed()) return
-        onError()
-      })
+        onResolvedKey(keys.aeadKey)
+        if (privateTopic) onPrivateKeys?.(keys)
+        onConnect()
+      },
+      () => {
+        if (!isClosed()) onError()
+      }
+    )
+    return
   }
   // Defer initial connect so synchronous errors never fire before callers attach listeners.
   queueMicrotask(() => {

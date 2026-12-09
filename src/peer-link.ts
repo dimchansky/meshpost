@@ -13,6 +13,7 @@ import type {
 import { parsePeerStats } from './room-stats.js'
 import { reportAsyncError } from './listeners.js'
 import {
+  initialOfferMediaChars,
   maxEndedStreamsPerOffer,
   maxMediaSections,
   maxRtcControlChars,
@@ -131,6 +132,8 @@ export interface PeerLinkEnvironment {
 export interface PeerLinkMedia {
   /** Stream handle -> what Room wants this link to send for it (tag + tracks by slot). */
   readonly getDesiredMedia: () => DesiredMedia
+  /** Attach media to the initial offer (open rooms, initial offerer). @default true */
+  readonly zeroRtt?: boolean
 }
 
 /** @internal What the link reports back to `Room`. */
@@ -160,6 +163,8 @@ export interface PeerLinkConfig {
 export interface PeerLink {
   readonly attempt: number
   readonly ready: boolean
+  /** This link's initial offer carried media (0-RTT). */
+  readonly initialMedia: boolean
   readonly accepted: boolean
   readonly userId: string | null
   readonly reclaimCommit: string | null
@@ -246,6 +251,8 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
 
   let closed = false
   let ready = false
+  /** The initial offer carried media (0-RTT). */
+  let initialMedia = false
   let accepted = false
   let published = false
   let answerApplied = false
@@ -679,9 +686,9 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
   // In password-protected rooms, never attach real media before mutual PeerLink auth completes:
   // the post-ready syncMedia() pass attaches desired media via in-band renegotiation.
   // A failure here is left for that pass, which converges or drops the link.
-  if (!requirePeerAuth && self < peerId) {
+  if (!requirePeerAuth && self < peerId && media.zeroRtt !== false) {
     try {
-      localSenders.attachInitial()
+      initialMedia = localSenders.attachInitial(initialOfferMediaChars)
     } catch {
       // Converged (or dropped) by the post-ready syncMedia() pass.
     }
@@ -693,9 +700,10 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
       failAuth('Received media track before peer authentication')
       return
     }
-    const stream =
-      event.streams[0] ??
-      (typeof MediaStream === 'function' ? new MediaStream([event.track]) : undefined)
+    // Meshpost peers always signal a stream (msid). A track without one could never be ended by the
+    // peer's stream-end list and would pin a stream slot until the link closes: ignore it (its
+    // receiver stays bounded by the m-section limit).
+    const stream = event.streams[0]
     if (!stream) return
     remotes.trackArrived(event.track, stream)
   }
@@ -889,6 +897,9 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
     attempt,
     get ready() {
       return ready
+    },
+    get initialMedia() {
+      return initialMedia
     },
     get accepted() {
       return accepted

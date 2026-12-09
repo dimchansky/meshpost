@@ -57,7 +57,7 @@
 - Lifecycle & diagnostics: `onPeerJoin(fn, options?)`, `onPeerLeave(fn, options?)`, `onSignalingChange(fn, options?)`, `onError(fn, options?)`, `getStats(peerId): Promise<PeerStats | null>`, `leave(): void`.
   - `RoomErrorCode = 'room-full' | 'ice-failed' | 'media-error' | 'auth-failed' | SignalingErrorCode`.
   - `PeerStats = { rttMs: number | null, route: 'direct' | 'relay' | 'unknown', bytesSent: number, bytesReceived: number, bufferedUnreliable: number, bufferedReliable: number }`.
-- Media streams: `addStream(stream, toOrOptions?: string | AddStreamOptions)`, `removeStream(stream, toOrOptions?: string | RemoveStreamOptions)`, `replaceStreamTrack(stream, oldTrack, newTrack): Promise<void>`, `onPeerStream(fn, options?)`, `onPeerStreamEnd(fn, options?)`.
+- Media streams: `addStream(stream, toOrOptions?: string | AddStreamOptions): boolean` (targets must be joined peers; identity-bound, see behavior.md), `removeStream(stream, toOrOptions?: string | RemoveStreamOptions)`, `replaceStreamTrack(stream, oldTrack, newTrack): Promise<void>`, `onPeerStream(fn, options?)`, `onPeerStreamEnd(fn, options?)`.
   - `AddStreamOptions = { to?: string, tag?: string }` (`tag`: `1..32` chars `[a-zA-Z0-9._-]`).
   - `PeerStreamMeta = { readonly tag?: string }`.
   - `addStream()` snapshots the stream's tracks on its first call and never mutates the caller's `MediaStream`; `addStream()` / `removeStream()` apply asynchronously per link. `replaceStreamTrack()` swaps the track in that snapshot and resolves once every link has converged or been dropped (`'media-error'`); it rejects only for invalid arguments or room state, never because a peer failed. See [behavior.md](./behavior.md#media-streams-addstream-removestream-replacestreamtrack).

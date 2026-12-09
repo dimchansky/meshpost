@@ -63,6 +63,7 @@ const maxPeers = 256
 const maxEncryptQueueDepth = 128
 const defaultHandshakeTimeoutMs = 10_000
 const defaultPingIntervalMs = 25_000
+const errorCloseFallbackMs = 2_000
 
 function createWsSignaling(url: string, options: WsSignalingOptions, optional: boolean): Signaling {
   const normalizedUrl = normalizeWsRelayUrl(
@@ -113,10 +114,14 @@ function createWsSignaling(url: string, options: WsSignalingOptions, optional: b
     let handshakeTimer: ReturnType<typeof setTimeout> | undefined
     let pingTimer: ReturnType<typeof setInterval> | undefined
     let reconnectTimer: ReturnType<typeof setTimeout> | undefined
+    // After an 'error' on an open socket: closes it if its 'close' (and code) never follows.
+    let errorCloseTimer: ReturnType<typeof setTimeout> | undefined
 
     const clearTimers = () => {
       clearTimeout(handshakeTimer)
       handshakeTimer = undefined
+      clearTimeout(errorCloseTimer)
+      errorCloseTimer = undefined
       clearInterval(pingTimer)
       pingTimer = undefined
     }
@@ -361,13 +366,23 @@ function createWsSignaling(url: string, options: WsSignalingOptions, optional: b
         }
       }
 
-      // Browsers follow a failed connection with 'close'; Node's built-in WebSocket does not (and
-      // close() while connecting re-fires 'error'), so an error is handled as the close itself.
+      // Before open: browsers follow a failed connection with 'close', but Node's built-in WebSocket
+      // does not (and close() while connecting re-fires 'error'), so the error is the close itself.
+      // After open: 'close' (with the server's code, e.g. 1011) follows; wait for it, with a fallback.
       socket.onerror = () => {
         if (ws !== socket) return
         socket.onerror = null
-        safeCloseSocket(socket)
-        handleClosed(undefined)
+        if (!settled) {
+          safeCloseSocket(socket)
+          handleClosed(undefined)
+          return
+        }
+        errorCloseTimer = setTimeout(() => {
+          errorCloseTimer = undefined
+          if (ws !== socket) return
+          safeCloseSocket(socket)
+          handleClosed(undefined)
+        }, errorCloseFallbackMs)
       }
 
       socket.onclose = (event) => handleClosed(event)

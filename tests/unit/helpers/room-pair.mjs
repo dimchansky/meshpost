@@ -8,7 +8,15 @@ import { createFakeWebRtcHub, createMemoryBus, makeFakeStream, waitFor } from '.
  */
 export async function pair(
   name,
-  { password = 'pw', hubOpts = {}, busOpts = {}, beforeJoin, aOffers = false, connect = true } = {}
+  {
+    password = 'pw',
+    hubOpts = {},
+    busOpts = {},
+    beforeJoin,
+    aOffers = false,
+    connect = true,
+    roomOpts = {}
+  } = {}
 ) {
   const hub = createFakeWebRtcHub(hubOpts)
   const bus = createMemoryBus(busOpts)
@@ -21,10 +29,11 @@ export async function pair(
       }
     }
   const log = []
-  const mk = (who) => {
+  const mk = (who, extra = roomOpts[who] ?? {}) => {
     const room = joinRoom(name, {
       ...(password !== null ? { password } : {}),
-      RTCPeerConnection: tracked(pcs[who]),
+      ...extra,
+      RTCPeerConnection: tracked((pcs[who] ??= [])),
       signaling: bus.signaling()
     })
     const t0 = Date.now()
@@ -57,7 +66,7 @@ export async function pair(
       throw error
     }
   }
-  return { hub, bus, A, B, pcs, log, close }
+  return { hub, bus, A, B, pcs, log, close, mk }
 }
 
 export const events = (log, who, ev) => log.filter((e) => e.who === who && e.ev === ev)

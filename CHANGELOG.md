@@ -17,6 +17,11 @@ All notable security and API changes to `@dimchansky/meshpost` are documented he
 
 ### Fixed
 
+- **Open-room peers with many published tracks never connected:** the 0-RTT initial offer carried every published track (up to ~80 KB of SDP), which receivers and public relays drop, so the link timed out and retried the same offer forever. 0-RTT media now stays within a 16 KiB SDP budget (the rest follows in-band), an offer over 64 KiB is never sent, and a 0-RTT attempt that fails to connect is retried without 0-RTT media.
+- **`room.peers` matches the join/leave events:** a peer appeared in `room.peers` before its `onPeerJoin`, and a `'room-full'` listener that called `leave()` could fire `onPeerLeave` without `onPeerJoin`. `room.peerUserId()`, `room.send({ to })` and targeted media now follow the same membership.
+- **Signaling adapters in password rooms with `privateTopic: false`** connected before their keys existed; a key-derivation failure then reconnected forever while reporting `'online'` and dropping every frame. They now connect once keys are derived, and a derivation failure is terminal (`'offline'` + one `'signaling-error'`).
+- **`wsSignaling()` kept no close code after a socket error:** an `error` on an open socket was handled as the close itself, losing the server's code (e.g. `1011`). It now waits for the `close` event (with a fallback).
+- **Remote tracks without a stream (msid)** got a synthetic `MediaStream` the peer could never end, pinning a stream slot until the link closed. They are ignored.
 - **`voice.getSnapshot()` is stable:** it returned a new object on every call (and the array getters new arrays), which makes React's `useSyncExternalStore` warn and re-render endlessly. It now returns the same object, and unchanged fields keep their identity, until something changes.
 - **Frozen tiles after "Stop sharing" or an unplugged camera:** a published track the browser ended stayed published, so peers kept a frozen tile forever. Room now drops an ended track from its stream (or unpublishes the stream with its last track); `replaceStreamTrack(stream, endedTrack, newTrack)` restores the slot.
 - **Media links no longer grow without bound:** every unpublished stream left a dead m-section behind (`removeTrack()` keeps it, and `addTrack()` never reuses a sender that has sent), so toggling a camera or microphone grew every renegotiation until the link hit the description limits and reconnected. A link now reuses a detached sender for the next track of the same kind once its removal is negotiated, so its m-sections stay bounded by the peak number of tracks published at once.
@@ -46,6 +51,7 @@ All notable security and API changes to `@dimchansky/meshpost` are documented he
 
 ### Breaking Changes (Upgrading from `v0.7.x`)
 
+- **`addStream(stream, { to })` targets must be joined peers:** `to` must be a peer ID (`TypeError` otherwise) of a peer in `room.peers`, else nothing is registered and `addStream()` returns `false` (it now returns `boolean`). Targets are bound to the peer's `peerUserId()`: they survive transient reconnects, end when the peer leaves for good, and are dropped if the peer ID returns with another `userId`; targeted media is never sent on a 0-RTT offer. Register targets from `onPeerJoin`. (Targets were unvalidated, unbounded and never pruned, and a returning peer ID received targeted media without any re-check.)
 - **Wire-incompatible password-protected rooms:** `v0.8.0` uses `meshpost/2` key derivation, mandatory `PeerLink` auth, encrypted `tabSignaling`, and async `manualSignaling` v2. Upgrade all room participants together.
 - **Removed insecure/redundant options (now throw `TypeError`):**
   - `wsSignaling(url, { encrypt })` and `optionalWsSignaling(url, { encrypt })`

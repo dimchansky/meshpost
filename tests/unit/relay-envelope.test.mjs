@@ -3,8 +3,10 @@ import assert from 'node:assert/strict'
 import { createPresenceTracker } from '../../dist/presence.js'
 import { createRelayEnvelope, maxDecryptQueueDepth } from '../../dist/relay-core.js'
 import { mqttSignaling } from '../../dist/mqtt.js'
-import { createFakeWebSocketClass } from './helpers/fake-webrtc.mjs'
+import { createFakeBroadcastChannelEnv, createFakeWebSocketClass } from './helpers/fake-webrtc.mjs'
+import { tabSignaling } from '../../dist/tabs.js'
 import { nostrSignaling } from '../../dist/nostr.js'
+import { wsSignaling } from '../../dist/ws.js'
 
 const idA = '11111111-0000-4000-8000-000000000001'
 const idB = '22222222-0000-4000-8000-000000000002'
@@ -305,4 +307,111 @@ describe('Signaling encryption stays wire-compatible with the literal AAD string
       `meshpost/2/manual:12:${'a'.repeat(12)}:3:x:y`
     )
   })
+})
+
+describe('wsSignaling: socket errors after open', () => {
+  const setup = () => {
+    const { FakeWebSocket, instances } = createFakeWebSocketClass()
+    const statuses = []
+    const session = wsSignaling('wss://fake-ws.test/ws', { WebSocket: FakeWebSocket })({
+      appId: 'app',
+      room: 'r',
+      self: idA,
+      roster() {},
+      receive() {},
+      status: (state, reason) => statuses.push({ state, reason })
+    })
+    return { instances, statuses, session }
+  }
+
+  it("keeps the server's close code when 'error' precedes 'close' on an open socket", async (t) => {
+    const { instances, statuses, session } = setup()
+    t.after(() => session.close())
+    await new Promise((r) => setTimeout(r, 5))
+    const sock = instances[0]
+    assert.equal(sock.readyState, 1)
+    sock.onerror?.()
+    sock.readyState = 3
+    sock.onclose?.({ code: 1011 })
+    assert.deepEqual(statuses.at(-1), {
+      state: 'offline',
+      reason: 'WebSocket signaling disconnected (1011)'
+    })
+    assert.equal(statuses.filter((s) => s.state === 'offline').length, 1)
+  })
+
+  it("an 'error' on an open socket with no 'close' still goes offline and reconnects once", async (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] })
+    const { instances, statuses, session } = setup()
+    t.after(() => session.close())
+    await Promise.resolve()
+    await Promise.resolve()
+    const sock = instances[0]
+    assert.equal(sock.readyState, 1)
+    const realClose = sock.close
+    sock.close = function () {
+      this.readyState = 3 // Node-like: no 'close' event after an error
+    }
+    sock.onerror?.()
+    assert.ok(!statuses.some((s) => s.state === 'offline'), 'waits for close')
+    t.mock.timers.tick(2_000)
+    assert.deepEqual(statuses.at(-1), {
+      state: 'offline',
+      reason: 'WebSocket signaling disconnected'
+    })
+    sock.close = realClose
+    t.mock.timers.tick(20_000)
+    assert.equal(instances.length, 2, 'exactly one reconnect')
+  })
+})
+
+describe('signaling adapters: a key-derivation failure is terminal (password, privateTopic: false)', () => {
+  const adapters = {
+    ws: (WS) => wsSignaling('wss://fake-ws.test/ws', { WebSocket: WS, privateTopic: false }),
+    nostr: (WS) =>
+      nostrSignaling({ urls: ['wss://fake-nostr.test'], WebSocket: WS, privateTopic: false }),
+    mqtt: (WS) =>
+      mqttSignaling({ urls: ['wss://fake-mqtt.test/mqtt'], WebSocket: WS, privateTopic: false }),
+    tabs: () => tabSignaling({ privateTopic: false })
+  }
+  for (const [name, make] of Object.entries(adapters)) {
+    it(`${name}: never online, offline + signaling-error once, no sockets, no retries`, async (t) => {
+      const origDeriveKey = crypto.subtle.deriveKey
+      crypto.subtle.deriveKey = async (algo, ...rest) => {
+        if (algo?.name === 'HKDF') throw new Error('no HKDF here')
+        return origDeriveKey.call(crypto.subtle, algo, ...rest)
+      }
+      const { FakeBroadcastChannel, channels } = createFakeBroadcastChannelEnv()
+      const prevBC = globalThis.BroadcastChannel
+      globalThis.BroadcastChannel = FakeBroadcastChannel
+      const { FakeWebSocket, instances } = createFakeWebSocketClass()
+      const statuses = []
+      const errors = []
+      let session
+      try {
+        session = make(FakeWebSocket)(
+          makeDiscovery(idA, {
+            password: 'pw',
+            status: (state) => statuses.push(state),
+            error: (code) => errors.push(code)
+          })
+        )
+        await new Promise((r) => setTimeout(r, 300))
+        t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] })
+        t.mock.timers.tick(60_000)
+        assert.ok(!statuses.includes('online'), JSON.stringify(statuses))
+        assert.equal(statuses.filter((s) => s === 'offline').length, 1, JSON.stringify(statuses))
+        assert.deepEqual(errors, ['signaling-error'])
+        assert.equal(instances.length, 0, 'no socket was ever opened')
+        const openChannels = [...channels.values()].reduce((n, set) => n + set.size, 0)
+        assert.equal(openChannels, 0, 'no BroadcastChannel was opened')
+        assert.equal(session.send(idB, { type: 'offer', sdp: 'v=0' }), false)
+      } finally {
+        t.mock.timers.reset()
+        session?.close()
+        crypto.subtle.deriveKey = origDeriveKey
+        globalThis.BroadcastChannel = prevBC
+      }
+    })
+  }
 })
