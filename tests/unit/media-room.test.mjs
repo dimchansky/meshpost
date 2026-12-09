@@ -795,6 +795,62 @@ describe('Room media: stream tags', () => {
 // =============================================================================================
 
 describe('createVoice over a real Room', () => {
+  it('a mic track the UA ends is unpublished by Room; voice reports ended without an error', async () => {
+    await withVoiceEnv(async (env) => {
+      const mesh = await createMesh('voice-ended', 2)
+      const [A, B] = mesh.peers
+      const made = []
+      env.setGetUserMedia(micDevices(made))
+      const voice = createVoice(A.room, voiceOpts)
+      try {
+        assert.equal(await voice.startMic(), 'live')
+        await waitFor(() => streamEvents(B.log).length === 1)
+        made[0].emitEnded()
+        await waitFor(() => streamEvents(B.log).length === 2)
+        assert.equal(voice.micStatus, 'off')
+        assert.equal(voice.getSnapshot().micStopReason, 'ended')
+        assert.equal(voice.micError, null)
+      } finally {
+        voice.close()
+        mesh.close()
+      }
+    })
+  })
+
+  it('both tracks end while a device switch is in flight: ended, no micError, nothing published', async () => {
+    await withVoiceEnv(async (env) => {
+      const mesh = await createMesh('voice-ended-swap', 2)
+      const [A, B] = mesh.peers
+      const made = []
+      env.setGetUserMedia(micDevices(made))
+      const voice = createVoice(A.room, voiceOpts)
+      try {
+        assert.equal(await voice.startMic(), 'live')
+        await waitFor(() => streamEvents(B.log).length === 1)
+        const original = A.room.replaceStreamTrack
+        A.room.replaceStreamTrack = (stream, oldTrack, newTrack) => {
+          const result = original.call(A.room, stream, oldTrack, newTrack)
+          oldTrack.emitEnded()
+          newTrack.emitEnded()
+          return result
+        }
+        try {
+          await voice.switchDevice('mic-2')
+        } finally {
+          A.room.replaceStreamTrack = original
+        }
+        await waitFor(() => voice.micStatus === 'off')
+        assert.equal(voice.getSnapshot().micStopReason, 'ended')
+        assert.equal(voice.micError, null)
+        await waitFor(() => streamEvents(B.log).length === 2)
+        assert.deepEqual(getRoomRemoteStreams(B.room), [])
+      } finally {
+        voice.close()
+        mesh.close()
+      }
+    })
+  })
+
   it("startMic() past the per-peer track limit reports Room's reason and releases the mic", async () => {
     await withVoiceEnv(async (env) => {
       const mesh = await createMesh('voice-track-cap', 2)

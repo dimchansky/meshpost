@@ -190,6 +190,10 @@ For camera video, screen sharing, or custom Web Audio pipelines, use the room's 
 const screenStream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true })
 room.addStream(screenStream, { tag: 'screen' })
 
+// The browser's "Stop sharing" button ends the tracks: Room unpublishes them by itself (peers get
+// onPeerStreamEnd), so only reset your own UI. The same applies to an unplugged camera.
+screenStream.getVideoTracks()[0]?.addEventListener('ended', () => showShareButton())
+
 // Receive tagged remote streams (fires strictly after onPeerJoin)
 room.onPeerStream((peerId, stream, meta) => {
   if (meta.tag !== 'screen') return
@@ -225,6 +229,8 @@ async function swapVideoTrack(stream: MediaStream, newTrack: MediaStreamTrack) {
 room.removeStream(screenStream)
 for (const track of screenStream.getTracks()) track.stop() // room.removeStream() never stops local tracks
 ```
+
+A published track that the browser ends (`'ended'`: "Stop sharing", an unplugged camera, a revoked permission) is unpublished automatically: it leaves its stream (peers see the remote track removed), or the whole stream ends for peers if it was its last track. To recover a dropped slot, call `room.replaceStreamTrack(stream, endedTrack, newTrack)` while the stream is still published (it then rejects with `oldTrack ended and its stream was unpublished` once the last track ended; publish a new stream instead). `track.stop()` fires no `'ended'`, so after stopping a track yourself call `removeStream()` (or `replaceStreamTrack()`); `addStream()` throws `Cannot publish an ended track`.
 
 `room.addStream()` snapshots the stream's tracks on its first call; tracks you add to the `MediaStream` later are not sent. `addStream()` / `removeStream()` apply asynchronously on each peer link, and `replaceStreamTrack()` resolves once every link has converged (a link that cannot converge is dropped with `'media-error'` and reconnected). See [behavior.md](./behavior.md#media-streams-addstream-removestream-replacestreamtrack) for the full contract.
 

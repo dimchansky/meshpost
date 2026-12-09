@@ -266,8 +266,10 @@ export interface Room {
    * Publish a local MediaStream to all connected/future peers (broadcast), or selectively to one peer (`to`),
    * optionally carrying a semantic `tag`. The stream's tracks are snapshotted on the first call (later calls
    * with another target reuse the snapshot; tracks added to `stream` afterwards are not sent), and `stream`
-   * itself is never mutated. Ignores streams with no tracks. Throws if a track is already published in another
-   * stream, or if the stream is already published with a different `tag`. Peers are updated asynchronously.
+   * itself is never mutated. Ignores streams with no tracks. Throws if a track has ended or is already published
+   * in another stream, or if the stream is already published with a different `tag`. Peers are updated
+   * asynchronously. A published track the browser ends (`'ended'`) is unpublished automatically: dropped from the
+   * stream, or the stream is unpublished with its last track.
    */
   addStream(stream: MediaStream, toOrOptions?: string | AddStreamOptions): void
   /**
@@ -282,6 +284,8 @@ export interface Room {
    * Rejects only if the room is closed, `stream` is not published, `oldTrack` is not in its published snapshot,
    * an argument is not a track, kinds differ, `newTrack` has ended, or `newTrack` is already published.
    * `oldTrack === newTrack` is a no-op. Never mutates `stream` (update your own preview) and never stops `oldTrack`.
+   * If `oldTrack` ended and was dropped automatically, `newTrack` takes its slot back (renegotiates); if that
+   * emptied and unpublished the stream, rejects with `oldTrack ended and its stream was unpublished`.
    */
   replaceStreamTrack(
     stream: MediaStream,
@@ -368,7 +372,9 @@ function isMediaTrackLike(value: unknown): value is MediaStreamTrack {
     typeof value === 'object' &&
     value !== null &&
     typeof (value as MediaStreamTrack).kind === 'string' &&
-    typeof (value as MediaStreamTrack).id === 'string'
+    typeof (value as MediaStreamTrack).id === 'string' &&
+    typeof (value as MediaStreamTrack).addEventListener === 'function' &&
+    typeof (value as MediaStreamTrack).removeEventListener === 'function'
   )
 }
 
@@ -498,6 +504,66 @@ export function joinRoom(name: string, options: RoomOptions): Room {
   }
 
   const publicationLimitError = () => publicationLimitExceeded(publications.values())
+
+  // A published track the user agent ends (the browser's "Stop sharing", an unplugged camera, a
+  // revoked permission) leaves its publication: its slot is dropped, or the whole stream is
+  // unpublished if it was the last track, so peers never keep a frozen tile. Only a real 'ended'
+  // event counts (track.stop() fires none; the caller then calls removeStream()).
+  const endedListeners = new Map<MediaStreamTrack, () => void>()
+  /** Tracks dropped because they ended, for replaceStreamTrack() recovery. */
+  const droppedTracks = new WeakMap<
+    MediaStreamTrack,
+    { readonly stream: MediaStream; readonly publication: Publication; readonly slot: number }
+  >()
+  let endedTracks = new Set<MediaStreamTrack>()
+
+  const flushEndedTracks = () => {
+    const ended = endedTracks
+    endedTracks = new Set()
+    if (stopped) return
+    let changed = false
+    for (const [stream, publication] of [...publications]) {
+      const { tag, tracks } = publication.media
+      const keep = tracks.filter((t) => !(ended.has(t) && t.readyState === 'ended'))
+      if (keep.length === tracks.length) continue
+      changed = true
+      tracks.forEach((track, slot) => {
+        if (keep.includes(track)) return
+        unwatchTrack(track)
+        droppedTracks.set(track, { stream, publication, slot })
+      })
+      if (keep.length === 0) removePublication(stream)
+      else publication.media = Object.freeze({ tag, tracks: Object.freeze(keep) })
+    }
+    if (changed) void syncLinks()
+  }
+
+  const watchTrack = (track: MediaStreamTrack) => {
+    if (endedListeners.has(track)) return
+    const onEnded = () => {
+      // Anyone can dispatch a synthetic 'ended': act only on a track that really ended.
+      if (stopped || track.readyState !== 'ended' || !publishedTrackOwner(track)) return
+      // Batch tracks ending together (e.g. video + audio of a screen share): one change.
+      if (endedTracks.size === 0) queueMicrotask(flushEndedTracks)
+      endedTracks.add(track)
+    }
+    track.addEventListener('ended', onEnded)
+    endedListeners.set(track, onEnded)
+  }
+
+  const unwatchTrack = (track: MediaStreamTrack) => {
+    const onEnded = endedListeners.get(track)
+    if (!onEnded) return
+    endedListeners.delete(track)
+    track.removeEventListener('ended', onEnded)
+  }
+
+  const removePublication = (stream: MediaStream) => {
+    const publication = publications.get(stream)
+    if (!publication) return
+    for (const track of publication.media.tracks) unwatchTrack(track)
+    publications.delete(stream)
+  }
 
   const publishedTrackOwner = (track: MediaStreamTrack): MediaStream | undefined => {
     for (const [stream, publication] of publications) {
@@ -872,6 +938,7 @@ export function joinRoom(name: string, options: RoomOptions): Room {
         if (tracks.length === 0) return
         for (const track of tracks) {
           if (!isMediaTrackLike(track)) throw new TypeError('Expected MediaStreamTrack items')
+          if (track.readyState === 'ended') throw new Error('Cannot publish an ended track')
           if (publishedTrackOwner(track)) {
             throw new Error('Track is already published in another stream')
           }
@@ -895,6 +962,8 @@ export function joinRoom(name: string, options: RoomOptions): Room {
         if (addedTarget) publication.targets.delete(to)
         throw new RangeError(overLimit)
       }
+      // Same synchronous block as the readiness check: no track can end unobserved.
+      if (isNew) for (const track of publication.media.tracks) watchTrack(track)
       void syncLinks()
     },
     removeStream(stream, toOrOptions) {
@@ -908,7 +977,7 @@ export function joinRoom(name: string, options: RoomOptions): Room {
       } else if (!publication.targets.delete(to)) {
         return
       }
-      if (!publication.broadcast && publication.targets.size === 0) publications.delete(stream)
+      if (!publication.broadcast && publication.targets.size === 0) removePublication(stream)
       void syncLinks()
     },
     async replaceStreamTrack(stream, oldTrack, newTrack) {
@@ -918,22 +987,45 @@ export function joinRoom(name: string, options: RoomOptions): Room {
         throw new TypeError('Expected MediaStreamTrack arguments')
       }
       const publication = publications.get(stream)
+      const dropped = droppedTracks.get(oldTrack)
+      // The stream oldTrack ended in was unpublished (perhaps re-published since: a new
+      // publication that never held oldTrack).
+      if (dropped?.stream === stream && dropped.publication !== publication) {
+        throw new Error('oldTrack ended and its stream was unpublished')
+      }
       if (!publication) throw new Error('Stream is not published')
-      if (!publication.media.tracks.includes(oldTrack)) {
+      // An oldTrack that ended was dropped from the stream; newTrack takes its slot back.
+      const restore = dropped?.publication === publication ? dropped : undefined
+      if (!restore && !publication.media.tracks.includes(oldTrack)) {
         throw new Error('oldTrack is not published in this stream')
       }
-      if (oldTrack === newTrack) return
+      if (oldTrack === newTrack && !restore) return
       if (newTrack.kind !== oldTrack.kind) {
         throw new TypeError('newTrack must have the same kind as oldTrack')
       }
       if (newTrack.readyState === 'ended') throw new Error('newTrack has already ended')
       if (publishedTrackOwner(newTrack)) throw new Error('newTrack is already published')
-      // Same slot, new track: links swap it on the sender that carried oldTrack.
-      const { tag, tracks } = publication.media
-      publication.media = Object.freeze({
-        tag,
-        tracks: Object.freeze(tracks.map((t) => (t === oldTrack ? newTrack : t)))
-      })
+      const previous = publication.media
+      const { tag, tracks } = previous
+      if (restore) {
+        const next = [...tracks]
+        next.splice(Math.min(restore.slot, next.length), 0, newTrack)
+        publication.media = Object.freeze({ tag, tracks: Object.freeze(next) })
+        const overLimit = publicationLimitError()
+        if (overLimit) {
+          publication.media = previous
+          throw new RangeError(overLimit)
+        }
+        droppedTracks.delete(oldTrack)
+      } else {
+        // Same slot, new track: links swap it on the sender that carried oldTrack.
+        publication.media = Object.freeze({
+          tag,
+          tracks: Object.freeze(tracks.map((t) => (t === oldTrack ? newTrack : t)))
+        })
+        unwatchTrack(oldTrack)
+      }
+      watchTrack(newTrack)
       await syncLinks()
     },
     async getStats(peerId) {
@@ -974,7 +1066,7 @@ export function joinRoom(name: string, options: RoomOptions): Room {
         if (conn.link) drop(id, conn.link, true, false)
       }
       conns.clear()
-      publications.clear()
+      for (const stream of [...publications.keys()]) removePublication(stream)
       if (!wasClosed) status.fire('closed')
       for (const group of [
         joins,

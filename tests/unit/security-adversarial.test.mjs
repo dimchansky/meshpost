@@ -37,6 +37,7 @@ import {
   createFakeWebRtcHub,
   createPlaintextMemoryBus,
   makeFakeStream,
+  makeFakeTrack,
   waitFor
 } from './helpers/fake-webrtc.mjs'
 import {
@@ -45,6 +46,12 @@ import {
   computeReclaimCommit,
   createSessionReclaim
 } from '../../dist/room-reclaim.js'
+
+const endedFakeTrack = (id, kind) => {
+  const track = makeFakeTrack(id, kind)
+  track.stop()
+  return track
+}
 
 const idA = '11111111-0000-4000-8000-000000000001'
 const idB = '22222222-0000-4000-8000-000000000002'
@@ -1916,7 +1923,7 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
       )
 
       // Hot-swap track via replaceStreamTrack & add screen share simultaneously from both sides
-      const newAudioTrack = { id: 'mic-1-usb', kind: 'audio', enabled: true, stop() {} }
+      const newAudioTrack = makeFakeTrack('mic-1-usb', 'audio')
       await r1.replaceStreamTrack(stream1, stream1.getTracks()[0], newAudioTrack)
       const screen1 = makeFakeStream('screen-1', 'video')
       const screen2 = makeFakeStream('screen-2', 'video')
@@ -2169,8 +2176,8 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
     const { sender } = mesh
     const [, peer2] = mesh.peers
     try {
-      const vidTrack = { id: 'vid-1', kind: 'video', stop() {} }
-      const forbiddenAudioTrack = { id: 'aud-forbidden', kind: 'audio', stop() {} }
+      const vidTrack = makeFakeTrack('vid-1', 'video')
+      const forbiddenAudioTrack = makeFakeTrack('aud-forbidden', 'audio')
       const videoStream = { id: 's-vid', getTracks: () => [vidTrack] }
       const compositeStream = {
         id: 's-composite',
@@ -2186,7 +2193,7 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
         /already published in another stream/
       )
 
-      const otherVideo = { id: 'vid-other', kind: 'video', stop() {} }
+      const otherVideo = makeFakeTrack('vid-other', 'video')
       const otherStream = { id: 's-other', getTracks: () => [otherVideo] }
       sender.addStream(otherStream, { to: peer2.id })
       await assert.rejects(
@@ -2239,17 +2246,17 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
       sender.addStream(emptyTargeted, { to: latePeerId, tag: 't' })
 
       // Mutate empty streams after ignored addStream() calls
-      emptyBroadcast.addTrack({ id: 't-late-b', kind: 'audio', stop() {} })
-      emptyTargeted.addTrack({ id: 't-late-t', kind: 'audio', stop() {} })
+      emptyBroadcast.addTrack(makeFakeTrack('t-late-b', 'audio'))
+      emptyTargeted.addTrack(makeFakeTrack('t-late-t', 'audio'))
 
       // Calling replaceStreamTrack on an ignored empty stream must reject as not published
       await assert.rejects(
         () =>
-          sender.replaceStreamTrack(emptyBroadcast, emptyBroadcast.getTracks()[0], {
-            id: 't-other',
-            kind: 'audio',
-            stop() {}
-          }),
+          sender.replaceStreamTrack(
+            emptyBroadcast,
+            emptyBroadcast.getTracks()[0],
+            makeFakeTrack('t-other', 'audio')
+          ),
         /Stream is not published/
       )
 
@@ -2289,9 +2296,9 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
     )
     const { sender } = mesh
     try {
-      const tA = { id: 'tA', kind: 'audio', stop() {} }
-      const tB = { id: 'tB', kind: 'audio', stop() {} }
-      const tC = { id: 'tC', kind: 'audio', stop() {} }
+      const tA = makeFakeTrack('tA', 'audio')
+      const tB = makeFakeTrack('tB', 'audio')
+      const tC = makeFakeTrack('tC', 'audio')
       const stream = makeFakeStream('s-main', 'audio')
       stream.removeTrack(stream.getTracks()[0])
       stream.addTrack(tA)
@@ -2322,17 +2329,11 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
         TypeError
       )
       await assert.rejects(
-        () => sender.replaceStreamTrack(stream, tB, { id: 'v', kind: 'video', stop() {} }),
+        () => sender.replaceStreamTrack(stream, tB, makeFakeTrack('v', 'video')),
         TypeError
       )
       await assert.rejects(
-        () =>
-          sender.replaceStreamTrack(stream, tB, {
-            id: 'ended',
-            kind: 'audio',
-            readyState: 'ended',
-            stop() {}
-          }),
+        () => sender.replaceStreamTrack(stream, tB, endedFakeTrack('ended', 'audio')),
         /already ended/
       )
       await assert.rejects(
@@ -2373,8 +2374,8 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
       )
       const { sender } = mesh
       try {
-        const tA = { id: `rf-A-${mode}`, kind: 'audio', stop() {} }
-        const tB = { id: `rf-B-${mode}`, kind: 'audio', stop() {} }
+        const tA = makeFakeTrack(`rf-A-${mode}`, 'audio')
+        const tB = makeFakeTrack(`rf-B-${mode}`, 'audio')
         const stream = { id: `s-rf-${mode}`, getTracks: () => [tA] }
         sender.addStream(stream)
         await waitFor(() => liveSenderTrackIds(pcs).filter((id) => id === tA.id).length === 2)
@@ -2540,8 +2541,8 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
       })
       const mesh = await joinMediaMesh('add-fail-multi', SenderPC, hub, 1)
       try {
-        const t1 = { id: 'multi-1', kind: 'audio', stop() {} }
-        const t2 = { id: 'multi-2', kind: 'video', stop() {} }
+        const t1 = makeFakeTrack('multi-1', 'audio')
+        const t2 = makeFakeTrack('multi-2', 'video')
         mesh.sender.addStream({ id: 's-multi', getTracks: () => [t1, t2] })
         await waitFor(() => failedPc?.connectionState === 'closed')
         assert.ok(mesh.errors.some((e) => e.code === 'media-error'))

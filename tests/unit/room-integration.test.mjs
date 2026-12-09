@@ -12,6 +12,7 @@ import {
   FakeMediaStream,
   createFakeWebRtcHub,
   createMemoryBus,
+  makeFakeTrack,
   waitFor
 } from './helpers/fake-webrtc.mjs'
 
@@ -72,16 +73,14 @@ const connected = (rooms) =>
   rooms.every((r) => rooms.every((o) => o === r || r.peers.includes(o.id)))
 
 function makeTrack(id, kind = 'audio') {
-  return {
-    id,
-    kind,
-    enabled: true,
-    readyState: 'live',
-    stops: 0,
-    stop() {
-      this.stops++
-    }
+  const track = makeFakeTrack(id, kind)
+  track.stops = 0
+  const stop = track.stop.bind(track)
+  track.stop = () => {
+    track.stops++
+    stop()
   }
+  return track
 }
 
 /** Wraps a signaling factory: captures the Discovery and lets the test cut the "tab" off. */

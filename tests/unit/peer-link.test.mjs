@@ -7,6 +7,7 @@ import {
   createFakeWebRtcHub,
   createMemoryBus,
   makeFakeStream,
+  makeFakeTrack,
   waitFor
 } from './helpers/fake-webrtc.mjs'
 
@@ -185,7 +186,7 @@ describe('PeerLink + Room in-process WebRTC state machine', () => {
 
       // Zero-renegotiation track replacement
       const oldTrack = s1.getTracks()[0]
-      const newTrack = { id: 'screen-1-t2', kind: 'video', stop() {} }
+      const newTrack = makeFakeTrack('screen-1-t2', 'video')
       await r1.replaceStreamTrack(s1, oldTrack, newTrack)
       // Room owns the published track list and never mutates the caller's MediaStream.
       assert.deepEqual(s1.getTracks(), [oldTrack])

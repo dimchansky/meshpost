@@ -363,6 +363,12 @@ export function createLocalMic(config: LocalMicConfig): LocalMic {
       // The previous track ended while the swap was in flight and was unpublished; publish fresh.
     }
     if (isRoomClosed(room)) throw roomClosedError
+    // The track ended while the swap was in flight: Room refuses ended tracks, and setActive()
+    // reports it as ended (micStopReason 'ended'), as for a track that ends once published.
+    if (track.readyState === 'ended') {
+      setActive({ stream, track, requestedId, exact }, trackDeviceId(track), previous === null)
+      return true
+    }
     room.addStream(stream, {
       ...(targetPeer !== undefined ? { to: targetPeer } : {}),
       tag: streamTag

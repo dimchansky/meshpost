@@ -5,7 +5,12 @@ import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { joinRoom } from '../../dist/room.js'
 import { createLocalMic, defaultAudioConstraints } from '../../dist/voice-mic.js'
-import { createFakeWebRtcHub, createMemoryBus, waitFor } from './helpers/fake-webrtc.mjs'
+import {
+  createFakeWebRtcHub,
+  createMemoryBus,
+  makeFakeTrack,
+  waitFor
+} from './helpers/fake-webrtc.mjs'
 
 function prng(seed) {
   let x = seed >>> 0 || 1
@@ -22,8 +27,7 @@ const settle = () => new Promise((r) => setTimeout(r, 0))
 
 let trackSeq = 0
 function makeTrack(kind) {
-  const id = `t${++trackSeq}`
-  return { id, kind, readyState: 'live', enabled: true, stop() {} }
+  return makeFakeTrack(`t${++trackSeq}`, kind)
 }
 
 function makeStream(kinds) {
@@ -130,10 +134,20 @@ async function runRandomSchedule(seed, { faults, password } = {}) {
         }
         publisher.addStream(stream, { tag: `tag-${step}` })
         model.set(stream, [...stream.tracks])
-      } else if (op < 0.5) {
+      } else if (op < 0.45) {
         const stream = pick(rand, [...model.keys()])
         publisher.removeStream(stream)
         model.delete(stream)
+      } else if (op < 0.55) {
+        // The user agent ends a published track (unplugged device, "Stop sharing"): Room drops
+        // its slot, or unpublishes the stream with its last track.
+        const stream = pick(rand, [...model.keys()])
+        const tracks = model.get(stream)
+        const ended = pick(rand, tracks)
+        ended._end()
+        const rest = tracks.filter((t) => t !== ended)
+        if (rest.length === 0) model.delete(stream)
+        else model.set(stream, rest)
       } else {
         const stream = pick(rand, [...model.keys()])
         const tracks = model.get(stream)

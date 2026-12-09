@@ -17,6 +17,7 @@ All notable security and API changes to `@dimchansky/meshpost` are documented he
 
 ### Fixed
 
+- **Frozen tiles after "Stop sharing" or an unplugged camera:** a published track the browser ended stayed published, so peers kept a frozen tile forever. Room now drops an ended track from its stream (or unpublishes the stream with its last track); `replaceStreamTrack(stream, endedTrack, newTrack)` restores the slot.
 - **Media links no longer grow without bound:** every unpublished stream left a dead m-section behind (`removeTrack()` keeps it, and `addTrack()` never reuses a sender that has sent), so toggling a camera or microphone grew every renegotiation until the link hit the description limits and reconnected. A link now reuses a detached sender for the next track of the same kind once its removal is negotiated, so its m-sections stay bounded by the peak number of tracks published at once.
 - **Media control never fails silently:** a peer used to drop an in-band control frame it could not accept (too large, a full queue, more than 32 stream tags, malformed) without a word, so the sender waited `15 s`, reported a misleading "offer was not answered" and reconnected — forever, if the cause persisted. A malformed or excess control frame now drops the link at once with `'media-error'` naming the reason, the sender checks the same limits before sending (and fails a failed answer send at once), descriptions may carry up to `256 KiB` (or the peer's SCTP limit) and `64` audio/video m-sections, and a dropped link stops its RTP senders and resets its reliable channel so the peer learns promptly.
 - **Ghost remote streams after removing many streams:** each removed stream was announced in its own `stream-end` frame and frames beyond the receiver's queue were dropped, so streams stayed on the receiver until the link ended and used up its remote-stream cap. Ended streams now ride on the offer (`ended`), settled when its answer is applied and re-announced after a glare rollback.
@@ -30,6 +31,7 @@ All notable security and API changes to `@dimchansky/meshpost` are documented he
 
 ### Changed
 
+- `room.addStream()` throws `Error('Cannot publish an ended track')` for a new stream with an ended track (it used to publish it). `addStream()` / `replaceStreamTrack()` require tracks with `addEventListener` / `removeEventListener` (real or react-native-webrtc tracks; duck-typed objects without them throw `TypeError`).
 - **Remote tracks may be reused:** because freed m-sections are reused, a later stream from the same peer may arrive on the same remote `MediaStreamTrack` object (same `id`) as an earlier, ended stream. Detach remote tracks on `onPeerStreamEnd`; never `stop()` them.
 
 ### Added

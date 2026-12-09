@@ -89,6 +89,10 @@ class FakeEventTarget {
     this._dispatch(event.type, event)
     return true
   }
+  /** Test-only: how many listeners of `type` are registered. */
+  _listenerCount(type) {
+    return this.#listeners.get(type)?.length ?? 0
+  }
   _dispatch(type, props = {}) {
     const event = { type, target: this, currentTarget: this, ...props }
     for (const item of [...(this.#listeners.get(type) ?? [])]) {
