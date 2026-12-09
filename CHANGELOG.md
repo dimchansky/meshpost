@@ -17,6 +17,7 @@ All notable security and API changes to `@dimchansky/meshpost` are documented he
 
 ### Fixed
 
+- **Media links no longer grow without bound:** every unpublished stream left a dead m-section behind (`removeTrack()` keeps it, and `addTrack()` never reuses a sender that has sent), so toggling a camera or microphone grew every renegotiation until the link hit the description limits and reconnected. A link now reuses a detached sender for the next track of the same kind once its removal is negotiated, so its m-sections stay bounded by the peak number of tracks published at once.
 - **Media control never fails silently:** a peer used to drop an in-band control frame it could not accept (too large, a full queue, more than 32 stream tags, malformed) without a word, so the sender waited `15 s`, reported a misleading "offer was not answered" and reconnected — forever, if the cause persisted. A malformed or excess control frame now drops the link at once with `'media-error'` naming the reason, the sender checks the same limits before sending (and fails a failed answer send at once), descriptions may carry up to `256 KiB` (or the peer's SCTP limit) and `64` audio/video m-sections, and a dropped link stops its RTP senders and resets its reliable channel so the peer learns promptly.
 - **Ghost remote streams after removing many streams:** each removed stream was announced in its own `stream-end` frame and frames beyond the receiver's queue were dropped, so streams stayed on the receiver until the link ended and used up its remote-stream cap. Ended streams now ride on the offer (`ended`), settled when its answer is applied and re-announced after a glare rollback.
 - **Unexpected errors in media control:** an exception outside the guarded steps of the per-link media queue rejected the queue and silently stopped all later media changes on that link. It now fails the link's media (`'media-error'`, retried) and is reported.
@@ -26,6 +27,10 @@ All notable security and API changes to `@dimchansky/meshpost` are documented he
 - **Headless Node.js relays:** Node's built-in `WebSocket` never fires `close` after a failed handshake, so refused or hung MQTT/Nostr/WS relays were never reported offline or retried. A socket error is now handled as the close.
 - **Remote audio arriving after video:** `createVoice()` dropped a matching stream whose video track arrived before its audio; it now plays the audio once it arrives.
 - **Join before leave:** `onPeerLeave` / `onPeerStreamEnd` fire only for peers whose `onPeerJoin` fired. A link that completes its handshake after `maxPeers` is reached is closed silently (no leave notice), reported as `'room-full'`, and parked in overflow; overflow promotion is capped by the number of free ready slots (previously it fired a spurious `onPeerLeave` and reconnected on every roster update).
+
+### Changed
+
+- **Remote tracks may be reused:** because freed m-sections are reused, a later stream from the same peer may arrive on the same remote `MediaStreamTrack` object (same `id`) as an earlier, ended stream. Detach remote tracks on `onPeerStreamEnd`; never `stop()` them.
 
 ### Added
 

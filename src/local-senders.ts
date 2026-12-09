@@ -4,10 +4,90 @@
 // PeerLink owns the queue, readiness and SDP; this module owns sender state and its rules.
 import { maxEndedStreamsPerOffer } from './limits.js'
 
+/**
+ * @internal State of a detached sender kept for reuse:
+ * - `idle`: negotiated without `send` and no offer in flight, so reusing it sends nothing until the
+ *   next negotiation, and the peer sees a fresh remote track (recvonly -> sendrecv);
+ * - `draining`: its removal is not negotiated yet (it may still send under the old stream);
+ * - `dead`: its transceiver is stopped or gone.
+ */
+export type IdleSenderState = 'idle' | 'draining' | 'dead'
+
 /** @internal The part of RTCPeerConnection that sender convergence uses. */
 export interface SenderPort {
   addTrack(track: MediaStreamTrack, stream: MediaStream): RTCRtpSender
   removeTrack(sender: RTCRtpSender): void
+  senderState(sender: RTCRtpSender): IdleSenderState
+  /**
+   * Put `track` of `stream` on an idle sender that last carried stream `previousStreamId` and
+   * turn its `send` direction back on. Resolves false if the sender cannot be reused (dead, or the
+   * stream id changes and the engine lacks `setStreams`); the sender then carries no track.
+   * Rejects if the peer connection refuses (the link must then be dropped).
+   */
+  reuseSender(
+    sender: RTCRtpSender,
+    track: MediaStreamTrack,
+    stream: MediaStream,
+    previousStreamId: string
+  ): Promise<boolean>
+}
+
+const hasSend = (direction: string | null | undefined): boolean =>
+  direction === 'sendrecv' || direction === 'sendonly'
+const hasRecv = (direction: string | null | undefined): boolean =>
+  direction === 'sendrecv' || direction === 'recvonly'
+
+/** @internal The `SenderPort` of a real `RTCPeerConnection`. */
+export function peerConnectionSenderPort(pc: RTCPeerConnection): SenderPort {
+  const transceiverOf = (sender: RTCRtpSender) =>
+    pc.getTransceivers().find((t) => t.sender === sender)
+  const isDead = (t: RTCRtpTransceiver | undefined): boolean =>
+    !t ||
+    (t as { stopped?: boolean }).stopped === true ||
+    t.currentDirection === 'stopped' ||
+    t.direction === 'stopped'
+  const release = async (sender: RTCRtpSender): Promise<false> => {
+    try {
+      await sender.replaceTrack(null)
+    } catch {
+      // Checked below.
+    }
+    if (sender.track !== null && !isDead(transceiverOf(sender))) {
+      throw new Error('Could not release a sender that failed to be reused')
+    }
+    return false
+  }
+  return {
+    addTrack: (track, stream) => pc.addTrack(track, stream),
+    removeTrack: (sender) => pc.removeTrack(sender),
+    senderState(sender) {
+      const t = transceiverOf(sender)
+      if (isDead(t)) return 'dead'
+      // An offer in flight may still carry `send` for it; its answer would turn sending back on.
+      if (pc.signalingState !== 'stable') return 'draining'
+      return hasSend(t!.currentDirection) ? 'draining' : 'idle'
+    },
+    async reuseSender(sender, track, stream, previousStreamId) {
+      if (isDead(transceiverOf(sender))) return false
+      // Always set the msid when the engine can, so a failed reuse never leaves it stale.
+      if (typeof sender.setStreams === 'function') sender.setStreams(stream)
+      else if (stream.id !== previousStreamId) return false
+      try {
+        await sender.replaceTrack(track)
+      } catch (err) {
+        if (isDead(transceiverOf(sender))) return release(sender)
+        throw err
+      }
+      const t = transceiverOf(sender)
+      try {
+        if (isDead(t)) return await release(sender)
+        t!.direction = hasRecv(t!.direction) ? 'sendrecv' : 'sendonly'
+        return true
+      } catch {
+        return release(sender)
+      }
+    }
+  }
 }
 
 /** @internal Result of a convergence run. */
@@ -30,6 +110,11 @@ export interface LocalSenders {
   attachInitial(): void
   /** Senders were added/removed or streams ended since the last offer. */
   readonly needsRenegotiation: boolean
+  /**
+   * Some additions wait for a removed sender of their kind to finish draining (its removal to be
+   * negotiated), so they can reuse its m-section; converge again after the next answer.
+   */
+  readonly hasDeferredAdds: boolean
   /** `{ streamId: tag }` of streams currently sent, for offers/answers/hello (undefined if none). */
   streamTags(): Record<string, string> | undefined
   /**
@@ -83,6 +168,20 @@ interface SenderPlan {
   readonly retag: MediaStream[]
 }
 
+/** A detached sender kept for reuse, so a link's m-sections stay bounded by peak usage. */
+interface IdleSender {
+  readonly kind: string
+  /** The stream id its msid last carried. */
+  readonly streamId: string
+}
+
+type AddStep = readonly [
+  stream: MediaStream,
+  slot: number,
+  track: MediaStreamTrack,
+  reuse: readonly [RTCRtpSender, IdleSender] | null
+]
+
 const sameDesired = (a: Desired, b: Desired): boolean => {
   if (a.size !== b.size) return false
   for (const [stream, media] of a) if (b.get(stream) !== media) return false
@@ -112,9 +211,19 @@ export function createLocalSenders(config: {
   const inFlightEnds = new Set<string>()
   /** Senders were added/removed since the last offer (possibly before ready). */
   let senderSetDirty = false
+  /** Detached senders by insertion order; reused before a new m-section is created. */
+  const idle = new Map<RTCRtpSender, IdleSender>()
+  let deferredAdds = false
 
   const addSender = (stream: MediaStream, slot: number, track: MediaStreamTrack, tag?: string) => {
     const sender = port.addTrack(track, stream)
+    // addTrack() may itself take over a transceiver that never sent (e.g. ours, detached before it
+    // was ever negotiated): it is no longer idle.
+    idle.delete(sender)
+    attach(stream, slot, sender, tag)
+  }
+
+  const attach = (stream: MediaStream, slot: number, sender: RTCRtpSender, tag?: string) => {
     let slots = senders.get(stream)
     if (!slots) {
       slots = new Map()
@@ -130,11 +239,60 @@ export function createLocalSenders(config: {
     for (const stream of senders.keys()) announced.add(stream.id)
   }
 
-  const detach = (sender: RTCRtpSender) => {
+  const detach = (stream: MediaStream, sender: RTCRtpSender) => {
+    const kind = sender.track?.kind
     port.removeTrack(sender)
     if (sender.track !== null) {
       throw new Error('RTCPeerConnection.removeTrack() did not stop the sender')
     }
+    if (kind) idle.set(sender, { kind, streamId: stream.id })
+  }
+
+  /**
+   * Decide for each pending addition (in order): reuse an idle sender of its kind (preferring one
+   * that last carried the same stream, which needs no msid change), wait for a draining one, or
+   * create a new sender. Senders this plan removes count as detached. Returns the steps to run
+   * now; deferred additions are left out.
+   */
+  const assignAdds = (plan: SenderPlan): AddStep[] => {
+    const candidates: Array<[RTCRtpSender, IdleSender, IdleSenderState]> = []
+    for (const [sender, info] of idle) {
+      const state = port.senderState(sender)
+      if (state === 'dead') idle.delete(sender)
+      else candidates.push([sender, info, state])
+    }
+    for (const [stream, sender] of plan.remove) {
+      const kind = sender.track?.kind
+      const state = port.senderState(sender)
+      if (kind && state !== 'dead') candidates.push([sender, { kind, streamId: stream.id }, state])
+    }
+    const claimed = new Set<RTCRtpSender>()
+    const pick = (kind: string, state: IdleSenderState, streamId?: string) =>
+      candidates.find(
+        ([sender, info, s]) =>
+          s === state &&
+          info.kind === kind &&
+          !claimed.has(sender) &&
+          (streamId === undefined || info.streamId === streamId)
+      )
+    const steps: AddStep[] = []
+    deferredAdds = false
+    for (const [stream, slot, track] of plan.add) {
+      const reuse = pick(track.kind, 'idle', stream.id) ?? pick(track.kind, 'idle')
+      if (reuse) {
+        claimed.add(reuse[0])
+        steps.push([stream, slot, track, [reuse[0], reuse[1]]])
+        continue
+      }
+      const draining = pick(track.kind, 'draining')
+      if (draining) {
+        claimed.add(draining[0])
+        deferredAdds = true
+        continue
+      }
+      steps.push([stream, slot, track, null])
+    }
+    return steps
   }
 
   /** Install a stream's slot layout after its removals; an emptied stream ends for the peer. */
@@ -225,24 +383,41 @@ export function createLocalSenders(config: {
         previous = desired
         const plan = planSenders(desired)
         if (!canAdd()) plan.add.length = 0
+        const adds = assignAdds(plan)
         const empty =
           plan.remove.length === 0 &&
           plan.replace.length === 0 &&
-          plan.add.length === 0 &&
+          adds.length === 0 &&
           plan.layout.length === 0
         if (empty) return 'converged'
         if (pass >= maxSyncPasses) return 'not-converged'
         for (const stream of plan.retag) awaitingStreamEnd.add(stream)
-        for (const [, sender] of plan.remove) detach(sender)
+        for (const [stream, sender] of plan.remove) detach(stream, sender)
         for (const [stream, layout] of plan.layout) setLayout(stream, layout)
+        senderSetDirty ||= plan.remove.length > 0
         await Promise.all(plan.replace.map(([sender, track]) => sender.replaceTrack(track)))
         if (isClosed()) return 'closed'
         // Adds go last: a track swapped out of one stream may be re-published in another, and a
         // track can only have one sender per connection, so its old sender must release it first.
-        for (const [stream, slot, track] of plan.add) {
-          addSender(stream, slot, track, desired.get(stream)?.tag)
+        for (const [stream, slot, track, reuse] of adds) {
+          // A reuse awaits; never attach a track that was unpublished meanwhile (re-plan instead).
+          if (!sameDesired(desired, getDesiredMedia())) break
+          const tag = desired.get(stream)?.tag
+          senderSetDirty = true
+          if (reuse) {
+            const [sender, info] = reuse
+            idle.delete(sender)
+            const reused = await port.reuseSender(sender, track, stream, info.streamId)
+            if (isClosed()) return 'closed'
+            if (reused) {
+              attach(stream, slot, sender, tag)
+              continue
+            }
+            // Not reusable for this stream; keep it for a later same-stream reuse unless dead.
+            if (port.senderState(sender) !== 'dead') idle.set(sender, info)
+          }
+          addSender(stream, slot, track, tag)
         }
-        senderSetDirty ||= plan.remove.length > 0 || plan.add.length > 0
       }
     },
 
@@ -254,6 +429,10 @@ export function createLocalSenders(config: {
 
     get needsRenegotiation() {
       return senderSetDirty || pendingStreamEnds.size > 0
+    },
+
+    get hasDeferredAdds() {
+      return deferredAdds
     },
 
     streamTags() {
@@ -302,7 +481,8 @@ export function createLocalSenders(config: {
       }
       for (const id of inFlightEnds) announced.delete(id)
       inFlightEnds.clear()
-      return { resync }
+      // Draining senders may be idle now.
+      return { resync: resync || deferredAdds }
     },
 
     rolledBack() {
@@ -319,6 +499,8 @@ export function createLocalSenders(config: {
       announced.clear()
       pendingStreamEnds.clear()
       inFlightEnds.clear()
+      idle.clear()
+      deferredAdds = false
       senderSetDirty = false
     }
   }

@@ -4,78 +4,13 @@
 // the limits its peer enforces, and the RTC queue survives an unexpected throw.
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'
-import { joinRoom, getRoomRemoteStreams } from '../../dist/room.js'
-import {
-  createFakeWebRtcHub,
-  createMemoryBus,
-  makeFakeStream,
-  waitFor
-} from './helpers/fake-webrtc.mjs'
+import { getRoomRemoteStreams } from '../../dist/room.js'
+import { makeFakeStream, waitFor } from './helpers/fake-webrtc.mjs'
+import { pair, events, audioStreams } from './helpers/room-pair.mjs'
 
 const rtcPrefix = 'meshpost/1/rtc:'
 
-/**
- * Two rooms A and B. `pcs.A` / `pcs.B` list each side's peer connections (latest last).
- * `log` records joins, leaves, stream starts/ends and errors with timestamps.
- */
-async function pair(
-  name,
-  { password = 'pw', hubOpts = {}, busOpts = {}, beforeJoin, aOffers = false, connect = true } = {}
-) {
-  const hub = createFakeWebRtcHub(hubOpts)
-  const bus = createMemoryBus(busOpts)
-  const pcs = { A: [], B: [] }
-  const tracked = (list) =>
-    class extends hub.FakeRTCPeerConnection {
-      constructor(cfg) {
-        super(cfg)
-        list.push(this)
-      }
-    }
-  const log = []
-  const mk = (who) => {
-    const room = joinRoom(name, {
-      ...(password !== null ? { password } : {}),
-      RTCPeerConnection: tracked(pcs[who]),
-      signaling: bus.signaling()
-    })
-    const t0 = Date.now()
-    const at = () => Date.now() - t0
-    room.onPeerJoin((id) => log.push({ who, ev: 'join', id, at: at() }))
-    room.onPeerLeave((id) => log.push({ who, ev: 'leave', id, at: at() }))
-    room.onPeerStream((id, s) => log.push({ who, ev: 'stream', id, sid: s.id, at: at() }))
-    room.onPeerStreamEnd((id, s) => log.push({ who, ev: 'end', id, sid: s.id, at: at() }))
-    room.onError((e) => log.push({ who, ev: 'error', code: e.code, message: e.message, at: at() }))
-    return room
-  }
-  const A = mk('A')
-  beforeJoin?.(A)
-  let B = mk('B')
-  // aOffers: the lower id makes the initial offer (and attaches 0-RTT media in open rooms).
-  while (aOffers && B.id < A.id) {
-    B.leave()
-    log.length = 0
-    B = mk('B')
-  }
-  const close = () => {
-    A.leave()
-    B.leave()
-  }
-  if (connect) {
-    try {
-      await waitFor(() => A.peers.includes(B.id) && B.peers.includes(A.id), 5000)
-    } catch (error) {
-      close()
-      throw error
-    }
-  }
-  return { hub, bus, A, B, pcs, log, close }
-}
-
 const reliableOf = (pc) => pc._getChannel(1)
-const events = (log, who, ev) => log.filter((e) => e.who === who && e.ev === ev)
-const audioStreams = (n, prefix) =>
-  Array.from({ length: n }, (_, i) => makeFakeStream(`${prefix}-${i}`, 'audio'))
 
 describe('media control: stream ends ride on the offer', () => {
   it('removing every published stream at once ends all of them for the peer (no ghosts)', async () => {

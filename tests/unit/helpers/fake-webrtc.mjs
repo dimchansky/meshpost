@@ -35,6 +35,7 @@
 // - nextCertIndex(): certificate (DTLS fingerprint) index for the next connection.
 // - drainDelayMs: when queued bytes leave bufferedAmount (default: next macrotask).
 // - remoteCloseDelayMs: how long after pc.close() the peer's data channels close (default 0).
+// - noSetStreams: senders lack RTCRtpSender.setStreams() (older engines).
 // - sdpSectionBytes: { audio, video } target bytes of a live media m-section (default
 //   { audio: 1200, video: 4800 }, Chrome-sized), or false for the legacy tiny layout. Every
 //   m-section also repeats Chrome's per-section transport attributes (ICE, fingerprint, setup);
@@ -461,6 +462,8 @@ export function createFakeWebRtcHub(opts = {}) {
       this.track = track
       this._streams = streams
       this._msidTrackId = track?.id ?? ''
+      // Option: an engine without RTCRtpSender.setStreams() (Chrome < 76, Firefox < 113).
+      if (opts.noSetStreams) this.setStreams = undefined
     }
     /** Test-only: the first stream passed to addTrack(). */
     get stream() {
@@ -687,6 +690,13 @@ export function createFakeWebRtcHub(opts = {}) {
         get direction() {
           return t.direction
         },
+        set direction(value) {
+          // webrtc-pc: only [[Direction]] changes; negotiation applies it.
+          if (t.stopped || pc.signalingState === 'closed') {
+            throw domError('InvalidStateError', 'Transceiver is stopped')
+          }
+          t.direction = value
+        },
         get currentDirection() {
           return t.currentDirection
         },
@@ -724,6 +734,13 @@ export function createFakeWebRtcHub(opts = {}) {
     }
     getTransceivers() {
       return this.#transceivers.map((t) => t.transceiver)
+    }
+    /** Test-only: stop the transceiver of `sender` (as after the peer rejected its m-section). */
+    _stopTransceiverOf(sender) {
+      const t = this.#transceivers.find((x) => x.sender === sender)
+      if (!t) return
+      t.stopped = true
+      t.currentDirection = 'stopped'
     }
 
     #nextMid(sections) {

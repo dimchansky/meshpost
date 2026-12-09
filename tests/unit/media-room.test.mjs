@@ -367,7 +367,7 @@ describe('Room media: receiver semantics', () => {
     }
   })
 
-  it('same-tag re-add of the same stream object after removeStream() yields end, then start with a new remote track', async () => {
+  it('same-tag re-add of the same stream object after removeStream() yields end, then start on the reused m-section', async () => {
     const mesh = await createMesh('rx-readd', 2)
     const [A, B] = mesh.peers
     try {
@@ -397,10 +397,11 @@ describe('Room media: receiver semantics', () => {
       assert.equal(activeStreams(B.log, A.room.id).length, 1)
       assert.equal(active.getTracks().length, 1, 'only the re-added remote track is in the stream')
       const [track] = active.getTracks()
-      assert.notEqual(track, firstRemoteTrack, 're-add arrives on a new remote track')
+      // The re-add reuses the m-section its removal freed (negotiated idle), so it arrives on the
+      // same receiver track, which unmutes again, inside the new stream.
+      assert.equal(track, firstRemoteTrack, 're-add reuses the freed m-section')
       assert.equal(track._source, a)
       await waitFor(() => !track.muted)
-      assert.equal(firstRemoteTrack.muted, true, 'the removed remote track is muted')
 
       // Synchronous remove + re-add: whatever is announced comes as (end, start) pairs and
       // converges on exactly one stream carrying `a`.

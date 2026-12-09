@@ -1,7 +1,7 @@
 import { parseIncomingStreamTags, streamTagPattern } from './stream-tags.js'
 import { extractUniqueDtlsFingerprint, type PeerIdentity } from './identity.js'
 import { createLinkHandshake, type HandshakeResult } from './link-handshake.js'
-import { createLocalSenders, type DesiredMedia } from './local-senders.js'
+import { createLocalSenders, peerConnectionSenderPort, type DesiredMedia } from './local-senders.js'
 import { createRemoteStreams } from './remote-streams.js'
 import type {
   Delivery,
@@ -266,7 +266,7 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
   let renegotiateQueued = false
   let syncWaiters: Array<() => void> = []
   let syncQueued = false
-  const localSenders = createLocalSenders({ port: pc, getDesiredMedia })
+  const localSenders = createLocalSenders({ port: peerConnectionSenderPort(pc), getDesiredMedia })
   const remotes = createRemoteStreams({ onStream, onStreamEnd, isClosed: () => closed })
 
   let deadline: Timer | undefined
@@ -380,6 +380,14 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
         const result = await localSenders.converge({ canAdd: () => ready, isClosed: () => closed })
         if (result === 'not-converged') failMedia('Media senders did not converge')
         else if (result === 'converged' && ready && localSenders.needsRenegotiation) {
+          enqueueRenegotiate()
+        } else if (
+          result === 'converged' &&
+          ready &&
+          localSenders.hasDeferredAdds &&
+          pc.signalingState === 'stable'
+        ) {
+          // Defensive: a deferred addition waits for a negotiation; make sure one happens.
           enqueueRenegotiate()
         }
       } catch {
@@ -538,6 +546,8 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
           }
           localSenders.descriptionSent()
           if (!sendDescription('answer')) return
+          // Our answer settled the directions it negotiated: a draining sender may be idle now.
+          if (localSenders.hasDeferredAdds) requestSync()
         } catch {
           failMedia('Failed to apply media offer')
         }

@@ -7,18 +7,43 @@ let seq = 0
 const track = (kind = 'audio') => ({ id: `t${++seq}`, kind })
 const stream = (id) => ({ id })
 
-/** Spec-like port: one sender per track, removeTrack nulls the track; optional fault hooks. */
+/**
+ * Spec-like port: one sender per track, removeTrack nulls the track; optional fault hooks.
+ * `negotiate()` models an offer/answer round trip: a sender's negotiated `send` follows whether it
+ * carries a track. While `inFlight` (an offer awaits its answer) detached senders are draining.
+ */
 function makePort(faults = {}) {
   const all = []
-  return {
+  const port = {
     all,
+    inFlight: false,
+    reused: 0,
     live: () => all.filter((s) => s.track !== null),
+    negotiate() {
+      for (const s of all) s.negotiatedSend = s.track !== null
+    },
+    senderState(s) {
+      if (s.dead) return 'dead'
+      return port.inFlight || s.negotiatedSend ? 'draining' : 'idle'
+    },
+    async reuseSender(s, t, st, previousStreamId) {
+      assert.equal(port.senderState(s), 'idle', 'only idle senders are reused')
+      assert.equal(s.track, null)
+      assert.equal(s.stream.id, previousStreamId)
+      if (faults.reuse?.(s)) return false
+      await null
+      s.track = t
+      s.stream = st
+      port.reused++
+      return true
+    },
     addTrack(t, st) {
       if (faults.addTrack?.(t)) throw new Error('addTrack failed')
       if (all.some((s) => s.track === t)) throw new Error('InvalidAccessError')
       const sender = {
         track: t,
         stream: st,
+        negotiatedSend: false,
         async replaceTrack(next) {
           if (faults.replaceTrack?.(next)) throw new Error('replaceTrack failed')
           // Spec: a sender cannot switch to a track of another kind.
@@ -35,6 +60,7 @@ function makePort(faults = {}) {
       sender.track = null
     }
   }
+  return port
 }
 
 function setup(faults) {
@@ -398,5 +424,111 @@ describe('LocalSenders', () => {
     await t.converge()
     assert.equal(sender1.track, v3)
     assert.equal(sender2.track, v2)
+  })
+
+  it('reuses a detached sender once its removal is negotiated; waits while it drains', async () => {
+    const t = setup()
+    const s1 = stream('s1')
+    const s2 = stream('s2')
+    const a1 = track()
+    const a2 = track()
+    t.publish(s1, [a1])
+    await t.converge()
+    t.ls.offerSent()
+    t.port.negotiate()
+    t.ls.answerApplied()
+    const [sender] = t.port.all
+    // Unpublish s1 and publish s2 at once: s1's sender still sends (removal not negotiated).
+    t.unpublish(s1)
+    t.publish(s2, [a2])
+    assert.equal(await t.converge(), 'converged')
+    assert.equal(t.port.all.length, 1, 'no new m-section')
+    assert.equal(sender.track, null, 'nothing carries s2 under s1')
+    assert.equal(t.ls.hasDeferredAdds, true)
+    assert.equal(t.ls.needsRenegotiation, true)
+    t.ls.offerSent()
+    t.port.inFlight = true
+    // Another pass while the offer is in flight: still draining.
+    assert.equal(await t.converge(), 'converged')
+    assert.equal(sender.track, null)
+    t.port.inFlight = false
+    t.port.negotiate()
+    assert.equal(t.ls.answerApplied().resync, true, 'the answer lets the deferred add run')
+    assert.equal(await t.converge(), 'converged')
+    assert.equal(sender.track, a2)
+    assert.equal(sender.stream, s2)
+    assert.equal(t.port.all.length, 1)
+    assert.equal(t.port.reused, 1)
+    assert.equal(t.ls.hasDeferredAdds, false)
+    assert.equal(t.ls.needsRenegotiation, true, 'the reuse turns send back on')
+  })
+
+  it('defers only as many additions as there are draining senders of that kind', async () => {
+    const t = setup()
+    const s1 = stream('s1')
+    const s2 = stream('s2')
+    const old = track('video')
+    t.publish(s1, [old])
+    await t.converge()
+    t.ls.offerSent()
+    t.port.negotiate()
+    t.ls.answerApplied()
+    t.unpublish(s1)
+    const v1 = track('video')
+    const v2 = track('video')
+    const a = track('audio')
+    t.publish(s2, [v1, v2, a])
+    await t.converge()
+    // One video waits for the draining video sender; the other video and the audio are added.
+    assert.equal(t.port.all.length, 3)
+    assert.deepEqual(
+      t.port.live().map((x) => x.track),
+      [v2, a]
+    )
+    assert.equal(t.ls.hasDeferredAdds, true)
+  })
+
+  it('prefers a sender that last carried the same stream; prunes dead ones', async () => {
+    const t = setup()
+    const s1 = stream('s1')
+    const s2 = stream('s2')
+    t.publish(s1, [track()])
+    t.publish(s2, [track()])
+    await t.converge()
+    const [sender1, sender2] = t.port.all
+    t.unpublish(s1)
+    t.unpublish(s2)
+    await t.converge()
+    t.port.negotiate()
+    const again = track()
+    t.publish(s2, [again])
+    await t.converge()
+    assert.equal(sender2.track, again, 'same stream id: no msid change')
+    assert.equal(sender1.track, null)
+    t.unpublish(s2)
+    await t.converge()
+    t.port.negotiate()
+    sender2.dead = true
+    const other = track()
+    t.publish(s1, [other])
+    await t.converge()
+    assert.equal(sender1.track, other, 'the live idle sender is used')
+    assert.equal(t.port.all.length, 2)
+  })
+
+  it('falls back to addTrack when a sender cannot be reused', async () => {
+    const t = setup({ reuse: () => true })
+    const s1 = stream('s1')
+    const s2 = stream('s2')
+    t.publish(s1, [track()])
+    await t.converge()
+    t.unpublish(s1)
+    await t.converge()
+    const fresh = track()
+    t.publish(s2, [fresh])
+    assert.equal(await t.converge(), 'converged')
+    assert.equal(t.port.all.length, 2)
+    assert.equal(t.port.all[1].track, fresh)
+    assert.equal(t.port.all[0].track, null)
   })
 })

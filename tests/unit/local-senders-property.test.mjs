@@ -21,12 +21,24 @@ async function runSeed(initialSeed, runs) {
   const fail = (m, ctx) => failures.push(`${m} ${ctx ?? ''}`)
   for (let run = 0; run < runs; run++) {
     const all = []
+    let inFlight = false
     const port = {
+      senderState: (s) => (inFlight || s.negotiatedSend ? 'draining' : 'idle'),
+      async reuseSender(s, t, st, previousStreamId) {
+        if (port.senderState(s) !== 'idle' || s.track !== null) fail('reused a busy sender')
+        if (s.stream.id !== previousStreamId) fail('wrong previous stream id')
+        await null
+        s.track = t
+        s.stream = st
+        return true
+      },
       addTrack(t, s) {
         if (all.some((x) => x.track === t)) throw new Error('addTrack: track already has a sender')
         const snd = {
+          kind: t.kind,
           track: t,
           stream: s,
+          negotiatedSend: false,
           async replaceTrack(n) {
             if (n && this.track && n.kind !== this.track.kind) throw new TypeError('kind')
             await null
@@ -47,6 +59,14 @@ async function runSeed(initialSeed, runs) {
       desired = new Map(desired).set(st, Object.freeze({ tag, tracks: Object.freeze(tracks) }))
     }
     const live = () => all.filter((s) => s.track)
+    const peak = { audio: 0, video: 0 }
+    const notePeak = () => {
+      for (const kind of kinds) {
+        let n = 0
+        for (const { tracks } of desired.values()) n += tracks.filter((t) => t.kind === kind).length
+        peak[kind] = Math.max(peak[kind], n)
+      }
+    }
     const settle = async () => {
       for (let i = 0; i < 6; i++) {
         const r = await ls.converge({ canAdd: () => true, isClosed: () => false })
@@ -57,6 +77,9 @@ async function runSeed(initialSeed, runs) {
         // One offer/answer round trip (PeerLink): ends ride on the offer, the retag gate opens
         // when its answer is applied.
         const offered = ls.offerSent()
+        inFlight = true
+        for (const s of all) s.negotiatedSend = s.track !== null
+        inFlight = false
         const answered = ls.answerApplied()
         if (!offered.resync && !answered.resync) return
       }
@@ -78,6 +101,12 @@ async function runSeed(initialSeed, runs) {
         }
       }
       if (l.length !== n) fail('extra senders ' + label, l.length + ' vs ' + n)
+      // Detached senders are reused: a kind never has more senders (m-sections) than its peak
+      // number of published tracks.
+      for (const kind of kinds) {
+        const made = all.filter((s) => (s.kind ?? s.track?.kind) === kind).length
+        if (made > peak[kind]) fail(`${kind} senders ${made} > peak ${peak[kind]} ` + label)
+      }
       const tags = ls.streamTags() ?? {}
       for (const [st, { tag }] of desired)
         if (tag !== undefined && tags[st.id] !== tag) fail('tag ' + label)
@@ -163,10 +192,17 @@ async function runSeed(initialSeed, runs) {
           pub(other, oc?.tag ?? 'm', [...(oc?.tracks ?? []), t])
         }
       }
+      notePeak()
       // Sometimes converge with canAdd=false first, and sometimes mutate mid-converge.
       if (rnd() < 0.3) {
         const r = await ls.converge({ canAdd: () => false, isClosed: () => false })
         if (r !== 'converged') fail('canAdd=false ' + r)
+        // Idempotent: converging the same snapshot again changes nothing.
+        const calls = all.map((s) => [s.track, s.stream])
+        if ((await ls.converge({ canAdd: () => false, isClosed: () => false })) !== 'converged')
+          fail('second converge')
+        if (all.some((s, i) => s.track !== calls[i][0] || s.stream !== calls[i][1]))
+          fail('second converge changed senders')
         // nothing undesired may flow
         for (const s of live()) {
           const d = desired.get(s.stream)

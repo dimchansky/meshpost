@@ -202,6 +202,8 @@ room.onPeerStream((peerId, stream, meta) => {
 
 room.onPeerStreamEnd((peerId, stream, meta) => {
   if (meta.tag === 'screen') {
+    // Detach only: never stop() remote tracks. A later stream from the same peer may arrive on
+    // the same receiver track (Meshpost reuses freed m-sections).
     removeVideoFor(peerId, stream)
   }
 })
