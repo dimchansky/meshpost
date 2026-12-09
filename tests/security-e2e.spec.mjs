@@ -3259,19 +3259,22 @@ test('real browser WebRTC: removeStream() before ready detaches pre-ready sender
         const allowedStream = new MediaStream([toneAllowed.track])
 
         try {
+          let registered
           if (targeted) {
-            offerer.addStream(removedStream, { to: answerer.id })
+            // Targets exist only for joined peers: nothing is registered or attached before ready.
+            registered = offerer.addStream(removedStream, { to: answerer.id })
+            await new Promise((r) => setTimeout(r, 300))
           } else {
-            offerer.addStream(removedStream)
+            registered = offerer.addStream(removedStream)
+            await waitFor(
+              () =>
+                offererT.pcs.some((pc) =>
+                  pc.getSenders().some((s) => s.track?.id === toneRemoved.track.id)
+                ),
+              10_000,
+              'pre-ready attach before removeStream'
+            )
           }
-          await waitFor(
-            () =>
-              offererT.pcs.some((pc) =>
-                pc.getSenders().some((s) => s.track?.id === toneRemoved.track.id)
-              ),
-            10_000,
-            'pre-ready attach before removeStream'
-          )
           const peersBeforeRemove = offerer.peers.length
 
           // Call removeStream() BEFORE ready
@@ -3332,6 +3335,7 @@ test('real browser WebRTC: removeStream() before ready detaches pre-ready sender
           }
 
           return {
+            registered,
             peersBeforeRemove,
             peersWhileHandshakeDelayed,
             removedTrackId: toneRemoved.track.id,
@@ -3913,6 +3917,8 @@ test('real browser WebRTC: removeStream() before ready detaches pre-ready sender
     expect(s1.decodedWhilePreReady.signal).toBeLessThan(0.01)
   }
   expect(result.scenario1Broadcast.positiveDecoded.signal).toBeGreaterThan(0.02)
+  expect(result.scenario1Broadcast.registered).toBe(true)
+  expect(result.scenario1Targeted.registered).toBe(false)
 
   // Scenario 2 assertions (public onPeerStream/onPeerStreamEnd + srcObject playback after plain remove+add AND during replaceStreamTrack)
   expect(result.scenario2.plainReaddEvents.map((e) => [e.type, e.tag])).toEqual([
