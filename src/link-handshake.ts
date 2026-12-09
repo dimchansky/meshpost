@@ -8,7 +8,7 @@
 // instead of a set of booleans. Every async step re-checks that the handshake is still running
 // after each await. The wire format is unchanged from the inline implementation it replaces.
 
-import { signPeerAuthMac, toBase64Url, verifyPeerAuthMac } from './crypto.js'
+import { parseJsonObject, signPeerAuthMac, toBase64Url, verifyPeerAuthMac } from './crypto.js'
 import {
   decodeCanonicalBase64Url,
   extractUniqueDtlsFingerprint,
@@ -151,16 +151,7 @@ function parseHelloFrame(
   if (data.length > maxHelloBytes) {
     return { ok: false, error: 'Peer handshake frame exceeded size limit' }
   }
-  let parsed: Record<string, unknown> | null = null
-  try {
-    const raw: unknown = JSON.parse(data.slice(helloPrefix.length))
-    parsed =
-      raw && typeof raw === 'object' && !Array.isArray(raw)
-        ? (raw as Record<string, unknown>)
-        : null
-  } catch {
-    parsed = null
-  }
+  const parsed = parseJsonObject(data.slice(helloPrefix.length))
   if (!parsed || parsed.v !== 1) {
     return { ok: false, error: 'Invalid peer handshake frame' }
   }
@@ -429,17 +420,6 @@ export function createLinkHandshake(config: LinkHandshakeConfig): LinkHandshake 
     )
   }
 
-  const parseJsonObject = (raw: string): Record<string, unknown> | null => {
-    try {
-      const value: unknown = JSON.parse(raw)
-      return value && typeof value === 'object' && !Array.isArray(value)
-        ? (value as Record<string, unknown>)
-        : null
-    } catch {
-      return null
-    }
-  }
-
   const receiveAuthInit = (data: string) => {
     if (!requirePeerAuth || remote !== 'idle' || data.length > maxAuthFrameBytes) {
       fail('Unexpected or invalid peer auth challenge')
@@ -447,7 +427,7 @@ export function createLinkHandshake(config: LinkHandshakeConfig): LinkHandshake 
     }
     const parsed = parseJsonObject(data.slice(authInitPrefix.length))
     const nonce = parsed && parsed.v === 2 ? decodeCanonicalBase64Url(parsed.n, 22, 16) : null
-    if (!nonce || parsed!.n === localNonceB64 || !verifyFingerprints()) {
+    if (!parsed || !nonce || parsed.n === localNonceB64 || !verifyFingerprints()) {
       fail('Invalid peer auth challenge')
       return
     }

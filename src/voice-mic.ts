@@ -32,7 +32,7 @@ export const defaultMicAudioAdapter: MicAudioAdapter = {
   },
   getAudioSession() {
     if (typeof navigator === 'undefined') return null
-    const session = (navigator as unknown as NavigatorWithAudioSession).audioSession
+    const session = (navigator as Navigator & NavigatorWithAudioSession).audioSession
     return session && typeof session === 'object' && typeof session.type === 'string'
       ? session
       : null
@@ -95,12 +95,7 @@ function classifyMicError(err: unknown): MicError {
       message: 'Microphone is already in use by another application'
     })
   }
-  if (name === 'SecurityError') {
-    return Object.freeze({
-      code: 'insecure-context',
-      message: 'Microphone access requires HTTPS or localhost'
-    })
-  }
+  if (name === 'SecurityError') return insecureContextError
   return Object.freeze({
     code: 'unknown',
     message: 'Could not access microphone'
@@ -292,8 +287,8 @@ export function createLocalMic(config: LocalMicConfig): LocalMic {
     current.unbind()
     if (detachFromRoom && !isRoomClosed(room)) room.removeStream(current.stream, targetPeer)
     stopStream(current.stream)
-    // The track is normally in the stream; stop it directly only if the stream did not.
-    if (current.track.readyState !== 'ended') current.track.stop()
+    // The track is normally in the stream (stop() is idempotent).
+    current.track.stop()
     onLocalStream(null, { isLive: false })
   }
 

@@ -258,8 +258,7 @@ export function createChannel(room: Room, name: string, options: ChannelOptions 
   }
   if (typeof name !== 'string' || name.length === 0) throw new TypeError('Invalid channel name')
   const nameBytes = encoder.encode(name)
-  if (nameBytes.length === 0 || nameBytes.length > maxNameBytes)
-    throw new RangeError('Channel name must be 1-64 UTF-8 bytes')
+  if (nameBytes.length > maxNameBytes) throw new RangeError('Channel name must be 1-64 UTF-8 bytes')
   const delivery = options.delivery ?? 'unreliable'
   if (delivery !== 'unreliable' && delivery !== 'reliable')
     throw new TypeError('Invalid delivery mode')

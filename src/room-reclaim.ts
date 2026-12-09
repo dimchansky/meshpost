@@ -1,4 +1,4 @@
-import { toBase64Url, type RoomCrypto } from './crypto.js'
+import { parseJsonObject, toBase64Url, type RoomCrypto } from './crypto.js'
 import { decodeCanonicalBase64Url, sha256Base64Url } from './identity.js'
 import { isUuid } from './signaling.js'
 
@@ -57,9 +57,8 @@ export function createSessionReclaim(params: {
       const raw = globalThis.sessionStorage?.getItem(key)
       if (raw) {
         globalThis.sessionStorage?.removeItem(key)
-        const parsed: unknown = JSON.parse(raw)
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          const rec = parsed as Record<string, unknown>
+        const rec = parseJsonObject(raw)
+        if (rec) {
           if (
             typeof rec.id === 'string' &&
             isUuid(rec.id) &&

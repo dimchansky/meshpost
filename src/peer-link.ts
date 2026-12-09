@@ -79,11 +79,13 @@ function parseRtcFrame(raw: string): RtcFrame | string {
   if (
     !Array.isArray(ended) ||
     ended.length > maxEndedStreamsPerOffer ||
-    !ended.every((id) => typeof id === 'string' && id.length > 0 && id.length <= maxStreamIdChars)
+    !ended.every(
+      (id): id is string => typeof id === 'string' && id.length > 0 && id.length <= maxStreamIdChars
+    )
   ) {
     return 'invalid ended list'
   }
-  return { kind, sdp, tags: incomingTags, ended: ended as string[] }
+  return { kind, sdp, tags: incomingTags, ended }
 }
 
 type Timer = ReturnType<typeof setTimeout>

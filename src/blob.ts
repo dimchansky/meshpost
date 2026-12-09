@@ -135,10 +135,10 @@ export function createBlobChannel(
   const dropTransfer = (peerId: string, transferId: number) => {
     const byPeer = incoming.get(peerId)
     const entry = byPeer?.get(transferId)
-    if (!entry) return
+    if (!byPeer || !entry) return
     clearTimeout(entry.timer)
-    byPeer!.delete(transferId)
-    if (byPeer!.size === 0) incoming.delete(peerId)
+    byPeer.delete(transferId)
+    if (byPeer.size === 0) incoming.delete(peerId)
   }
 
   const dropPeerTransfers = (peerId: string) => {

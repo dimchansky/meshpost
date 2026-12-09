@@ -479,11 +479,15 @@ export async function openEnvelope(
   aad: string
 ): Promise<Record<string, unknown> | null> {
   const plain = await openPayload(key, boxed, aad)
-  if (!plain) return null
+  return plain ? parseJsonObject(decoder.decode(plain)) : null
+}
+
+/** @internal Parse `text` as a JSON object (not an array); null if it is anything else. */
+export function parseJsonObject(text: string): Record<string, unknown> | null {
   try {
-    const parsed: unknown = JSON.parse(decoder.decode(plain))
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
+    const value: unknown = JSON.parse(text)
+    return value && typeof value === 'object' && !Array.isArray(value)
+      ? (value as Record<string, unknown>)
       : null
   } catch {
     return null

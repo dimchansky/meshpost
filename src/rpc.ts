@@ -1,6 +1,12 @@
 import { createChannel, isValidCodec, jsonCodec, type Codec } from './channel.js'
 import { bindAbort } from './listeners.js'
-import { bindRoomLifecycle, isRoomClosed, type ListenOptions, type Room } from './room.js'
+import {
+  bindRoomLifecycle,
+  isRoomClosed,
+  type ListenOptions,
+  type Room,
+  type SendResult
+} from './room.js'
 
 /** Structured failure reason on an `RpcError` rejected by `rpc.call()`. */
 export type RpcErrorCode =
@@ -412,31 +418,24 @@ export function createRpc<Req = unknown, Res = unknown>(
         })
         unbindAbort = bindAbort(signal, onAbort)
 
-        let sendStatus: string | undefined
+        let status: SendResult | undefined
         try {
-          sendStatus = channel.send(frame, { to: peerId }).get(peerId)
+          status = channel.send(frame, { to: peerId }).get(peerId)
         } catch {
-          sendStatus = 'closed'
-        }
-
-        if (sendStatus === 'closed') {
+          // The room closed under us.
           settlePending(reqId, (item) => {
             item.reject(new RpcError('closed', peerId, 'RPC endpoint is closed'))
           })
-        } else if (
-          sendStatus === 'unavailable' ||
-          sendStatus === 'busy' ||
-          sendStatus === 'too-large'
-        ) {
-          const status = sendStatus
-          settlePending(reqId, (item) => {
-            item.reject(new RpcError(status, peerId, `RPC request send failed (${status})`))
-          })
-        } else if (sendStatus !== 'accepted') {
-          settlePending(reqId, (item) => {
-            item.reject(new RpcError('unavailable', peerId, 'Peer is unavailable'))
-          })
+          return
         }
+        if (status === 'accepted') return
+        settlePending(reqId, (item) => {
+          item.reject(
+            status === undefined
+              ? new RpcError('unavailable', peerId, 'Peer is unavailable')
+              : new RpcError(status, peerId, `RPC request send failed (${status})`)
+          )
+        })
       })
     },
     handle(fn, listenOptions) {

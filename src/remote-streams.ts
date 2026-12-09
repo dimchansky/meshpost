@@ -6,8 +6,12 @@
 import type { PeerStreamMeta } from './room.js'
 import { maxStreamsPerPeer } from './limits.js'
 
-/** Max remote stream tags remembered per link (tags may arrive before their streams). */
-const maxRemoteStreamTags = 64
+/**
+ * Max remote stream tags remembered per link (tags may arrive before their streams). Larger than
+ * the stream cap, so a full tag map always holds a tag of a stream we do not have (to evict).
+ * @internal
+ */
+export const maxRemoteStreamTags = 2 * maxStreamsPerPeer
 const emptyStreamMeta: PeerStreamMeta = Object.freeze({})
 
 function buildStreamMeta(tag: string | undefined): PeerStreamMeta {
@@ -69,6 +73,8 @@ export function createRemoteStreams(config: {
       tracks: new Set([firstTrack]),
       hadRemovedTrack: false
     }
+    // Engines passed in as RTCPeerConnection (werift, node-webrtc) may hand out MediaStreams
+    // that are not EventTargets.
     if (
       typeof stream.addEventListener === 'function' &&
       typeof stream.removeEventListener === 'function'
@@ -90,17 +96,14 @@ export function createRemoteStreams(config: {
         continue
       }
       if (tags.size >= maxRemoteStreamTags) {
-        // Evict the oldest tag of a stream we do not have; tags of live streams are kept.
-        let evicted = false
+        // Evict the oldest tag of a stream we do not have; tags of live streams are kept. One
+        // exists: at most maxStreamsPerPeer streams are live, fewer than maxRemoteStreamTags.
         for (const existingId of tags.keys()) {
           if (!records.has(existingId)) {
             tags.delete(existingId)
-            evicted = true
             break
           }
         }
-        // Unreachable while the stream cap (32) is below the tag cap (64); kept as a bound.
-        if (!evicted) continue
       }
       tags.set(id, tag)
     }

@@ -438,3 +438,11 @@ describe('scripts/test-werift.mjs strict RFC 8122 verdict classifier', () => {
     assert.equal(ctrlWrongRole.verdict, 'INCONCLUSIVE')
   })
 })
+
+describe('limit invariants', () => {
+  it('the remote stream-tag cap exceeds the stream cap (tag eviction always finds a victim)', async () => {
+    const { maxRemoteStreamTags } = await import('../../dist/remote-streams.js')
+    const { maxStreamsPerPeer } = await import('../../dist/limits.js')
+    assert.ok(maxStreamsPerPeer < maxRemoteStreamTags)
+  })
+})
