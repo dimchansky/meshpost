@@ -6,7 +6,6 @@ import { createServer } from 'node:http'
 import { readFile } from 'node:fs/promises'
 
 const file = new URL('../dist/playground.html', import.meta.url)
-const nextFile = new URL('../dist/playground-next.html', import.meta.url)
 const minimalChatFile = new URL('./minimal-chat.html', import.meta.url)
 const distDir = new URL('../dist/', import.meta.url)
 // Blank same-origin host page for library e2e tests (no app, no media elements, nothing clickable).
@@ -130,28 +129,16 @@ const server = createServer(async (req, res) => {
     return
   }
 
-  const appFile =
-    url.pathname === '/'
-      ? file
-      : url.pathname === '/next' || url.pathname === '/next/'
-        ? nextFile
-        : null
-  if (appFile && (req.method === 'GET' || req.method === 'HEAD')) {
+  if (url.pathname === '/' && (req.method === 'GET' || req.method === 'HEAD')) {
     try {
-      const bytes = await readFile(appFile)
+      const bytes = await readFile(file)
       res.writeHead(200, {
         'Content-Type': 'text/html; charset=utf-8',
         'Cache-Control': 'no-store'
       })
       res.end(req.method === 'HEAD' ? undefined : bytes)
     } catch {
-      res
-        .writeHead(500)
-        .end(
-          appFile === nextFile
-            ? 'Run npm run build:playground-next first.'
-            : 'Run npm run demo first.'
-        )
+      res.writeHead(500).end('Run npm run demo first.')
     }
     return
   }

@@ -337,7 +337,7 @@ export function validateRelayUrl(raw: string): string | null {
 
 ### Compact `#c=` invite URLs
 
-Store room credentials in the URL **hash** (`#c=...`), never in query parameters (`?pass=...`), because URL fragments are never sent to HTTP servers or recorded in server access logs. See `encodeInvite()` / `decodeInvite()` in [examples/playground/session.js](../examples/playground/session.js) for a ready-to-copy base64url JSON helper.
+Store room credentials in the URL **hash** (`#c=...`), never in query parameters (`?pass=...`), because URL fragments are never sent to HTTP servers or recorded in server access logs. See `encodeInvite()` / `decodeInvite()` in [examples/playground/src/lib/session.ts](../examples/playground/src/lib/session.ts) for a ready-to-copy base64url JSON helper.
 
 ### Page reload (`F5`) & `bfcache`
 

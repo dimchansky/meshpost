@@ -1,15 +1,75 @@
 // Helpers for tests that drive the playground app (dist/playground.html).
-export { origin } from './env.mjs'
+import { expect } from '@playwright/test'
+import { origin } from './env.mjs'
+export { origin }
 
-const playgroundFile = new URL('../../dist/playground.html', import.meta.url)
-export const file = playgroundFile.href
+/** The playground as served by examples/serve.mjs. */
+export const app = `${origin}/`
+/** The same single-file build opened straight from disk. */
+export const file = new URL('../../dist/playground.html', import.meta.url).href
 
-export async function leavePlayground(page) {
-  const btn = page.locator('#leave')
-  await btn.click()
-  if (await btn.isVisible()) {
-    if ((await btn.textContent())?.trim() === 'Confirm leave?') {
-      await btn.click()
-    }
+export const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 6)
+
+/**
+ * Fill the join form and join. Omitted fields keep what the form has (e.g. from an invite);
+ * `url` defaults to the served app (skip navigation with `url: null`).
+ */
+export async function joinRoom(page, { url = app, name, room, password } = {}) {
+  if (url !== null) await page.goto(url)
+  if (name !== undefined) await page.getByTestId('join-name').fill(name)
+  if (room !== undefined) {
+    if (await page.getByTestId('invite-edit').count()) await page.getByTestId('invite-edit').click()
+    await page.getByTestId('join-room').fill(room)
   }
+  if (password !== undefined) await page.getByTestId('join-password').fill(password)
+  await page.getByTestId('join-submit').click()
+  await expect(page.getByTestId('room')).toBeVisible()
+}
+
+export async function expectPeers(page, n, timeout = 30_000) {
+  await expect(page.getByTestId('room-status')).toHaveText(
+    n === 0 ? /Waiting/ : `Connected peers: ${n}`,
+    { timeout }
+  )
+}
+
+/** The room's invite link, read from the details popover (needs clipboard permissions). */
+export async function inviteOf(page) {
+  await page.getByTestId('room-info-toggle').click()
+  await page.getByTestId('room-copy-invite').click()
+  await expect(page.getByTestId('room-copy-invite')).toContainText('Copied!')
+  const link = await page.evaluate(() => navigator.clipboard.readText())
+  await page.keyboard.press('Escape')
+  return link
+}
+
+async function openChat(page) {
+  if ((await page.getByTestId('chat-toggle').getAttribute('aria-pressed')) !== 'true') {
+    await page.getByTestId('chat-toggle').click()
+  }
+}
+
+/** The chat feed (the sheet is only rendered while open). */
+export async function chatFeed(page) {
+  await openChat(page)
+  return page.getByTestId('chat-messages')
+}
+
+export async function sendChat(page, text) {
+  await openChat(page)
+  await page.getByTestId('chat-input').fill(text)
+  await page.getByTestId('chat-input').press('Enter')
+}
+
+/** Leave, confirming when the dock asks once more. */
+export async function leaveRoom(page) {
+  await page.getByTestId('leave').click()
+  const confirm = page.getByTestId('leave-label').filter({ hasText: 'Tap to leave' })
+  if (await confirm.isVisible().catch(() => false)) {
+    await page
+      .getByTestId('leave')
+      .click({ timeout: 2000 })
+      .catch(() => {}) // may already be gone
+  }
+  await expect(page.getByTestId('join-form')).toBeVisible()
 }

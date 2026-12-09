@@ -150,7 +150,7 @@ micSelect.addEventListener('change', async () => {
 
 Key details:
 
-- `listAudioInputs()` safely returns `[]` on non-DOM runtimes or if `enumerateDevices()` rejects, filters to `kind === 'audioinput'` entries with non-empty `deviceId`, deduplicates by `deviceId`, and trims labels (if you render a separate `"Default microphone"` option in your UI, you can filter the synthetic `'default'` alias (and `'communications'` on Windows), as [examples/playground/voice.js](../examples/playground/voice.js) does for `'default'`).
+- `listAudioInputs()` safely returns `[]` on non-DOM runtimes or if `enumerateDevices()` rejects, filters to `kind === 'audioinput'` entries with non-empty `deviceId`, deduplicates by `deviceId`, and trims labels (if you render a separate `"Default microphone"` option in your UI, you can filter the synthetic `'default'` alias (and `'communications'` on Windows), as [examples/playground/src/state/voice.ts](../examples/playground/src/state/voice.ts) does for `'default'`).
 - `fallbackToDefaultOnNotFound: true` applies **only** to initial mic acquisition (`startMic()` / `toggleMic()`). An explicit live `switchDevice(brokenId)` still reports `'not-found'` so your UI can inform the user.
 - Calling `voice.switchDevice(nextId)` while `micStatus === 'requesting'` abandons the pending `getUserMedia()` (its late track is stopped and never published) and starts requesting `nextId`. The superseded `startMic()` / `toggleMic()` / `switchDevice()` promise resolves with the final settled status, not necessarily `'off'`.
 - A failed live switch (for example `'not-found'`) keeps the current device live and sets `micError`. If the room refuses the swap (for example, the new track already ended), the current device also stays.
@@ -266,4 +266,4 @@ See [SECURITY.md](../SECURITY.md) for the complete threat model.
 - [Guide](./guide.md) — core rooms, channels, state, RPC, blobs, and identity
 - [API Reference](./api.md#dimchanskymeshpostvoice) — exact `Voice`, `VoiceOptions`, and `VoiceSnapshot` types
 - [Security Policy](../SECURITY.md) — threat model, guarantees, and limitations
-- [examples/playground/voice.js](../examples/playground/voice.js) — complete working voice UI controller
+- [examples/playground/src/state/voice.ts](../examples/playground/src/state/voice.ts) — complete working voice controller (the call dock UI is in `src/ui/CallDock.tsx`)

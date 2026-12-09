@@ -1,62 +1,76 @@
-# Meshpost Interactive Playground
+# Meshpost Playground
 
-The interactive playground showcases every feature of `@dimchansky/meshpost` in a real multi-peer web app: encrypted P2P chat & direct messages, large file sharing, collaborative 2D canvas with live cursors & ripples, WebRTC voice chat with mic device switching and per-peer mixer, RPC ping, cryptographic Verified IDs, signaling transport badges, and offline manual SDP exchange.
+A real multi-peer call app built on `@dimchansky/meshpost`. Everyone in a room shares an infinite canvas, with a call dock, participant tiles and a chat that folds away. It covers:
+
+- encrypted P2P chat, private messages and file sharing;
+- collaborative drawing with live cursors;
+- voice with a microphone chooser and per-person volume;
+- RPC ping and verified device IDs;
+- signaling transport status;
+- an offline mode that exchanges text codes, with no server at all.
 
 **Live demo:** [https://dimchansky.github.io/meshpost/](https://dimchansky.github.io/meshpost/)
 
+The library itself has no dependencies. The playground is an ordinary app: Vite, TypeScript and Preact with signals. It builds into **one self-contained HTML file**, `dist/playground.html`, which you can open straight from disk.
+
 ## Running locally
 
-### Option 1: Local dev server (recommended)
+### Local server (recommended)
 
 ```sh
 npm ci
 npm run demo:tabs
 ```
 
-Open the printed URL (for example `http://127.0.0.1:4173`) and click **Join room**. New rooms pre-fill a random 128-bit password (`privateTopic: true` by default).
+Open the printed URL (for example `http://127.0.0.1:4173`) and press **Join room**. A new room comes with a random 128-bit password, and its private topic is on.
 
-- To join from another tab, click **New tab**.
-- To join from **another browser** (Safari, Firefox) or another device, click **Copy invite link** and open that URL there (or enter the same room name and password).
-- To test from another device on your LAN, run `HOST=0.0.0.0 npm run demo:tabs`.
-- Stopping the server does **not** disconnect active peer-to-peer WebRTC links.
-- The local server also serves the zero-build minimal chat example at `http://127.0.0.1:4173/minimal-chat.html`.
+- **Another tab:** open the same URL. Tabs in one browser find each other over `BroadcastChannel`, and over the server's `/ws`.
+- **Another browser or device:** open the room details (the link button next to the room name), then **Copy invite link** and open that link there.
+- **Your LAN:** run `HOST=0.0.0.0 npm run demo:tabs`. A plain `http://192.168.…` address is not a secure context, so Web Crypto is missing there and password-protected rooms are refused. Put HTTPS in front, or use an open room (empty password).
+- Stopping the server does not drop connections that are already peer-to-peer.
+- The same server serves the zero-build example at `/minimal-chat.html`.
 
-### Option 2: Standalone single HTML file (zero server)
+While working on the UI, `npm run dev:playground` starts the Vite dev server (port 5173) with hot reload. It reads the library from `../../src` directly and forwards `/ws` to `node examples/serve.mjs` on port 4173: run that alongside, or only same-browser tabs will find each other.
+
+### Standalone file (no server)
 
 ```sh
 npm run demo
 ```
 
-Open `dist/playground.html` directly in two browsers (`file://`). Web Crypto `crypto.subtle` availability on `file://` is browser-dependent and cannot be relied on across browsers, so use `https://` or `http://localhost` for password-protected rooms and `createIdentity()`. Where `crypto.subtle` is available, each new tab pre-fills its own random 128-bit password — so to connect two peers in a protected room, share the invite link (**Copy invite link**) or enter **both** the same room name **and** the same password; for an open room (no shared-secret authentication), enter the same room name with an empty password on both sides.
+Open `dist/playground.html` directly (`file://`) in two browsers.
 
-- By default, `dist/playground.html` uses `publicSignaling()` (public MQTT + port-443 Nostr relays, plus `withLocalTabs` on HTTP/HTTPS, plus the optional hosted Cloudflare WS fast-path on `dimchansky.github.io`).
-- For completely offline copy-paste exchange with zero network requests, open `dist/playground.html#mode=manual` (or click **Offline mode** on the join screen).
-- When served statically on `localhost` or a LAN host without `/ws`, it falls back cleanly to `tabSignaling()` (same-browser tabs only).
+- By default it finds peers through `publicSignaling()`: public MQTT brokers (WebSocket ports 8084, 8884, 8081) and Nostr relays (port 443). On `dimchansky.github.io` it also uses the hosted WebSocket relay as a fast path, falling back quietly when that relay refuses.
+- `#relay=wss://…` points it at one relay you choose: an MQTT broker, or a Nostr relay when the transport in Advanced is set to Nostr.
+- **Offline mode** on the join screen (or `#mode=manual`) exchanges text codes by hand and makes zero network requests.
+- Password-protected rooms and device identities need Web Crypto (`crypto.subtle`). On `file://` that depends on the browser, so prefer `https://` or `http://localhost`. When Web Crypto is missing, the app refuses to join a protected room instead of joining it unprotected.
 
 ## Architecture (where to read the code)
 
-All `@dimchansky/meshpost` integration is intentionally kept clean and modular so you can study the library API without wading through DOM code:
+`src/lib` is logic without UI or signals, unit-tested in `test/`. Most of it is pure; `relay.ts`, `clipboard.ts` and `storage.ts` wrap browser APIs. `src/state` holds the stores, which own the room and expose it to the UI as signals. `src/ui` holds the components. To learn the library API, start with `lib/mesh.ts`.
 
-| File                                                  | Responsibility                                                                                                                                                                                                                                                                                                                                                           |
-| ----------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| [mesh.js](./mesh.js)                                  | **Start here.** Single textbook facade wiring `joinRoom()`, `createPeerState()` (`presence`, `cursor`), `createCodecChannel()` (`ripple`, `draw` with `Channel.maxPayloadBytes`, `chat`, `direct`), `createRpc()` (`ping`), `createBlobChannel()` (`draw-snap`, `file`), `createVoice()` (`fallbackToDefaultOnNotFound`), and `room.leave()`.                            |
-| [relay.js](./relay.js)                                | Signaling setup (`pickSignaling`) using `publicSignaling({ onTransportChange })`, `optionalWsSignaling`, `withLocalTabs({ onTabsState })`, `manualSignaling`, and `observeSignaling`.                                                                                                                                                                                    |
-| [voice.js](./voice.js)                                | Thin DOM binding for `createVoice()`: mic toggle/stop, persistent pre-join & live mic selector (`listAudioInputs`, `onAudioInputsChange({ immediate: true })`, `switchDevice`), hardware disconnect notices (`micStopReason`), autoplay unlock banner, and `KeyM` shortcut.                                                                                              |
-| [codec.js](./codec.js)                                | Pure binary codecs (`cursorCodec`, `drawCodec`, bounded stroke snapshots, file envelopes) and payload type guards.                                                                                                                                                                                                                                                       |
-| [canvas-model.js](./canvas-model.js)                  | Pure zero-DOM collaborative stroke engine: Lamport z-ordering, per-peer & global eviction caps, local undo/redo, snapshot-vs-live merge, and incremental render planning.                                                                                                                                                                                                |
-| [session.js](./session.js)                            | Canonical `normalizeRoomConfig()`, compact `#c=` invite URLs, strict relay URL validation (`validateRelayUrl`), safe storage wrapper, and `sessionStorage` auto-rejoin.                                                                                                                                                                                                  |
-| [app.js](./app.js)                                    | Thin top-level UI coordinator connecting `.session-bar` (status, badges, live `#transportBadge`, **Mesh Inspector** toggle, `?` shortcuts popover) and the setup, peers, chat, voice, and canvas controllers to `mesh.js`.                                                                                                                                               |
-| [setup.js](./setup.js)                                | Join form (`readJoinRequest`, in-place mode toggle, focused `#c=` invite guest card), invite/session hydration, `Leave room` safety confirmation, cryptographic identity preview/rotation (`createIdentityStore` + `identityStore.current`), and collapsible offline manual SDP copy-paste UI with explicit `Refresh` (`#refreshContact`) for 15-minute protected cards. |
-| [peers.js](./peers.js)                                | Peer pills with disclosure carets & SVG audio indicators, `summarizeTransports()`, stats polling, RPC ping, structured metric chips, per-peer audio mixer & details inspector, and inline rename.                                                                                                                                                                        |
-| [chat.js](./chat.js)                                  | Chronological message list, empty state, offline-safe DM targeting with 1-click recovery, P2P file upload / drag-and-drop / paste, multi-transfer progress bar, 32 MiB ObjectURL budget, and image lightbox.                                                                                                                                                             |
-| [canvas.js](./canvas.js)                              | Canvas 2D renderer, compact studio toolbar (anchored color palette popover & `⋯` export/clear menu), undoable `Clear mine`, explicit `Clear all` confirmation, brush ring, rate-limited ripples, 120Hz-safe cursor throttle, and HiDPI PNG export over `canvas-model.js`.                                                                                                |
-| [icons.js](./icons.js)                                | Minimal 12–18px `stroke="currentColor"` inline SVG icon helpers shared across peer pills and toolbars.                                                                                                                                                                                                                                                                   |
-| [index.html](./index.html) & [style.css](./style.css) | Accessible responsive markup, WCAG AA light/dark theme tokens, and 44px mobile touch targets.                                                                                                                                                                                                                                                                            |
+| Path                                                      | Responsibility                                                                                                                                                                                                |
+| --------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [src/lib/mesh.ts](./src/lib/mesh.ts)                      | **Start here.** One facade: `joinRoom()`, peer state (presence, cursor), codec channels (draw, chat, private messages), `createRpc()` (ping), blob channels (canvas snapshot, files), `createVoice()`, leave. |
+| [src/lib/relay.ts](./src/lib/relay.ts)                    | Signaling choice: `chooseRoute()` (pure: manual, custom WebSocket, single relay, public pool, local dev), then `pickSignaling()` builds it, with transport events.                                            |
+| [src/lib/session.ts](./src/lib/session.ts)                | `normalizeRoomConfig()`, compact `#c=` invites, strict relay URL validation, the tab's saved session.                                                                                                         |
+| [src/lib/joinForm.ts](./src/lib/joinForm.ts)              | The join form as a pure model: filling it from an invite, saved session or defaults; validation; building the join request; the invite link.                                                                  |
+| [src/lib/canvas/](./src/lib/canvas/)                      | The infinite canvas: wire codecs (world coordinates), the stroke document (Lamport order, undo/redo, snapshot merge, caps), the collaboration engine, the renderer and viewport math.                         |
+| [src/lib/payloads.ts](./src/lib/payloads.ts)              | Validators for application payloads, and the file envelope.                                                                                                                                                   |
+| `src/lib/*Text.ts`, `chatModel.ts`, `transports.ts`       | Wording and small reducers: call facts, delivery state, unread badge, transport badge and tooltip, offline-mode messages.                                                                                     |
+| [src/state/room.ts](./src/state/room.ts)                  | Room lifecycle: owns the `MeshSession`. Stores register start hooks scoped to an `AbortSignal`, so every store resets on leave.                                                                               |
+| [src/state/join.ts](./src/state/join.ts)                  | The join flow: TURN fetch, device identity, cancel, auto-rejoin after a reload or bfcache restore, invite decoding.                                                                                           |
+| `src/state/voice.ts`, `chat.ts`, `people.ts`, `manual.ts` | Mic state machine and devices, chat feed and unread count, stats and ping, offline code exchange.                                                                                                             |
+| [src/canvas/stage.ts](./src/canvas/stage.ts)              | The imperative canvas stage: DPR-aware raster, pointer, wheel and pinch input, pan and zoom, brush ring, remote cursors.                                                                                      |
+| [src/ui/](./src/ui/)                                      | Preact components: join screen, room bar and details, canvas toolbar and zoom, participant tiles and peer card, call dock with mic menu, chat sheet, offline panel, shortcuts.                                |
+| [src/styles/](./src/styles/)                              | Design tokens (light and dark chrome; the paper stays light) and per-area styles.                                                                                                                             |
+
+Tests: `npm run test:playground` runs the unit tests and `npm run typecheck:playground` checks the types. The browser tests are in `tests/playground/` and run with Playwright, under `npm test`.
 
 ## Related examples
 
-- [../minimal-chat.html](../minimal-chat.html) — Zero-build single-file P2P chat (~45 lines of JS) using `<script type="importmap">`
-- [../headless-bot.mjs](../headless-bot.mjs) — Headless Node.js 22+ peer with `werift`, Verified ID, chat echo, and RPC `ping`
-- [../ws-worker/README.md](../ws-worker/README.md) — Cloudflare Worker + Durable Object WebSocket signaling relay
-- [../turn-worker/README.md](../turn-worker/README.md) — Cloudflare Worker short-lived TURN credential broker
-- [../../README.md](../../README.md) · [../../SECURITY.md](../../SECURITY.md) · [../../docs/guide.md](../../docs/guide.md) · [../../docs/voice-and-media.md](../../docs/voice-and-media.md) · [../../docs/signaling-and-production.md](../../docs/signaling-and-production.md) · [../../docs/api.md](../../docs/api.md) · [../../docs/behavior.md](../../docs/behavior.md)
+- [../minimal-chat.html](../minimal-chat.html): zero-build single-file P2P chat using `<script type="importmap">`.
+- [../headless-bot.mjs](../headless-bot.mjs): a headless Node.js 22+ peer with `werift`, a verified ID, chat echo and RPC `ping`.
+- [../ws-worker/README.md](../ws-worker/README.md): a Cloudflare Worker + Durable Object WebSocket signaling relay.
+- [../turn-worker/README.md](../turn-worker/README.md): a Cloudflare Worker that issues short-lived TURN credentials.
+- [../../README.md](../../README.md) · [../../SECURITY.md](../../SECURITY.md) · [../../docs/guide.md](../../docs/guide.md) · [../../docs/voice-and-media.md](../../docs/voice-and-media.md) · [../../docs/signaling-and-production.md](../../docs/signaling-and-production.md)
