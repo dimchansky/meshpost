@@ -2,7 +2,6 @@ import { createChannel, isValidCodec, jsonCodec, type Codec } from './channel.js
 import { createListeners } from './listeners.js'
 import {
   bindRoomLifecycle,
-  isRoomClosed,
   type Delivery,
   type ListenOptions,
   type Room,
@@ -252,10 +251,7 @@ export function createPeerState<T = unknown>(
     }, internalListen)
 
     room.onPeerLeave((peerId) => {
-      if (isRoomClosed(room)) {
-        lifecycle.close()
-        return
-      }
+      if (lifecycle.check()) return
       lastSeqByPeer.delete(peerId)
       dirtyLive.delete(peerId)
       dirtyReliable.delete(peerId)
@@ -304,10 +300,7 @@ export function createPeerState<T = unknown>(
       return new Map(peersState)
     },
     set(value) {
-      if (lifecycle.isClosed() || isRoomClosed(room)) {
-        lifecycle.close()
-        throw new Error('PeerState is closed')
-      }
+      if (lifecycle.check()) throw new Error('PeerState is closed')
       const encoded = encodeValidated(value)
       const seq = nextSeq()
       selfState = value
@@ -319,10 +312,7 @@ export function createPeerState<T = unknown>(
       return results
     },
     clear() {
-      if (lifecycle.isClosed() || isRoomClosed(room)) {
-        lifecycle.close()
-        throw new Error('PeerState is closed')
-      }
+      if (lifecycle.check()) throw new Error('PeerState is closed')
       const seq = nextSeq()
       selfState = undefined
       hasSelfState = false

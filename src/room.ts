@@ -40,8 +40,7 @@ export function isRoomClosed(room: Room): boolean {
   return internal ? internal.isClosed() : room.signalingState === 'closed'
 }
 
-/** @internal */
-export function onRoomClose(room: Room, fn: () => void): () => void {
+function onRoomClose(room: Room, fn: () => void): () => void {
   const internal = roomInternals.get(room)
   if (!internal) {
     if (room.signalingState === 'closed') {
@@ -74,10 +73,28 @@ export function getRoomRemoteStreams(room: Room): Array<[string, MediaStream, Pe
 }
 
 /** @internal */
-export function bindRoomLifecycle(
-  room: Room,
-  onShutdown: () => void
-): { readonly signal: AbortSignal; readonly isClosed: () => boolean; close(): void } {
+export interface RoomLifecycle {
+  /** Aborted when the helper shuts down (use it for the helper's internal listeners). */
+  readonly signal: AbortSignal
+  /** Pure read: has the helper shut down? Safe anywhere, including mid-operation. */
+  readonly isClosed: () => boolean
+  /**
+   * Like isClosed(), but first shuts the helper down if the room is closed and nobody told it (a
+   * duck-typed room without close notification). Call only at entry points (public methods, the
+   * start of room event listeners), never mid-operation: it may run onShutdown.
+   */
+  readonly check: () => boolean
+  close(): void
+}
+
+/**
+ * The one room-closed mechanism of room helpers (state, rpc, blob, channel, voice): `onShutdown`
+ * runs once, when the room closes (`leave()` runs these hooks first) or the helper is closed. It
+ * must not call user callbacks synchronously (settle promises, clear listeners without firing).
+ *
+ * @internal
+ */
+export function bindRoomLifecycle(room: Room, onShutdown: () => void): RoomLifecycle {
   const controller = new AbortController()
   let closed = isRoomClosed(room)
   let offClose: (() => void) | undefined
@@ -103,6 +120,10 @@ export function bindRoomLifecycle(
   return {
     signal: controller.signal,
     isClosed: () => closed,
+    check() {
+      if (!closed && isRoomClosed(room)) close()
+      return closed
+    },
     close
   }
 }

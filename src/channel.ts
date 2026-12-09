@@ -1,8 +1,7 @@
 import { createListeners } from './listeners.js'
 import { maxPacketBytes } from './limits.js'
 import {
-  isRoomClosed,
-  onRoomClose,
+  bindRoomLifecycle,
   type Delivery,
   type ListenOptions,
   type Room,
@@ -93,16 +92,12 @@ function getRouter(room: Room): ChannelRouter {
   const reliable = createModeTable()
   let activeSubs = 0
   let offRoomPacket: (() => void) | undefined
-  let offRoomClose: (() => void) | undefined
 
   const detachIfIdle = () => {
     if (activeSubs === 0 && offRoomPacket) {
       const stopPacket = offRoomPacket
-      const stopClose = offRoomClose
       offRoomPacket = undefined
-      offRoomClose = undefined
       stopPacket()
-      stopClose?.()
     }
   }
 
@@ -142,20 +137,18 @@ function getRouter(room: Room): ChannelRouter {
   const ensureAttached = () => {
     if (offRoomPacket) return
     offRoomPacket = room.onPacket(dispatch)
-    offRoomClose = onRoomClose(room, clearAll)
   }
+
+  // Bound once per room, after everything clearAll() needs exists: on an already closed room it
+  // runs clearAll() synchronously. The close hook stays until the room closes.
+  const lifecycle = bindRoomLifecycle(room, clearAll)
 
   router = {
     subscribe(delivery, name, nameLen, fn, options) {
       if (typeof fn !== 'function') throw new TypeError('Expected a listener function')
       const signal = options?.signal
-      if (signal?.aborted || isRoomClosed(room)) return () => {}
-
+      if (signal?.aborted || lifecycle.check()) return () => {}
       ensureAttached()
-      if (isRoomClosed(room)) {
-        clearAll()
-        return () => {}
-      }
 
       const table = delivery === 'reliable' ? reliable : unreliable
       let subs = table.byName.get(name)
@@ -316,7 +309,7 @@ export function createCodecChannel<T>(
     },
     onMessage(fn, listenOptions) {
       if (typeof fn !== 'function') throw new TypeError('Expected a listener function')
-      if (listenOptions?.signal?.aborted || isRoomClosed(room)) return () => {}
+      if (listenOptions?.signal?.aborted) return () => {}
       const once = Boolean(listenOptions?.once)
       const subOptions = listenOptions?.signal ? { signal: listenOptions.signal } : undefined
       let off = () => {}

@@ -964,6 +964,117 @@ describe('PeerState edges', () => {
       assert.rejects(blob.send(new Uint8Array(1)), /closed/)
     ])
   })
+
+  it('a duck-typed Room without close notification: the first public call after it closed shuts helpers down', async () => {
+    const subs = new Set()
+    const subscribe = (kind) => (fn, opts) => {
+      const entry = { kind, fn }
+      if (opts?.signal?.aborted) return () => {}
+      subs.add(entry)
+      const off = () => subs.delete(entry)
+      opts?.signal?.addEventListener('abort', off, { once: true })
+      return off
+    }
+    let signalingState = 'online'
+    const duck = {
+      id: 'duck-quiet',
+      peers: ['peer-b'],
+      get signalingState() {
+        return signalingState
+      },
+      send() {
+        if (signalingState === 'closed') throw new Error('Room is closed')
+        return new Map([['peer-b', 'accepted']])
+      },
+      onPacket: subscribe('packet'),
+      onPeerJoin: subscribe('join'),
+      onPeerLeave: subscribe('leave'),
+      onDrain: subscribe('drain')
+      // no onSignalingChange: nobody tells the helpers
+    }
+    const ps = createPeerState(duck, 'quiet', { initial: { v: 1 } })
+    const rpc = createRpc(duck, 'quiet-rpc')
+    const blob = createBlobChannel(duck, 'quiet-blob')
+    const ch = createChannel(duck, 'quiet-ch')
+    ch.onPacket(() => {})
+    assert.ok(subs.size > 0)
+    signalingState = 'closed'
+    assert.throws(() => ps.set({ v: 2 }), /closed/)
+    await assert.rejects(rpc.call('peer-b', 'q'), (e) => e.code === 'closed')
+    await assert.rejects(blob.send(new Uint8Array(1)), /closed/)
+    let fired = 0
+    ch.onPacket(() => fired++)
+    assert.deepEqual(
+      [...subs].map((s) => s.kind),
+      [],
+      'every helper unsubscribed from the room'
+    )
+    assert.equal(fired, 0)
+  })
+})
+
+describe('room helpers and the room lifecycle (real password Room)', () => {
+  const helpersOf = (room, name) => ({
+    state: createPeerState(room, `${name}-state`, { initial: { n: 0 } }),
+    rpc: createRpc(room, `${name}-rpc`),
+    blob: createBlobChannel(room, `${name}-blob`),
+    channel: createChannel(room, `${name}-ch`),
+    codec: createCodecChannel(room, `${name}-codec`, jsonCodec())
+  })
+
+  it('helpers created on a left room start closed', async () => {
+    const mesh = await createMesh()
+    const [a] = mesh.rooms
+    mesh.close()
+    const h = helpersOf(a, 'late')
+    assert.throws(() => h.state.set({ n: 1 }), /closed/)
+    await assert.rejects(h.rpc.call(crypto.randomUUID(), 'x'), (e) => e.code === 'closed')
+    assert.equal(typeof h.rpc.handle(() => 1), 'function')
+    await assert.rejects(h.blob.send(new Uint8Array(1)), /closed/)
+    assert.equal(typeof h.channel.onPacket(() => {}), 'function')
+    assert.equal(typeof h.codec.onMessage(() => {}), 'function')
+  })
+
+  it('room.leave() closes every helper; in-flight work settles once', async () => {
+    const mesh = await createMesh()
+    const [a, b] = mesh.rooms
+    const ha = helpersOf(a, 'live')
+    const hb = helpersOf(b, 'live')
+    hb.rpc.handle(() => new Promise(() => {}))
+    const received = []
+    ha.channel.onPacket((from, bytes) => received.push(bytes))
+    let rejections = 0
+    const call = ha.rpc.call(b.id, 'slow', { timeoutMs: 60_000 }).catch((e) => {
+      rejections++
+      return e
+    })
+    await sleep(20)
+    a.leave()
+    const err = await call
+    assert.equal(err.code, 'closed')
+    await sleep(20)
+    assert.equal(rejections, 1)
+    assert.throws(() => ha.state.set({ n: 2 }), /closed/)
+    await assert.rejects(ha.blob.send(new Uint8Array(1)), /closed/)
+    assert.equal(received.length, 0)
+    mesh.close()
+  })
+
+  it('helper.close() then room.leave() is safe and tears down once', async () => {
+    const mesh = await createMesh()
+    const [a] = mesh.rooms
+    const h = helpersOf(a, 'twice')
+    const statuses = []
+    a.onSignalingChange((s) => statuses.push(s))
+    h.state.close()
+    h.rpc.close()
+    h.blob.close()
+    assert.throws(() => h.state.set({ n: 1 }), /closed/)
+    a.leave()
+    assert.deepEqual(statuses, ['closed'])
+    assert.equal(typeof h.channel.onPacket(() => {}), 'function')
+    mesh.close()
+  })
 })
 
 // ---------------------------------------------------------------------------------------------
