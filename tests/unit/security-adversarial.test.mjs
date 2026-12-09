@@ -20,7 +20,11 @@ import { createChannel } from '../../dist/channel.js'
 import { createPeerState } from '../../dist/state.js'
 import { createRpc } from '../../dist/rpc.js'
 import { createBlobChannel } from '../../dist/blob.js'
-import { createIdentity, decodeCanonicalBase64Url } from '../../dist/identity.js'
+import {
+  createIdentity,
+  decodeCanonicalBase64Url,
+  extractUniqueDtlsFingerprint
+} from '../../dist/identity.js'
 import { tabSignaling } from '../../dist/tabs.js'
 import { manualSignaling } from '../../dist/manual.js'
 import { mqttSignaling } from '../../dist/mqtt.js'
@@ -1444,8 +1448,9 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
     }
 
     // 4. DTLS fingerprint change during in-band rtc: renegotiation drops link with auth-failed
-    {
+    for (const mode of ['all', 'one-section']) {
       let tampered = false
+      const fpSeen = []
       const hub = createFakeWebRtcHub({
         onWireMessage(_label, payload) {
           if (
@@ -1457,22 +1462,27 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
             tampered = true
             const parsed = JSON.parse(payload.slice('meshpost/1/rtc:'.length))
             const evilFp = Array(32).fill('ff').join(':')
-            parsed.sdp = parsed.sdp.replace(
-              /a=fingerprint:sha-256 [0-9a-f:]+/i,
-              `a=fingerprint:sha-256 ${evilFp}`
+            // The last fingerprint line belongs to the last m-section (the audio one here).
+            const total = parsed.sdp.match(/a=fingerprint:sha-256 [0-9a-f:]+/gi).length
+            let nth = 0
+            parsed.sdp = parsed.sdp.replace(/a=fingerprint:sha-256 [0-9a-f:]+/gi, (line) =>
+              mode === 'all' || ++nth === total ? `a=fingerprint:sha-256 ${evilFp}` : line
             )
+            // 'all' = a consistently different certificate; 'one-section' = a single media
+            // section disagrees with the rest (RFC 8122 multi-fingerprint path).
+            fpSeen.push(extractUniqueDtlsFingerprint(parsed.sdp))
             return 'meshpost/1/rtc:' + JSON.stringify(parsed)
           }
           return undefined
         }
       })
       const bus = createPlaintextMemoryBus()
-      const r1 = joinRoom('reneg-fp', {
+      const r1 = joinRoom(`reneg-fp-${mode}`, {
         password: 'pw',
         RTCPeerConnection: hub.FakeRTCPeerConnection,
         signaling: bus.signaling()
       })
-      const r2 = joinRoom('reneg-fp', {
+      const r2 = joinRoom(`reneg-fp-${mode}`, {
         password: 'pw',
         RTCPeerConnection: hub.FakeRTCPeerConnection,
         signaling: bus.signaling()
@@ -1483,6 +1493,8 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
         await waitFor(() => r1.peers.includes(r2.id) && r2.peers.includes(r1.id))
         r1.addStream(makeFakeStream('reneg-audio', 'audio'), { tag: 'voice' })
         await waitFor(() => tampered && leaves2.includes(r1.id))
+        const evil = Array(32).fill('ff').join(':')
+        assert.deepEqual(fpSeen, [mode === 'all' ? `sha-256 ${evil.toUpperCase()}` : null])
       } finally {
         r1.leave()
         r2.leave()

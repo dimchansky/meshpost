@@ -35,6 +35,10 @@
 // - nextCertIndex(): certificate (DTLS fingerprint) index for the next connection.
 // - drainDelayMs: when queued bytes leave bufferedAmount (default: next macrotask).
 // - remoteCloseDelayMs: how long after pc.close() the peer's data channels close (default 0).
+// - sdpSectionBytes: { audio, video } target bytes of a live media m-section (default
+//   { audio: 1200, video: 4800 }, Chrome-sized), or false for the legacy tiny layout. Every
+//   m-section also repeats Chrome's per-section transport attributes (ICE, fingerprint, setup);
+//   sections with no live transceiver stay minimal.
 // - freshRemoteStreams: when no receiver of the connection references a remote stream id any
 //   more, the next msid with that id creates a new MediaStream object (Chromium behaviour)
 //   instead of reusing the old one (default: one object per stream id per connection).
@@ -220,6 +224,98 @@ function parseSdp(sdp) {
 }
 
 const codecLine = { audio: '111 opus/48000/2', video: '96 VP8/90000' }
+
+// Chrome-shaped SDP (on by default, see opts.sdpSectionBytes): every m-section repeats the
+// transport attributes (ICE credentials, DTLS fingerprint and role), and a live audio/video section
+// carries a full codec list, so a fake description is about as large as a real one (audio ~1.2 KB,
+// video ~4.8 KB per m-section) and the library's size limits are exercised by unit tests.
+const defaultSectionBytes = { audio: 1200, video: 4800 }
+const rtcpFb = (pt) => [
+  `a=rtcp-fb:${pt} goog-remb`,
+  `a=rtcp-fb:${pt} transport-cc`,
+  `a=rtcp-fb:${pt} ccm fir`,
+  `a=rtcp-fb:${pt} nack`,
+  `a=rtcp-fb:${pt} nack pli`
+]
+const audioCodecs = [
+  [111, 'opus/48000/2', ['a=rtcp-fb:111 transport-cc', 'a=fmtp:111 minptime=10;useinbandfec=1']],
+  [63, 'red/48000/2', ['a=fmtp:63 111/111']],
+  [9, 'G722/8000', []],
+  [0, 'PCMU/8000', []],
+  [8, 'PCMA/8000', []],
+  [13, 'CN/8000', []],
+  [110, 'telephone-event/48000', []],
+  [126, 'telephone-event/8000', []]
+]
+const videoCodecNames = [
+  ['VP8/90000', null],
+  ['VP9/90000', 'profile-id=0'],
+  ['VP9/90000', 'profile-id=2'],
+  ['AV1/90000', 'level-idx=5;profile=0;tier=0'],
+  ['H264/90000', 'level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42001f'],
+  ['H264/90000', 'level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=42001f'],
+  ['H264/90000', 'level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f'],
+  ['H264/90000', 'level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=42e01f'],
+  ['H264/90000', 'level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=4d001f'],
+  ['H264/90000', 'level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=64001f'],
+  ['H265/90000', 'level-id=93;profile-id=1;tier-flag=0;tx-mode=SRST'],
+  ['VP9/90000', 'profile-id=1'],
+  ['VP9/90000', 'profile-id=3'],
+  ['AV1/90000', 'level-idx=5;profile=1;tier=0']
+]
+const videoPts = [
+  ...Array.from({ length: 32 }, (_, i) => 96 + i),
+  ...Array.from({ length: 29 }, (_, i) => 35 + i)
+]
+const audioExtmaps = [
+  'a=extmap:1 urn:ietf:params:rtp-hdrext:ssrc-audio-level',
+  'a=extmap:2 http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time',
+  'a=extmap:3 http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01',
+  'a=extmap:4 urn:ietf:params:rtp-hdrext:sdes:mid'
+]
+const videoExtmaps = [
+  'a=extmap:14 urn:ietf:params:rtp-hdrext:toffset',
+  'a=extmap:2 http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time',
+  'a=extmap:13 urn:3gpp:video-orientation',
+  'a=extmap:3 http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01',
+  'a=extmap:5 http://www.webrtc.org/experiments/rtp-hdrext/playout-delay',
+  'a=extmap:6 http://www.webrtc.org/experiments/rtp-hdrext/video-content-type',
+  'a=extmap:7 http://www.webrtc.org/experiments/rtp-hdrext/video-timing',
+  'a=extmap:8 http://www.webrtc.org/experiments/rtp-hdrext/color-space',
+  'a=extmap:4 urn:ietf:params:rtp-hdrext:sdes:mid',
+  'a=extmap:10 urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id',
+  'a=extmap:11 urn:ietf:params:rtp-hdrext:sdes:repaired-rtp-stream-id'
+]
+const sizeOf = (lines) => lines.reduce((n, l) => n + l.length + 2, 0)
+
+/** Codec block of a live Chrome-like section: [payload types, attribute lines]. */
+function codecBlock(kind, header, targetBytes) {
+  const pts = []
+  const lines = kind === 'video' ? [...videoExtmaps] : [...audioExtmaps]
+  const fits = () => sizeOf(header) + sizeOf(lines) + pts.length * 4 >= targetBytes
+  if (kind === 'audio') {
+    for (const [pt, map, extra] of audioCodecs) {
+      pts.push(pt)
+      lines.push(`a=rtpmap:${pt} ${map}`, ...extra)
+    }
+  } else {
+    let next = 0
+    for (let i = 0; !fits() && next + 1 < videoPts.length; i++) {
+      const [map, fmtp] = videoCodecNames[i % videoCodecNames.length]
+      const pt = videoPts[next++]
+      const rtx = videoPts[next++]
+      pts.push(pt, rtx)
+      lines.push(`a=rtpmap:${pt} ${map}`, ...rtcpFb(pt))
+      if (fmtp) lines.push(`a=fmtp:${pt} ${fmtp}`)
+      lines.push(`a=rtpmap:${rtx} rtx/90000`, `a=fmtp:${rtx} apt=${pt}`)
+    }
+  }
+  // Fill the remainder with ssrc cname lines: size filler only (Chrome emits them for sending
+  // sections; nothing here or in the library reads a=ssrc).
+  for (let i = 1; !fits(); i++)
+    lines.push(`a=ssrc:${1000 + i} cname:fakecname${String(i).padStart(8, '0')}`)
+  return [pts, lines]
+}
 
 export function createFakeWebRtcHub(opts = {}) {
   let nextPcId = 1
@@ -651,7 +747,7 @@ export function createFakeWebRtcHub(opts = {}) {
         ? s._streams.map((stream) => [stream.id, s._msidTrackId])
         : [['-', s._msidTrackId]]
     }
-    #buildSdp(sections) {
+    #buildSdp(sections, type) {
       const out = [
         'v=0',
         `o=- ${this._fp.slice(0, 2).replace(/\W/g, '')}0000 ${this.#sdpVersion++} IN IP4 127.0.0.1`,
@@ -660,20 +756,56 @@ export function createFakeWebRtcHub(opts = {}) {
         ...(sections.length ? [`a=group:BUNDLE ${sections.map((s) => s.mid).join(' ')}`] : []),
         `a=fingerprint:sha-256 ${this._fp}`
       ]
+      const targets =
+        opts.sdpSectionBytes === false ? null : { ...defaultSectionBytes, ...opts.sdpSectionBytes }
+      const hex = this._fp.slice(0, 2)
+      const transport = targets
+        ? [
+            'c=IN IP4 0.0.0.0',
+            `a=ice-ufrag:u${hex}x`,
+            `a=ice-pwd:${hex.repeat(12)}`,
+            'a=ice-options:trickle',
+            `a=fingerprint:sha-256 ${this._fp}`,
+            `a=setup:${type === 'offer' ? 'actpass' : 'active'}`
+          ]
+        : []
       for (const s of sections) {
         if (s.kind === 'application') {
           out.push(
             'm=application 9 UDP/DTLS/SCTP webrtc-datachannel',
+            ...transport,
             `a=mid:${s.mid}`,
             'a=sctp-port:5000',
             `a=max-message-size:${this.sctp.maxMessageSize}`
           )
           continue
         }
-        const [pt, rtpmap] = (codecLine[s.kind] ?? codecLine.audio).split(' ')
-        out.push(`m=${s.kind} 9 UDP/TLS/RTP/SAVPF ${pt}`, `a=mid:${s.mid}`, `a=${s.direction}`)
-        for (const [sid, tid] of s.msids) out.push(`a=msid:${sid} ${tid}`)
-        out.push(`a=rtpmap:${pt} ${rtpmap}`)
+        const live = s.t && !s.t.stopped
+        if (!targets || !live) {
+          // Legacy minimal layout, or a section with no live transceiver (Chrome keeps those tiny).
+          const [pt, rtpmap] = (codecLine[s.kind] ?? codecLine.audio).split(' ')
+          out.push(`m=${s.kind} 9 UDP/TLS/RTP/SAVPF ${pt}`, `a=mid:${s.mid}`, `a=${s.direction}`)
+          for (const [sid, tid] of s.msids) out.push(`a=msid:${sid} ${tid}`)
+          out.push(`a=rtpmap:${pt} ${rtpmap}`)
+          continue
+        }
+        const header = [
+          `m=${s.kind} 9 UDP/TLS/RTP/SAVPF`,
+          ...transport,
+          `a=mid:${s.mid}`,
+          `a=${s.direction}`,
+          ...s.msids.map(([sid, tid]) => `a=msid:${sid} ${tid}`),
+          'a=rtcp:9 IN IP4 0.0.0.0',
+          'a=rtcp-mux',
+          ...(s.kind === 'video' ? ['a=rtcp-rsize'] : [])
+        ]
+        const [pts, codecs] = codecBlock(
+          s.kind,
+          header,
+          targets[s.kind] ?? defaultSectionBytes.audio
+        )
+        header[0] = `m=${s.kind} 9 UDP/TLS/RTP/SAVPF ${pts.join(' ')}`
+        out.push(...header, ...codecs)
       }
       return out.join('\r\n') + '\r\n'
     }
@@ -726,7 +858,7 @@ export function createFakeWebRtcHub(opts = {}) {
           t
         })
       }
-      const sdp = this.#buildSdp(sections)
+      const sdp = this.#buildSdp(sections, 'offer')
       if (this.#lastCreated.offer) this.#created.delete(this.#lastCreated.offer)
       this.#lastCreated.offer = sdp
       this.#created.set(sdp, sections)
@@ -756,7 +888,7 @@ export function createFakeWebRtcHub(opts = {}) {
           t
         }
       })
-      const sdp = this.#buildSdp(sections)
+      const sdp = this.#buildSdp(sections, 'answer')
       if (this.#lastCreated.answer) this.#created.delete(this.#lastCreated.answer)
       this.#lastCreated.answer = sdp
       this.#created.set(sdp, sections)
@@ -1299,8 +1431,43 @@ export function createMemoryBus(opts = {}) {
   }
 }
 
+/**
+ * A local (capture-side) MediaStreamTrack. stop() ends it silently (mediacapture-main: no 'ended'
+ * event); `_end()` is a user-agent-initiated end (device unplugged, permission revoked, the
+ * browser's "Stop sharing" button) and fires 'ended'.
+ */
+export class FakeLocalTrack extends FakeEventTarget {
+  enabled = true
+  muted = false
+  readyState = 'live'
+  label = ''
+  contentHint = ''
+  onended = null
+  onmute = null
+  onunmute = null
+  constructor(id, kind = 'audio') {
+    super()
+    this.id = id
+    this.kind = kind
+  }
+  stop() {
+    this.readyState = 'ended'
+  }
+  _end() {
+    if (this.readyState === 'ended') return
+    this.readyState = 'ended'
+    this._dispatch('ended')
+  }
+  getSettings() {
+    return {}
+  }
+  getConstraints() {
+    return {}
+  }
+}
+
 export function makeFakeStream(id, kind = 'audio') {
-  const tracks = [{ id: `${id}-t1`, kind, stop() {} }]
+  const tracks = [new FakeLocalTrack(`${id}-t1`, kind)]
   return {
     id,
     getTracks: () => [...tracks],
@@ -1312,6 +1479,43 @@ export function makeFakeStream(id, kind = 'audio') {
       if (idx >= 0) tracks.splice(idx, 1)
     }
   }
+}
+
+export const makeFakeTrack = (id, kind = 'audio') => new FakeLocalTrack(id, kind)
+
+/**
+ * m-section counts of an SDP by kind and state: `active` = sending and/or receiving, `inactive` =
+ * port != 0 but direction inactive (full-size if its transceiver is alive, minimal for a
+ * placeholder with none), `rejected` = port 0.
+ */
+export function countMediaSections(sdp) {
+  const counts = {
+    audio: 0,
+    video: 0,
+    application: 0,
+    active: 0,
+    inactive: 0,
+    rejected: 0,
+    total: 0
+  }
+  for (const s of parseSdp(sdp).sections) {
+    counts.total++
+    if (s.kind in counts) counts[s.kind]++
+    if (s.kind !== 'audio' && s.kind !== 'video') continue
+    if (s.port === 0) counts.rejected++
+    else if (s.direction === 'inactive') counts.inactive++
+    else counts.active++
+  }
+  return counts
+}
+
+/**
+ * Length (UTF-16 code units, as PeerLink measures it) of an in-band control frame carrying `sdp`.
+ * The caller passes the wire prefix so a drift from PeerLink's real frame shows up in the test that
+ * compares this against a captured frame.
+ */
+export function rtcFrameLength(prefix, kind, sdp, extra = {}) {
+  return (prefix + JSON.stringify({ kind, sdp, ...extra })).length
 }
 
 export async function waitFor(predicate, timeoutMs = 3000) {
