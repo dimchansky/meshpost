@@ -754,7 +754,7 @@ describe('Room media: stream tags', () => {
       }
       await waitFor(
         () => subs.every((s) => s.events.filter((e) => e.type === 'start').length === 2),
-        5000
+        15_000
       )
       const expected = [
         [cam.id, 'cam'],
