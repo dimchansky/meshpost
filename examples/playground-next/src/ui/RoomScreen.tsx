@@ -1,12 +1,7 @@
+import { CallDock } from './CallDock'
 import { CanvasStage } from './CanvasStage'
-import {
-  activeConfig,
-  leaveRoomSession,
-  session,
-  statusText,
-  statusTone,
-  transportSummary
-} from '../state/room'
+import { People } from './People'
+import { activeConfig, session, statusText, statusTone, transportSummary } from '../state/room'
 
 function RoomChip() {
   const config = activeConfig.value
@@ -42,9 +37,8 @@ export function RoomScreen() {
   return (
     <div class="room" data-testid="room">
       <CanvasStage topLeft={<RoomChip />} />
-      <button class="leave-btn" type="button" onClick={leaveRoomSession} data-testid="leave">
-        Leave
-      </button>
+      <People />
+      <CallDock />
     </div>
   )
 }

@@ -5,7 +5,7 @@ import type { PublicTransportEvent } from '@dimchansky/meshpost/public'
 import type { SignalingState } from '@dimchansky/meshpost/signaling'
 import { connectMesh, type MeshHandlers, type MeshSession } from '../lib/mesh'
 import type { PresencePayload } from '../lib/payloads'
-import { clearSession, saveSession, type RoomConfig } from '../lib/session'
+import { clearSession, loadSavedMicDevice, saveSession, type RoomConfig } from '../lib/session'
 import { summarizeTransports, transportKey } from '../lib/transports'
 
 export type Phase = 'setup' | 'joining' | 'room'
@@ -132,7 +132,8 @@ export function joinRoomSession({ config, name }: JoinParams): MeshSession {
       useManual: config.mode === 'manual',
       relayUrl: config.relay,
       wsUrl: config.wsUrl || undefined,
-      initialPresence
+      initialPresence,
+      micDeviceId: loadSavedMicDevice()
     },
     handlers
   )

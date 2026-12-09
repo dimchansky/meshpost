@@ -33,6 +33,12 @@ test('next shell: two tabs join an encrypted room over WS and tabs signaling', a
         timeout: 30_000
       })
     }
+    // With a peer present Leave asks once more (phone-style); Escape cancels the first press.
+    await a.getByTestId('leave').click()
+    await expect(a.getByTestId('leave-label')).toHaveText('Tap to leave')
+    await a.keyboard.press('Escape')
+    await expect(a.getByTestId('leave-label')).toHaveText('Leave')
+    await a.getByTestId('leave').click()
     await a.getByTestId('leave').click()
     await expect(a.getByTestId('join-form')).toBeVisible()
     await expect(b.getByTestId('room-status')).toHaveText('Waiting for others to join', {
