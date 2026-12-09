@@ -7,8 +7,9 @@
   user-select: none;
   -webkit-user-select: none;
   cursor: crosshair;
-  background-color: var(--canvas);
-  background-image: radial-gradient(circle, var(--canvas-dot) 1px, transparent 1.5px);
+  /* the paper stays light in both themes: ink colours are absolute */
+  background-color: var(--paper);
+  background-image: radial-gradient(circle, var(--paper-dot) 1px, transparent 1.5px);
   background-size: var(--grid-size, 24px) var(--grid-size, 24px);
   background-position: var(--grid-x, 0) var(--grid-y, 0);
 }
@@ -43,7 +44,7 @@
   left: 0;
   top: 0;
   border-radius: 50%;
-  border: 1.5px solid var(--ring-color, var(--ink));
+  border: 1.5px solid var(--ring-color, var(--paper-ink));
   box-shadow: 0 0 0 1px rgb(255 255 255 / 0.7);
 }
 .brush-ring.eraser {

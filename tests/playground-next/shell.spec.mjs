@@ -41,6 +41,7 @@ test('next shell: two tabs join an encrypted room over WS and tabs signaling', a
     await a.getByTestId('leave').click()
     await a.getByTestId('leave').click()
     await expect(a.getByTestId('join-form')).toBeVisible()
+    await expect(a.getByTestId('join-submit')).toBeFocused()
     await expect(b.getByTestId('room-status')).toHaveText('Waiting for others to join', {
       timeout: 15_000
     })

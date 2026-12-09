@@ -13,15 +13,11 @@ import { ZoomPill } from './ZoomPill'
 /** Live stage for tests and the room screen (one room at a time). */
 export let activeStage: Stage | null = null
 
-function theme(): 'light' | 'dark' {
-  return document.documentElement.dataset['theme'] === 'dark' ? 'dark' : 'light'
-}
-
 /** A peer's colour; `on` picks the palette for what it is drawn on (canvas theme or dark glass). */
 export function peerColor(peerId: string, on: 'canvas' | 'glass' = 'canvas'): string {
   const mesh = session.peek()
   const key = (mesh && (peerId === mesh.id ? mesh.userId : mesh.peerUserId(peerId))) || peerId
-  return colorForKey(key, on === 'glass' ? 'dark' : theme())
+  return colorForKey(key, on === 'glass' ? 'dark' : 'light')
 }
 
 export function peerLabel(peerId: string): string {

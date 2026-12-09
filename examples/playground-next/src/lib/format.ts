@@ -3,9 +3,18 @@
 export const encoder = new TextEncoder()
 export const decoder = new TextDecoder()
 
-/** Display names: collapse whitespace, trim, at most 24 characters. */
+/** Display names (ours and peers'): one line, no control/bidi/zero-width characters, ≤ 24 chars. */
 export function sanitizeName(raw: unknown): string {
-  return typeof raw === 'string' ? raw.replace(/\s+/g, ' ').trim().slice(0, 24) : ''
+  if (typeof raw !== 'string') return ''
+  const clean = raw
+    .replace(
+      /[\x00-\x1f\x7f\u061c\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u2069\ufeff]/g,
+      ' '
+    )
+    .replace(/\s+/g, ' ')
+    .trim()
+  // by code points, so an emoji is never cut in half
+  return Array.from(clean).slice(0, 24).join('').trim()
 }
 
 /** File names from peers: no control, slash, bidi-override or zero-width characters; at most 128 chars. */

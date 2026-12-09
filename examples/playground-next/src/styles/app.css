@@ -2,14 +2,17 @@
 .join {
   min-height: 100%;
   display: grid;
-  place-items: center;
-  padding: 24px;
+  /* a bounded track: the card's width can't push past the page padding */
+  grid-template-columns: minmax(0, 420px);
+  justify-content: center;
+  align-items: center;
+  padding: 24px 16px;
   background:
     radial-gradient(circle, var(--canvas-dot) 1px, transparent 1.5px) 0 0 / 24px 24px,
     var(--canvas);
 }
 .join-card {
-  width: min(420px, 100%);
+  width: 100%;
   display: grid;
   gap: 14px;
   padding: 28px;
@@ -133,4 +136,432 @@
 }
 .badge.degraded {
   color: var(--amber);
+}
+
+/* Join form */
+.join-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.field textarea {
+  font: 13px/1.4 var(--mono);
+  color: var(--ink);
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  resize: vertical;
+}
+.muted {
+  color: var(--ink-3);
+  font-weight: 400;
+}
+.small {
+  font-size: 12px;
+}
+.field-hint {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--ink-3);
+  line-height: 1.4;
+}
+.field-hint code {
+  font: 11px var(--mono);
+}
+.input-row {
+  display: flex;
+  gap: 6px;
+}
+.input-row input {
+  flex: 1;
+  min-width: 0;
+}
+.field-btn {
+  flex: none;
+  min-width: 44px;
+  height: 44px;
+  display: inline-grid;
+  place-items: center;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface-2);
+  color: var(--ink-2);
+}
+.field-btn.text {
+  padding: 0 14px;
+  font-weight: 600;
+  font-size: 14px;
+}
+.field-btn:hover:not(:disabled) {
+  color: var(--ink);
+}
+.field-btn:disabled {
+  opacity: 0.45;
+}
+.room-settings {
+  display: grid;
+  gap: 14px;
+}
+.advanced {
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 0 14px;
+}
+.advanced > summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 46px;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.badge.subtle {
+  background: var(--surface-2);
+  color: var(--blue);
+}
+.advanced-body {
+  display: grid;
+  gap: 14px;
+  padding-bottom: 14px;
+}
+.check {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  font-size: 14px;
+  color: var(--ink);
+}
+.check input {
+  margin-top: 2px;
+  width: 18px;
+  height: 18px;
+  accent-color: var(--blue);
+}
+.identity-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 14px;
+}
+.identity-row code {
+  font: 12px var(--mono);
+  color: var(--green);
+}
+:root[data-theme='dark'] .identity-row code {
+  color: #5fdc7f;
+}
+.identity-actions {
+  display: flex;
+  gap: 12px;
+}
+.link-btn {
+  border: 0;
+  background: none;
+  padding: 4px 0;
+  color: var(--blue);
+  font-size: 14px;
+  font-weight: 600;
+}
+.link-btn.danger {
+  color: var(--red);
+}
+.link-btn.armed {
+  text-decoration: underline;
+}
+.invite-banner {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  padding: 12px 14px;
+  border-radius: 14px;
+  background: var(--surface-2);
+  font-size: 14px;
+}
+.invite-banner .badge {
+  background: var(--surface);
+}
+.invite-banner .link-btn {
+  margin-left: auto;
+}
+.join-actions {
+  display: flex;
+  gap: 8px;
+}
+.join-actions .btn-primary {
+  flex: 1;
+}
+.btn-primary[aria-disabled='true'] {
+  opacity: 0.6;
+}
+.btn-ghost,
+.btn-secondary {
+  height: 48px;
+  padding: 0 18px;
+  border-radius: var(--radius-pill);
+  font-weight: 600;
+  font-size: 15px;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+  color: var(--ink);
+}
+.btn-ghost {
+  background: transparent;
+}
+.mode-switch {
+  margin: 0;
+  text-align: center;
+}
+.selectable {
+  user-select: all;
+  word-break: break-all;
+}
+
+/* Copy buttons keep their width while confirming. */
+.is-copied {
+  position: relative;
+}
+.is-copied .copy-label {
+  visibility: hidden;
+}
+.copy-feedback {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+}
+
+/* Room chip: details popover */
+.room-chip-wrap {
+  position: relative;
+  justify-self: start;
+  min-width: 0;
+  max-width: 100%;
+}
+.chip-btn {
+  flex: none;
+  width: 34px;
+  height: 34px;
+  display: inline-grid;
+  place-items: center;
+  border: 0;
+  border-radius: 50%;
+  background: var(--glass-fill);
+  color: var(--on-glass);
+}
+.chip-btn:hover,
+.chip-btn[aria-expanded='true'] {
+  background: var(--glass-fill-hover);
+}
+.room-info {
+  position: absolute;
+  top: calc(100% + 8px);
+  left: 0;
+  width: min(360px, calc(100vw - 28px));
+  padding: 14px;
+  border-radius: var(--radius-panel);
+  display: grid;
+  gap: 12px;
+  z-index: 3;
+}
+.room-info-invite {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.room-info-invite .btn-primary {
+  flex: 1;
+  height: 42px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  font-size: 15px;
+}
+.room-info-invite .btn-primary .copy-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.room-info .btn-secondary {
+  height: 42px;
+  background: var(--glass-fill);
+  color: var(--on-glass);
+  border-color: var(--glass-edge);
+}
+.room-info p {
+  margin: 0;
+  flex-basis: 100%;
+  color: var(--on-glass-2);
+}
+.room-facts {
+  margin: 0;
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 8px 12px;
+  font-size: 13px;
+  line-height: 1.35;
+}
+.room-facts dt {
+  color: var(--on-glass-2);
+}
+.room-facts dd {
+  margin: 0;
+  min-width: 0;
+}
+.room-facts code {
+  font: 11px var(--mono);
+}
+.chip-btn.inline {
+  width: 30px;
+  height: 30px;
+}
+
+/* Offline mode: text-code exchange */
+.manual {
+  position: absolute;
+  top: 74px;
+  left: 50%;
+  translate: -50% 0;
+  width: min(440px, calc(100vw - 28px));
+  max-height: calc(100% - 200px);
+  overflow: auto;
+  border-radius: var(--radius-panel);
+  z-index: 1;
+}
+.manual-head {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 14px;
+  border: 0;
+  background: none;
+  color: inherit;
+  text-align: left;
+}
+.manual-head h2 {
+  margin: 0;
+  flex: 1;
+  font-size: 15px;
+}
+.manual-head .muted {
+  color: var(--on-glass-2);
+  font-size: 13px;
+}
+.manual-body {
+  display: grid;
+  gap: 14px;
+  padding: 0 14px 14px;
+}
+.manual-body .muted {
+  color: var(--on-glass-2);
+  margin: 0;
+}
+.manual-step {
+  display: grid;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 600;
+}
+.manual-step textarea,
+.manual-step select {
+  font: 12px/1.4 var(--mono);
+  color: var(--on-glass);
+  background: var(--glass-fill);
+  border: 1px solid var(--glass-edge);
+  border-radius: 12px;
+  padding: 8px 10px;
+}
+.manual-step textarea {
+  height: 64px;
+  resize: vertical;
+}
+.manual-step select {
+  font-family: var(--font);
+  font-size: 14px;
+}
+.manual-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+.manual-actions .btn-primary,
+.manual-actions .btn-secondary,
+.manual-actions .btn-ghost {
+  height: 38px;
+  padding: 0 16px;
+  font-size: 14px;
+}
+.manual .btn-secondary,
+.manual .btn-ghost {
+  background: var(--glass-fill);
+  color: var(--on-glass);
+  border-color: var(--glass-edge);
+}
+.manual .btn-ghost {
+  background: transparent;
+}
+.manual-error {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 500;
+  color: #ff6961;
+}
+.manual-error:empty,
+.manual-hint:empty {
+  display: none;
+}
+.manual-hint {
+  margin: 0;
+  font-size: 13px;
+  color: var(--green);
+}
+/* Below the stacked toolbar (761–1100px) and, on phones, below the people strip too. */
+@media (max-width: 1100px) {
+  .manual {
+    top: 134px;
+    max-height: calc(100% - 260px);
+  }
+}
+@media (max-width: 760px) {
+  .manual {
+    top: 218px;
+    max-height: calc(100% - 396px);
+  }
+}
+.room-facts .pre {
+  white-space: pre-line;
+}
+.advanced > summary::-webkit-details-marker {
+  display: none;
+}
+.advanced > summary::after {
+  content: '';
+  margin-left: auto;
+  width: 8px;
+  height: 8px;
+  border: solid var(--ink-3);
+  border-width: 0 2px 2px 0;
+  rotate: 45deg;
+  translate: 0 -2px;
+  transition: rotate 0.2s var(--ease);
+}
+.advanced[open] > summary::after {
+  rotate: 225deg;
+  translate: 0 2px;
+}
+.invite-servers {
+  flex-basis: 100%;
+  margin: 0;
+  font-size: 13px;
+  color: var(--amber);
+}
+:root:not([data-theme='dark']) .invite-servers {
+  color: #a35a00;
 }

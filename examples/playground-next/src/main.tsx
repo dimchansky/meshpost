@@ -10,8 +10,12 @@ import './state/voice'
 import './state/people'
 import './state/notices'
 import './state/chat'
+import { initJoin } from './state/join'
+import { initTheme } from './state/theme'
 import { App } from './ui/App'
 
 const root = document.getElementById('app')
 if (!root) throw new Error('Missing #app root')
+initTheme()
+initJoin()
 render(<App />, root)

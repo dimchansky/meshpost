@@ -4,6 +4,7 @@ import { computed, signal } from '@preact/signals'
 import type { PublicTransportEvent } from '@dimchansky/meshpost/public'
 import type { SignalingState } from '@dimchansky/meshpost/signaling'
 import { connectMesh, type MeshHandlers, type MeshSession } from '../lib/mesh'
+import type { PeerIdentity } from '@dimchansky/meshpost/identity'
 import type { PresencePayload } from '../lib/payloads'
 import { clearSession, loadSavedMicDevice, saveSession, type RoomConfig } from '../lib/session'
 import { summarizeTransports, transportKey } from '../lib/transports'
@@ -18,6 +19,8 @@ export const signalingState = signal<SignalingState>('connecting')
 export const transports = signal<ReadonlyMap<string, PublicTransportEvent>>(new Map())
 export const presenceByPeer = signal<ReadonlyMap<string, PresencePayload>>(new Map())
 export const joinError = signal('')
+/** TURN relay servers were fetched and handed to the room. */
+export const turnActive = signal(false)
 
 export const transportSummary = computed(() => summarizeTransports(transports.value))
 
@@ -74,9 +77,13 @@ function syncPeers(mesh: MeshSession): void {
 export interface JoinParams {
   config: RoomConfig
   name: string
+  turnConfig?: readonly RTCIceServer[] | undefined
+  identity?: PeerIdentity | undefined
 }
 
-export function joinRoomSession({ config, name }: JoinParams): MeshSession {
+export function joinRoomSession({ config, name, turnConfig, identity }: JoinParams): MeshSession {
+  // Never run two meshes: a stale one would stay connected as a ghost peer.
+  if (session.peek()) leaveRoomSession({ keepSession: true })
   transports.value = new Map()
   presenceByPeer.value = new Map()
   signalingState.value = 'connecting'
@@ -123,37 +130,56 @@ export function joinRoomSession({ config, name }: JoinParams): MeshSession {
       transports.value = map
     }
   }
-  mesh = connectMesh(
-    {
-      roomName: config.room,
-      password: config.pass,
-      privateTopic: config.privateTopic,
-      publicTransport: config.publicTransport,
-      useManual: config.mode === 'manual',
-      relayUrl: config.relay,
-      wsUrl: config.wsUrl || undefined,
-      initialPresence,
-      micDeviceId: loadSavedMicDevice()
-    },
-    handlers
-  )
+  try {
+    mesh = connectMesh(
+      {
+        roomName: config.room,
+        password: config.pass,
+        privateTopic: config.privateTopic,
+        publicTransport: config.publicTransport,
+        useManual: config.mode === 'manual',
+        relayUrl: config.relay,
+        wsUrl: config.wsUrl || undefined,
+        initialPresence,
+        turnConfig,
+        identity,
+        micDeviceId: loadSavedMicDevice()
+      },
+      handlers
+    )
+  } catch (error) {
+    // e.g. a relay URL rejected by pickSignaling: undo the room-scoped setup the starters did.
+    roomAbort.abort()
+    roomAbort = null
+    transports.value = new Map()
+    presenceByPeer.value = new Map()
+    throw error
+  }
+  // Record what the room actually uses (private topic needs Web Crypto and a password).
+  const effective: RoomConfig = { ...config, privateTopic: mesh.privateTopic }
   session.value = mesh
-  activeConfig.value = config
+  activeConfig.value = effective
+  turnActive.value = Boolean(turnConfig?.length)
   signalingState.value = mesh.signalingState
   syncPeers(mesh)
-  saveSession(config)
+  saveSession(effective)
   phase.value = 'room'
   return mesh
 }
 
-export function leaveRoomSession(): void {
+/**
+ * Leave the room. `keepSession` keeps the tab's saved room so it can rejoin (page restored from
+ * the back/forward cache); a user leaving clears it.
+ */
+export function leaveRoomSession({ keepSession = false }: { keepSession?: boolean } = {}): void {
   const mesh = session.value
   session.value = null
-  clearSession()
+  if (!keepSession) clearSession()
   mesh?.leave()
   roomAbort?.abort()
   roomAbort = null
   peers.value = []
   activeConfig.value = null
+  turnActive.value = false
   phase.value = 'setup'
 }

@@ -5,7 +5,8 @@ import { useSignal, useSignalEffect } from '@preact/signals'
 import { useEffect, useRef } from 'preact/hooks'
 import { inkCounts } from '../state/canvas'
 import { peopleOpen } from '../state/people'
-import { leaveRoomSession, peers } from '../state/room'
+import { leave } from '../state/join'
+import { peers } from '../state/room'
 import {
   chooseDevice,
   hasMic,
@@ -201,7 +202,7 @@ export function CallDock() {
       return
     }
     leaveArmed.value = false
-    leaveRoomSession()
+    leave()
   }
 
   return (
