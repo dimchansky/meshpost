@@ -123,29 +123,31 @@ test('offline mode: two people connect by exchanging text codes', async ({ brows
       await expect(page.getByTestId('manual-error')).toBeEmpty()
     }
     await apply(b, await a.getByTestId('manual-contact').inputValue())
-    // Pass replies back and forth until both sides are connected.
+    // Keep passing new replies across until both sides are connected (replies can take a while
+    // on slow machines: ICE gathering finishes before the reply is produced).
     const sent = new Set()
-    for (let round = 0; round < 6; round++) {
-      const done = await Promise.all([a, b].map((p) => p.getByTestId('room-status').textContent()))
-      if (done.every((t) => t === 'Connected peers: 1')) break
-      for (const [from, to] of [
-        [b, a],
-        [a, b]
-      ]) {
-        const reply = from.getByTestId('manual-reply')
-        if ((await reply.count()) === 0) continue
-        const text = await reply.inputValue()
-        if (!text || sent.has(text)) continue
-        sent.add(text)
-        await apply(to, text)
-      }
-      await a.waitForTimeout(500)
-    }
-    for (const page of [a, b]) {
-      await expect(page.getByTestId('room-status')).toHaveText('Connected peers: 1', {
-        timeout: 30_000
-      })
-    }
+    await expect
+      .poll(
+        async () => {
+          for (const [from, to] of [
+            [b, a],
+            [a, b]
+          ]) {
+            const reply = from.getByTestId('manual-reply')
+            if ((await reply.count()) === 0) continue
+            const text = await reply.inputValue()
+            if (!text || sent.has(text)) continue
+            sent.add(text)
+            await apply(to, text)
+          }
+          const states = await Promise.all(
+            [a, b].map((p) => p.getByTestId('room-status').textContent())
+          )
+          return states.every((t) => t === 'Connected peers: 1')
+        },
+        { timeout: 40_000 }
+      )
+      .toBe(true)
     // The panel folds away once connected and can be reopened to add someone else.
     await expect(a.getByTestId('manual-state')).toHaveText('Add another person')
     await expect(a.getByTestId('manual-contact')).toBeHidden()
