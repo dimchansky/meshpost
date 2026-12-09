@@ -419,10 +419,11 @@ test('playground auto-generates password, shares display names via profile chann
   try {
     const alice = await first.newPage()
     await alice.goto(origin + '/')
-    // Fresh room on localhost pre-fills a strong password masked by default, with eye toggle.
+    // Fresh room on localhost pre-fills a 128-bit (22-char base64url) password masked by default, with eye toggle.
     await expect(alice.locator('#password')).toHaveAttribute('type', 'password')
     const generatedPass = await alice.locator('#password').inputValue()
-    expect(generatedPass.length).toBeGreaterThanOrEqual(12)
+    expect(generatedPass).toMatch(/^[A-Za-z0-9_-]{22}$/)
+    await expect(alice.locator('#privateTopic')).toBeChecked()
     await alice.locator('#togglePassword').click()
     await expect(alice.locator('#password')).toHaveAttribute('type', 'text')
     await alice.locator('#togglePassword').click()
@@ -1035,7 +1036,8 @@ test('mqttSignaling deduplicates across multiple live brokers, splits unicast to
           window.received = []
           window.lifecycle = []
           const room = (window.room = Meshpost.joinRoom(roomName, {
-            signaling: Meshpost.mqttSignaling({ urls, password }),
+            ...(password !== undefined ? { password } : {}),
+            signaling: Meshpost.mqttSignaling({ urls }),
             rtcConfig: { iceServers: [] },
             turnConfig: [{ urls: 'stun:192.0.2.1:3478' }],
             iceGatheringTimeoutMs: 500
@@ -1724,7 +1726,9 @@ test('ListenOptions ({ once, signal }) on Room and Channel subscriptions', async
 test('room.onError reports room-full, ice-failed, decrypt-failed, and signaling-error with deduplication', async ({
   context
 }) => {
-  // 1. room-full deduplication & re-emission after peer leaves and re-enters roster
+  // 1. A full PENDING quota is not room-full: p1 only holds the single pending slot (it never
+  //    connects), so p2 waits for a slot instead of being told the room is full. (room-full with
+  //    real links and its dedupe are covered by the maxPeers test and tests/unit/room-admission.)
   const page = await context.newPage()
   await page.goto(origin)
   await page.addScriptTag({ content: library })
@@ -1744,16 +1748,13 @@ test('room.onError reports room-full, ice-failed, decrypt-failed, and signaling-
     const p1 = '00000000-0000-4000-8000-000000000001'
     const p2 = '00000000-0000-4000-8000-000000000002'
     rosterFn([p1, p2])
-    rosterFn([p1, p2]) // duplicate roster should not spam room-full
+    rosterFn([p1, p2])
     rosterFn([p1]) // p2 leaves roster
-    rosterFn([p1, p2]) // p2 re-enters -> emits once more
+    rosterFn([p1, p2]) // p2 re-enters
     room.leave()
     return errors
   })
-  expect(roomFullResult.map((e) => [e.code, e.peerId])).toEqual([
-    ['room-full', '00000000-0000-4000-8000-000000000002'],
-    ['room-full', '00000000-0000-4000-8000-000000000002']
-  ])
+  expect(roomFullResult.map((e) => [e.code, e.peerId])).toEqual([])
 
   // 2. ice-failed emitted once on handshakeTimeoutMs expiry (not spammed across retries)
   const iceFailedResult = await page.evaluate(async () => {
@@ -1798,7 +1799,7 @@ test('room.onError reports room-full, ice-failed, decrypt-failed, and signaling-
         appId: 'err-app',
         password: 'correct-password',
         rtcConfig: { iceServers: [] },
-        signaling: Meshpost.mqttSignaling({ urls: [url] })
+        signaling: Meshpost.mqttSignaling({ urls: [url], privateTopic: false })
       })
       window.room.onError((e) => window.errors.push(e))
     }, broker.url)
@@ -1810,7 +1811,7 @@ test('room.onError reports room-full, ice-failed, decrypt-failed, and signaling-
         appId: 'err-app',
         password: 'wrong-password',
         rtcConfig: { iceServers: [] },
-        signaling: Meshpost.mqttSignaling({ urls: [url] })
+        signaling: Meshpost.mqttSignaling({ urls: [url], privateTopic: false })
       })
     }, broker.url)
 
@@ -3168,7 +3169,7 @@ test('v0.3 withLocalTabs and fetchTurnCredentials: offline local-tab connect, pr
   ])
 })
 
-test('v0.3 createVoice: late-mount hydration, 4-stream cap, coalesced getUserMedia, micEpoch stopMic race, 6-path audioSession restore, and room.leave auto-close', async ({
+test('v0.3 createVoice: late-mount hydration, 4-stream cap, coalesced getUserMedia, stopMic cancellation race, 6-path audioSession restore, and room.leave auto-close', async ({
   context
 }) => {
   const [a, b] = await Promise.all([
@@ -3187,7 +3188,7 @@ test('v0.3 createVoice: late-mount hydration, 4-stream cap, coalesced getUserMed
       const dest = ctx.createMediaStreamDestination()
       osc.connect(dest)
       window.__streams.push(dest.stream)
-      room.addStream(dest.stream)
+      room.addStream(dest.stream, { tag: 'voice' })
     }
   })
 
@@ -3209,7 +3210,7 @@ test('v0.3 createVoice: late-mount hydration, 4-stream cap, coalesced getUserMed
   const aId = await self(a)
   expect(await b.evaluate(() => window.__voice.remotePeers)).toEqual([aId])
 
-  // 2. Coalesced toggleMic/startMic, micEpoch cancellation on stopMic(), and 6-path navigator.audioSession save/restore
+  // 2. Coalesced toggleMic/startMic, getUserMedia cancellation on stopMic(), and 6-path navigator.audioSession save/restore
   const micAudit = await b.evaluate(async () => {
     const voice = window.__voice
     const fakeSession = { type: 'playback' }
@@ -3569,18 +3570,18 @@ test('Step 1: wsSignaling E2E encryption, clock-skew diagnostics (MQTT & WS), pr
     }, wsUrl)
     expect(syncErrors).toEqual([
       'TypeError:privateTopic requires a room password',
-      'Error:privateTopic requires encrypt: true',
+      'TypeError:encrypt option was removed; password-protected rooms always require encryption',
       'TypeError:privateTopic requires a room password'
     ])
 
-    // 2. wsSignaling with password encrypts SDP/ICE into opaque `box` & detects wrong password ('decrypt-failed') + anti-downgrade
+    // 2. wsSignaling with password (explicit privateTopic: false) encrypts SDP/ICE into opaque `box` & detects wrong password ('decrypt-failed') + anti-downgrade
     await pA.evaluate((url) => {
       window.errors = []
       window.room = Meshpost.joinRoom('ws-e2e-room', {
         appId: 'e2e-app',
         password: 'correct-ws-password',
         rtcConfig: { iceServers: [] },
-        signaling: Meshpost.wsSignaling(url)
+        signaling: Meshpost.wsSignaling(url, { privateTopic: false })
       })
       window.room.onError((e) => window.errors.push(e))
     }, wsUrl)
@@ -3592,7 +3593,7 @@ test('Step 1: wsSignaling E2E encryption, clock-skew diagnostics (MQTT & WS), pr
         appId: 'e2e-app',
         password: 'wrong-ws-password',
         rtcConfig: { iceServers: [] },
-        signaling: Meshpost.wsSignaling(url)
+        signaling: Meshpost.wsSignaling(url, { privateTopic: false })
       })
       window.room.onError((e) => window.errors.push(e))
     }, wsUrl)
@@ -3611,7 +3612,7 @@ test('Step 1: wsSignaling E2E encryption, clock-skew diagnostics (MQTT & WS), pr
         appId: 'e2e-app',
         password: 'correct-ws-password',
         rtcConfig: { iceServers: [] },
-        signaling: Meshpost.wsSignaling(url)
+        signaling: Meshpost.wsSignaling(url, { privateTopic: false })
       })
     }, wsUrl)
 
@@ -3765,8 +3766,13 @@ test('Step 1: wsSignaling E2E encryption, clock-skew diagnostics (MQTT & WS), pr
       await u1.locator('#name').fill('priv-demo-room')
       await u1.locator('#password').fill('top-secret-pass')
       await u1.locator('#advancedSummary').click()
-      await u1.locator('#privateTopic').check()
+      await expect(u1.locator('#privateTopic')).toBeChecked()
+      // Default privateTopic: true does NOT mark Advanced as configured; opting out (unchecking) does
+      await expect(u1.locator('#advancedSummary')).not.toContainText('configured')
+      await u1.locator('#privateTopic').uncheck()
       await expect(u1.locator('#advancedSummary')).toContainText('configured')
+      await u1.locator('#privateTopic').check()
+      await expect(u1.locator('#advancedSummary')).not.toContainText('configured')
       await u1.locator('#joinBtn').click()
 
       await expect(u1.locator('#lockBadge')).toHaveText('E2E · Private')
@@ -3775,7 +3781,7 @@ test('Step 1: wsSignaling E2E encryption, clock-skew diagnostics (MQTT & WS), pr
 
       await u2.goto(inviteHref)
       await expect(u2.locator('#privateTopic')).toBeChecked()
-      await expect(u2.locator('#advancedSummary')).toContainText('configured')
+      await expect(u2.locator('#advancedSummary')).not.toContainText('configured')
       await u2.locator('#joinBtn').click()
 
       await expect(u2.locator('#lockBadge')).toHaveText('E2E · Private')
@@ -4540,7 +4546,7 @@ test('Step 4: BIP-340 Schnorr vectors, nostrSignaling (E2E crypto, clock-skew, p
         appId: 'nostr-app',
         password: 'nostr-password',
         rtcConfig: { iceServers: [] },
-        signaling: Meshpost.nostrSignaling({ urls: [url] })
+        signaling: Meshpost.nostrSignaling({ urls: [url], privateTopic: false })
       })
       window.room.onError((e) => window.errors.push(e))
       window.room.onPacket((from, bytes) => window.received.push([from, [...bytes]]))
@@ -4553,7 +4559,7 @@ test('Step 4: BIP-340 Schnorr vectors, nostrSignaling (E2E crypto, clock-skew, p
         appId: 'nostr-app',
         password: 'wrong-password',
         rtcConfig: { iceServers: [] },
-        signaling: Meshpost.nostrSignaling({ urls: [url] })
+        signaling: Meshpost.nostrSignaling({ urls: [url], privateTopic: false })
       })
     }, relay.url)
     await expect
@@ -4572,7 +4578,7 @@ test('Step 4: BIP-340 Schnorr vectors, nostrSignaling (E2E crypto, clock-skew, p
         appId: 'nostr-app',
         password: 'nostr-password',
         rtcConfig: { iceServers: [] },
-        signaling: Meshpost.nostrSignaling({ urls: [url] })
+        signaling: Meshpost.nostrSignaling({ urls: [url], privateTopic: false })
       })
     }, relay.url)
     await expect
@@ -4590,7 +4596,7 @@ test('Step 4: BIP-340 Schnorr vectors, nostrSignaling (E2E crypto, clock-skew, p
         appId: 'nostr-app',
         password: 'nostr-password',
         rtcConfig: { iceServers: [] },
-        signaling: Meshpost.nostrSignaling({ urls: [url] })
+        signaling: Meshpost.nostrSignaling({ urls: [url], privateTopic: false })
       })
     }, relay.url)
     await expect.poll(() => pA.evaluate(() => window.room.peers.length)).toBe(1)
@@ -6031,7 +6037,8 @@ test('publicSignaling multi-wsUrls + subpath import + validation and combineSign
               wsUrls: [lWs],
               mqtt: [mUrl],
               nostr: [nUrl],
-              localTabs: false
+              localTabs: false,
+              privateTopic: false
             })
           })
           window.roomBadA.onError((e) => {
@@ -6050,7 +6057,8 @@ test('publicSignaling multi-wsUrls + subpath import + validation and combineSign
               wsUrls: [lWs],
               mqtt: [mUrl],
               nostr: [nUrl],
-              localTabs: false
+              localTabs: false,
+              privateTopic: false
             })
           })
           window.roomBadB.onError((e) => {
@@ -6176,12 +6184,16 @@ test('v0.4.2 Step 1: voice switchDevice clears error, preserves ideal vs exact c
       vIdeal.stopMic()
 
       // 2. Peer volumes reflected immutably & sparsely in VoiceSnapshot and voice.peerVolumes
+      // onChange is delivered asynchronously (coalesced after the change commits).
+      const settleOnChange = () => new Promise((r) => setTimeout(r, 0))
       vIdeal.setPeerVolume('peer-a', 0.4)
+      await settleOnChange()
       const snapAfterVol = idealSnapshots[idealSnapshots.length - 1]
       const volFrozen = Object.isFrozen(snapAfterVol.peerVolumes)
       const volVal = snapAfterVol.peerVolumes['peer-a']
       const getterVal = vIdeal.peerVolumes['peer-a']
       vIdeal.setPeerVolume('peer-a', 1)
+      await settleOnChange()
       const snapAfterReset = idealSnapshots[idealSnapshots.length - 1]
 
       // 3. switchDevice() from 'error' resets micStatus -> 'off' and micError -> null
@@ -6193,7 +6205,7 @@ test('v0.4.2 Step 1: voice switchDevice clears error, preserves ideal vs exact c
       const errAfterSwitch = vIdeal.micError
       const devAfterSwitch = vIdeal.deviceId
 
-      // 4. Acquiring system default -> stopMic -> startMic must keep { ideal }, NOT { exact }
+      // 4. Acquiring system default -> stopMic -> startMic must never escalate to { exact }
       await vIdeal.startMic()
       vIdeal.stopMic()
       await vIdeal.startMic()
@@ -6229,10 +6241,10 @@ test('v0.4.2 Step 1: voice switchDevice clears error, preserves ideal vs exact c
     { ideal: 'usb-ideal' }, // 1. initial ideal preserved
     { exact: 'broken-mic' }, // 3. explicit switchDevice before failed startMic
     null, // 4a. system default after switchDevice(null)
-    { ideal: 'sys-default-1' }, // 4b. stopMic -> startMic preserves ideal (not exact!)
+    null, // 4b. stopMic -> startMic keeps requesting the system default (never exact!)
     { exact: 'usb-2' }, // 5a. explicit live switchDevice('usb-2') uses exact
     null, // 5b. live switchDevice(null) uses system default
-    { ideal: 'sys-default-1' } // 5c. subsequent stopMic -> startMic stays ideal!
+    null // 5c. subsequent stopMic -> startMic stays system default (never exact!)
   ])
   expect(res.volFrozen).toBe(true)
   expect(res.volVal).toBe(0.4)
@@ -7385,22 +7397,76 @@ test('v0.6.0 examples: minimal-chat.html zero-build importmap E2E and headless-b
   })
 
   const room = `minimal-e2e-${Date.now()}`
-  const chatUrl = `${origin}/minimal-chat.html?room=${encodeURIComponent(room)}&pass=test-secret`
-  const [tabA, tabB] = await Promise.all([context.newPage(), context.newPage()])
-  await Promise.all([tabA.goto(chatUrl), tabB.goto(chatUrl)])
+  const secret = 'AbCdEfGhIjKlMnOpQrStUA'
+
+  // 2a. Query string ?pass= must be rejected fail-closed (never silently accepted)
+  const badQueryTab = await context.newPage()
+  await badQueryTab.goto(`${origin}/minimal-chat.html?room=${encodeURIComponent(room)}&pass=leak`)
+  await expect(badQueryTab.locator('#error')).toContainText('URL query')
+  await expect(badQueryTab.locator('#chatSection')).toBeHidden()
+  await badQueryTab.close()
+
+  // 2b. Malformed, contradictory, incomplete, and whitespace invites must all fail closed
+  for (const [hash, expectedText] of [
+    [`room=${encodeURIComponent(room)}&secret=%20%20`, 'empty or whitespace-only'],
+    [`room=${encodeURIComponent(room)}&secret=${secret}&open=1`, 'contradictory'],
+    [`room=${encodeURIComponent(room)}`, 'Incomplete invite'],
+    [`room=${encodeURIComponent(room)}&open=0`, 'must be "1"'],
+    ['broken=1', 'missing or invalid #room']
+  ]) {
+    const badTab = await context.newPage()
+    await badTab.goto(`${origin}/minimal-chat.html#${hash}`)
+    await expect(badTab.locator('#error')).toContainText(expectedText)
+    await expect(badTab.locator('#chatSection')).toBeHidden()
+    await badTab.close()
+  }
+
+  // 2c. Without crypto.subtle, default Join protected room must NOT silently downgrade to an open room
+  const noCryptoTab = await context.newPage()
+  await noCryptoTab.addInitScript(() => {
+    Object.defineProperty(globalThis.crypto, 'subtle', { value: undefined, configurable: true })
+  })
+  await noCryptoTab.goto(`${origin}/minimal-chat.html`)
+  await expect(noCryptoTab.locator('#secretInput')).not.toHaveValue('')
+  await noCryptoTab.locator('#joinBtn').click()
+  await expect(noCryptoTab.locator('#error')).toContainText('crypto.subtle')
+  await expect(noCryptoTab.locator('#chatSection')).toBeHidden()
+  // Explicit Join open room button succeeds consciously with accurate label
+  await noCryptoTab.locator('#joinOpenBtn').click()
+  await expect(noCryptoTab.locator('#chatSection')).toBeVisible()
+  await expect(noCryptoTab.locator('#title')).toContainText(
+    'Open room — no shared-secret authentication'
+  )
+  await noCryptoTab.close()
+
+  // 2d. Protected #room=...&secret=... connects two tabs, clears URL fragment via replaceState, and isolates wrong secret
+  const chatUrl = `${origin}/minimal-chat.html#room=${encodeURIComponent(room)}&secret=${secret}`
+  const wrongUrl = `${origin}/minimal-chat.html#room=${encodeURIComponent(room)}&secret=WrongSecret1234567890A`
+  const [tabA, tabB, tabWrong] = await Promise.all([
+    context.newPage(),
+    context.newPage(),
+    context.newPage()
+  ])
+  await Promise.all([tabA.goto(chatUrl), tabB.goto(chatUrl), tabWrong.goto(wrongUrl)])
+
+  // URL fragment must be cleared from address bar after joining
+  expect(await tabA.evaluate(() => location.hash)).toBe('')
+  expect(await tabB.evaluate(() => location.hash)).toBe('')
 
   await expect(tabA.locator('#status')).toContainText('Peers: 1')
   await expect(tabB.locator('#status')).toContainText('Peers: 1')
 
   await tabA.locator('#input').fill('hello from tab A')
-  await tabA.locator('button[type="submit"]').click()
+  await tabA.locator('#form button[type="submit"]').click()
   await expect(tabB.locator('#log')).toContainText('hello from tab A')
+  await expect(tabWrong.locator('#log')).not.toContainText('hello from tab A')
+  await expect(tabWrong.locator('#status')).toContainText('Peers: 0')
 
   await tabB.locator('#input').fill('reply from tab B')
-  await tabB.locator('button[type="submit"]').click()
+  await tabB.locator('#form button[type="submit"]').click()
   await expect(tabA.locator('#log')).toContainText('reply from tab B')
 
-  await Promise.all([tabA.close(), tabB.close()])
+  await Promise.all([tabA.close(), tabB.close(), tabWrong.close()])
   await context.unrouteAll({ behavior: 'ignoreErrors' })
 
   // 3. Verify examples/headless-bot.mjs parses cleanly as Node ESM

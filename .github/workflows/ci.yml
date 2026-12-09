@@ -14,7 +14,8 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  test:
+  test-chromium:
+    name: Test (Chromium full)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -29,3 +30,104 @@ jobs:
       - run: npm run check:pkg
       - run: npx playwright install --with-deps chromium
       - run: npm test
+
+  test-firefox:
+    name: Test (Firefox security & manual)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run demo
+      - run: npx playwright install --with-deps firefox
+      - name: Start virtual PulseAudio sink for headless Firefox WebAudio
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends pulseaudio pulseaudio-utils
+          pulseaudio --start --exit-idle-time=-1
+          pactl load-module module-null-sink sink_name=meshpost_null || true
+      - run: npx playwright test tests/security-e2e.spec.mjs tests/manual.spec.mjs --browser=firefox
+
+  test-webkit:
+    name: Test (WebKit security & manual)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run demo
+      - run: npx playwright install --with-deps webkit
+      - run: npx playwright test tests/security-e2e.spec.mjs tests/manual.spec.mjs --browser=webkit
+
+  test-turn-coturn:
+    name: Test (Real coturn TURN E2E)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install and start local coturn relay
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y coturn
+          sudo systemctl stop coturn || true
+          HOST_IP="$(hostname -I | awk '{print $1}')"
+          test -n "$HOST_IP"
+          echo "HOST_IP=$HOST_IP" >> "$GITHUB_ENV"
+          turnserver \
+            -c /dev/null \
+            --listening-ip="$HOST_IP" \
+            --relay-ip="$HOST_IP" \
+            --external-ip="$HOST_IP" \
+            --listening-port=3479 \
+            --min-port=49152 \
+            --max-port=49200 \
+            --no-tls \
+            --no-dtls \
+            --lt-cred-mech \
+            --use-auth-secret \
+            --static-auth-secret=ci-turn-secret-meshpost \
+            --realm=meshpost.test \
+            --allow-loopback-peers \
+            --no-cli \
+            --no-stdout-log \
+            --log-file=/tmp/coturn.log \
+            --daemon
+          sleep 1
+          ss -ulnp | grep 3479
+      - run: npm ci
+      - run: npm run demo
+      - run: npx playwright install --with-deps chromium
+      - name: Run real TURN relay E2E security test
+        env:
+          MESHPOST_REQUIRE_TURN: '1'
+          MESHPOST_TURN_URL: turn:${{ env.HOST_IP }}:3479?transport=udp
+          MESHPOST_TURN_SECRET: ci-turn-secret-meshpost
+        run: npx playwright test
+
+  test-headless-werift:
+    name: Test (Headless werift@0.29.3)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npx playwright install --with-deps chromium
+      - name: Run pinned werift@0.29.3 RFC 8122, MITM, and official headless-bot E2E suite
+        env:
+          WERIFT_VERSION: '0.29.3'
+        run: node scripts/test-werift.mjs --with-browser --require-rfc8122

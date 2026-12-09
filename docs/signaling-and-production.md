@@ -22,16 +22,17 @@ Meshpost separates **signaling** (peer discovery + WebRTC SDP/ICE exchange) from
 `publicSignaling()` runs zero or more opportunistic WebSocket relays (`wsUrls`), public MQTT brokers (`mqtt`), and port-443 Nostr relays (`nostr`) in parallel inside a single redundant pool, wrapped in `withLocalTabs()` by default (`localTabs: true`).
 
 ```ts
-import { joinRoom } from '@dimchansky/meshpost/room'
+import { generateRoomSecret, joinRoom } from '@dimchansky/meshpost/room'
 import { publicSignaling } from '@dimchansky/meshpost/public'
 
+const roomSecret = generateRoomSecret() // 128-bit random secret shared out-of-band
+
 const room = joinRoom('match-42', {
-  password: 'shared-secret-passphrase',
+  password: roomSecret,
   signaling: publicSignaling({
     // Optional: 1..8 fast-path WS relays; rejected/unreachable URLs close silently with zero reconnect storm
     wsUrls: ['wss://meshpost-ws-relay.example.workers.dev/ws'],
-    // Hide room topic/tag correlation on shared relays (requires room password)
-    privateTopic: true,
+    // privateTopic defaults to true when password is set; set false explicitly if you want 'decrypt-failed' on wrong password
     // Observe individual transport health ('ws' | 'mqtt' | 'nostr' | 'tabs')
     onTransportChange(event) {
       // event: { transport, url?, state, reason? }
@@ -43,8 +44,8 @@ const room = joinRoom('match-42', {
 
 ### Understanding `onTransportChange` and `reason`
 
-- `publicSignaling()` suppresses per-transport `'signaling-error'` as long as any sibling transport is `'online'` or `'connecting'` (for example, corporate Wi-Fi blocking MQTT ports while port-443 Nostr or `wsUrls` connects).
-- Per the **WHATWG WebSocket specification**, browsers intentionally hide HTTP upgrade status codes (such as `403` origin rejections) and TLS handshake details behind opaque close code `1006`. Client-side handshake timeouts (`'WebSocket signaling handshake timed out'`) and non-`1006` numeric close codes (such as `1013` try-again-later) are surfaced in `event.reason`.
+- `publicSignaling()` suppresses per-transport `'signaling-error'` as long as any network transport (`wsUrls`, MQTT, Nostr) is `'online'` or `'connecting'` (for example, corporate Wi-Fi blocking MQTT ports while port-443 Nostr or `wsUrls` connects); the local `'tabs'` transport does not count.
+- Per the **WHATWG WebSocket specification**, browsers intentionally hide HTTP upgrade status codes (such as `403` origin rejections) and TLS handshake details behind opaque close code `1006`. Client-side handshake timeouts (`'WebSocket signaling handshake timed out'`) and close codes other than `1000`, `1005` and `1006` (such as `1013` try-again-later) are surfaced in `event.reason`. Opportunistic `wsUrls` relays report this with state `'closed'` (they do not reconnect).
 
 ---
 
@@ -78,22 +79,23 @@ const signaling = withLocalTabs(combineSignaling(observedWs, observedNostr))
 - `withLocalTabs(primary)` keeps `room.signalingState` tied to `primary` (so losing Wi-Fi still reports `'offline'`), while `canReach(peerId)` still lets same-browser tabs connect immediately.
 - `combineSignaling(...adapters)` merges rosters, routes signals to every reachable child advertising a peer, deduplicates Trickle ICE candidates across children, and throttles cross-transport `'decrypt-failed'` / `'clock-skew'` errors.
 
-### Password encryption & `privateTopic`
+### Password authentication, signaling encryption & `privateTopic`
 
-When `joinRoom(name, { password })` is set:
+When `joinRoom(name, { password })` is set (requires `crypto.subtle`):
 
-- `mqttSignaling()`, `nostrSignaling()`, and `wsSignaling()` (unless `encrypt: false` for plain HTTP LAN testing) derive keys via `PBKDF2-HMAC-SHA256` (`100,000` iterations) + `HKDF-SHA256` and end-to-end encrypt every signaling envelope with `AES-256-GCM`, bound with transport/room/recipient AAD and `±60 s` replay protection.
-- By default (`privateTopic: false`), a peer entering the wrong password still lands on the same hashed room topic and receives an immediate `'decrypt-failed'` event via `room.onError()`.
-- With `privateTopic: true`, the MQTT topic, Nostr `#t` tag, and WS room key are derived cryptographically from `password`, hiding room activity on shared relays (wrong passwords silently land in an empty room instead of emitting `'decrypt-failed'`).
+- Meshpost derives a single per-room `RoomCrypto` context via `PBKDF2-HMAC-SHA256` (`100,000` iterations) + `HKDF-SHA256` and enforces **mandatory mutual `PeerLink` challenge-response authentication** (`HMAC-SHA256` over DTLS fingerprints + fresh 128-bit nonces) before any `hello`, application packet, or `MediaStream` track is sent (0-RTT media is disabled in password-protected rooms).
+- All five built-in signaling adapters (`wsSignaling`, `mqttSignaling`, `nostrSignaling`, `tabSignaling`, and `manualSignaling`) encrypt envelopes end-to-end with independent HKDF-derived `AES-256-GCM` keys, transport/room AAD (plus the recipient for `ws`, `mqtt`, `nostr` and directed `tabs` messages; `manual` seals the recipient inside the envelope), replay protection (`±60 s` for live adapters, `15 min` for `manualSignaling` v2), and anti-downgrade plaintext rejection.
+- **`privateTopic` defaults to `true`** whenever `password` is set: MQTT topics, Nostr `#t` tags, WS `?room=` keys, and `BroadcastChannel` names are derived cryptographically from `password` so shared relays cannot compute the topic from `(appId, room)` alone (making direct topic-name discovery infeasible, though not preventing IP, timing, or cross-transport peer UUID metadata correlation; see [SECURITY.md](../SECURITY.md)). Pass `privateTopic: false` explicitly if you want peers entering a wrong password to land on the same hashed topic and receive `'decrypt-failed'` via `room.onError()`.
+- **Password strength:** Because `PBKDF2-HMAC-SHA256` (`100,000` iterations) is subject to offline brute-force if an adversary captures a public relay message, prefer **cryptographically random 128-bit room secrets** via `generateRoomSecret()` (16 random bytes encoded as 22 base64url characters, as generated by default in the Playground) rather than short human passwords. See [SECURITY.md](../SECURITY.md) for full threat model and forward-secrecy notes.
 
 ---
 
 ## 4. Offline manual exchange (`manualSignaling`)
 
-For zero-network environments, `manualSignaling(onOutgoing)` produces JSON envelopes that two users exchange over any trusted text/QR channel:
+For zero-network environments, `manualSignaling(onOutgoing)` produces JSON envelopes that two users exchange over any text/QR channel. When `password` is set, cards are encrypted with `AES-256-GCM` (`v: 2`, `15 min` freshness window, anti-downgrade rejecting `v: 1`), and `PeerLink` also authenticates the WebRTC link:
 
 ```ts
-import { joinRoom } from '@dimchansky/meshpost/room'
+import { generateRoomSecret, joinRoom } from '@dimchansky/meshpost/room'
 import { manualSignaling } from '@dimchansky/meshpost/manual'
 
 const manual = manualSignaling((toPeerId, replyJson) => {
@@ -101,13 +103,19 @@ const manual = manualSignaling((toPeerId, replyJson) => {
 })
 
 const room = joinRoom('offline-room', {
-  password: 'optional-passphrase',
+  password: roomSecret, // e.g. generated once via generateRoomSecret() and shared out-of-band
   signaling: manual.signaling
 })
 
-// 1. Peer A copies manual.contact() and sends it to Peer B.
-// 2. Peer B calls manual.accept(peerAContact), triggering onOutgoing with an offer/reply JSON.
-// 3. Peer A calls manual.accept(peerBReply), completing the WebRTC handshake.
+// 1. Peer A generates a fresh contact card and sends it to Peer B (within 15 min for protected rooms):
+const myCard = await manual.contact()
+// 2. Peer B calls await manual.accept(peerAContact).
+//    - If Peer B is the deterministic offerer (peerB.id < peerA.id), onOutgoing fires with an SDP offer
+//      (1 round-trip after the contact card: B -> A offer, A -> B answer).
+//    - If Peer A is the offerer (peerA.id < peerB.id), onOutgoing fires with a `need` request first
+//      (B -> A need, A -> B offer, B -> A answer).
+// 3. Each side pastes the other's latest outgoing JSON into await manual.accept(...) until connected.
+//    If more than 15 minutes pass before a protected contact card is accepted, call await manual.contact() again.
 ```
 
 ---
@@ -122,12 +130,12 @@ import { fetchTurnCredentials } from '@dimchansky/meshpost/turn'
 import { publicSignaling } from '@dimchansky/meshpost/public'
 
 const turnConfig = await fetchTurnCredentials('https://turn.example.workers.dev', {
-  accessKey: 'shared-access-key',
+  accessKey: turnAccessKey, // TURN broker ACCESS_KEY (distinct from room password)
   timeoutMs: 5_000
 })
 
 const room = joinRoom('team-call', {
-  password: 'secret',
+  password: roomSecret, // 128-bit room secret from generateRoomSecret()
   turnConfig, // appended to defaultIceServers (or rtcConfig.iceServers)
   signaling: publicSignaling()
 })
@@ -215,6 +223,12 @@ export function sseSignaling(baseUrl = ''): Signaling {
 
 Use `withLoopbackFallback(signal)` on incoming SDP/ICE signals when peers may be co-located on the same machine behind `.local` mDNS candidates. Never transmit the augmented signal back over the wire.
 
+> **Security note for custom adapters:** Keep the three encryption layers and trust boundary distinct:
+>
+> - **Transport TLS (`wss://` / `https://`)** protects signaling in transit from network observers between client and server, **not** from the signaling server itself.
+> - **Application-layer E2E signaling encryption** (used by all five built-in adapters) hides SDP/ICE from an untrusted signaling server.
+> - **WebRTC DTLS / DTLS-SRTP + mandatory `PeerLink` auth:** Even if a custom signaling adapter sends plaintext SDP/ICE over an untrusted server, setting `password` on `joinRoom()` still enforces mandatory `PeerLink` mutual authentication over DTLS before any application data, reclaim token, or media track is transmitted. Note that a custom `Signaling` adapter executes inside your application's trusted code boundary and receives `Discovery` (including `password`), so this defends against an accidentally unencrypted custom transport or an untrusted remote relay, **not** against intentionally malicious local adapter code.
+
 ---
 
 ## 7. Bundler-free browsers & headless runtimes
@@ -234,34 +248,65 @@ Every subpath is shipped as standard ESM with `"sideEffects": false`, so browser
   }
 </script>
 <script type="module">
-  import { joinRoom } from '@dimchansky/meshpost/room'
+  import { generateRoomSecret, joinRoom } from '@dimchansky/meshpost/room'
   import { publicSignaling } from '@dimchansky/meshpost/public'
   import { createCodecChannel, textCodec } from '@dimchansky/meshpost/channel'
 
-  const room = joinRoom('lobby', { password: 'secret', signaling: publicSignaling() })
+  // Read secret from URL #hash or generate a fresh 128-bit secret (never pass in ?query params)
+  const hash = new URLSearchParams(location.hash.slice(1))
+  const rawSecret = hash.get('secret')
+  if (rawSecret !== null && rawSecret.trim().length === 0) {
+    throw new Error('Invalid empty or whitespace-only #secret')
+  }
+  const secret = rawSecret ?? generateRoomSecret()
+
+  const room = joinRoom('lobby', { password: secret, signaling: publicSignaling() })
   const chat = createCodecChannel(room, 'chat', textCodec, { delivery: 'reliable' })
 </script>
 ```
 
 See the complete runnable file in [examples/minimal-chat.html](../examples/minimal-chat.html).
 
-### Headless Node.js 22+, Bun, and Deno
+### Headless Node.js 22 (and potentially compatible runtimes)
 
-Inject a userland `RTCPeerConnection` (such as `werift` or `@roamhq/wrtc`) — and optionally a custom `WebSocket` constructor — without mutating `globalThis`:
+Inject an RFC 8122-verified userland `RTCPeerConnection` — specifically pinned **`werift@0.29.3`** (installed with `--save-exact` so `package.json` keeps the exact version; experimentally verified on Node.js 22 in CI) — and optionally a custom `WebSocket` constructor, without mutating `globalThis`. werift advertises a `64 KiB` SCTP max-message-size, so a link with a werift peer caps in-band media renegotiation frames at `64 KiB` instead of `256 KiB`; application packets (`16 KiB`) are unaffected:
 
 ```ts
+// npm install @dimchansky/meshpost && npm install --save-exact werift@0.29.3
 import { RTCPeerConnection } from 'werift'
 import { joinRoom } from '@dimchansky/meshpost/room'
 import { wsSignaling } from '@dimchansky/meshpost/ws'
 
+// Fail closed: never pass a possibly-undefined env var when a protected room is expected.
+const roomSecret = process.env.MESHPOST_ROOM_SECRET
+if (!roomSecret || roomSecret.trim().length === 0) {
+  throw new Error(
+    'Set MESHPOST_ROOM_SECRET to a non-empty room secret (e.g. from generateRoomSecret())'
+  )
+}
+
 const room = joinRoom('game-1', {
-  password: 'secret',
+  password: roomSecret,
   RTCPeerConnection,
-  signaling: wsSignaling('wss://relay.example/ws') // Node 22+, Bun & Deno include global WebSocket
+  signaling: wsSignaling('wss://relay.example/ws') // Node.js 22+ includes global WebSocket
 })
 ```
 
-See the complete runnable bot with `createIdentity({ extractable: false })`, chat echo, and RPC `ping` in [examples/headless-bot.mjs](../examples/headless-bot.mjs).
+See the complete runnable bot with `--password-stdin` / `--password-file` / `--generate-secret` / `--open`, strict exact `werift@0.29.3` enforcement in protected mode (and automatic disabling of DTLS-bound `PeerIdentity` in `--open` mode when an unverified `werift` version is installed), finite bot-to-bot greeting exchange, chat echo, and RPC `ping` in [examples/headless-bot.mjs](../examples/headless-bot.mjs).
+
+> **Headless DTLS verification (RFC 8122) & runtime scope:** `PeerLink` authentication and DTLS-bound `PeerIdentity` verification bind their cryptographic proofs to the `a=fingerprint:` negotiated in SDP, relying on the WebRTC stack to verify the remote DTLS certificate against SDP in **both** DTLS client and server roles.
+>
+> - **Experimentally verified protected configurations (CI):** Browser engines tested in Linux CI (**Chromium**, **Firefox**, and **Playwright WebKit** — standalone macOS/iOS Safari is not run separately in Linux CI) for `PeerLink` DTLS-fingerprint binding E2E, and **Node.js 22** with pinned **`werift@0.29.3`** (`PASS` across 2 positive DTLS role controls and all 4 tampered offer/answer & client/server cases requiring exact structured `errorDetail === 'fingerprint-failure'` on the verifying peer, plus active MitM rejection in both `spoof-both` and `honest-fp` modes and official `headless-bot.mjs` E2E).
+> - **Potentially compatible runtimes:** Bun and Deno support standard ESM and Web Crypto and are potentially compatible when supplied with an RFC 8122-verified `RTCPeerConnection`, but are **not** tested in CI.
+> - **Confirmed defective vs. other unverified `werift` versions:** `werift@0.22.2` has an **experimentally confirmed RFC 8122 defect** (vulnerable to active MitM between two unpatched headless peers when signaling SDP can be modified). All other `werift` versions — including other older releases, prereleases such as `0.29.3-alpha.1`, and newer releases (`0.29.4+`, `0.29.4-rc.1`, etc.) — are **excluded from support without individual verification**.
+>
+> Reproduce the full `werift` security suite (strict 3-state `PASS` / `FAIL` / `INCONCLUSIVE` RFC 8122 probe, active MitM splicing test, and official `headless-bot.mjs` + Chromium E2E) with:
+>
+> ```sh
+> node scripts/test-werift.mjs --with-browser --require-rfc8122
+> ```
+>
+> Under `--require-rfc8122`, both `FAIL` and `INCONCLUSIVE` exit non-zero. Functional interoperability and verified RFC 8122 enforcement are distinct properties — always verify any other `werift` release (`WERIFT_VERSION=<ver>`) or third-party `RTCPeerConnection` stack before using it in protected rooms.
 
 ---
 
@@ -310,3 +355,4 @@ Because `room.onPeerLeave` invokes listeners in registration order, always regis
 - [Guide](./guide.md) — progressive walkthrough of rooms, channels, state, RPC, blobs, and identity
 - [API Reference](./api.md) — complete signatures and option defaults across all 17 subpaths
 - [Behavior & Security Spec](./behavior.md) — wire protocol, cryptographic details, limits, and edge cases
+- [Security Policy](../SECURITY.md) — threat model, guarantees, residual risks, and `v0.7` → `v0.8` migration notes

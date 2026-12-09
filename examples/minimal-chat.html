@@ -6,9 +6,17 @@
     <title>Meshpost — Minimal P2P Chat</title>
     <!--
       Zero-build browser example using <script type="importmap">.
-      Run `npm run demo:tabs` and open http://127.0.0.1:4173/minimal-chat.html in two tabs,
+      Run `npm run demo:tabs` and open http://127.0.0.1:4173/minimal-chat.html,
       or point these URLs at a CDN such as https://esm.sh/@dimchansky/meshpost/room.
-      Customize the room with ?room=my-room&pass=my-secret.
+
+      Security practices demonstrated:
+      - Generates a random 128-bit room secret with generateRoomSecret() for protected rooms.
+      - Separates protected-room join from explicit open-room join (never downgrades silently when
+        crypto.subtle is unavailable or the secret field is empty).
+      - Shares room invites exclusively via the URL fragment (#room=...&secret=...), never query
+        parameters (?pass=...), and clears the fragment via history.replaceState() after joining.
+      - Fails closed on contradictory (#secret + #open), incomplete (#room only), whitespace/empty
+        secrets, ?query secrets, or missing crypto.subtle.
     -->
     <script type="importmap">
       {
@@ -28,6 +36,23 @@
         margin: 24px auto;
         padding: 0 16px;
       }
+      #setup {
+        display: grid;
+        gap: 10px;
+        margin: 12px 0;
+        padding: 12px;
+        border: 1px solid #d0d7de;
+        border-radius: 8px;
+      }
+      #setup label {
+        display: grid;
+        gap: 4px;
+        font-size: 13px;
+      }
+      #error {
+        color: #b42318;
+        margin: 8px 0;
+      }
       #log {
         border: 1px solid #d0d7de;
         border-radius: 8px;
@@ -37,7 +62,7 @@
         overflow-y: auto;
         margin: 12px 0;
       }
-      form {
+      .row {
         display: flex;
         gap: 8px;
       }
@@ -45,31 +70,66 @@
         flex: 1;
         padding: 8px 10px;
       }
+      button {
+        padding: 8px 12px;
+        cursor: pointer;
+      }
     </style>
   </head>
   <body>
     <h1 id="title">Meshpost Minimal Chat</h1>
-    <p id="status">Connecting…</p>
-    <div id="log"></div>
-    <form id="form">
-      <input id="input" placeholder="Type a message…" autocomplete="off" />
-      <button type="submit">Send</button>
+    <p id="error" role="alert" hidden></p>
+
+    <form id="setup">
+      <label>
+        Room name
+        <input id="roomInput" pattern="[a-zA-Z0-9_-]{1,64}" required autocomplete="off" />
+      </label>
+      <label>
+        Room secret (128-bit random; required for protected rooms)
+        <input id="secretInput" autocomplete="off" />
+      </label>
+      <div class="row">
+        <button id="joinBtn" type="submit">Join protected room</button>
+        <button id="regenBtn" type="button">New 128-bit secret</button>
+        <button id="joinOpenBtn" type="button">Join open room (no auth)</button>
+      </div>
     </form>
 
+    <section id="chatSection" hidden>
+      <div class="row" style="align-items: center; justify-content: space-between">
+        <p id="status" style="margin: 0">Connecting…</p>
+        <button id="copyInvite" type="button">Copy invite link</button>
+      </div>
+      <div id="log"></div>
+      <form id="form" class="row">
+        <input id="input" placeholder="Type a message…" autocomplete="off" />
+        <button type="submit">Send</button>
+      </form>
+    </section>
+
     <script type="module">
-      import { joinRoom } from '@dimchansky/meshpost/room'
+      import { generateRoomSecret, joinRoom } from '@dimchansky/meshpost/room'
       import { publicSignaling } from '@dimchansky/meshpost/public'
       import { createCodecChannel, textCodec } from '@dimchansky/meshpost/channel'
 
-      const params = new URLSearchParams(location.search)
-      const roomName = (params.get('room') || '').trim() || 'meshpost-demo'
-      const password = (params.get('pass') ?? 'demo-password').trim()
-
+      const errorEl = document.getElementById('error')
+      const setupForm = document.getElementById('setup')
+      const roomInput = document.getElementById('roomInput')
+      const secretInput = document.getElementById('secretInput')
+      const regenBtn = document.getElementById('regenBtn')
+      const joinOpenBtn = document.getElementById('joinOpenBtn')
+      const chatSection = document.getElementById('chatSection')
       const statusEl = document.getElementById('status')
+      const copyInviteBtn = document.getElementById('copyInvite')
       const logEl = document.getElementById('log')
       const formEl = document.getElementById('form')
       const inputEl = document.getElementById('input')
-      document.getElementById('title').textContent = `Room: ${roomName}`
+
+      const showError = (msg) => {
+        errorEl.textContent = msg
+        errorEl.hidden = !msg
+      }
 
       const append = (author, text) => {
         const line = document.createElement('div')
@@ -78,36 +138,156 @@
         logEl.scrollTop = logEl.scrollHeight
       }
 
-      const room = joinRoom(roomName, {
-        ...(password ? { password } : {}),
-        signaling: publicSignaling()
-      })
-      const chat = createCodecChannel(room, 'chat', textCodec, { delivery: 'reliable' })
+      const hasWebCrypto = () => Boolean(globalThis.crypto?.subtle)
 
-      const updateStatus = () => {
-        statusEl.textContent = `You: ${room.id.slice(0, 6)} · Peers: ${room.peers.length} · Signaling: ${room.signalingState}`
+      let room = null
+      let chat = null
+      let currentInvite = ''
+
+      function startRoom(roomName, mode, secret) {
+        showError('')
+        if (!/^[a-zA-Z0-9_-]{1,64}$/.test(roomName)) {
+          showError('Room name must be 1–64 letters, numbers, "-" or "_".')
+          return
+        }
+        if (mode === 'protected') {
+          if (typeof secret !== 'string' || secret.trim().length === 0) {
+            showError(
+              'A non-empty room secret is required for a protected room. Use "Join open room (no auth)" to join an open room explicitly.'
+            )
+            return
+          }
+          if (!hasWebCrypto()) {
+            showError(
+              'Protected rooms require Web Crypto (crypto.subtle) in a secure context (HTTPS or localhost). Use "Join open room (no auth)" only if you intentionally want an unauthenticated open room.'
+            )
+            return
+          }
+        }
+
+        const isProtected = mode === 'protected'
+        const modeLabel = isProtected
+          ? 'Protected (E2E signaling + mutual auth)'
+          : 'Open room — no shared-secret authentication'
+        room = joinRoom(roomName, {
+          ...(isProtected ? { password: secret } : {}),
+          signaling: publicSignaling()
+        })
+        chat = createCodecChannel(room, 'chat', textCodec, { delivery: 'reliable' })
+
+        const inviteParams = new URLSearchParams({ room: roomName })
+        if (isProtected) inviteParams.set('secret', secret)
+        else inviteParams.set('open', '1')
+        currentInvite = `${location.origin}${location.pathname}#${inviteParams.toString()}`
+
+        // Clear the invite fragment from the address bar after joining so room secrets are not
+        // left in the URL bar (Copy invite link still works; reloading returns to the setup form
+        // intentionally, since this minimal example does not persist session config to storage).
+        if (location.hash) {
+          try {
+            history.replaceState(null, '', `${location.pathname}${location.search}`)
+          } catch {}
+        }
+
+        document.getElementById('title').textContent = `Room: ${roomName} · ${modeLabel}`
+        setupForm.hidden = true
+        chatSection.hidden = false
+
+        const updateStatus = () => {
+          statusEl.textContent = `You: ${room.id.slice(0, 6)} · Peers: ${room.peers.length} · Signaling: ${room.signalingState}`
+        }
+        room.onPeerJoin((id) => {
+          updateStatus()
+          append('system', `${id.slice(0, 6)} joined`)
+        })
+        room.onPeerLeave((id) => {
+          updateStatus()
+          append('system', `${id.slice(0, 6)} left`)
+        })
+        room.onSignalingChange(updateStatus)
+        room.onError((err) => append('error', `${err.code}: ${err.message}`))
+        chat.onMessage((from, text) => append(from.slice(0, 6), text))
+        updateStatus()
       }
-      room.onPeerJoin((id) => {
-        updateStatus()
-        append('system', `${id.slice(0, 6)} joined`)
-      })
-      room.onPeerLeave((id) => {
-        updateStatus()
-        append('system', `${id.slice(0, 6)} left`)
-      })
-      room.onSignalingChange(updateStatus)
-      room.onError((err) => append('error', `${err.code}: ${err.message}`))
-      chat.onMessage((from, text) => append(from.slice(0, 6), text))
-      updateStatus()
 
       formEl.addEventListener('submit', (event) => {
         event.preventDefault()
         const text = inputEl.value.trim()
-        if (!text) return
+        if (!text || !chat) return
         chat.send(text)
         append('you', text)
         inputEl.value = ''
       })
+
+      copyInviteBtn.addEventListener('click', async () => {
+        if (!currentInvite) return
+        try {
+          await navigator.clipboard.writeText(currentInvite)
+          copyInviteBtn.textContent = 'Copied!'
+          setTimeout(() => (copyInviteBtn.textContent = 'Copy invite link'), 1500)
+        } catch {
+          prompt('Copy this invite link:', currentInvite)
+        }
+      })
+
+      regenBtn.addEventListener('click', () => {
+        secretInput.value = generateRoomSecret()
+      })
+
+      setupForm.addEventListener('submit', (event) => {
+        event.preventDefault()
+        startRoom(roomInput.value.trim(), 'protected', secretInput.value)
+      })
+
+      joinOpenBtn.addEventListener('click', () => {
+        startRoom(roomInput.value.trim(), 'open', '')
+      })
+
+      // Reject secrets passed in query parameters (?pass= or ?secret=): never accept them silently.
+      const queryParams = new URLSearchParams(location.search)
+      const rawHash = location.hash.replace(/^#/, '')
+      const hashParams = new URLSearchParams(rawHash)
+
+      roomInput.value = `chat-${generateRoomSecret().slice(0, 6)}`
+      // Always pre-fill a 128-bit secret; missing crypto.subtle must never silently select an open room.
+      secretInput.value = generateRoomSecret()
+
+      if (queryParams.has('pass') || queryParams.has('secret')) {
+        showError(
+          'Refusing secret in URL query (?pass= / ?secret=). Share secrets only via the URL hash (#room=...&secret=...).'
+        )
+      } else if (rawHash.length > 0) {
+        const hashRoom = (hashParams.get('room') ?? '').trim()
+        const hasSecretKey = hashParams.has('secret')
+        const hashSecret = hashParams.get('secret') ?? ''
+        const hasOpenKey = hashParams.has('open')
+        const openValue = hashParams.get('open')
+        if (hashRoom) roomInput.value = hashRoom
+
+        if (!hashParams.has('room') || !/^[a-zA-Z0-9_-]{1,64}$/.test(hashRoom)) {
+          showError('Invalid invite: missing or invalid #room parameter.')
+        } else if (hasSecretKey && hasOpenKey) {
+          showError('Invalid invite: contradictory #secret and #open parameters.')
+        } else if (hasSecretKey) {
+          if (hashSecret.trim().length === 0) {
+            showError('Invalid invite: empty or whitespace-only #secret parameter.')
+          } else {
+            secretInput.value = hashSecret
+            startRoom(hashRoom, 'protected', hashSecret)
+          }
+        } else if (hasOpenKey) {
+          if (openValue !== '1') {
+            showError('Invalid invite: #open parameter must be "1".')
+          } else {
+            secretInput.value = ''
+            startRoom(hashRoom, 'open', '')
+          }
+        } else {
+          showError(
+            'Incomplete invite: include #secret=... for a protected room or #open=1 for an open room.'
+          )
+        }
+      }
 
       // Tab close and F5 reload cleanup (including ghost-session reclaim) are handled automatically by joinRoom().
     </script>

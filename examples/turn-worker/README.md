@@ -40,7 +40,7 @@ flowchart LR
 **Key takeaway:**
 
 - **Direct P2P first:** WebRTC always tries a direct peer-to-peer connection (LAN / STUN) first. When direct P2P works, **0 bytes** go through the TURN server.
-- **Encrypted fallback:** Only when firewalls or strict NATs block direct P2P does WebRTC fall back to the TURN relay. All data remains end-to-end encrypted by WebRTC DTLS — the TURN provider cannot read your messages or canvas strokes.
+- **Encrypted fallback:** Only when firewalls or strict NATs block direct P2P does WebRTC fall back to the TURN relay. All data remains end-to-end encrypted by WebRTC (SCTP over DTLS for data channels; SRTP with DTLS-SRTP keys for audio/video) — the TURN provider cannot read your messages, files, or audio/video streams.
 - **Worker stays out of the data path:** The Worker handles one tiny JSON request when you join a room, then does nothing during the session.
 
 ---
@@ -109,14 +109,21 @@ The Meshpost playground's **TURN broker URL** field expects an **HTTPS credentia
 
 ## Security model (how your TURN quota is protected)
 
-| Layer                      | Where it lives                                    | What it protects against                                                                                                   |
-| -------------------------- | ------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
-| **Provider API secret**    | Cloudflare Worker Secret only (`wrangler secret`) | Never sent to browsers or committed to Git. Even someone with your invite link cannot call Metered or Cloudflare directly. |
-| **`ALLOWED_ORIGINS`**      | `wrangler.jsonc` `vars`                           | Stops third-party websites from calling your Worker from users' browsers (fail-closed if unset).                           |
-| **`ACCESS_KEY`**           | Cloudflare Worker Secret + `Advanced` UI / `#c=`  | Stops unauthorized users from requesting TURN creds. Verified in constant time; rotate it to revoke old invite links.      |
-| **Short-lived TURN creds** | Returned in memory to `RTCPeerConnection`         | Credentials expire automatically (`TURN_TTL_SECONDS`, default `3600`s) and are never cached (`Cache-Control: no-store`).   |
-| **Compact `#c=` invites**  | URL fragment (`#...`), cleared after join         | Fragments are never sent to web servers or `Referer` headers, and `history.replaceState` clears them from the address bar. |
-| **WebRTC DTLS**            | Built into browsers                               | End-to-end encrypts all Meshpost traffic so the TURN relay only sees encrypted packets.                                    |
+Keep the **four distinct secrets** separate — they protect different boundaries and should never be reused across roles:
+
+1. **Room `password` (128-bit room secret):** Protects room access, encrypted signaling, and `PeerLink` DTLS-bound mutual authentication between participants. Never sent to the TURN broker or TURN relay.
+2. **`ACCESS_KEY` (Worker Bearer token):** Authorizes clients to request short-lived TURN credentials from this Worker (`POST /` with `Authorization: Bearer <ACCESS_KEY>`), verified in constant time. **Important:** When included in a `#c=` Playground invite link, anyone who receives that link retains the `ACCESS_KEY` and can request new TURN credentials **even after leaving the room**, until you rotate `ACCESS_KEY` via `npx wrangler secret put ACCESS_KEY`.
+3. **Provider secret (`METERED_API_KEY`, `CF_TURN_API_TOKEN`, or `COTURN_SECRET`):** Stored exclusively in Cloudflare Worker Secrets (and `turnserver.conf` for self-hosted `coturn`). Never sent to browsers or embedded in invite links.
+4. **Short-lived TURN credentials (`username` / `credential`):** Issued dynamically per join with bounded lifetime (`TURN_TTL_SECONDS`, default `3600` s) and `Cache-Control: no-store`.
+
+| Layer                       | Where it lives                                    | What it protects against & limits                                                                                                                                                                                                                                                                                                                                    |
+| --------------------------- | ------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Provider API secret**     | Cloudflare Worker Secret only (`wrangler secret`) | Never sent to browsers or committed to Git. Even someone with your invite link cannot call Metered or Cloudflare directly or mint arbitrary `coturn` credentials.                                                                                                                                                                                                    |
+| **`ALLOWED_ORIGINS`**       | `wrangler.jsonc` `vars`                           | Stops third-party websites from calling your Worker from users' browsers (fail-closed if unset). **Note:** CORS `Origin` is enforced by browsers only — non-browser scripts (`curl`, custom clients) can spoof `Origin`, so `ALLOWED_ORIGINS` is **not** authentication for non-browser callers; `ACCESS_KEY` (and optional WAF rate limiting) is what gates access. |
+| **`ACCESS_KEY`**            | Cloudflare Worker Secret + `Advanced` UI / `#c=`  | Stops unauthorized callers from requesting TURN creds. Verified in constant time; rotate it (`wrangler secret put ACCESS_KEY`) to revoke old `#c=` invite links.                                                                                                                                                                                                     |
+| **Short-lived TURN creds**  | Returned in memory to `RTCPeerConnection`         | Credentials expire automatically (`TURN_TTL_SECONDS`, default `3600`s) and are never cached (`Cache-Control: no-store`).                                                                                                                                                                                                                                             |
+| **Compact `#c=` invites**   | URL fragment (`#...`), cleared after join         | Fragments are never sent to web servers or `Referer` headers, and `history.replaceState` clears them from the address bar, though links can still leak via chat logs or clipboard.                                                                                                                                                                                   |
+| **WebRTC DTLS & DTLS-SRTP** | Built into browsers                               | End-to-end encrypts Meshpost data channels (SCTP over DTLS) and audio/video media (SRTP with DTLS-SRTP keys) so the TURN relay only sees encrypted packets (though it still observes client IP addresses, timing, and volume).                                                                                                                                       |
 
 ---
 

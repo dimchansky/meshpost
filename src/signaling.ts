@@ -1,3 +1,5 @@
+import { propagateRoomCrypto } from './crypto.js'
+import { maxSignalSdpChars } from './limits.js'
 import { reportAsyncError } from './listeners.js'
 
 /** Individual ICE candidate entry carried inside a Trickle ICE `'ice'` signal. */
@@ -162,7 +164,7 @@ export function isSignal(value: unknown): value is Signal {
     value.attempt <= maxAttemptNumber &&
     'sdp' in value &&
     typeof value.sdp === 'string' &&
-    value.sdp.length <= 64 * 1024
+    value.sdp.length <= maxSignalSdpChars
   )
 }
 
@@ -235,14 +237,16 @@ export function observeSignaling(
       }
     }
 
-    const session = adapter({
+    const childDiscovery: Discovery = {
       ...discovery,
       status(state, reason) {
         if (closed) return
         emit(state, reason)
         discovery.status(state, reason)
       }
-    })
+    }
+    propagateRoomCrypto(childDiscovery, discovery)
+    const session = adapter(childDiscovery)
 
     if (!closed && lastState === undefined) {
       emit('connecting')

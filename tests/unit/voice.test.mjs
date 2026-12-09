@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { createLocalMic, defaultAudioConstraints } from '../../dist/voice-mic.js'
 import { createRemoteAudio } from '../../dist/voice-remote.js'
 import { createMockMesh } from './helpers/mock-room.mjs'
+import { FakeMediaStream, makeFakeTrack as makeLocalTrack } from './helpers/fake-webrtc.mjs'
 
 function makeFakeTrack(id, deviceId = id) {
   const listeners = new Map()
@@ -209,7 +210,8 @@ describe('LocalMic: fallback, coalescing, iOS audioSession, and switchDevice rac
 
     resolveSlow()
     await pSlow
-    assert.equal(tSlow.stopped, true) // stale track stopped immediately!
+    await new Promise((r) => setImmediate(r)) // drain the microtasks of the abandoned getUserMedia()
+    assert.equal(tSlow.stopped, true) // stale track stopped as soon as it arrives
     assert.equal(mic.deviceId, 'mic-fast')
     mic.close(false)
   })
@@ -265,6 +267,121 @@ describe('LocalMic: fallback, coalescing, iOS audioSession, and switchDevice rac
     // Pre-join switchDevice clears previous stopReason
     await mic.switchDevice('mic-other')
     assert.equal(mic.stopReason, null)
+    mic.close(false)
+  })
+
+  it('does not confirm switchDevice or stop old track when room.replaceStreamTrack() rejects', async () => {
+    const { room } = makeRoomWithMedia()
+    const t0 = makeFakeTrack('t0', 'mic-0')
+    const tNew = makeFakeTrack('t-new', 'mic-new')
+    const analyserRebinds = []
+
+    room.replaceStreamTrack = async () => {
+      throw new DOMException('Simulated replaceTrack failure', 'InvalidModificationError')
+    }
+
+    const mic = createLocalMic({
+      room,
+      baseConstraints: defaultAudioConstraints,
+      initialDeviceId: 'mic-0',
+      initialDeviceExact: true,
+      fallbackToDefaultOnNotFound: false,
+      targetPeer: undefined,
+      streamTag: 'voice',
+      audio: {
+        async getUserMedia(c) {
+          const id = c.audio?.deviceId?.exact
+          if (id === 'mic-new') return makeFakeStream('s-new', tNew)
+          return makeFakeStream('s-0', t0)
+        },
+        getAudioSession: () => null
+      },
+      onLocalStream(_stream, opts) {
+        analyserRebinds.push(opts)
+      },
+      onChange() {}
+    })
+
+    assert.equal(await mic.startMic(), 'live')
+    assert.equal(mic.deviceId, 'mic-0')
+    const rebindsBefore = analyserRebinds.length
+
+    const statusAfterFail = await mic.switchDevice('mic-new')
+    assert.equal(statusAfterFail, 'live')
+    assert.equal(mic.deviceId, 'mic-0', 'deviceId must remain on previous working device')
+    assert.ok(mic.error !== null, 'micError must be populated on failed replaceStreamTrack')
+    assert.equal(t0.stopped, false, 'old track must stay live when replaceStreamTrack rolled back')
+    assert.equal(
+      tNew.stopped,
+      true,
+      'unused new track must be stopped when replaceStreamTrack fails'
+    )
+    assert.equal(analyserRebinds.length, rebindsBefore, 'analyser must not rebind to failed track')
+    mic.close(false)
+  })
+
+  it('applies setMuted(true) and setMuted(false) immediately to in-flight switchDevice() replacement tracks', async () => {
+    const { room } = makeRoomWithMedia()
+    const t0 = makeFakeTrack('t0', 'mic-0')
+    const t1 = makeFakeTrack('t1', 'mic-1')
+    const t2 = makeFakeTrack('t2', 'mic-2')
+    let releaseSwap = null
+    let swapEntered = null
+
+    room.replaceStreamTrack = async (stream, oldTrack, newTrack) => {
+      swapEntered?.()
+      await new Promise((r) => (releaseSwap = r))
+      stream.removeTrack(oldTrack)
+      stream.addTrack(newTrack)
+    }
+
+    const mic = createLocalMic({
+      room,
+      baseConstraints: defaultAudioConstraints,
+      initialDeviceId: 'mic-0',
+      initialDeviceExact: true,
+      fallbackToDefaultOnNotFound: false,
+      targetPeer: undefined,
+      streamTag: 'voice',
+      audio: {
+        async getUserMedia(c) {
+          const id = c.audio?.deviceId?.exact
+          if (id === 'mic-1') return makeFakeStream('s-1', t1)
+          if (id === 'mic-2') return makeFakeStream('s-2', t2)
+          return makeFakeStream('s-0', t0)
+        },
+        getAudioSession: () => null
+      },
+      onLocalStream() {},
+      onChange() {}
+    })
+
+    // 1. Mute during in-flight live switchDevice('mic-1')
+    assert.equal(await mic.startMic(), 'live')
+    let enteredP = new Promise((r) => (swapEntered = r))
+    const pMuteSwap = mic.switchDevice('mic-1')
+    await enteredP
+    assert.equal(t1.enabled, true)
+    mic.setMuted(true)
+    assert.equal(t0.enabled, false, 'outgoing track must be muted immediately')
+    assert.equal(t1.enabled, false, 'in-flight replacement track must be muted immediately')
+    releaseSwap()
+    assert.equal(await pMuteSwap, 'muted')
+    assert.equal(mic.status, 'muted')
+    assert.equal(t1.enabled, false, 'new track must remain muted after switchDevice completes')
+
+    // 2. Reverse race: unmute during in-flight muted switchDevice('mic-2')
+    enteredP = new Promise((r) => (swapEntered = r))
+    const pUnmuteSwap = mic.switchDevice('mic-2')
+    await enteredP
+    assert.equal(t2.enabled, false)
+    mic.setMuted(false)
+    assert.equal(t1.enabled, true, 'outgoing track must be unmuted immediately')
+    assert.equal(t2.enabled, true, 'in-flight replacement track must be unmuted immediately')
+    releaseSwap()
+    assert.equal(await pUnmuteSwap, 'live')
+    assert.equal(mic.status, 'live')
+    assert.equal(t2.enabled, true, 'new track must remain enabled after switchDevice completes')
     mic.close(false)
   })
 })
@@ -355,6 +472,114 @@ describe('RemoteAudio: tag filtering, autoplay unlock, per-peer mixer, and speak
     }
   }
 
+  it('plays a matching stream whose audio track arrives after its video track', () => {
+    const fake = makeFakeRemoteAdapter({})
+    const remote = createRemoteAudio({
+      initialVolume: 1,
+      initialDeafened: false,
+      autoUnlock: false,
+      speakingDetection: false,
+      speakingThreshold: 0.03,
+      speakingIntervalMs: 50,
+      streamTag: 'voice',
+      strictStreamTag: false,
+      adapter: fake.adapter,
+      onChange() {}
+    })
+    const peerId = '22222222-0000-4000-8000-000000000002'
+    // A tagged camera+mic stream announced on its first (video) track.
+    const tracks = [{ id: 'v', kind: 'video' }]
+    const listeners = new Set()
+    const stream = {
+      id: 'av',
+      getTracks: () => [...tracks],
+      getAudioTracks: () => tracks.filter((t) => t.kind === 'audio'),
+      addEventListener: (type, fn) => type === 'addtrack' && listeners.add(fn),
+      removeEventListener: (type, fn) => type === 'addtrack' && listeners.delete(fn)
+    }
+    const addTrack = (t) => {
+      tracks.push(t)
+      for (const fn of [...listeners]) fn({ track: t })
+    }
+    remote.addRemoteStream(peerId, stream, { tag: 'voice' })
+    assert.deepEqual(remote.remotePeers, [])
+    addTrack({ id: 'v2', kind: 'video' })
+    assert.deepEqual(remote.remotePeers, [], 'still no audio')
+    addTrack(makeFakeTrack('a'))
+    assert.deepEqual(remote.remotePeers, [peerId])
+    assert.equal(fake.elements.length, 1)
+    assert.equal(listeners.size, 0, 'stops listening once playing')
+
+    // Ended before its audio arrived: no listener leaks, nothing plays later.
+    const late = { ...stream, id: 'late' }
+    const lateTracks = [{ id: 'v3', kind: 'video' }]
+    const lateListeners = new Set()
+    Object.assign(late, {
+      getAudioTracks: () => lateTracks.filter((t) => t.kind === 'audio'),
+      addEventListener: (type, fn) => type === 'addtrack' && lateListeners.add(fn),
+      removeEventListener: (type, fn) => type === 'addtrack' && lateListeners.delete(fn)
+    })
+    remote.addRemoteStream(peerId, late, { tag: 'voice' })
+    assert.equal(lateListeners.size, 1)
+    remote.removeRemoteStream(peerId, late)
+    assert.equal(lateListeners.size, 0)
+    remote.close()
+  })
+
+  it('bounds and cleans up streams waiting for audio', () => {
+    const fake = makeFakeRemoteAdapter({})
+    const remote = createRemoteAudio({
+      initialVolume: 1,
+      initialDeafened: false,
+      autoUnlock: false,
+      speakingDetection: false,
+      speakingThreshold: 0.03,
+      speakingIntervalMs: 50,
+      streamTag: 'voice',
+      strictStreamTag: false,
+      adapter: fake.adapter,
+      onChange() {}
+    })
+    const peerId = '22222222-0000-4000-8000-000000000002'
+    const videoOnly = (id) => {
+      const listeners = new Set()
+      return {
+        id,
+        listeners,
+        getAudioTracks: () => [],
+        addEventListener: (type, fn) => type === 'addtrack' && listeners.add(fn),
+        removeEventListener: (type, fn) => type === 'addtrack' && listeners.delete(fn)
+      }
+    }
+    // Wrong tag: never waits.
+    const screen = videoOnly('screen')
+    remote.addRemoteStream(peerId, screen, { tag: 'screen' })
+    assert.equal(screen.listeners.size, 0)
+    // Same stream announced twice: one listener.
+    const s1 = videoOnly('s1')
+    remote.addRemoteStream(peerId, s1, { tag: 'voice' })
+    remote.addRemoteStream(peerId, s1, { tag: 'voice' })
+    assert.equal(s1.listeners.size, 1)
+    // A newer object with the same id replaces the waiting one.
+    const s1b = videoOnly('s1')
+    remote.addRemoteStream(peerId, s1b, { tag: 'voice' })
+    assert.equal(s1.listeners.size, 0)
+    assert.equal(s1b.listeners.size, 1)
+    // Removing the stale object does not detach the newer one.
+    remote.removeRemoteStream(peerId, s1)
+    assert.equal(s1b.listeners.size, 1)
+    // At most 4 waiting streams per peer.
+    const more = ['s2', 's3', 's4', 's5'].map(videoOnly)
+    for (const st of more) remote.addRemoteStream(peerId, st, { tag: 'voice' })
+    assert.deepEqual(
+      more.map((st) => st.listeners.size),
+      [1, 1, 1, 0]
+    )
+    // close() detaches everything still waiting.
+    remote.close()
+    assert.equal(s1b.listeners.size + more.reduce((n, st) => n + st.listeners.size, 0), 0)
+  })
+
   it('filters stream tags, recovers autoplayBlocked on gesture, and enforces 128-peer mixer LRU', async () => {
     const state = { blockUntilUnlock: true, unlocked: false }
     const fake = makeFakeRemoteAdapter(state)
@@ -416,5 +641,78 @@ describe('RemoteAudio: tag filtering, autoplay unlock, per-peer mixer, and speak
 
     remote.close()
     assert.equal(fake.elements[0].removed, true)
+  })
+
+  describe('createRemoteAudio: untagged streams with video are not voice (strictStreamTag: false)', () => {
+    const peerId = '22222222-0000-4000-8000-000000000002'
+    const setup = () => {
+      const fake = makeFakeRemoteAdapter({})
+      const remote = createRemoteAudio({
+        initialVolume: 1,
+        initialDeafened: false,
+        autoUnlock: false,
+        speakingDetection: false,
+        speakingThreshold: 0.03,
+        speakingIntervalMs: 50,
+        streamTag: 'voice',
+        strictStreamTag: false,
+        adapter: fake.adapter,
+        onChange() {}
+      })
+      return { fake, remote }
+    }
+
+    it('plays an untagged audio-only stream but not an untagged camera + mic stream', () => {
+      const { fake, remote } = setup()
+      remote.addRemoteStream(peerId, new FakeMediaStream('mic', [makeLocalTrack('a1')]), {})
+      remote.addRemoteStream(
+        peerId,
+        new FakeMediaStream('cam', [makeLocalTrack('a2'), makeLocalTrack('v2', 'video')]),
+        {}
+      )
+      assert.equal(fake.elements.length, 1)
+      assert.equal(fake.elements[0].srcObject.id, 'mic')
+      remote.close()
+    })
+
+    it('stops playing an untagged stream once a video track joins it, and never plays it again', () => {
+      const { fake, remote } = setup()
+      const stream = new FakeMediaStream('later-video', [makeLocalTrack('a')])
+      remote.addRemoteStream(peerId, stream, {})
+      assert.equal(fake.elements.length, 1)
+      assert.equal(stream._listenerCount('addtrack'), 1)
+      stream._uaAddTrack(makeLocalTrack('v', 'video'))
+      assert.deepEqual(remote.remotePeers, [])
+      assert.equal(fake.elements[0].removed, true)
+      assert.equal(stream._listenerCount('addtrack'), 0)
+      // Losing the video later does not bring it back (conservative).
+      stream._uaRemoveTrack(stream.getVideoTracks()[0])
+      remote.addRemoteStream(peerId, stream, {})
+      assert.deepEqual(remote.remotePeers, [peerId], 're-announced audio-only: played again')
+      remote.close()
+      assert.equal(stream._listenerCount('addtrack'), 0, 'close() removes the watch')
+    })
+
+    it('an untagged stream announced on its video track is skipped outright (no wait for audio)', () => {
+      const { fake, remote } = setup()
+      const stream = new FakeMediaStream('video-first', [makeLocalTrack('v', 'video')])
+      remote.addRemoteStream(peerId, stream, {})
+      assert.equal(stream._listenerCount('addtrack'), 0)
+      stream._uaAddTrack(makeLocalTrack('a'))
+      assert.equal(fake.elements.length, 0)
+      remote.close()
+    })
+
+    it('a tagged voice stream with video still plays its audio', () => {
+      const { fake, remote } = setup()
+      const stream = new FakeMediaStream('tagged-av', [
+        makeLocalTrack('a'),
+        makeLocalTrack('v', 'video')
+      ])
+      remote.addRemoteStream(peerId, stream, { tag: 'voice' })
+      assert.equal(fake.elements.length, 1)
+      assert.equal(stream._listenerCount('addtrack'), 0, 'tagged streams are not watched')
+      remote.close()
+    })
   })
 })

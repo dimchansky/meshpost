@@ -78,7 +78,7 @@ function fromBase64Url(encoded) {
 }
 
 export function generatePassword() {
-  return bytesToBase64Url(crypto.getRandomValues(new Uint8Array(12)))
+  return bytesToBase64Url(crypto.getRandomValues(new Uint8Array(16)))
 }
 
 export function isLocalHost(host) {
@@ -128,8 +128,10 @@ export function normalizeRoomConfig(raw, { requireRoom = true } = {}) {
     return null
   }
 
+  if (raw.pass !== undefined && typeof raw.pass !== 'string') return null
   const pass = raw.pass ?? ''
-  if (typeof pass !== 'string' || pass.length > 64) return null
+  if (pass.length > 64) return null
+  if (pass.length > 0 && pass.trim().length === 0) return null
 
   const rawMode = raw.mode
   if (rawMode !== undefined && rawMode !== null && rawMode !== '' && rawMode !== 'manual') {
@@ -139,6 +141,7 @@ export function normalizeRoomConfig(raw, { requireRoom = true } = {}) {
 
   const rawPrivateTopic = raw.privateTopic
   if (rawPrivateTopic !== undefined && typeof rawPrivateTopic !== 'boolean') return null
+  if (rawPrivateTopic === true && !isManual && pass.length === 0) return null
 
   const rawTransport = raw.publicTransport
   if (
@@ -232,9 +235,12 @@ export function decodeInvite(params) {
       const parsed = JSON.parse(fromBase64Url(raw))
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null
       if (parsed.pt !== undefined && parsed.pt !== 1) return null
+      const hasPassKey = Object.prototype.hasOwnProperty.call(parsed, 'p')
+      if (hasPassKey && (typeof parsed.p !== 'string' || parsed.p.trim().length === 0)) return null
+      if (parsed.pt === 1 && (!hasPassKey || parsed.m === 'manual')) return null
       const normalized = normalizeRoomConfig({
         room: parsed.r,
-        pass: parsed.p,
+        pass: hasPassKey ? parsed.p : undefined,
         privateTopic: parsed.pt === 1,
         publicTransport: parsed.tr,
         mode: parsed.m,
@@ -247,7 +253,7 @@ export function decodeInvite(params) {
       return {
         ...normalized,
         hasRoom: true,
-        hasPass: parsed.p !== undefined,
+        hasPass: hasPassKey,
         hasTurn: normalized.turnUrl.length > 0
       }
     } catch {
@@ -257,12 +263,16 @@ export function decodeInvite(params) {
   const hasLegacy =
     params.has('room') || params.has('mode') || params.has('relay') || params.has('pass')
   if (!hasLegacy) return null
+  if (params.has('pass') && (params.get('pass') ?? '').trim().length === 0) return null
   const rawRelay = params.get('relay') || undefined
+  const legacyPass = params.get('pass') ?? ''
+  const isManualLegacy = params.get('mode') === 'manual'
   const normalized = normalizeRoomConfig(
     {
       room: params.get('room') || '',
-      pass: params.get('pass') || '',
-      mode: params.get('mode') === 'manual' ? 'manual' : undefined,
+      pass: legacyPass,
+      privateTopic: Boolean(legacyPass && !isManualLegacy),
+      mode: isManualLegacy ? 'manual' : undefined,
       relay: rawRelay && rawRelay.length <= 256 ? rawRelay : undefined
     },
     { requireRoom: false }

@@ -1,11 +1,14 @@
 import {
   createReplayGuard,
-  deriveSignalingKeys,
+  insecurePasswordMessage,
   maxMidLength,
-  openPayload,
-  sealPayload
+  acquireRoomCrypto,
+  type DerivedSignalingKeys,
+  type SignalingCryptoTransport
 } from './crypto.js'
+import { maxDecryptQueueDepth, reconnectDelayMs, relayReconnectBackoff } from './limits.js'
 import { createErrorThrottle, type RelayMessage } from './presence.js'
+import { createSignalCipher, type SignalingScope } from './signal-cipher.js'
 import {
   isUuid,
   type Discovery,
@@ -20,24 +23,12 @@ const encoder = new TextEncoder()
 const decoder = new TextDecoder()
 
 /** @internal */
-export const maxDecryptQueueDepth = 64
-
-type SignalingKeys = Awaited<ReturnType<typeof deriveSignalingKeys>>
-
-/** @internal */
 export function safeCloseSocket(ws: WebSocket | undefined): void {
   if (!ws) return
   try {
     ws.close()
   } catch {
     // Ignore close errors.
-  }
-}
-
-/** @internal */
-export function validatePositiveTimeout(value: number, errorMessage: string): void {
-  if (!Number.isSafeInteger(value) || value <= 0 || value > 2_147_483_647) {
-    throw new RangeError(errorMessage)
   }
 }
 
@@ -63,14 +54,25 @@ export function normalizeWsRelayUrl(
 /** @internal */
 export function validateCommonSignalingOptions(options: {
   password?: unknown
+  encrypt?: unknown
+  wsEncrypt?: unknown
   privateTopic?: unknown
   WebSocket?: unknown
 }): void {
-  if (
-    options.password !== undefined &&
-    (typeof options.password !== 'string' || options.password.length === 0)
-  ) {
-    throw new TypeError('Invalid password')
+  if (options.password !== undefined) {
+    throw new TypeError(
+      'Adapter-level password option was removed; pass password to joinRoom(name, { password })'
+    )
+  }
+  if (options.encrypt !== undefined) {
+    throw new TypeError(
+      'encrypt option was removed; password-protected rooms always require encryption'
+    )
+  }
+  if (options.wsEncrypt !== undefined) {
+    throw new TypeError(
+      'wsEncrypt option was removed; password-protected rooms always require encryption'
+    )
   }
   if (options.privateTopic !== undefined && typeof options.privateTopic !== 'boolean') {
     throw new TypeError('Invalid privateTopic option')
@@ -92,63 +94,60 @@ export function resolveSessionWebSocket(custom?: WebSocketConstructor): WebSocke
 /** @internal */
 export function resolveSessionPassword(
   password: string | undefined,
-  privateTopic: boolean,
-  encrypt = true,
-  insecureMessage = 'Password encryption requires a secure context (crypto.subtle)'
-): { readonly password: string | undefined; readonly useEncryption: boolean } {
-  if (privateTopic && password === undefined) {
+  privateTopicOpt: boolean | undefined,
+  insecureMessage = insecurePasswordMessage
+): {
+  readonly password: string | undefined
+  readonly useEncryption: boolean
+  readonly privateTopic: boolean
+} {
+  if (privateTopicOpt === true && password === undefined) {
     throw new TypeError('privateTopic requires a room password')
   }
-  if (privateTopic && !encrypt) {
-    throw new Error('privateTopic requires encrypt: true')
-  }
-  const useEncryption = password !== undefined && encrypt
+  const useEncryption = password !== undefined
   if (password !== undefined) {
     if (typeof password !== 'string' || password.length === 0) {
       throw new TypeError('Invalid password')
     }
-    if (useEncryption && !globalThis.crypto?.subtle) {
+    if (!globalThis.crypto?.subtle) {
       throw new Error(insecureMessage)
     }
   }
-  return { password, useEncryption }
+  return {
+    password,
+    useEncryption,
+    privateTopic: privateTopicOpt ?? useEncryption
+  }
 }
 
 /** @internal */
 export function startKeyDerivation(options: {
-  readonly keysPromise: Promise<SignalingKeys> | undefined
+  readonly keysPromise: Promise<DerivedSignalingKeys> | undefined
   readonly privateTopic: boolean
   readonly isClosed: () => boolean
   readonly onResolvedKey: (key: CryptoKey) => void
-  readonly onPrivateKeys?: (keys: SignalingKeys) => void
+  readonly onPrivateKeys?: (keys: DerivedSignalingKeys) => void
   readonly onConnect: () => void
   readonly onError: () => void
 }): void {
   const { keysPromise, privateTopic, isClosed, onResolvedKey, onPrivateKeys, onConnect, onError } =
     options
-  if (keysPromise && privateTopic) {
-    void keysPromise
-      .then((keys) => {
-        if (isClosed()) return
-        onResolvedKey(keys.aeadKey)
-        onPrivateKeys?.(keys)
-        onConnect()
-      })
-      .catch(() => {
-        if (isClosed()) return
-        onError()
-      })
-    return
-  }
   if (keysPromise) {
-    void keysPromise
-      .then((keys) => {
-        onResolvedKey(keys.aeadKey)
-      })
-      .catch(() => {
+    // Every frame of an encrypted room is sealed, so nothing can be sent before the key exists:
+    // connect only once it does. A derivation failure (no usable WebCrypto) is then terminal:
+    // nothing was opened, so the adapter never reports online or reconnects keyless.
+    void keysPromise.then(
+      (keys) => {
         if (isClosed()) return
-        onError()
-      })
+        onResolvedKey(keys.aeadKey)
+        if (privateTopic) onPrivateKeys?.(keys)
+        onConnect()
+      },
+      () => {
+        if (!isClosed()) onError()
+      }
+    )
+    return
   }
   // Defer initial connect so synchronous errors never fire before callers attach listeners.
   queueMicrotask(() => {
@@ -158,20 +157,17 @@ export function startKeyDerivation(options: {
 
 /** @internal */
 export interface RelayEnvelope {
-  readonly keysPromise: Promise<SignalingKeys> | undefined
+  readonly keysPromise: Promise<DerivedSignalingKeys> | undefined
   readonly isEncrypted: boolean
   readonly setResolvedKey: (key: CryptoKey) => void
-  readonly getKey: () => Promise<CryptoKey | undefined>
-  readonly nextMid: () => string
-  readonly buildJson: (body: Omit<RelayMessage, 'from' | 'mid' | 'ts'>, fixedMid?: string) => string
   readonly sealJson: (
     body: Omit<RelayMessage, 'from' | 'mid' | 'ts'>,
-    aad: string,
+    scope: SignalingScope,
     fixedMid?: string
   ) => Promise<{ readonly plainJson: string; readonly bytes: Uint8Array } | null>
   readonly openEncrypted: (
     boxed: Uint8Array,
-    aad: string,
+    scope: SignalingScope,
     options?: {
       readonly isClosed?: () => boolean
       readonly afterDecrypt?: () => boolean
@@ -180,7 +176,8 @@ export interface RelayEnvelope {
   ) => Promise<Partial<RelayMessage> | null>
   readonly parsePlaintext: (raw: string | Uint8Array, now?: number) => Partial<RelayMessage> | null
   readonly flushBye: (options: {
-    readonly aad: string | undefined
+    /** Undefined while the private topic is not known yet (no encrypted bye possible). */
+    readonly scope: SignalingScope | undefined
     readonly hasReadyTargets: boolean
     readonly onPlain: (byeJson: string) => void
     readonly onEncrypted: (boxed: Uint8Array) => void
@@ -188,21 +185,23 @@ export interface RelayEnvelope {
   }) => void
   readonly emitDecryptFailed: () => void
   readonly prune: (now?: number) => void
+  /** Dispose a crypto context this envelope derived for itself (adapter `appId` override). */
+  readonly release: () => void
 }
 
 /** @internal */
 export function createRelayEnvelope(options: {
   readonly discovery: Discovery
-  readonly password: string | undefined
-  readonly baseScope: string
+  readonly transport: SignalingCryptoTransport
   readonly transportLabel: string
+  readonly appId?: string
 }): RelayEnvelope {
-  const { discovery, password, baseScope, transportLabel } = options
+  const { discovery, transport, transportLabel, appId } = options
   const replayGuard = createReplayGuard()
   const emitError = createErrorThrottle((code, message) => discovery.error?.(code, message))
-  const keysPromise = password !== undefined ? deriveSignalingKeys(password, baseScope) : undefined
-  let resolvedKey: CryptoKey | undefined
-  let msgSeq = 0
+  const cryptoLease = acquireRoomCrypto(discovery, appId)
+  const roomCrypto = cryptoLease.roomCrypto
+  const keysPromise = roomCrypto ? roomCrypto.deriveTransportKeys(transport) : undefined
   let pendingDecryptCount = 0
 
   const emitDecryptFailed = () =>
@@ -213,12 +212,24 @@ export function createRelayEnvelope(options: {
       `${transportLabel} signaling message rejected due to system clock skew (>60s)`
     )
 
-  const nextMid = () => discovery.self.slice(0, 8) + ':' + ++msgSeq
+  const aeadKeyPromise = keysPromise?.then((keys) => keys.aeadKey)
+  // Derivation failures are reported by startKeyDerivation; this derived promise must not
+  // surface as an unhandled rejection of its own.
+  void aeadKeyPromise?.catch(() => {})
+  const cipher = createSignalCipher({
+    self: discovery.self,
+    keyPromise: aeadKeyPromise,
+    replayGuard,
+    onClockSkew: emitClockSkew
+  })
 
   const buildJson = (body: Omit<RelayMessage, 'from' | 'mid' | 'ts'>, fixedMid?: string) =>
-    JSON.stringify({ ...body, from: discovery.self, mid: fixedMid ?? nextMid(), ts: Date.now() })
-
-  const getKey = async () => resolvedKey ?? (keysPromise ? (await keysPromise).aeadKey : undefined)
+    JSON.stringify({
+      ...body,
+      from: discovery.self,
+      mid: fixedMid ?? cipher.nextMid(),
+      ts: Date.now()
+    })
 
   const parseAndVerifyMessage = (
     raw: string | Uint8Array,
@@ -235,13 +246,7 @@ export function createRelayEnvelope(options: {
     if (!data || !isUuid(data.from) || data.from === discovery.self) return null
     if (data.to !== undefined && data.to !== discovery.self) return null
     if (authenticated) {
-      const check = replayGuard.checkAuthenticated(data.from, data, now)
-      if (check === 'clock-skew') {
-        emitClockSkew()
-        return null
-      }
-      if (check !== 'ok') return null
-      return data
+      return cipher.checkReplay(data.from, data, now) === 'ok' ? data : null
     }
     if (
       data.mid !== undefined &&
@@ -258,33 +263,28 @@ export function createRelayEnvelope(options: {
   return {
     keysPromise,
     isEncrypted: keysPromise !== undefined,
-    setResolvedKey(key) {
-      resolvedKey = key
-    },
-    getKey,
-    nextMid,
-    buildJson,
-    async sealJson(body, aad, fixedMid) {
+    setResolvedKey: cipher.setResolvedKey,
+    async sealJson(body, scope, fixedMid) {
       const plainJson = buildJson(body, fixedMid)
       const plainBytes = encoder.encode(plainJson)
       try {
-        const key = await getKey()
-        const bytes = key ? await sealPayload(key, plainBytes, aad) : plainBytes
+        const key = await cipher.getKey()
+        const bytes = key ? await cipher.sealBytes(key, plainBytes, scope) : plainBytes
         return { plainJson, bytes }
       } catch {
         return null
       }
     },
-    async openEncrypted(boxed, aad, opts) {
+    async openEncrypted(boxed, scope, opts) {
       if (pendingDecryptCount >= maxDecryptQueueDepth) {
         opts?.onFinally?.()
         return null
       }
       pendingDecryptCount++
       try {
-        const key = await getKey()
+        const key = await cipher.getKey()
         if (!key || opts?.isClosed?.()) return null
-        const plain = await openPayload(key, boxed, aad)
+        const plain = await cipher.openBytes(key, boxed, scope)
         if (opts?.isClosed?.()) return null
         if (!plain) {
           emitDecryptFailed()
@@ -302,13 +302,16 @@ export function createRelayEnvelope(options: {
     parsePlaintext(raw, now) {
       return parseAndVerifyMessage(raw, false, now)
     },
-    flushBye({ aad, hasReadyTargets, onPlain, onEncrypted, onDoneNoBye }) {
+    flushBye({ scope, hasReadyTargets, onPlain, onEncrypted, onDoneNoBye }) {
+      // The bye is sealed with the already-derived transport key, so the context can go now.
+      cryptoLease.release()
       const byeJson = buildJson({ type: 'bye' })
       if (!keysPromise) {
         onPlain(byeJson)
         return
       }
-      if (!resolvedKey || !aad || !hasReadyTargets) {
+      const resolvedKey = cipher.resolvedKey
+      if (!resolvedKey || !scope || !hasReadyTargets) {
         onDoneNoBye()
         return
       }
@@ -319,7 +322,8 @@ export function createRelayEnvelope(options: {
         onDoneNoBye()
       }
       const fallbackTimer = setTimeout(finishNoBye, byeFlushTimeoutMs)
-      void sealPayload(resolvedKey, encoder.encode(byeJson), aad)
+      void cipher
+        .sealBytes(resolvedKey, encoder.encode(byeJson), scope)
         .then((boxed) => {
           clearTimeout(fallbackTimer)
           if (settled) return
@@ -334,7 +338,8 @@ export function createRelayEnvelope(options: {
     emitDecryptFailed,
     prune(now) {
       replayGuard.prune(now)
-    }
+    },
+    release: cryptoLease.release
   }
 }
 
@@ -356,7 +361,7 @@ export interface RelayPoolConfig {
   readonly createSocket: (url: string) => WebSocket
   readonly attachSocket: (ws: WebSocket, controls: RelaySocketControls) => () => void
   readonly onReady: (ws: WebSocket, isInitial: boolean) => void
-  readonly onPrivateKeys?: (keys: SignalingKeys) => void
+  readonly onPrivateKeys?: (keys: DerivedSignalingKeys) => void
   readonly onSweep?: (now: number, hasReadySockets: boolean) => void
   readonly sendSignal: (to: string, signal: Signal) => void
   readonly onClose: (allSockets: readonly WebSocket[], readySockets: readonly WebSocket[]) => void
@@ -376,6 +381,7 @@ export function createRelayPool(config: RelayPoolConfig): RelayPool {
   const readySockets = new Set<WebSocket>()
   const allSockets = new Set<WebSocket>()
   const reconnectTimers = new Set<ReturnType<typeof setTimeout>>()
+  const handshakeTimers = new Set<ReturnType<typeof setTimeout>>()
 
   let closed = false
   let reportedOnline = false
@@ -419,20 +425,41 @@ export function createRelayPool(config: RelayPoolConfig): RelayPool {
     allSockets.add(ws)
     let ready = false
     let cleaned = false
-    const abort = () => safeCloseSocket(ws)
+    // Terminal for this socket: close it and run the cleanup/reconnect path right away. Browsers
+    // follow a failed connection with a 'close' event, but Node's built-in WebSocket does not
+    // (and close() while connecting re-fires 'error'), so never wait for 'close' here.
+    let aborted = false
+    const abort = () => {
+      if (aborted) return
+      aborted = true
+      ws.onerror = null
+      safeCloseSocket(ws)
+      cleanup()
+    }
 
     let handshakeTimer: ReturnType<typeof setTimeout> | undefined = setTimeout(() => {
+      if (handshakeTimer !== undefined) handshakeTimers.delete(handshakeTimer)
+      handshakeTimer = undefined
       if (!ready) abort()
     }, handshakeTimeoutMs)
+    handshakeTimers.add(handshakeTimer)
+
+    const clearHandshakeTimer = () => {
+      if (handshakeTimer !== undefined) {
+        clearTimeout(handshakeTimer)
+        handshakeTimers.delete(handshakeTimer)
+        handshakeTimer = undefined
+      }
+    }
 
     const detach = config.attachSocket(ws, {
       isInitial,
       abort,
       markReady() {
-        if (closed || ready) return
+        // A frame parsed after an abort in the same chunk must not revive a cleaned-up socket.
+        if (closed || ready || aborted || cleaned) return
         ready = true
-        clearTimeout(handshakeTimer)
-        handshakeTimer = undefined
+        clearHandshakeTimer()
         attempt = 0
         settleInitial()
         readySockets.add(ws)
@@ -441,19 +468,17 @@ export function createRelayPool(config: RelayPoolConfig): RelayPool {
       }
     })
 
-    const cleanup = () => {
+    function cleanup() {
       if (cleaned) return
       cleaned = true
-      clearTimeout(handshakeTimer)
-      handshakeTimer = undefined
+      clearHandshakeTimer()
       detach()
       allSockets.delete(ws)
       const wasReady = readySockets.delete(ws)
       settleInitial()
       if (wasReady || initialPending === 0) updateStatus()
       if (!closed) {
-        const base = Math.min(15_000, 1_000 * 2 ** Math.min(attempt, 4))
-        const delay = Math.round(base * (0.75 + Math.random() * 0.5))
+        const delay = reconnectDelayMs(attempt, relayReconnectBackoff)
         const timer = setTimeout(() => {
           reconnectTimers.delete(timer)
           connectUrl(url, attempt + 1, false)
@@ -500,6 +525,8 @@ export function createRelayPool(config: RelayPoolConfig): RelayPool {
       clearInterval(leaseTimer)
       for (const timer of reconnectTimers) clearTimeout(timer)
       reconnectTimers.clear()
+      for (const timer of handshakeTimers) clearTimeout(timer)
+      handshakeTimers.clear()
       const socketsToClose = [...allSockets]
       const readyToNotify = [...readySockets]
       allSockets.clear()

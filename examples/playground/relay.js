@@ -23,16 +23,20 @@ function watchAdapter(adapter, transport, onTransportChange, url) {
   })
 }
 
-function makeTabsObserver(onTransportChange) {
-  if (!onTransportChange) return undefined
+function makeTabsOptions(onTransportChange, privateTopic) {
   return {
-    onTabsState(state, reason) {
-      onTransportChange({
-        transport: 'tabs',
-        state,
-        ...(reason !== undefined ? { reason } : {})
-      })
-    }
+    ...(privateTopic !== undefined ? { privateTopic } : {}),
+    ...(onTransportChange
+      ? {
+          onTabsState(state, reason) {
+            onTransportChange({
+              transport: 'tabs',
+              state,
+              ...(reason !== undefined ? { reason } : {})
+            })
+          }
+        }
+      : {})
   }
 }
 
@@ -48,22 +52,25 @@ function canUseBroadcastChannel(protocol, origin) {
   }
 }
 
-function autoSignaling({ encrypt = true, privateTopic = false, onTransportChange, env } = {}) {
+function autoSignaling({ privateTopic, onTransportChange, env } = {}) {
   const wsUrl = new URL('./ws', env.href)
   wsUrl.protocol = wsUrl.protocol === 'https:' ? 'wss:' : 'ws:'
   const normalizedWsUrl = wsUrl.toString()
+  const privateTopicOpt = privateTopic !== undefined ? { privateTopic } : {}
   const ws = watchAdapter(
     optionalWsSignaling(normalizedWsUrl, {
       handshakeTimeoutMs: 2500,
-      encrypt,
-      privateTopic
+      ...privateTopicOpt
     }),
     'ws',
     onTransportChange,
     normalizedWsUrl
   )
   if (!canUseBroadcastChannel(env.protocol, env.origin)) return ws
-  return combineSignaling(watchAdapter(tabSignaling(), 'tabs', onTransportChange), ws)
+  return combineSignaling(
+    watchAdapter(tabSignaling(privateTopicOpt), 'tabs', onTransportChange),
+    ws
+  )
 }
 
 export function pickSignaling({
@@ -77,6 +84,12 @@ export function pickSignaling({
   onTransportChange,
   env
 }) {
+  const canEncrypt = Boolean(env ? env.canEncrypt : canEncryptSignaling())
+  const hasPassword = typeof password === 'string' && password.length > 0
+  if (hasPassword && !canEncrypt) {
+    throw new Error('Password protection requires a secure context (crypto.subtle)')
+  }
+
   if (useManual) {
     const manual = manualSignaling(onManualOutgoing)
     return { signaling: manual.signaling, manual, effectivePrivateTopic: false }
@@ -87,21 +100,25 @@ export function pickSignaling({
     protocol: location.protocol,
     hostname: location.hostname,
     href: location.href,
-    canEncrypt: canEncryptSignaling()
+    canEncrypt
   }
-  const canEncrypt = Boolean(runtime.canEncrypt)
-  const effectivePrivateTopic = Boolean(privateTopic && password && canEncrypt)
+
+  const effectivePrivateTopic = Boolean(hasPassword && (privateTopic ?? true))
+  const privateTopicOpt = hasPassword ? { privateTopic: effectivePrivateTopic } : {}
 
   if (wsUrl) {
     const validatedWs = validateRelayUrl(wsUrl)
     const ws = watchAdapter(
-      wsSignaling(validatedWs, { encrypt: canEncrypt, privateTopic: effectivePrivateTopic }),
+      wsSignaling(validatedWs, privateTopicOpt),
       'ws',
       onTransportChange,
       validatedWs
     )
     return {
-      signaling: withLocalTabs(ws, makeTabsObserver(onTransportChange)),
+      signaling: withLocalTabs(
+        ws,
+        makeTabsOptions(onTransportChange, hasPassword ? effectivePrivateTopic : undefined)
+      ),
       effectivePrivateTopic
     }
   }
@@ -111,7 +128,7 @@ export function pickSignaling({
     return {
       signaling: publicSignaling({
         localTabs: false,
-        privateTopic: effectivePrivateTopic,
+        ...privateTopicOpt,
         mqtt: publicTransport === 'nostr' ? false : [validated],
         nostr: publicTransport === 'nostr' ? [validated] : false,
         onTransportChange
@@ -131,9 +148,8 @@ export function pickSignaling({
     return {
       signaling: publicSignaling({
         wsUrls: isHosted && publicTransport === 'auto' ? hostedWsRelays : [],
-        wsEncrypt: canEncrypt,
         localTabs: runtime.protocol !== 'file:',
-        privateTopic: effectivePrivateTopic,
+        ...privateTopicOpt,
         mqtt: publicTransport !== 'nostr',
         nostr: publicTransport !== 'mqtt',
         onTransportChange
@@ -144,8 +160,7 @@ export function pickSignaling({
 
   return {
     signaling: autoSignaling({
-      encrypt: canEncrypt,
-      privateTopic: effectivePrivateTopic,
+      privateTopic: hasPassword ? effectivePrivateTopic : undefined,
       onTransportChange,
       env: runtime
     }),

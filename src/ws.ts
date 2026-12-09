@@ -1,22 +1,22 @@
-import {
-  createReplayGuard,
-  deriveSignalingKeys,
-  fromBase64Url,
-  openEnvelope,
-  sealEnvelope,
-  toBase64Url
-} from './crypto.js'
+import { privateRoomKeyPrefix } from './limits.js'
+import { createReplayGuard, fromBase64Url, acquireRoomCrypto, toBase64Url } from './crypto.js'
 import { createErrorThrottle } from './presence.js'
+import { createSignalCipher } from './signal-cipher.js'
 import {
-  maxDecryptQueueDepth,
   normalizeWsRelayUrl,
   resolveSessionPassword,
   resolveSessionWebSocket,
   safeCloseSocket,
   startKeyDerivation,
-  validateCommonSignalingOptions,
-  validatePositiveTimeout
+  validateCommonSignalingOptions
 } from './relay-core.js'
+import {
+  maxDecryptQueueDepth,
+  maxEncryptQueueDepth,
+  reconnectDelayMs,
+  validatePositiveTimeout,
+  wsReconnectBackoff
+} from './limits.js'
 import {
   isSignal,
   isUuid,
@@ -35,16 +35,10 @@ export interface WsSignalingOptions {
   /** Interval in milliseconds for client keepalive pings (`{ type: 'ping' }`). @default 25000 */
   pingIntervalMs?: number
   /**
-   * Encrypt signaling payloads end-to-end with AES-256-GCM when a room `password` is set
-   * so the WebSocket server sees only opaque `box` ciphertexts.
-   * Set `false` only for plain HTTP LAN testing where `crypto.subtle` is unavailable.
-   * @default true
-   */
-  encrypt?: boolean
-  /**
-   * Derive the WebSocket room key cryptographically from `password` so room membership is isolated on the server
-   * (disables `'decrypt-failed'` detection when a peer enters the wrong password).
-   * @default false
+   * Derive the WebSocket room key cryptographically from the room `password` so room membership is
+   * isolated on the server. Defaults to `true` when `joinRoom(..., { password })` is set, and
+   * `false` for open rooms. Set `false` explicitly to keep a room-name-derived key (enabling
+   * `'decrypt-failed'` wrong-password detection while keeping AES-256-GCM encryption mandatory).
    */
   privateTopic?: boolean
   /** Optional custom `WebSocket` constructor for headless runtimes or custom transports. */
@@ -57,16 +51,10 @@ export interface OptionalWsSignalingOptions {
   /** Interval in milliseconds for client keepalive pings (`{ type: 'ping' }`). @default 25000 */
   pingIntervalMs?: number
   /**
-   * Encrypt signaling payloads end-to-end with AES-256-GCM when a room `password` is set
-   * so the WebSocket server sees only opaque `box` ciphertexts.
-   * Set `false` only for plain HTTP LAN testing where `crypto.subtle` is unavailable.
-   * @default true
-   */
-  encrypt?: boolean
-  /**
-   * Derive the WebSocket room key cryptographically from `password` so room membership is isolated on the server
-   * (disables `'decrypt-failed'` detection when a peer enters the wrong password).
-   * @default false
+   * Derive the WebSocket room key cryptographically from the room `password` so room membership is
+   * isolated on the server. Defaults to `true` when `joinRoom(..., { password })` is set, and
+   * `false` for open rooms. Set `false` explicitly to keep a room-name-derived key (enabling
+   * `'decrypt-failed'` wrong-password detection while keeping AES-256-GCM encryption mandatory).
    */
   privateTopic?: boolean
   /** Optional custom `WebSocket` constructor for headless runtimes or custom transports. */
@@ -77,11 +65,11 @@ const wsOpen = 1
 const defaultOptionalHandshakeTimeoutMs = 4_000
 const maxFrameBytes = 128 * 1024
 const maxPeers = 256
-const maxEncryptQueueDepth = 128
+/** Roster frames are dropped while this many decrypts are already queued (slack over the cap). */
+const maxQueuedRecv = maxDecryptQueueDepth + 8
 const defaultHandshakeTimeoutMs = 10_000
 const defaultPingIntervalMs = 25_000
-const insecureWsMessage =
-  'Password encryption requires a secure context (crypto.subtle); pass encrypt: false for plaintext LAN testing'
+const errorCloseFallbackMs = 2_000
 
 function createWsSignaling(url: string, options: WsSignalingOptions, optional: boolean): Signaling {
   const normalizedUrl = normalizeWsRelayUrl(
@@ -96,26 +84,17 @@ function createWsSignaling(url: string, options: WsSignalingOptions, optional: b
   validatePositiveTimeout(handshakeTimeoutMs, 'Invalid WebSocket handshake timeout')
   const pingIntervalMs = options.pingIntervalMs ?? defaultPingIntervalMs
   validatePositiveTimeout(pingIntervalMs, 'Invalid WebSocket ping interval')
-  if (options.encrypt !== undefined && typeof options.encrypt !== 'boolean') {
-    throw new TypeError('Invalid encrypt option')
-  }
   validateCommonSignalingOptions(options)
 
   return (discovery: Discovery) => {
     const WsCtor = resolveSessionWebSocket(options.WebSocket)
-    const encrypt = options.encrypt ?? true
-    const privateTopic = options.privateTopic ?? false
-    const { password, useEncryption } = resolveSessionPassword(
+    const { useEncryption, privateTopic } = resolveSessionPassword(
       discovery.password,
-      privateTopic,
-      encrypt,
-      insecureWsMessage
+      options.privateTopic
     )
 
     const baseScope = discovery.appId + ':' + discovery.room
-    let roomKey = privateTopic
-      ? ''
-      : namespaceHash(baseScope + (!useEncryption && password !== undefined ? ':' + password : ''))
+    let roomKey = privateTopic ? '' : namespaceHash(baseScope)
 
     const knownPeers = new Set<string>()
     const replayGuard = createReplayGuard()
@@ -126,35 +105,44 @@ function createWsSignaling(url: string, options: WsSignalingOptions, optional: b
     let reportedOffline = false
     let awaitingPong = false
     let attempt = 0
-    let msgSeq = 0
     let pendingSendCount = 0
     let pendingSignalRecvCount = 0
     let pendingTotalRecvCount = 0
     let sendChain: Promise<void> = Promise.resolve()
     let recvChain: Promise<void> = Promise.resolve()
-    let resolvedKey: CryptoKey | undefined
-    const keysPromise =
-      useEncryption && password !== undefined
-        ? deriveSignalingKeys(password, baseScope, insecureWsMessage)
-        : undefined
+    const cryptoLease = useEncryption ? acquireRoomCrypto(discovery) : undefined
+    const roomCrypto = cryptoLease?.roomCrypto
+    const keysPromise = roomCrypto ? roomCrypto.deriveTransportKeys('ws') : undefined
+    const aeadKeyPromise = keysPromise?.then((keys) => keys.aeadKey)
+    // Derivation failures are reported through startKeyDerivation below.
+    void aeadKeyPromise?.catch(() => {})
 
     let handshakeTimer: ReturnType<typeof setTimeout> | undefined
     let pingTimer: ReturnType<typeof setInterval> | undefined
     let reconnectTimer: ReturnType<typeof setTimeout> | undefined
+    // After an 'error' on an open socket: closes it if its 'close' (and code) never follows.
+    let errorCloseTimer: ReturnType<typeof setTimeout> | undefined
 
     const clearTimers = () => {
       clearTimeout(handshakeTimer)
       handshakeTimer = undefined
+      clearTimeout(errorCloseTimer)
+      errorCloseTimer = undefined
       clearInterval(pingTimer)
       pingTimer = undefined
     }
 
     const emitDecryptFailed = (message: string) => emitError('decrypt-failed', message)
-    const emitClockSkew = () =>
-      emitError(
-        'clock-skew',
-        'WebSocket signaling message rejected due to system clock skew (>60s)'
-      )
+    const cipher = createSignalCipher({
+      self: discovery.self,
+      keyPromise: aeadKeyPromise,
+      replayGuard,
+      onClockSkew: () =>
+        emitError(
+          'clock-skew',
+          'WebSocket signaling message rejected due to system clock skew (>60s)'
+        )
+    })
 
     const applyRoster = (peers: readonly unknown[]) => {
       knownPeers.clear()
@@ -199,6 +187,7 @@ function createWsSignaling(url: string, options: WsSignalingOptions, optional: b
         const current = ws
         ws = undefined
         safeCloseSocket(current)
+        cryptoLease?.release()
         discovery.status('closed', reason)
         return
       }
@@ -212,8 +201,7 @@ function createWsSignaling(url: string, options: WsSignalingOptions, optional: b
 
     const scheduleReconnect = () => {
       if (closed || !shouldReconnect || reconnectTimer) return
-      const base = Math.min(10_000, 500 * 2 ** Math.min(attempt++, 5))
-      const delay = Math.round(base * (0.75 + Math.random() * 0.5))
+      const delay = reconnectDelayMs(attempt++, wsReconnectBackoff)
       reconnectTimer = setTimeout(() => {
         reconnectTimer = undefined
         connect()
@@ -244,6 +232,9 @@ function createWsSignaling(url: string, options: WsSignalingOptions, optional: b
         if (closed || ws !== socket || settled) return
         timedOut = true
         safeCloseSocket(socket)
+        // Do not wait for the socket to confirm: a connection stuck in CONNECTING may never fire
+        // 'close' or 'error', which would leave signaling offline with no reconnect scheduled.
+        handleClosed(undefined)
       }, handshakeTimeoutMs)
 
       socket.onopen = () => {
@@ -267,7 +258,7 @@ function createWsSignaling(url: string, options: WsSignalingOptions, optional: b
         }
         pingTimer = setInterval(() => {
           if (closed || ws !== socket) return
-          if (useEncryption) replayGuard.prune()
+          if (useEncryption) cipher.prune()
           if (awaitingPong) {
             safeCloseSocket(socket)
             return
@@ -312,7 +303,7 @@ function createWsSignaling(url: string, options: WsSignalingOptions, optional: b
         }
 
         if (msg.type === 'roster' && Array.isArray(msg.peers)) {
-          if (pendingTotalRecvCount >= maxDecryptQueueDepth + 8) return
+          if (pendingTotalRecvCount >= maxQueuedRecv) return
           const peersSnapshot = [...msg.peers]
           const targetSocket = socket
           pendingTotalRecvCount++
@@ -339,9 +330,15 @@ function createWsSignaling(url: string, options: WsSignalingOptions, optional: b
             }
             return
           }
-          if (msg.signal !== undefined) return
+          if (msg.signal !== undefined) {
+            emitDecryptFailed('Received malformed WebSocket signaling message')
+            return
+          }
           const boxed = fromBase64Url(msg.box)
-          if (!boxed) return
+          if (!boxed) {
+            emitDecryptFailed('Failed to decode encrypted WebSocket signaling message')
+            return
+          }
           if (pendingSignalRecvCount >= maxDecryptQueueDepth) return
           const from = msg.from
           const targetSocket = socket
@@ -350,24 +347,20 @@ function createWsSignaling(url: string, options: WsSignalingOptions, optional: b
           recvChain = recvChain
             .then(async () => {
               if (closed || ws !== targetSocket) return
-              const key = resolvedKey ?? (keysPromise ? (await keysPromise).aeadKey : undefined)
+              const key = await cipher.getKey()
               if (!key || closed || ws !== targetSocket) return
-              const env = await openEnvelope(
-                key,
-                boxed,
-                'meshpost/1/ws:' + roomKey + ':' + from + ':' + discovery.self
-              )
+              const env = await cipher.openObject(key, boxed, {
+                transport: 'ws',
+                roomKey,
+                from,
+                to: discovery.self
+              })
               if (closed || ws !== targetSocket) return
               if (!env) {
                 emitDecryptFailed('Failed to decrypt WebSocket signaling message')
                 return
               }
-              const check = replayGuard.checkAuthenticated(from, env)
-              if (check === 'clock-skew') {
-                emitClockSkew()
-                return
-              }
-              if (check !== 'ok') return
+              if (cipher.checkReplay(from, env) !== 'ok') return
               if (!isSignal(env.signal)) return
               deliverSignal(from, env.signal)
             })
@@ -381,12 +374,28 @@ function createWsSignaling(url: string, options: WsSignalingOptions, optional: b
         }
       }
 
+      // Before open: browsers follow a failed connection with 'close', but Node's built-in WebSocket
+      // does not (and close() while connecting re-fires 'error'), so the error is the close itself.
+      // After open: 'close' (with the server's code, e.g. 1011) follows; wait for it, with a fallback.
       socket.onerror = () => {
         if (ws !== socket) return
-        safeCloseSocket(socket)
+        socket.onerror = null
+        if (!settled) {
+          safeCloseSocket(socket)
+          handleClosed(undefined)
+          return
+        }
+        errorCloseTimer = setTimeout(() => {
+          errorCloseTimer = undefined
+          if (ws !== socket) return
+          safeCloseSocket(socket)
+          handleClosed(undefined)
+        }, errorCloseFallbackMs)
       }
 
-      socket.onclose = (event) => {
+      socket.onclose = (event) => handleClosed(event)
+
+      function handleClosed(event: { readonly code?: unknown } | undefined) {
         if (ws !== socket) return
         ws = undefined
         clearTimers()
@@ -419,11 +428,9 @@ function createWsSignaling(url: string, options: WsSignalingOptions, optional: b
       keysPromise,
       privateTopic,
       isClosed: () => closed,
-      onResolvedKey(key) {
-        resolvedKey = key
-      },
+      onResolvedKey: cipher.setResolvedKey,
       onPrivateKeys(keys) {
-        roomKey = 'p_' + keys.privateId
+        roomKey = privateRoomKeyPrefix + keys.privateId
       },
       onConnect: connect,
       onError() {
@@ -440,18 +447,18 @@ function createWsSignaling(url: string, options: WsSignalingOptions, optional: b
           return false
         }
         const targetSocket = ws
-        const mid = discovery.self.slice(0, 8) + ':' + ++msgSeq
+        const mid = cipher.nextMid()
         const ts = Date.now()
         pendingSendCount++
         sendChain = sendChain
           .then(async () => {
             if (closed || ws !== targetSocket || targetSocket.readyState !== wsOpen) return
-            const key = resolvedKey ?? (keysPromise ? (await keysPromise).aeadKey : undefined)
+            const key = await cipher.getKey()
             if (!key || closed || ws !== targetSocket || targetSocket.readyState !== wsOpen) return
-            const boxed = await sealEnvelope(
+            const boxed = await cipher.sealObject(
               key,
               { mid, ts, signal },
-              'meshpost/1/ws:' + roomKey + ':' + discovery.self + ':' + to
+              { transport: 'ws', roomKey, from: discovery.self, to }
             )
             if (closed || ws !== targetSocket || targetSocket.readyState !== wsOpen) return
             try {
@@ -486,6 +493,7 @@ function createWsSignaling(url: string, options: WsSignalingOptions, optional: b
           }
           safeCloseSocket(current)
         }
+        cryptoLease?.release()
       }
     }
   }

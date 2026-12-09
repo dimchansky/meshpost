@@ -86,7 +86,9 @@ export function createVoiceController({
     const voice = activeVoice
     if (!voice || voice.micStatus === 'requesting') return
     const wasInactive = voice.micStatus === 'off' || voice.micStatus === 'error'
-    const requestedId = wasInactive ? (voice.deviceId ?? loadSavedMicDevice()) : null
+    // Only an explicitly chosen (saved) device can be "unavailable"; with System default the
+    // resolved device may legitimately differ between sessions.
+    const requestedId = wasInactive ? loadSavedMicDevice() || null : null
     const next = await voice.toggleMic()
     if (activeVoice !== voice) return
     if (wasInactive && next === 'live') {
@@ -129,6 +131,14 @@ export function createVoiceController({
       if (activeVoice !== voice) return
       if (voice.micError) {
         onStatusMessage(voice.micError.message, true)
+        syncMicSelectValue(voice.deviceId)
+      } else if (
+        voice.micStopReason !== null ||
+        (targetDeviceId !== null && voice.deviceId !== targetDeviceId)
+      ) {
+        if (voice.micStopReason === 'ended') {
+          onStatusMessage('Microphone ended during switch. Click Mic to start again.', true)
+        }
         syncMicSelectValue(voice.deviceId)
       } else {
         saveMicDevice(targetDeviceId ?? '')

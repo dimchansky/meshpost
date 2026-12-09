@@ -1,17 +1,23 @@
+import { attachRoomCrypto, createRoomCrypto, toBase64Url } from './crypto.js'
 import { isValidPeerIdentity, type PeerIdentity } from './identity.js'
 import { createListeners, reportAsyncError } from './listeners.js'
 import {
-  createPeerLink,
+  maxSignalSdpChars,
+  maxTracksPerPeer,
   maxTrickleCandidates,
-  streamTagPattern,
-  type PeerLink,
-  type PeerLinkDropEvent
-} from './peer-link.js'
+  validatePositiveTimeout
+} from './limits.js'
+import { streamTagPattern } from './stream-tags.js'
+import { createPeerLink, type PeerLink, type PeerLinkEnvironment } from './peer-link.js'
+import type { DesiredStream } from './local-senders.js'
+import { createAdmission, type AdmissionDecision, type LinkDropInfo } from './room-admission.js'
 import { createSessionReclaim } from './room-reclaim.js'
 import {
   isSignal,
+  isUuid,
   randomUuid,
   withLoopbackFallback,
+  type Discovery,
   type IceCandidatePayload,
   type Signal,
   type Signaling,
@@ -34,8 +40,7 @@ export function isRoomClosed(room: Room): boolean {
   return internal ? internal.isClosed() : room.signalingState === 'closed'
 }
 
-/** @internal */
-export function onRoomClose(room: Room, fn: () => void): () => void {
+function onRoomClose(room: Room, fn: () => void): () => void {
   const internal = roomInternals.get(room)
   if (!internal) {
     if (room.signalingState === 'closed') {
@@ -68,10 +73,28 @@ export function getRoomRemoteStreams(room: Room): Array<[string, MediaStream, Pe
 }
 
 /** @internal */
-export function bindRoomLifecycle(
-  room: Room,
-  onShutdown: () => void
-): { readonly signal: AbortSignal; readonly isClosed: () => boolean; close(): void } {
+export interface RoomLifecycle {
+  /** Aborted when the helper shuts down (use it for the helper's internal listeners). */
+  readonly signal: AbortSignal
+  /** Pure read: has the helper shut down? Safe anywhere, including mid-operation. */
+  readonly isClosed: () => boolean
+  /**
+   * Like isClosed(), but first shuts the helper down if the room is closed and nobody told it (a
+   * duck-typed room without close notification). Call only at entry points (public methods, the
+   * start of room event listeners), never mid-operation: it may run onShutdown.
+   */
+  readonly check: () => boolean
+  close(): void
+}
+
+/**
+ * The one room-closed mechanism of room helpers (state, rpc, blob, channel, voice): `onShutdown`
+ * runs once, when the room closes (`leave()` runs these hooks first) or the helper is closed. It
+ * must not call user callbacks synchronously (settle promises, clear listeners without firing).
+ *
+ * @internal
+ */
+export function bindRoomLifecycle(room: Room, onShutdown: () => void): RoomLifecycle {
   const controller = new AbortController()
   let closed = isRoomClosed(room)
   let offClose: (() => void) | undefined
@@ -97,6 +120,10 @@ export function bindRoomLifecycle(
   return {
     signal: controller.signal,
     isClosed: () => closed,
+    check() {
+      if (!closed && isRoomClosed(room)) close()
+      return closed
+    },
     close
   }
 }
@@ -121,7 +148,13 @@ export interface RoomOptions {
   signaling: Signaling
   /** Application namespace isolating rooms across different apps. @default 'meshpost' */
   appId?: string
-  /** Optional non-empty shared password isolating and end-to-end encrypting room signaling. */
+  /**
+   * Optional non-empty shared room secret. Enables mandatory DTLS-fingerprint-bound `PeerLink`
+   * mutual `HMAC-SHA256` authentication before any data, state, identity, reclaim token, or media
+   * flows, plus `AES-256-GCM` encryption across all built-in signaling adapters (`privateTopic: true`
+   * by default). Requires `crypto.subtle` and an RFC 8122-compliant WebRTC stack (see `SECURITY.md`).
+   * Prefer a 128-bit random secret from `generateRoomSecret()`.
+   */
   password?: string
   /** Custom WebRTC configuration. Keeps `defaultIceServers` unless `iceServers` is specified. */
   rtcConfig?: RTCConfiguration
@@ -135,7 +168,14 @@ export interface RoomOptions {
   maxPeers?: number
   /** Optional persistent WebCrypto ECDSA P-256 identity proven to peers over each WebRTC link. */
   identity?: PeerIdentity
-  /** Optional custom `RTCPeerConnection` constructor for headless runtimes (Node.js, Bun, Deno) or tests. */
+  /**
+   * Optional custom `RTCPeerConnection` constructor for headless runtimes (such as Node.js 22+) or tests.
+   * Security requirement: for password-protected rooms and DTLS-bound `PeerIdentity` verification, the
+   * injected WebRTC stack MUST enforce RFC 8122 DTLS certificate fingerprint verification against SDP
+   * `a=fingerprint:` in both DTLS roles (native browsers and CI-verified pinned `werift@0.29.3`;
+   * `werift@0.22.2` has a confirmed RFC 8122 defect, and other `werift` versions are excluded from
+   * support without individual verification — see `SECURITY.md`).
+   */
   RTCPeerConnection?: RTCPeerConnectionConstructor
 }
 
@@ -244,11 +284,37 @@ export interface Room {
   ): () => void
   /** Subscribe to structured room and signaling errors. Returns an unsubscribe function. */
   onError(fn: (error: RoomError) => void, options?: ListenOptions): () => void
-  /** Attach a local MediaStream to all connected/future peers (broadcast), or selectively to one peer (`to`), optionally carrying a semantic `tag`. */
-  addStream(stream: MediaStream, toOrOptions?: string | AddStreamOptions): void
-  /** Detach a previously added local MediaStream from broadcast (`to` omitted) or from one peer (`to`). Does not stop local tracks. */
+  /**
+   * Publish a local MediaStream to all connected/future peers (broadcast), or selectively to one peer (`to`),
+   * optionally carrying a semantic `tag`. The stream's tracks are snapshotted on the first call (later calls
+   * with another target reuse the snapshot; tracks added to `stream` afterwards are not sent), and `stream`
+   * itself is never mutated. Ignores streams with no tracks. Throws if a track has ended or is already published
+   * in another stream, or if the stream is already published with a different `tag`. Peers are updated
+   * asynchronously. A published track the browser ends (`'ended'`) is unpublished automatically: dropped from the
+   * stream, or the stream is unpublished with its last track.
+   *
+   * A target (`to`) must be a peer ID (`TypeError` otherwise) of a peer currently in `room.peers`; any other
+   * target registers nothing and returns `false`. A target is bound to that peer's `peerUserId()`: it survives the
+   * peer's transient reconnects, ends when the peer leaves for good, and is dropped if the peer comes back with a
+   * different `userId`. Targeted media is sent only to joined peers (never on the initial offer). Returns `true`
+   * when the stream is registered for the requested target.
+   */
+  addStream(stream: MediaStream, toOrOptions?: string | AddStreamOptions): boolean
+  /**
+   * Remove the broadcast (`to` omitted) or one targeted (`to`) registration of a published MediaStream.
+   * Peers are updated asynchronously; to cut media instantly, set `track.enabled = false` or call `track.stop()`.
+   * Does not stop local tracks.
+   */
   removeStream(stream: MediaStream, toOrOptions?: string | RemoveStreamOptions): void
-  /** Hot-swap a track inside an already-added local MediaStream via `RTCRtpSender.replaceTrack()` without SDP renegotiation. Does not stop `oldTrack`. */
+  /**
+   * Swap `oldTrack` for `newTrack` in the published snapshot of `stream` (peers use `RTCRtpSender.replaceTrack()`
+   * without SDP renegotiation). Resolves once every link has converged or been dropped (`'media-error'`, retried).
+   * Rejects only if the room is closed, `stream` is not published, `oldTrack` is not in its published snapshot,
+   * an argument is not a track, kinds differ, `newTrack` has ended, or `newTrack` is already published.
+   * `oldTrack === newTrack` is a no-op. Never mutates `stream` (update your own preview) and never stops `oldTrack`.
+   * If `oldTrack` ended and was dropped automatically, `newTrack` takes its slot back (renegotiates); if that
+   * emptied and unpublished the stream, rejects with `oldTrack ended and its stream was unpublished`.
+   */
   replaceStreamTrack(
     stream: MediaStream,
     oldTrack: MediaStreamTrack,
@@ -270,19 +336,83 @@ export interface Room {
 
 const establishTimeout = 35_000
 const gatherTimeoutDefault = 2_500
+/** Default cap of the extended ICE gathering wait (otherwise half the handshake timeout). */
+const extendedGatherCapMs = 10_000
 const maxPeersDefault = 32
+const maxPendingPeersCap = 32
+const maxAdvertisedOverflow = 256
+const maxRejectedFull = 512
+// Max attempt-number jump accepted once a baseline exists (prevents attempt-space exhaustion DoS).
+const maxAttemptJump = 1024
 type Timer = ReturnType<typeof setTimeout>
 
-interface Peer {
-  readonly id: string
-  advertised: boolean
+/** Per-peer connection state owned by Room; admission policy lives in `room-admission.ts`. */
+interface Conn {
+  link?: PeerLink
+  /** Attempt of the last committed link (sent with `need`, baseline for incoming attempts). */
   previous: number | null
-  failures: number
-  iceFailedReported?: boolean
-  authFailedReported?: boolean
   earlyIce?: { attempt: number; candidates: IceCandidatePayload[] }
   retry?: Timer
-  link?: PeerLink
+  /**
+   * The last attempt's initial offer was too large to deliver (over the signal limit locally, or a
+   * 0-RTT attempt that never connected: a relay may drop large events silently). The next attempt
+   * sends no 0-RTT media; it is attached in-band once the link is ready. Cleared on ready.
+   */
+  zeroRttOff?: boolean
+}
+
+interface Publication {
+  /**
+   * What links should send for this stream: its tag and its tracks by slot. Room-owned, frozen,
+   * and replaced (never mutated) on every change, so links can detect changes by identity.
+   */
+  media: DesiredStream
+  broadcast: boolean
+  /** Targeted peer ID → the `peerUserId()` it was registered for (identity-bound, see addStream). */
+  readonly targets: Map<string, string | null>
+}
+
+/**
+ * Every peer may see at most `maxTracksPerPeer` published tracks (what the peer accepts; a
+ * publication has at least one track, so this also keeps it within `maxStreamsPerPeer`). A
+ * publication visible to a peer is broadcast or targeted at it; one that is both counts once.
+ */
+function publicationLimitExceeded(publications: Iterable<Publication>): string | null {
+  let broadcastTracks = 0
+  const targeted = new Map<string, number>()
+  for (const p of publications) {
+    const tracks = p.media.tracks.length
+    if (p.broadcast) {
+      broadcastTracks += tracks
+      continue
+    }
+    for (const peer of p.targets.keys()) targeted.set(peer, (targeted.get(peer) ?? 0) + tracks)
+  }
+  let tracks = broadcastTracks
+  for (const count of targeted.values()) tracks = Math.max(tracks, broadcastTracks + count)
+  return tracks > maxTracksPerPeer
+    ? `Too many tracks published to one peer (max ${maxTracksPerPeer})`
+    : null
+}
+
+function isMediaStreamLike(value: unknown): value is MediaStream {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    typeof (value as MediaStream).getTracks === 'function' &&
+    typeof (value as MediaStream).id === 'string'
+  )
+}
+
+function isMediaTrackLike(value: unknown): value is MediaStreamTrack {
+  return (
+    typeof value === 'object' &&
+    value !== null &&
+    typeof (value as MediaStreamTrack).kind === 'string' &&
+    typeof (value as MediaStreamTrack).id === 'string' &&
+    typeof (value as MediaStreamTrack).addEventListener === 'function' &&
+    typeof (value as MediaStreamTrack).removeEventListener === 'function'
+  )
 }
 
 function parseStreamTarget(
@@ -307,6 +437,11 @@ function parseStreamTarget(
   }
 }
 
+/** Generate a cryptographically random 128-bit room secret (22 base64url characters). */
+export function generateRoomSecret(): string {
+  return toBase64Url(crypto.getRandomValues(new Uint8Array(16)))
+}
+
 /** Start discovery immediately. Membership becomes observable as peer links open. */
 export function joinRoom(name: string, options: RoomOptions): Room {
   if (typeof name !== 'string' || !/^[a-zA-Z0-9_-]{1,64}$/.test(name))
@@ -318,13 +453,11 @@ export function joinRoom(name: string, options: RoomOptions): Room {
   if (password !== undefined && (typeof password !== 'string' || password.length === 0))
     throw new TypeError('Invalid password')
   const timeout = options.handshakeTimeoutMs ?? establishTimeout
-  if (!Number.isSafeInteger(timeout) || timeout <= 0 || timeout > 2_147_483_647)
-    throw new RangeError('Invalid handshake timeout')
+  validatePositiveTimeout(timeout, 'Invalid handshake timeout')
   const gatherTimeout =
     options.iceGatheringTimeoutMs ??
     Math.min(gatherTimeoutDefault, Math.max(1, Math.floor(timeout / 2)))
-  if (!Number.isSafeInteger(gatherTimeout) || gatherTimeout <= 0 || gatherTimeout > 2_147_483_647)
-    throw new RangeError('Invalid ICE gathering timeout')
+  validatePositiveTimeout(gatherTimeout, 'Invalid ICE gathering timeout')
   const maxPeers = options.maxPeers ?? maxPeersDefault
   if (!Number.isSafeInteger(maxPeers) || maxPeers <= 0)
     throw new RangeError('Invalid maxPeers limit')
@@ -348,6 +481,12 @@ export function joinRoom(name: string, options: RoomOptions): Room {
   // Fail fast on malformed browser RTC configuration instead of retrying silently.
   new PeerConnection(rtcConfig).close()
 
+  // Fail fast in non-secure contexts when password protection is requested, and derive the
+  // room master key once for all signaling adapters and PeerLink mutual authentication.
+  const roomCrypto = password !== undefined ? createRoomCrypto(password, appId, name) : undefined
+  const peerAuthKeyPromise = roomCrypto ? roomCrypto.derivePeerAuthKey() : undefined
+  const maxPendingPeers = Math.min(maxPeers, maxPendingPeersCap)
+
   const needsRelay = rtcConfig.iceTransportPolicy === 'relay'
   const hasTurn =
     rtcConfig.iceServers?.some((server) => {
@@ -356,8 +495,7 @@ export function joinRoom(name: string, options: RoomOptions): Room {
     }) ?? false
 
   const self = randomUuid()
-  const peers = new Map<string, Peer>()
-  const rejectedFull = new Set<string>()
+  const conns = new Map<string, Conn>()
   const joins = createListeners<[string]>()
   const leaves = createListeners<[string]>()
   const packets = createListeners<[string, Uint8Array, Delivery]>()
@@ -377,250 +515,417 @@ export function joinRoom(name: string, options: RoomOptions): Room {
     appId,
     roomName: name,
     self,
+    roomCrypto,
     isStopped: () => stopped,
     sendUnloadLeaveNotices() {
-      for (const peer of peers.values()) {
-        peer.link?.sendUnloadLeave()
-      }
+      for (const conn of conns.values()) conn.link?.sendUnloadLeave()
     }
   })
 
-  // Room-level desired local streams & tags (link-level SDP/senders live inside PeerLink).
-  const broadcastStreams = new Set<MediaStream>()
-  const peerStreams = new Map<string, Set<MediaStream>>()
-  const localStreamTags = new Map<MediaStream, string>()
+  // Room is the single owner of local publications (docs/behavior.md, "Media streams").
+  // Keys are caller MediaStream handles (their ids become remote stream ids); the track lists are
+  // Room-owned snapshots, so callers can never desynchronise them by mutating their MediaStream.
+  // Each ready PeerLink converges its RTP senders towards desiredMediaFor(peerId) on its own queue.
+  const publications = new Map<MediaStream, Publication>()
+  /**
+   * Peers whose onPeerJoin fired and whose onPeerLeave has not: exactly `room.peers`. Added right
+   * before joins.fire, removed right before the leave events.
+   */
+  const joined = new Set<string>()
 
-  const desiredStreamsFor = (peerId: string): Set<MediaStream> => {
-    const set = new Set<MediaStream>(broadcastStreams)
-    const targeted = peerStreams.get(peerId)
-    if (targeted) {
-      for (const s of targeted) set.add(s)
+  /**
+   * Drop targets registered for `id` (all of them, or those whose bound userId `keep` rejects).
+   * A publication left without any audience is unpublished.
+   */
+  const pruneTargets = (id: string, keep?: (boundUserId: string | null) => boolean) => {
+    let changed = false
+    for (const [stream, publication] of [...publications]) {
+      if (!publication.targets.has(id)) continue
+      if (keep?.(publication.targets.get(id)!)) continue
+      publication.targets.delete(id)
+      changed = true
+      if (!publication.broadcast && publication.targets.size === 0) removePublication(stream)
     }
-    return set
+    if (changed) void syncLinks()
   }
 
-  const isStreamRegistered = (stream: MediaStream): boolean => {
-    if (broadcastStreams.has(stream)) return true
-    for (const set of peerStreams.values()) {
-      if (set.has(stream)) return true
+  const desiredMediaFor = (peerId: string): Map<MediaStream, DesiredStream> => {
+    const desired = new Map<MediaStream, DesiredStream>()
+    for (const [stream, publication] of publications) {
+      // Targeted media only for a joined peer: never on a 0-RTT offer, i.e. never before Room
+      // has checked a returning peer's identity against the target's binding (onReady).
+      if (publication.broadcast || (joined.has(peerId) && publication.targets.has(peerId))) {
+        desired.set(stream, publication.media)
+      }
     }
-    return false
+    return desired
+  }
+
+  const publicationLimitError = () => publicationLimitExceeded(publications.values())
+
+  // A published track the user agent ends (the browser's "Stop sharing", an unplugged camera, a
+  // revoked permission) leaves its publication: its slot is dropped, or the whole stream is
+  // unpublished if it was the last track, so peers never keep a frozen tile. Only a real 'ended'
+  // event counts (track.stop() fires none; the caller then calls removeStream()).
+  const endedListeners = new Map<MediaStreamTrack, () => void>()
+  /** Tracks dropped because they ended, for replaceStreamTrack() recovery. */
+  const droppedTracks = new WeakMap<
+    MediaStreamTrack,
+    { readonly stream: MediaStream; readonly publication: Publication; readonly slot: number }
+  >()
+  let endedTracks = new Set<MediaStreamTrack>()
+
+  const flushEndedTracks = () => {
+    const ended = endedTracks
+    endedTracks = new Set()
+    if (stopped) return
+    let changed = false
+    for (const [stream, publication] of [...publications]) {
+      const { tag, tracks } = publication.media
+      const keep = tracks.filter((t) => !(ended.has(t) && t.readyState === 'ended'))
+      if (keep.length === tracks.length) continue
+      changed = true
+      tracks.forEach((track, slot) => {
+        if (keep.includes(track)) return
+        unwatchTrack(track)
+        droppedTracks.set(track, { stream, publication, slot })
+      })
+      if (keep.length === 0) removePublication(stream)
+      else publication.media = Object.freeze({ tag, tracks: Object.freeze(keep) })
+    }
+    if (changed) void syncLinks()
+  }
+
+  const watchTrack = (track: MediaStreamTrack) => {
+    if (endedListeners.has(track)) return
+    const onEnded = () => {
+      // Anyone can dispatch a synthetic 'ended': act only on a track that really ended.
+      if (stopped || track.readyState !== 'ended' || !publishedTrackOwner(track)) return
+      // Batch tracks ending together (e.g. video + audio of a screen share): one change.
+      if (endedTracks.size === 0) queueMicrotask(flushEndedTracks)
+      endedTracks.add(track)
+    }
+    track.addEventListener('ended', onEnded)
+    endedListeners.set(track, onEnded)
+  }
+
+  const unwatchTrack = (track: MediaStreamTrack) => {
+    const onEnded = endedListeners.get(track)
+    if (!onEnded) return
+    endedListeners.delete(track)
+    track.removeEventListener('ended', onEnded)
+  }
+
+  const removePublication = (stream: MediaStream) => {
+    const publication = publications.get(stream)
+    if (!publication) return
+    for (const track of publication.media.tracks) unwatchTrack(track)
+    publications.delete(stream)
+  }
+
+  const publishedTrackOwner = (track: MediaStreamTrack): MediaStream | undefined => {
+    for (const [stream, publication] of publications) {
+      if (publication.media.tracks.includes(track)) return stream
+    }
+    return undefined
+  }
+
+  const syncLinks = async (): Promise<void> => {
+    const pending: Promise<void>[] = []
+    for (const conn of conns.values()) {
+      if (conn.link) pending.push(conn.link.syncMedia())
+    }
+    await Promise.all(pending)
   }
 
   const extendedGather =
     options.iceGatheringTimeoutMs === undefined
-      ? Math.min(10_000, Math.floor(timeout / 2))
+      ? Math.min(extendedGatherCapMs, Math.floor(timeout / 2))
       : gatherTimeout
 
   const prepareRemoteSdp = (signal: Extract<Signal, { kind: 'offer' | 'answer' }>) =>
-    rtcConfig.iceTransportPolicy === 'relay' ? signal.sdp : withLoopbackFallback(signal).sdp
+    needsRelay ? signal.sdp : withLoopbackFallback(signal).sdp
 
   const prepareRemoteCandidates = (signal: Extract<Signal, { kind: 'ice' }>) =>
-    rtcConfig.iceTransportPolicy === 'relay'
-      ? signal.candidates
-      : withLoopbackFallback(signal).candidates
+    needsRelay ? signal.candidates : withLoopbackFallback(signal).candidates
 
   const canReachPeer = (id: string): boolean => {
     if (!signaling) return false
     return typeof signaling.canReach === 'function' ? signaling.canReach(id) : state === 'online'
   }
 
-  function retry(peer: Peer) {
-    if (stopped || !canReachPeer(peer.id) || !peer.advertised || peer.retry || peer.link) return
-    const base = Math.min(8000, 350 * 2 ** Math.min(peer.failures++, 5))
-    const delay = Math.round(base * (0.75 + Math.random() * 0.5))
-    peer.retry = setTimeout(() => {
-      delete peer.retry
-      discover(peer)
-    }, delay)
+  const admission = createAdmission({
+    self,
+    maxPeers,
+    maxPendingPeers,
+    maxOverflow: maxAdvertisedOverflow,
+    maxRejectedFull,
+    canReach: canReachPeer,
+    isSuperseded: (id) => reclaim.isSuperseded(id),
+    now: Date.now,
+    random: Math.random
+  })
+
+  const connOf = (id: string): Conn => {
+    let conn = conns.get(id)
+    if (!conn) {
+      conn = { previous: null }
+      conns.set(id, conn)
+    }
+    return conn
   }
 
-  function finishDrop(
-    peer: Peer,
-    link: PeerLink,
-    endedStreams: ReadonlyArray<readonly [MediaStream, PeerStreamMeta]>,
-    wasReady: boolean,
-    shouldRetry: boolean,
-    error?: PeerLinkDropEvent['error']
-  ) {
-    if (!peer.advertised) peers.delete(peer.id)
-    for (const [stream, meta] of endedStreams) {
-      peerStreamEndListeners.fire(peer.id, stream, meta)
-    }
-    if (wasReady) leaves.fire(peer.id)
-    if (shouldRetry) retry(peer)
-    if (!stopped && !wasReady && error) {
-      const flag = error.code === 'ice-failed' ? 'iceFailedReported' : 'authFailedReported'
-      if (!peer[flag]) {
-        peer[flag] = true
-        errors.fire({ code: error.code, peerId: peer.id, message: error.message })
+  const clearRetry = (conn: Conn) => {
+    clearTimeout(conn.retry)
+    delete conn.retry
+  }
+
+  function apply(decisions: readonly AdmissionDecision[]) {
+    for (const d of decisions) {
+      if (stopped) return
+      switch (d.type) {
+        case 'connect':
+          startLink(d.id, ++nextAttempt)
+          break
+        case 'send-need':
+          signaling?.send(d.id, { kind: 'need', previous: conns.get(d.id)?.previous ?? null })
+          break
+        case 'schedule-retry': {
+          const conn = connOf(d.id)
+          // A synchronously delivered signal may already have started a link in this batch.
+          if (conn.link) break
+          clearRetry(conn)
+          conn.retry = setTimeout(() => {
+            if (conn.retry === undefined) return
+            delete conn.retry
+            apply(admission.retryFired(d.id))
+          }, d.delayMs)
+          break
+        }
+        case 'cancel-retry': {
+          const conn = conns.get(d.id)
+          if (conn) clearRetry(conn)
+          break
+        }
+        case 'evict': {
+          // Never-joined peer: close its link without a leave notice or events.
+          const conn = conns.get(d.id)
+          if (!conn) break
+          clearRetry(conn)
+          conns.delete(d.id)
+          conn.link?.close({ flushLeave: false })
+          break
+        }
+        case 'forget': {
+          const conn = conns.get(d.id)
+          if (conn && !conn.link) {
+            clearRetry(conn)
+            conns.delete(d.id)
+            // Gone for good: its targeted registrations end.
+            pruneTargets(d.id)
+          }
+          break
+        }
+        case 'report':
+          errors.fire({ code: d.code, peerId: d.id, message: d.message })
+          break
       }
     }
-    void link
   }
 
-  function drop(peer: Peer, link: PeerLink, flushLeave = false, shouldRetry = true) {
-    if (peer.link !== link) return
-    delete peer.link
-    const wasReady = link.ready
-    if (link.accepted) peer.previous = link.attempt
-    if (peer.earlyIce?.attempt === link.attempt) delete peer.earlyIce
-    const endedStreams = link.close({ flushLeave })
-    finishDrop(peer, link, endedStreams, wasReady, shouldRetry)
+  /** The link is gone (dropped by itself or closed by us): fire leave events, then re-plan. */
+  function linkGone(
+    id: string,
+    link: PeerLink,
+    endedStreams: ReadonlyArray<readonly [MediaStream, PeerStreamMeta]>,
+    info: LinkDropInfo
+  ) {
+    const conn = conns.get(id)
+    if (!conn || conn.link !== link) return
+    delete conn.link
+    if (link.attemptCommitted) conn.previous = link.attempt
+    if (conn.earlyIce?.attempt === link.attempt) delete conn.earlyIce
+    // Leave events exactly for a joined peer (onPeerJoin before onPeerLeave, room.peers in sync).
+    if (joined.delete(id)) {
+      for (const [stream, meta] of endedStreams) peerStreamEndListeners.fire(id, stream, meta)
+      leaves.fire(id)
+    }
+    // A leave the peer announced is permanent: its targeted registrations end.
+    if (info.remoteLeave) pruneTargets(id)
+    if (!stopped) apply(admission.linkDropped(id, info))
   }
 
-  function negotiate(peer: Peer, attempt: number, remoteOffer?: string) {
-    if (stopped || !peer.advertised || !signaling) return
-    clearTimeout(peer.retry)
-    delete peer.retry
+  function drop(id: string, link: PeerLink, flushLeave: boolean, shouldRetry: boolean) {
+    if (conns.get(id)?.link !== link) return
+    linkGone(id, link, link.close({ flushLeave }), { shouldRetry })
+  }
+
+  const acceptsAttempt = (baseline: number, attempt: number) =>
+    attempt > baseline && (baseline === 0 || attempt - baseline <= maxAttemptJump)
+
+  const linkEnv: PeerLinkEnvironment = {
+    appId,
+    roomName: name,
+    self,
+    PeerConnection,
+    rtcConfig,
+    // Live: the signaling adapter decides trickle after the room exists. Never copy this object.
+    get useTrickle() {
+      return useTrickle
+    },
+    needsRelay,
+    hasTurn,
+    timeoutMs: timeout,
+    gatherTimeoutMs: gatherTimeout,
+    extendedGatherMs: extendedGather,
+    identity,
+    peerAuthKeyPromise,
+    localReclaimCommitPromise: reclaim.localCommitPromise,
+    getPendingReclaim: reclaim.getPendingReclaim
+  }
+
+  function startLink(id: string, attempt: number, remoteOffer?: string) {
+    if (stopped || !signaling) return
+    const gate = admission.linkStarting(id)
+    apply(gate.decisions)
+    if (!gate.allowed || stopped) return
+    const conn = connOf(id)
+    clearRetry(conn)
+    const isCurrent = () => !stopped && conns.get(id)?.link === link
     let link: PeerLink | undefined
+    let constructionDrop = false
     try {
       link = createPeerLink({
-        appId,
-        roomName: name,
-        self,
-        peerId: peer.id,
+        env: linkEnv,
+        peerId: id,
         attempt,
-        PeerConnection: PeerConnection!,
-        rtcConfig,
-        useTrickle,
-        needsRelay,
-        hasTurn,
-        timeoutMs: timeout,
-        gatherTimeoutMs: gatherTimeout,
-        extendedGatherMs: extendedGather,
-        identity,
-        localReclaimCommitPromise: reclaim.localCommitPromise,
-        getPendingReclaim: reclaim.getPendingReclaim,
-        getDesiredStreams: () => desiredStreamsFor(peer.id),
-        getStreamTag: (stream) => localStreamTags.get(stream),
-        onPublishSdp(kind, sdp) {
-          return Boolean(signaling?.send(peer.id, { kind, attempt, sdp }))
-        },
-        onSendIce(candidates) {
-          signaling?.send(peer.id, { kind: 'ice', attempt, candidates })
-        },
-        onReclaim(reclaimMatch) {
-          if (stopped || peer.link !== link) return false
-          const oldPeer = peers.get(reclaimMatch.id)
-          const oldLink = oldPeer?.link
-          if (oldPeer && oldLink?.reclaimCommit && oldLink.reclaimCommit === reclaimMatch.commit) {
-            reclaim.markSuperseded(oldPeer.id)
-            oldPeer.advertised = false
-            clearTimeout(oldPeer.retry)
-            delete oldPeer.retry
-            drop(oldPeer, oldLink, false, false)
-          }
-          return !stopped && peer.link === link
-        },
-        onReady() {
-          if (stopped || peer.link !== link) return
-          peer.failures = 0
-          peer.iceFailedReported = false
-          peer.authFailedReported = false
-          joins.fire(peer.id)
-        },
-        onDrop(event) {
-          if (peer.link !== link) return
-          delete peer.link
-          const wasReady = link!.ready
-          if (link!.accepted) peer.previous = link!.attempt
-          if (peer.earlyIce?.attempt === link!.attempt) delete peer.earlyIce
-          if (event.remoteLeave) peer.advertised = false
-          finishDrop(peer, link!, event.endedStreams, wasReady, event.shouldRetry, event.error)
-        },
-        onPacket(bytes, delivery) {
-          if (!stopped && peer.link === link) packets.fire(peer.id, bytes, delivery)
-        },
-        onDrain(delivery) {
-          if (!stopped && peer.link === link) drains.fire(peer.id, delivery)
-        },
-        onStream(stream, meta) {
-          if (!stopped && peer.link === link) peerStreamListeners.fire(peer.id, stream, meta)
-        },
-        onStreamEnd(stream, meta) {
-          if (!stopped && peer.link === link) peerStreamEndListeners.fire(peer.id, stream, meta)
-        },
-        onMediaError(message) {
-          if (!stopped && peer.link === link) {
-            errors.fire({ code: 'media-error', peerId: peer.id, message })
+        getDesiredMedia: () => desiredMediaFor(id),
+        zeroRtt: !conn.zeroRttOff,
+        events: {
+          onPublishSdp(kind, sdp) {
+            // Receivers drop larger descriptions; retry without 0-RTT media (which drops this link).
+            if (sdp.length > maxSignalSdpChars) {
+              conn.zeroRttOff = true
+              return false
+            }
+            return Boolean(signaling?.send(id, { kind, attempt, sdp }))
+          },
+          onSendIce(candidates) {
+            signaling?.send(id, { kind: 'ice', attempt, candidates })
+          },
+          onReclaim(reclaimMatch) {
+            if (!isCurrent()) return false
+            const oldLink = conns.get(reclaimMatch.id)?.link
+            if (oldLink?.reclaimCommit && oldLink.reclaimCommit === reclaimMatch.commit) {
+              reclaim.markSuperseded(reclaimMatch.id)
+              apply(admission.superseded(reclaimMatch.id))
+              pruneTargets(reclaimMatch.id)
+              drop(reclaimMatch.id, oldLink, false, false)
+            }
+            return isCurrent()
+          },
+          onReady() {
+            if (!isCurrent() || !link) return
+            const verdict = admission.linkReady(id)
+            // A rejected link (room full) is closed by the 'evict' decision, never joined. Reports
+            // (room-full for overflow peers) fire after the join, so listeners always see room.peers
+            // consistent with the join/leave events they have received.
+            apply(verdict.decisions.filter((d) => d.type !== 'report'))
+            delete conn.zeroRttOff
+            if (verdict.join && isCurrent()) {
+              // A returning peer under another identity loses the targets bound to the old one.
+              const userId = link.userId
+              pruneTargets(id, (bound) => bound === userId)
+              joined.add(id)
+              joins.fire(id)
+            }
+            if (!stopped) apply(verdict.decisions.filter((d) => d.type === 'report'))
+          },
+          onDrop(event) {
+            // PeerLink never fires events synchronously from its constructor; a drop then would
+            // mean the link failed to start.
+            if (!link) {
+              constructionDrop = true
+              return
+            }
+            // A 0-RTT attempt that never connected: its offer may have been too large for a relay.
+            if (link.initialMedia && !link.ready && event.error?.code === 'ice-failed') {
+              conn.zeroRttOff = true
+            }
+            linkGone(id, link, event.endedStreams, {
+              shouldRetry: event.shouldRetry,
+              mediaFailure: event.mediaFailure === true,
+              ...(event.remoteLeave ? { remoteLeave: true } : {}),
+              ...(event.error ? { error: event.error } : {})
+            })
+          },
+          onPacket(bytes, delivery) {
+            if (isCurrent()) packets.fire(id, bytes, delivery)
+          },
+          onDrain(delivery) {
+            if (isCurrent()) drains.fire(id, delivery)
+          },
+          onStream(stream, meta) {
+            if (isCurrent()) peerStreamListeners.fire(id, stream, meta)
+          },
+          onStreamEnd(stream, meta) {
+            if (isCurrent()) peerStreamEndListeners.fire(id, stream, meta)
+          },
+          onMediaError(message) {
+            if (isCurrent()) errors.fire({ code: 'media-error', peerId: id, message })
           }
         }
       })
     } catch {
-      retry(peer)
+      apply(admission.linkFailed(id))
       return
     }
-    peer.link = link
+    if (constructionDrop) {
+      apply(admission.linkFailed(id))
+      return
+    }
+    conn.link = link
     let earlyCandidates: readonly IceCandidatePayload[] | undefined
-    if (remoteOffer !== undefined && peer.earlyIce?.attempt === attempt) {
-      earlyCandidates = peer.earlyIce.candidates
-      delete peer.earlyIce
+    if (remoteOffer !== undefined && conn.earlyIce?.attempt === attempt) {
+      earlyCandidates = conn.earlyIce.candidates
+      delete conn.earlyIce
     }
     void link.start(remoteOffer, earlyCandidates)
   }
 
-  function discover(peer: Peer) {
-    if (
-      stopped ||
-      !signaling ||
-      !peer.advertised ||
-      !canReachPeer(peer.id) ||
-      peer.link ||
-      peer.retry
-    )
-      return
-    if (self < peer.id) negotiate(peer, ++nextAttempt)
-    else {
-      signaling.send(peer.id, { kind: 'need', previous: peer.previous })
-      retry(peer)
-    }
-  }
-
   function receive(id: string, signal: Signal) {
-    if (!isSignal(signal)) return
-    const peer = peers.get(id)
-    if (stopped || !peer?.advertised) return
-    const link = peer.link
+    if (!isSignal(signal) || stopped) return
+    apply(admission.signalReceived(id))
+    if (stopped || !admission.isActive(id)) return
+    const conn = connOf(id)
+    const link = conn.link
     if (signal.kind === 'need') {
       if (self >= id) return
-      if (link) {
-        if (signal.previous === link.attempt) {
-          drop(peer, link, false, false)
-          discover(peer)
-        } else {
-          link.resendOfferIfPending()
-        }
+      if (!link) {
+        apply(admission.needReceived(id))
+      } else if (signal.previous === link.attempt) {
+        drop(id, link, false, false)
+        apply(admission.dial(id))
       } else {
-        clearTimeout(peer.retry)
-        delete peer.retry
-        discover(peer)
+        link.resendOfferIfPending()
       }
     } else if (signal.kind === 'offer') {
-      const baseline = link?.attempt ?? peer.previous ?? 0
-      if (self <= id || signal.attempt <= baseline) return
-      // Reject extreme attempt jumps once a baseline exists to prevent attempt-space exhaustion DoS.
-      if (baseline > 0 && signal.attempt - baseline > 1024) return
-      if (link) drop(peer, link, false, false)
-      negotiate(peer, signal.attempt, prepareRemoteSdp(signal))
+      const baseline = link?.attempt ?? conn.previous ?? 0
+      if (self <= id || !acceptsAttempt(baseline, signal.attempt)) return
+      if (!link && admission.inMediaBackoff(id)) return
+      if (link) drop(id, link, false, false)
+      startLink(id, signal.attempt, prepareRemoteSdp(signal))
     } else if (signal.kind === 'ice') {
       if (link && signal.attempt === link.attempt) {
         link.addRemoteCandidates(prepareRemoteCandidates(signal))
-      } else {
-        const baseline = link?.attempt ?? peer.previous ?? 0
-        if (
-          self > id &&
-          signal.attempt > baseline &&
-          (baseline === 0 || signal.attempt - baseline <= 1024)
-        ) {
-          if (!peer.earlyIce || signal.attempt > peer.earlyIce.attempt) {
-            peer.earlyIce = { attempt: signal.attempt, candidates: [] }
-          }
-          if (peer.earlyIce.attempt === signal.attempt) {
-            for (const item of prepareRemoteCandidates(signal)) {
-              if (peer.earlyIce.candidates.length >= maxTrickleCandidates) break
-              peer.earlyIce.candidates.push(item)
-            }
+      } else if (self > id && acceptsAttempt(link?.attempt ?? conn.previous ?? 0, signal.attempt)) {
+        if (!conn.earlyIce || signal.attempt > conn.earlyIce.attempt) {
+          conn.earlyIce = { attempt: signal.attempt, candidates: [] }
+        }
+        if (conn.earlyIce.attempt === signal.attempt) {
+          for (const item of prepareRemoteCandidates(signal)) {
+            if (conn.earlyIce.candidates.length >= maxTrickleCandidates) break
+            conn.earlyIce.candidates.push(item)
           }
         }
       }
@@ -629,7 +934,7 @@ export function joinRoom(name: string, options: RoomOptions): Room {
     }
   }
 
-  signaling = options.signaling({
+  const rootDiscovery: Discovery = {
     appId,
     room: name,
     self,
@@ -638,23 +943,9 @@ export function joinRoom(name: string, options: RoomOptions): Room {
     status(next, reason) {
       if (stopped || next === state) return
       state = next
-      if (next !== 'online') {
-        for (const peer of peers.values()) {
-          if (!canReachPeer(peer.id)) {
-            clearTimeout(peer.retry)
-            delete peer.retry
-          }
-        }
-      }
+      if (next !== 'online') apply(admission.reachabilityLost())
       status.fire(next, reason)
-      if (!stopped && state === 'online') {
-        for (const peer of peers.values()) {
-          if (peer.advertised && !peer.link && !peer.retry) {
-            peer.failures = 0
-            discover(peer)
-          }
-        }
-      }
+      if (!stopped && state === 'online') apply(admission.resume())
     },
     error(code, message) {
       if (
@@ -679,49 +970,25 @@ export function joinRoom(name: string, options: RoomOptions): Room {
       for (const id of ids) {
         if (!reclaim.isSuperseded(id)) present.add(id)
       }
-      for (const id of [...rejectedFull]) {
-        if (!present.has(id) || peers.has(id)) rejectedFull.delete(id)
-      }
-      for (const peer of peers.values()) {
-        peer.advertised = present.has(peer.id)
-        if (!peer.advertised) {
-          clearTimeout(peer.retry)
-          delete peer.retry
-          if (!peer.link) peers.delete(peer.id)
-        }
-      }
-      const newlyRejected: string[] = []
-      for (const id of present) {
-        if (id === self) continue
-        let peer = peers.get(id)
-        if (!peer) {
-          if (peers.size >= maxPeers) {
-            if (!rejectedFull.has(id)) {
-              rejectedFull.add(id)
-              newlyRejected.push(id)
-            }
-            continue
-          }
-          peer = { id, advertised: true, previous: null, failures: 0 }
-          peers.set(id, peer)
-        }
-        discover(peer)
-      }
-      for (const id of newlyRejected) {
-        if (stopped) return
-        errors.fire({ code: 'room-full', peerId: id, message: 'Room reached maxPeers limit' })
-      }
+      apply(admission.roster(present))
     }
-  })
+  }
+  if (roomCrypto) attachRoomCrypto(rootDiscovery, roomCrypto)
+  try {
+    signaling = options.signaling(rootDiscovery)
+  } catch (error) {
+    roomCrypto?.dispose()
+    throw error
+  }
 
   reclaim.attachWindowListeners()
 
   useTrickle = signaling.trickle === true
 
-  for (const peer of peers.values()) discover(peer)
+  apply(admission.resume())
 
   const closeHooks = new Set<() => void>()
-  const connected = () => [...peers.values()].filter((p) => p.link?.ready).map((p) => p.id)
+  const connected = () => [...joined]
 
   const room: Room = {
     id: self,
@@ -734,8 +1001,7 @@ export function joinRoom(name: string, options: RoomOptions): Room {
     },
     peerUserId(peerId) {
       if (stopped || peerId === self) return null
-      const link = peers.get(peerId)?.link
-      return link?.ready ? link.userId : null
+      return joined.has(peerId) ? (conns.get(peerId)?.link?.userId ?? null) : null
     },
     onPacket: packets.add,
     onDrain: drains.add,
@@ -747,78 +1013,123 @@ export function joinRoom(name: string, options: RoomOptions): Room {
     onPeerStreamEnd: peerStreamEndListeners.add,
     addStream(stream, toOrOptions) {
       if (stopped) throw new Error('Room is closed')
-      if (!stream || typeof stream.getTracks !== 'function')
-        throw new TypeError('Expected a MediaStream')
+      if (!isMediaStreamLike(stream)) throw new TypeError('Expected a MediaStream')
       const { to, tag } = parseStreamTarget(toOrOptions, true)
-      if (tag !== undefined) localStreamTags.set(stream, tag)
-      if (to === undefined) {
-        broadcastStreams.add(stream)
-        for (const peer of peers.values()) {
-          if (peer.link?.ready) peer.link.attachStream(stream, true)
+      if (to !== undefined && !isUuid(to)) throw new TypeError('Invalid target peer ID')
+      if (to === self) return false
+      let publication = publications.get(stream)
+      const isNew = publication === undefined
+      if (publication) {
+        if (tag !== undefined && tag !== publication.media.tag) {
+          throw new Error(
+            'Stream is already published with a different tag; remove all active registrations before changing its tag'
+          )
         }
-        return
+      } else {
+        const tracks = [...new Set(stream.getTracks())]
+        if (tracks.length === 0) return false
+        for (const track of tracks) {
+          if (!isMediaTrackLike(track)) throw new TypeError('Expected MediaStreamTrack items')
+          if (track.readyState === 'ended') throw new Error('Cannot publish an ended track')
+          if (publishedTrackOwner(track)) {
+            throw new Error('Track is already published in another stream')
+          }
+        }
+        // Targets exist only for joined peers (bounded by maxPeers): nothing to register.
+        if (to !== undefined && !joined.has(to)) return false
+        publication = {
+          media: Object.freeze({ tag, tracks: Object.freeze(tracks) }),
+          broadcast: false,
+          targets: new Map()
+        }
+        publications.set(stream, publication)
       }
-      if (to === self) {
-        if (!isStreamRegistered(stream)) localStreamTags.delete(stream)
-        return
+      // An existing target of a peer that is reconnecting stays registered (resumes on its join).
+      if (to !== undefined && !joined.has(to)) return publication.targets.has(to)
+      const wasBroadcast = publication.broadcast
+      const addedTarget = to !== undefined && !publication.targets.has(to)
+      const previousBinding = to !== undefined ? publication.targets.get(to) : undefined
+      if (to === undefined) publication.broadcast = true
+      else publication.targets.set(to, conns.get(to)?.link?.userId ?? null)
+      const overLimit = publicationLimitError()
+      if (overLimit) {
+        // Undo: the call has no effect.
+        if (isNew) publications.delete(stream)
+        publication.broadcast = wasBroadcast
+        if (addedTarget) publication.targets.delete(to)
+        else if (to !== undefined) publication.targets.set(to, previousBinding!)
+        throw new RangeError(overLimit)
       }
-      let set = peerStreams.get(to)
-      if (!set) {
-        set = new Set()
-        peerStreams.set(to, set)
-      }
-      set.add(stream)
-      const link = peers.get(to)?.link
-      if (link?.ready) link.attachStream(stream, true)
+      // Same synchronous block as the readiness check: no track can end unobserved.
+      if (isNew) for (const track of publication.media.tracks) watchTrack(track)
+      void syncLinks()
+      return true
     },
     removeStream(stream, toOrOptions) {
-      const { to } = parseStreamTarget(toOrOptions, false)
       if (stopped || !stream) return
+      const { to } = parseStreamTarget(toOrOptions, false)
+      const publication = publications.get(stream)
+      if (!publication) return
       if (to === undefined) {
-        if (!broadcastStreams.delete(stream)) return
-        if (!isStreamRegistered(stream)) localStreamTags.delete(stream)
-        for (const peer of peers.values()) {
-          if (peerStreams.get(peer.id)?.has(stream)) continue
-          if (peer.link?.ready) peer.link.detachStream(stream, true)
-        }
+        if (!publication.broadcast) return
+        publication.broadcast = false
+      } else if (!publication.targets.delete(to)) {
         return
       }
-      const set = peerStreams.get(to)
-      if (!set?.delete(stream)) return
-      if (set.size === 0) peerStreams.delete(to)
-      if (!isStreamRegistered(stream)) localStreamTags.delete(stream)
-      if (broadcastStreams.has(stream)) return
-      const link = peers.get(to)?.link
-      if (link?.ready) link.detachStream(stream, true)
+      if (!publication.broadcast && publication.targets.size === 0) removePublication(stream)
+      void syncLinks()
     },
     async replaceStreamTrack(stream, oldTrack, newTrack) {
       if (stopped) throw new Error('Room is closed')
-      if (!stream || typeof stream.getTracks !== 'function')
-        throw new TypeError('Expected a MediaStream')
-      if (
-        !oldTrack ||
-        typeof oldTrack.kind !== 'string' ||
-        !newTrack ||
-        typeof newTrack.kind !== 'string' ||
-        oldTrack.kind !== newTrack.kind
-      ) {
-        throw new TypeError('Expected matching-kind MediaStreamTrack instances')
+      if (!isMediaStreamLike(stream)) throw new TypeError('Expected a MediaStream')
+      if (!isMediaTrackLike(oldTrack) || !isMediaTrackLike(newTrack)) {
+        throw new TypeError('Expected MediaStreamTrack arguments')
       }
-      if (!isStreamRegistered(stream)) {
-        throw new Error('Stream is not attached to this room')
+      const publication = publications.get(stream)
+      const dropped = droppedTracks.get(oldTrack)
+      // The stream oldTrack ended in was unpublished (perhaps re-published since: a new
+      // publication that never held oldTrack).
+      if (dropped?.stream === stream && dropped.publication !== publication) {
+        throw new Error('oldTrack ended and its stream was unpublished')
       }
-      if (oldTrack === newTrack) return
-      if (stream.getTracks().includes(oldTrack)) stream.removeTrack(oldTrack)
-      if (!stream.getTracks().includes(newTrack)) stream.addTrack(newTrack)
-      const ops: Promise<void>[] = []
-      for (const peer of peers.values()) {
-        if (peer.link) ops.push(peer.link.replaceTrack(stream, oldTrack, newTrack))
+      if (!publication) throw new Error('Stream is not published')
+      // An oldTrack that ended was dropped from the stream; newTrack takes its slot back.
+      const restore = dropped?.publication === publication ? dropped : undefined
+      if (!restore && !publication.media.tracks.includes(oldTrack)) {
+        throw new Error('oldTrack is not published in this stream')
       }
-      if (ops.length > 0) await Promise.all(ops)
+      if (oldTrack === newTrack && !restore) return
+      if (newTrack.kind !== oldTrack.kind) {
+        throw new TypeError('newTrack must have the same kind as oldTrack')
+      }
+      if (newTrack.readyState === 'ended') throw new Error('newTrack has already ended')
+      if (publishedTrackOwner(newTrack)) throw new Error('newTrack is already published')
+      const previous = publication.media
+      const { tag, tracks } = previous
+      if (restore) {
+        const next = [...tracks]
+        next.splice(Math.min(restore.slot, next.length), 0, newTrack)
+        publication.media = Object.freeze({ tag, tracks: Object.freeze(next) })
+        const overLimit = publicationLimitError()
+        if (overLimit) {
+          publication.media = previous
+          throw new RangeError(overLimit)
+        }
+        droppedTracks.delete(oldTrack)
+      } else {
+        // Same slot, new track: links swap it on the sender that carried oldTrack.
+        publication.media = Object.freeze({
+          tag,
+          tracks: Object.freeze(tracks.map((t) => (t === oldTrack ? newTrack : t)))
+        })
+        unwatchTrack(oldTrack)
+      }
+      watchTrack(newTrack)
+      await syncLinks()
     },
     async getStats(peerId) {
       if (stopped || peerId === self) return null
-      return (await peers.get(peerId)?.link?.getStats()) ?? null
+      return (await conns.get(peerId)?.link?.getStats()) ?? null
     },
     send(bytes, { to, delivery = 'unreliable' } = {}) {
       if (stopped) throw new Error('Room is closed')
@@ -828,7 +1139,7 @@ export function joinRoom(name: string, options: RoomOptions): Room {
       const result = new Map<string, SendResult>()
       const targets = to === undefined ? connected() : [to]
       for (const id of targets) {
-        const link = peers.get(id)?.link
+        const link = joined.has(id) ? conns.get(id)?.link : undefined
         result.set(id, link ? link.send(bytes, delivery) : 'unavailable')
       }
       return result
@@ -847,18 +1158,15 @@ export function joinRoom(name: string, options: RoomOptions): Room {
         }
       }
       reclaim.cleanup()
+      roomCrypto?.dispose()
       signaling?.close()
-      for (const peer of peers.values()) {
-        peer.advertised = false
-        clearTimeout(peer.retry)
-        delete peer.retry
-        if (peer.link) drop(peer, peer.link, true, false)
+      for (const [id, conn] of [...conns]) {
+        clearRetry(conn)
+        if (conn.link) drop(id, conn.link, true, false)
       }
-      peers.clear()
-      rejectedFull.clear()
-      broadcastStreams.clear()
-      peerStreams.clear()
-      localStreamTags.clear()
+      conns.clear()
+      joined.clear()
+      for (const stream of [...publications.keys()]) removePublication(stream)
       if (!wasClosed) status.fire('closed')
       for (const group of [
         joins,
@@ -889,12 +1197,9 @@ export function joinRoom(name: string, options: RoomOptions): Room {
     getRemoteStreams() {
       const out: Array<[string, MediaStream, PeerStreamMeta]> = []
       if (stopped) return out
-      for (const peer of peers.values()) {
-        const link = peer.link
-        if (!link?.ready) continue
-        for (const [stream, meta] of link.getRemoteStreams()) {
-          out.push([peer.id, stream, meta])
-        }
+      for (const [id, conn] of conns) {
+        if (!joined.has(id) || !conn.link) continue
+        for (const [stream, meta] of conn.link.getRemoteStreams()) out.push([id, stream, meta])
       }
       return out
     }

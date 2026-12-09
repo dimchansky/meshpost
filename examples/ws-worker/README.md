@@ -26,7 +26,7 @@ flowchart LR
   PeerA <-- "3. Direct WebRTC P2P DataChannel / Media" --> PeerB
 ```
 
-- **Per-room horizontal sharding (`getByName(room)`):** `wsSignaling()` automatically appends `?room=<roomKey>` (`namespaceHash(appId:room)` or HKDF `'p_' + privateId` when `privateTopic: true`) to the WebSocket URL, so every room gets its own isolated `SignalingRoom` Durable Object with zero global bottleneck.
+- **Per-room horizontal sharding (`getByName(room)`):** `wsSignaling()` automatically appends `?room=<roomKey>` (`namespaceHash(appId:room)` in open rooms or when `privateTopic: false`, and HKDF `'p2_' + privateId` by default when `password` is set) to the WebSocket URL, so every room gets its own isolated `SignalingRoom` Durable Object with zero global bottleneck.
 - **WebSocket Hibernation (`acceptWebSocket` + `serializeAttachment`):** Once peers finish their ~200 ms WebRTC handshake, the Durable Object **hibernates out of memory** while keeping WebSocket connections open.
 - **Zero-wake keepalives (`setWebSocketAutoResponse`):** `wsSignaling()`'s 25-second `{"type":"ping"}` frames are answered with `{"type":"pong"}` directly by Cloudflare's edge runtime **without waking the Durable Object**.
 - **Built-in DoS & abuse bounds:** Each room caps membership at `64` sockets (evicting stale unjoined sockets after `10s`), enforces strict SDP/ICE/`box` schemas, and applies a hibernation-safe per-socket token bucket (`400` initial join burst, `10` frames/s refill → `1008 Rate limit exceeded`) with zero SQLite storage reads/writes.
@@ -72,15 +72,17 @@ flowchart LR
 ## Use with `@dimchansky/meshpost` or the Playground
 
 ```ts
-import { joinRoom, publicSignaling } from '@dimchansky/meshpost'
+import { generateRoomSecret, joinRoom, publicSignaling } from '@dimchansky/meshpost'
+
+const roomSecret = generateRoomSecret() // 128-bit random room secret shared with peers
 
 const room = joinRoom('lobby', {
   appId: 'my-app',
-  password: 'shared-room-password', // E2E-encrypts SDP/ICE with AES-256-GCM (Worker sees opaque `box`)
+  password: roomSecret, // E2E-encrypts SDP/ICE with AES-256-GCM (Worker sees opaque `box`)
   signaling: publicSignaling({
     // Pass 1 or more fast WS relays; automatically falls back to built-in MQTT + port-443 Nostr if unreachable:
-    wsUrls: ['wss://meshpost-ws-relay.<your-subdomain>.workers.dev/ws'],
-    privateTopic: true // Optional: hides room correlation across WS, MQTT, and Nostr via HKDF privateId
+    wsUrls: ['wss://meshpost-ws-relay.<your-subdomain>.workers.dev/ws']
+    // privateTopic defaults to true when password is set (derives opaque per-transport HKDF topic IDs so relays cannot compute them from (appId, room); does not prevent IP/timing/UUID correlation — see SECURITY.md)
   })
 })
 ```

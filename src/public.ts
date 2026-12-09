@@ -1,7 +1,9 @@
-import { combineSignaling, withLocalTabs } from './combine.js'
+import { combineSignaling, withLocalTabs, type WithLocalTabsOptions } from './combine.js'
+import { propagateRoomCrypto } from './crypto.js'
 import { mqttSignaling } from './mqtt.js'
 import { nostrSignaling } from './nostr.js'
-import { normalizeWsRelayUrl, validatePositiveTimeout } from './relay-core.js'
+import { normalizeWsRelayUrl, validateCommonSignalingOptions } from './relay-core.js'
+import { validatePositiveTimeout } from './limits.js'
 import {
   observeSignaling,
   type Discovery,
@@ -52,15 +54,11 @@ export interface PublicSignalingOptions {
    */
   localTabs?: boolean
   /**
-   * Encrypt `wsUrls` signaling payloads end-to-end with AES-256-GCM when a room `password` is set.
-   * (MQTT and Nostr always require `crypto.subtle` encryption when `password` is set.)
-   * @default true
-   */
-  wsEncrypt?: boolean
-  /**
-   * Derive room topics/keys cryptographically from `password` across all enabled transports
-   * so room activity is hidden on relays (requires a room `password`).
-   * @default false
+   * Derive room topics/tags/keys cryptographically from `password` across all enabled transports
+   * (`ws`, `mqtt`, `nostr`, and `tabs`) so room activity is hidden on relays and isolated by
+   * password. Defaults to `true` when `joinRoom(..., { password })` is set, and `false` for open
+   * rooms. Set `false` explicitly to keep room-name-derived topics (enabling `'decrypt-failed'`
+   * wrong-password detection while keeping AES-256-GCM encryption mandatory).
    */
   privateTopic?: boolean
   /** Optional application namespace override forwarded to MQTT and Nostr relays. */
@@ -143,8 +141,7 @@ export function publicSignaling(options: PublicSignalingOptions = {}): Signaling
     mqtt = true,
     nostr = true,
     localTabs = true,
-    wsEncrypt = true,
-    privateTopic = false,
+    privateTopic,
     appId,
     wsHandshakeTimeoutMs = defaultWsHandshakeTimeoutMs,
     handshakeTimeoutMs = defaultPublicHandshakeTimeoutMs,
@@ -152,14 +149,10 @@ export function publicSignaling(options: PublicSignalingOptions = {}): Signaling
     onTransportChange
   } = options
 
+  validateCommonSignalingOptions(options as Record<string, unknown>)
   if (typeof localTabs !== 'boolean') throw new TypeError('Invalid localTabs option')
-  if (typeof wsEncrypt !== 'boolean') throw new TypeError('Invalid wsEncrypt option')
-  if (typeof privateTopic !== 'boolean') throw new TypeError('Invalid privateTopic option')
   if (appId !== undefined && (typeof appId !== 'string' || appId.length === 0)) {
     throw new TypeError('Invalid appId option')
-  }
-  if (WsCtor !== undefined && typeof WsCtor !== 'function') {
-    throw new TypeError('Invalid WebSocket constructor')
   }
   if (onTransportChange !== undefined && typeof onTransportChange !== 'function') {
     throw new TypeError('Invalid onTransportChange callback')
@@ -183,13 +176,14 @@ export function publicSignaling(options: PublicSignalingOptions = {}): Signaling
   const maybeObserve = (adapter: Signaling, kind: PublicTransportKind, url?: string): Signaling =>
     onTransportChange ? observeTransport(adapter, kind, onTransportChange, url) : adapter
 
+  const privateTopicOpt = privateTopic !== undefined ? { privateTopic } : {}
+
   for (const url of normalizedWsUrls) {
     adapters.push(
       maybeObserve(
         optionalWsSignaling(url, {
           handshakeTimeoutMs: wsHandshakeTimeoutMs,
-          encrypt: wsEncrypt,
-          privateTopic,
+          ...privateTopicOpt,
           ...(WsCtor !== undefined ? { WebSocket: WsCtor } : {})
         }),
         'ws',
@@ -204,7 +198,7 @@ export function publicSignaling(options: PublicSignalingOptions = {}): Signaling
         mqttSignaling({
           ...(Array.isArray(mqtt) ? { urls: mqtt } : {}),
           ...(appId !== undefined ? { appId } : {}),
-          privateTopic,
+          ...privateTopicOpt,
           handshakeTimeoutMs,
           ...(WsCtor !== undefined ? { WebSocket: WsCtor } : {})
         }),
@@ -219,7 +213,7 @@ export function publicSignaling(options: PublicSignalingOptions = {}): Signaling
         nostrSignaling({
           ...(Array.isArray(nostr) ? { urls: nostr } : {}),
           ...(appId !== undefined ? { appId } : {}),
-          privateTopic,
+          ...privateTopicOpt,
           handshakeTimeoutMs,
           ...(WsCtor !== undefined ? { WebSocket: WsCtor } : {})
         }),
@@ -231,7 +225,7 @@ export function publicSignaling(options: PublicSignalingOptions = {}): Signaling
   const network = combineSignaling(...adapters)
   const pooledNetwork: Signaling = (discovery: Discovery): SignalingSession => {
     let lastErrorMessage: string | undefined
-    return network({
+    const childDiscovery: Discovery = {
       ...discovery,
       status(state, reason) {
         discovery.status(state, reason)
@@ -249,24 +243,26 @@ export function publicSignaling(options: PublicSignalingOptions = {}): Signaling
         }
         discovery.error?.(code, message)
       }
-    })
+    }
+    propagateRoomCrypto(childDiscovery, discovery)
+    return network(childDiscovery)
   }
-  return localTabs
-    ? withLocalTabs(
-        pooledNetwork,
-        onTransportChange
-          ? {
-              onTabsState(state, reason) {
-                onTransportChange(
-                  Object.freeze({
-                    transport: 'tabs',
-                    state,
-                    ...(reason !== undefined ? { reason } : {})
-                  })
-                )
-              }
-            }
-          : undefined
-      )
-    : pooledNetwork
+  if (!localTabs) return pooledNetwork
+  const tabsOptions: WithLocalTabsOptions = {
+    ...privateTopicOpt,
+    ...(onTransportChange
+      ? {
+          onTabsState(state, reason) {
+            onTransportChange(
+              Object.freeze({
+                transport: 'tabs',
+                state,
+                ...(reason !== undefined ? { reason } : {})
+              })
+            )
+          }
+        }
+      : {})
+  }
+  return withLocalTabs(pooledNetwork, tabsOptions)
 }

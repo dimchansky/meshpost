@@ -3,262 +3,13 @@ import assert from 'node:assert/strict'
 import { joinRoom } from '../../dist/room.js'
 import { createIdentity } from '../../dist/identity.js'
 import { computeReclaimCommit } from '../../dist/room-reclaim.js'
-
-// Minimal in-memory RTCPeerConnection + RTCDataChannel simulator for deterministic Node 22 tests.
-function createFakeWebRtcHub(opts = {}) {
-  let nextPcId = 1
-  const pcsByFp = new Map()
-  const allPcs = new Set()
-
-  class FakeDataChannel {
-    readyState = 'connecting'
-    binaryType = 'arraybuffer'
-    bufferedAmount = 0
-    bufferedAmountLowThreshold = 0
-    onopen = null
-    onclose = null
-    onerror = null
-    onmessage = null
-    onbufferedamountlow = null
-    #listeners = new Map()
-    #peer = null
-    constructor(label, init = {}) {
-      this.label = label
-      this.id = init.id ?? 0
-    }
-    _link(other) {
-      this.#peer = other
-    }
-    _open() {
-      if (this.readyState !== 'connecting') return
-      this.readyState = 'open'
-      this.onopen?.()
-    }
-    addEventListener(type, fn, o) {
-      const set = this.#listeners.get(type) ?? new Set()
-      set.add({ fn, once: Boolean(o?.once) })
-      this.#listeners.set(type, set)
-    }
-    send(data) {
-      if (this.readyState !== 'open') throw new Error('Channel not open')
-      const peer = this.#peer
-      if (!peer || peer.readyState !== 'open') return
-      const payload =
-        data instanceof Uint8Array
-          ? data.buffer.slice(data.byteOffset, data.byteOffset + data.byteLength)
-          : data
-      queueMicrotask(() => {
-        if (peer.readyState !== 'open') return
-        if (opts.onWireMessage) {
-          const override = opts.onWireMessage(this.label, payload, peer)
-          if (override === false) return
-          peer.onmessage?.({ data: override !== undefined ? override : payload })
-          return
-        }
-        peer.onmessage?.({ data: payload })
-      })
-    }
-    close() {
-      if (this.readyState === 'closed') return
-      this.readyState = 'closed'
-      const set = this.#listeners.get('close')
-      if (set) {
-        for (const item of [...set]) {
-          if (item.once) set.delete(item)
-          item.fn()
-        }
-      }
-      this.onclose?.()
-      if (this.#peer && this.#peer.readyState !== 'closed') {
-        const remote = this.#peer
-        queueMicrotask(() => remote.close())
-      }
-    }
-  }
-
-  class FakeRTCPeerConnection {
-    signalingState = 'stable'
-    connectionState = 'new'
-    iceGatheringState = 'complete'
-    localDescription = null
-    remoteDescription = null
-    currentLocalDescription = null
-    currentRemoteDescription = null
-    sctp = { maxMessageSize: 262144 }
-    onicecandidate = null
-    onicegatheringstatechange = null
-    onconnectionstatechange = null
-    ontrack = null
-    #channels = new Map()
-    #senders = []
-    #paired = null
-    rollbacks = 0
-    constructor() {
-      const n = nextPcId++
-      const hex = n.toString(16).padStart(2, '0')
-      this._fp = Array.from({ length: 32 }, () => hex).join(':')
-      this._sdp = `v=0\r\na=fingerprint:sha-256 ${this._fp}\r\n`
-      pcsByFp.set(this._fp, this)
-      allPcs.add(this)
-    }
-    createDataChannel(label, init = {}) {
-      const ch = new FakeDataChannel(label, init)
-      this.#channels.set(init.id ?? label, ch)
-      return ch
-    }
-    addTrack(track, stream) {
-      const sender = {
-        track,
-        stream,
-        replaced: [],
-        async replaceTrack(next) {
-          this.replaced.push(next)
-          this.track = next
-        }
-      }
-      this.#senders.push(sender)
-      return sender
-    }
-    removeTrack(sender) {
-      const idx = this.#senders.indexOf(sender)
-      if (idx >= 0) this.#senders.splice(idx, 1)
-    }
-    async createOffer() {
-      const streamLines = this.#senders
-        .map((s) => `a=msid:${s.stream.id} ${s.track.id}`)
-        .join('\r\n')
-      return { type: 'offer', sdp: this._sdp + (streamLines ? streamLines + '\r\n' : '') }
-    }
-    async createAnswer() {
-      const streamLines = this.#senders
-        .map((s) => `a=msid:${s.stream.id} ${s.track.id}`)
-        .join('\r\n')
-      return { type: 'answer', sdp: this._sdp + (streamLines ? streamLines + '\r\n' : '') }
-    }
-    async setLocalDescription(desc) {
-      if (desc.type === 'rollback') {
-        this.rollbacks++
-        this.signalingState = 'stable'
-        return
-      }
-      this.localDescription = desc
-      this.currentLocalDescription = desc
-      this.signalingState = desc.type === 'offer' ? 'have-local-offer' : 'stable'
-      queueMicrotask(() => this.onicecandidate?.({ candidate: null }))
-    }
-    async setRemoteDescription(desc) {
-      this.remoteDescription = desc
-      this.currentRemoteDescription = desc
-      this.signalingState = desc.type === 'offer' ? 'have-remote-offer' : 'stable'
-      const m = /a=fingerprint:sha-256 ([0-9a-f:]+)/i.exec(desc.sdp)
-      const remote = m ? pcsByFp.get(m[1]) : null
-      if (remote && remote !== this) {
-        this.#paired = remote
-        remote.#paired = this
-        // Pair negotiated channels 0 and 1 and open once answer is applied.
-        if (desc.type === 'answer') {
-          this.connectionState = 'connected'
-          remote.connectionState = 'connected'
-          for (const id of [0, 1]) {
-            const a = this.#channels.get(id)
-            const b = remote.#channels.get(id)
-            if (a && b) {
-              a._link(b)
-              b._link(a)
-              queueMicrotask(() => {
-                a._open()
-                b._open()
-              })
-            }
-          }
-        }
-        // Fire ontrack for any remote senders newly advertised in SDP.
-        for (const s of remote.#senders) {
-          queueMicrotask(() => {
-            if (this.connectionState !== 'closed') {
-              this.ontrack?.({ track: s.track, streams: [s.stream] })
-            }
-          })
-        }
-      }
-    }
-    async addIceCandidate() {}
-    async getStats() {
-      return new Map()
-    }
-    close() {
-      if (this.connectionState === 'closed') return
-      this.connectionState = 'closed'
-      for (const ch of this.#channels.values()) ch.close()
-      this.onconnectionstatechange?.()
-    }
-  }
-
-  return { FakeRTCPeerConnection, allPcs }
-}
-
-function createMemoryBus(opts = {}) {
-  const members = new Map()
-  const sentSignals = []
-  const broadcastRoster = () => {
-    const ids = [...members.keys()]
-    for (const [self, d] of members) {
-      d.roster(ids.filter((id) => id !== self))
-    }
-  }
-  const signaling = () => (discovery) => {
-    members.set(discovery.self, discovery)
-    queueMicrotask(() => {
-      if (!members.has(discovery.self)) return
-      discovery.status('online')
-      broadcastRoster()
-    })
-    return {
-      trickle: opts.trickle ?? true,
-      send(to, signal) {
-        sentSignals.push({ from: discovery.self, to, signal })
-        const target = members.get(to)
-        if (!target) return false
-        const transformed = opts.transformSignal
-          ? opts.transformSignal(discovery.self, to, signal)
-          : signal
-        if (!transformed) return true
-        queueMicrotask(() => {
-          if (members.has(to)) target.receive(discovery.self, transformed)
-        })
-        return true
-      },
-      close() {
-        if (members.delete(discovery.self)) broadcastRoster()
-      }
-    }
-  }
-  return { signaling, sentSignals }
-}
-
-function makeFakeStream(id, kind = 'audio') {
-  const tracks = [{ id: `${id}-t1`, kind, stop() {} }]
-  return {
-    id,
-    getTracks: () => [...tracks],
-    addTrack(t) {
-      tracks.push(t)
-    },
-    removeTrack(t) {
-      const idx = tracks.indexOf(t)
-      if (idx >= 0) tracks.splice(idx, 1)
-    }
-  }
-}
-
-async function waitFor(predicate, timeoutMs = 2000) {
-  const deadline = Date.now() + timeoutMs
-  while (Date.now() < deadline) {
-    if (predicate()) return
-    await new Promise((r) => setTimeout(r, 10))
-  }
-  throw new Error('Timed out waiting for condition')
-}
+import {
+  createFakeWebRtcHub,
+  createMemoryBus,
+  makeFakeStream,
+  makeFakeTrack,
+  waitFor
+} from './helpers/fake-webrtc.mjs'
 
 describe('PeerLink + Room in-process WebRTC state machine', () => {
   it('completes DTLS-bound ECDSA P-256 handshake, exchanges packets, and handles graceful leave', async () => {
@@ -417,6 +168,8 @@ describe('PeerLink + Room in-process WebRTC state machine', () => {
     r1.onPeerStream((p, s, m) => streams1.push([p, s.id, m.tag]))
     r2.onPeerStream((p, s, m) => streams2.push([p, s.id, m.tag]))
     r2.onPeerStreamEnd((p, s, m) => ended2.push([p, s.id, m.tag]))
+    const mediaErrors = []
+    for (const r of [r1, r2]) r.onError((e) => e.code === 'media-error' && mediaErrors.push(e))
 
     try {
       await waitFor(() => r1.peers.includes(r2.id) && r2.peers.includes(r1.id))
@@ -433,14 +186,18 @@ describe('PeerLink + Room in-process WebRTC state machine', () => {
 
       // Zero-renegotiation track replacement
       const oldTrack = s1.getTracks()[0]
-      const newTrack = { id: 'screen-1-t2', kind: 'video', stop() {} }
+      const newTrack = makeFakeTrack('screen-1-t2', 'video')
       await r1.replaceStreamTrack(s1, oldTrack, newTrack)
-      assert.deepEqual(s1.getTracks(), [newTrack])
+      // Room owns the published track list and never mutates the caller's MediaStream.
+      assert.deepEqual(s1.getTracks(), [oldTrack])
 
       // Removing stream emits onPeerStreamEnd with matching tag
       r1.removeStream(s1)
       await waitFor(() => ended2.length === 1)
       assert.deepEqual(ended2, [[r1.id, 'screen-1', 'screen']])
+      // The stream ended via in-band stream-end, not by dropping the link.
+      assert.ok(r1.peers.includes(r2.id) && r2.peers.includes(r1.id))
+      assert.deepEqual(mediaErrors, [])
     } finally {
       r1.leave()
       r2.leave()
@@ -487,5 +244,80 @@ describe('PeerLink + Room in-process WebRTC state machine', () => {
       b.leave()
       c.leave()
     }
+  })
+})
+
+describe('Room admission: join before leave', () => {
+  // limited (maxPeers 2) is joined with b; c and d are then admitted as two pending links while one
+  // slot is free, so whichever becomes ready second must be rejected at the ready step.
+  async function setupRace(bus) {
+    const hub = createFakeWebRtcHub()
+    const opts = () => ({
+      RTCPeerConnection: hub.FakeRTCPeerConnection,
+      signaling: bus.signaling()
+    })
+    const limited = joinRoom('join-leave-room', { ...opts(), maxPeers: 2 })
+    const joined = new Set()
+    const violations = []
+    const fullErrors = []
+    limited.onPeerJoin((id) => joined.add(id))
+    limited.onPeerLeave((id) => {
+      if (!joined.delete(id)) violations.push(`leave without join: ${id}`)
+    })
+    limited.onPeerStreamEnd((id) => {
+      if (!joined.has(id)) violations.push(`stream-end without join: ${id}`)
+    })
+    limited.onError((e) => {
+      if (e.code === 'room-full') fullErrors.push(e.peerId)
+    })
+    const b = joinRoom('join-leave-room', opts())
+    const rooms = [limited, b]
+    await waitFor(() => limited.peers.includes(b.id))
+    const c = joinRoom('join-leave-room', opts())
+    const d = joinRoom('join-leave-room', opts())
+    rooms.push(c, d)
+    await waitFor(() => limited.peers.length === 2 && fullErrors.length >= 1)
+    const rejected = fullErrors[0]
+    assert.ok(rejected === c.id || rejected === d.id)
+    assert.ok(!limited.peers.includes(rejected))
+    assert.deepEqual(violations, [])
+    const other = rejected === c.id ? d : c
+    return { limited, b, other, rejected, joined, violations, fullErrors, rooms }
+  }
+
+  it('closes a link that becomes ready while full without onPeerLeave and never reconnects it on roster churn', async () => {
+    const bus = createMemoryBus()
+    const t = await setupRace(bus)
+    try {
+      const signalsTo = () =>
+        bus.sentSignals.filter((s) => s.from === t.limited.id && s.to === t.rejected).length
+      const before = signalsTo()
+      bus.broadcastRoster()
+      bus.broadcastRoster()
+      await new Promise((r) => setTimeout(r, 50))
+      assert.ok(!t.limited.peers.includes(t.rejected))
+      assert.equal(t.fullErrors.filter((id) => id === t.rejected).length, 1)
+      assert.equal(signalsTo(), before)
+    } finally {
+      for (const room of t.rooms) room.leave()
+    }
+    assert.deepEqual(t.violations, [])
+    assert.equal(t.joined.size, 0)
+  })
+
+  it('promotes the rejected peer from overflow when a slot frees without any roster update', async () => {
+    const bus = createMemoryBus()
+    const t = await setupRace(bus)
+    try {
+      bus.freezeRoster()
+      t.other.leave()
+      await waitFor(() => t.limited.peers.includes(t.rejected), 15_000)
+      assert.equal(t.fullErrors.filter((id) => id === t.rejected).length, 1)
+      assert.deepEqual(t.violations, [])
+    } finally {
+      for (const room of t.rooms) room.leave()
+    }
+    assert.deepEqual(t.violations, [])
+    assert.equal(t.joined.size, 0)
   })
 })

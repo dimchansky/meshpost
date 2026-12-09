@@ -26,10 +26,14 @@ export function createSetupController({
 }) {
   let activeMode = false
   let activeRelay = null
+  let blockedProtectedRoom = false
+  let privateTopicPreference = true
+  let contactCreatedAt = 0
   let inviteUrl = ''
   let leaveArmed = false
   let regenIdArmed = false
   let regenIdBusy = false
+  const manualContactAutoRefreshMs = 10 * 60_000
   const replies = new Map()
   const copyTimers = new Map()
 
@@ -63,9 +67,10 @@ export function createSetupController({
 
   function updateAdvancedSummary() {
     const hasRelay = Boolean(activeRelay)
+    const privateTopicOptOut = !el('privateTopic').disabled && !el('privateTopic').checked
     const configured =
       hasRelay ||
-      el('privateTopic').checked ||
+      privateTopicOptOut ||
       el('publicTransport').value !== 'auto' ||
       el('turnUrl').value.trim().length > 0 ||
       el('wsUrl').value.trim().length > 0
@@ -79,13 +84,15 @@ export function createSetupController({
 
   function syncPrivateTopicAvailability(updateSummary = true) {
     const checkbox = el('privateTopic')
+    const rawPass = el('password').value
     const allowed =
       !activeMode &&
       canEncryptSignaling() &&
       !el('password').disabled &&
-      el('password').value.trim().length > 0
+      rawPass.length > 0 &&
+      rawPass.trim().length > 0
     checkbox.disabled = !allowed
-    if (!allowed && checkbox.checked) checkbox.checked = false
+    checkbox.checked = allowed ? privateTopicPreference : false
     const hint = el('privateTopicHint')
     if (hint) hint.hidden = allowed
     if (updateSummary) updateAdvancedSummary()
@@ -108,19 +115,19 @@ export function createSetupController({
     const passHelp = el('passwordHelp')
     if (passHelp) {
       passHelp.textContent = activeMode
-        ? 'Optional shared password for offline room isolation.'
-        : 'Auto-generated for E2E encryption and included in invite links. Clear for an open room.'
+        ? 'Optional shared password for AES-256-GCM encrypted offline cards (requires HTTPS or localhost).'
+        : 'Auto-generated 128-bit secret for E2E encryption and mutual peer authentication. Clear for an open room.'
     }
   }
 
   function applyPasswordAvailability(updateSummary = true) {
-    const passwordSupported = activeMode || canEncryptSignaling()
+    const passwordSupported = canEncryptSignaling()
     el('password').disabled = !passwordSupported
     el('togglePassword').disabled = !passwordSupported
     el('regenPassword').disabled = !passwordSupported
     if (!passwordSupported) {
-      el('password').value = ''
-      el('passwordNote').textContent = 'Passwords over relays require HTTPS or localhost.'
+      el('passwordNote').textContent =
+        'Password-protected rooms require HTTPS or localhost (Web Crypto API).'
       el('passwordNote').hidden = false
     } else {
       el('passwordNote').hidden = true
@@ -135,9 +142,13 @@ export function createSetupController({
   ) {
     activeMode = config?.mode === 'manual'
     activeRelay = config?.relay || null
+    blockedProtectedRoom = false
     el('name').value = config?.room || 'room-' + randomRoomSuffix()
 
     const passwordSupported = applyPasswordAvailability(false)
+    const configHasPassword = Boolean(
+      config && typeof config.pass === 'string' && config.pass.length > 0
+    )
     if (passwordSupported) {
       if (config?.hasPass ?? (config && typeof config.pass === 'string')) {
         el('password').value = config.pass
@@ -146,11 +157,22 @@ export function createSetupController({
       } else {
         el('password').value = ''
       }
+    } else if (configHasPassword) {
+      // Fail closed: never silently strip a password from a private invite/session on plain HTTP.
+      el('password').value = config.pass
+      blockedProtectedRoom = true
+      el('error').textContent =
+        'This password-protected room requires HTTPS or localhost (Web Crypto API is unavailable). Cannot join without encryption.'
+    } else {
+      el('password').value = ''
     }
 
-    el('privateTopic').checked = Boolean(
-      config?.privateTopic && !activeMode && el('password').value.trim().length > 0
-    )
+    const hasExplicitPrivateTopic = config?.privateTopic !== undefined
+    if (hasExplicitPrivateTopic && configHasPassword && !activeMode) {
+      privateTopicPreference = Boolean(config.privateTopic)
+    } else if (generateDefaultPassword || !hasExplicitPrivateTopic) {
+      privateTopicPreference = true
+    }
     el('publicTransport').value =
       !activeMode && (config?.publicTransport === 'nostr' || config?.publicTransport === 'mqtt')
         ? config.publicTransport
@@ -188,8 +210,23 @@ export function createSetupController({
   }
 
   function readJoinRequest(roomOverride) {
+    if (blockedProtectedRoom) {
+      throw new Error(
+        'This password-protected room requires HTTPS or localhost (Web Crypto API is unavailable).'
+      )
+    }
     const room = validateRoomName((roomOverride ?? el('name').value).trim())
-    const pass = el('password').disabled ? '' : el('password').value.trim()
+    const rawPass = el('password').value
+    if (rawPass.length > 0 && rawPass.trim().length === 0) {
+      throw new Error(
+        'Password cannot consist only of whitespace. Clear the field to join an open room.'
+      )
+    }
+    // Preserve exact password string to stay 100% consistent with joinRoom({ password }).
+    const pass = rawPass
+    if (pass && !canEncryptSignaling()) {
+      throw new Error('Password-protected rooms require HTTPS or localhost (Web Crypto API).')
+    }
     const rawTransport = el('publicTransport').value
     const config = normalizeRoomConfig({
       room,
@@ -381,13 +418,19 @@ export function createSetupController({
 
   function formatManualAcceptError(error) {
     const raw = error?.message || ''
+    if (/expired|clock skewed/i.test(raw)) {
+      return 'That code expired (encrypted codes stay valid for 15 minutes) or system clocks differ. Ask your friend to click Refresh and send a fresh code.'
+    }
+    if (/already used/i.test(raw)) {
+      return 'That code was already used. Ask your friend to click Refresh (or send their latest reply) and paste the new code.'
+    }
     if (/wrong room|wrong password|decrypt/i.test(raw)) {
       return raw + ' Check that both sides use the same room and password.'
     }
     if (/json|unexpected token|syntax|parse|expected/i.test(raw) || !raw) {
       return 'Could not read that code. Ask your friend to copy the full code again and paste it here.'
     }
-    return raw + ' Ask your friend to copy their code again and retry.'
+    return raw + ' Ask your friend to click Refresh and retry.'
   }
 
   el('cancelRegenIdentity')?.addEventListener('click', () => {
@@ -441,8 +484,43 @@ export function createSetupController({
     updateModeToggleHref()
   }
 
+  async function refreshContactCard(showStatus = false) {
+    const manual = getMesh()?.manual
+    if (!manual) return ''
+    const fresh = await manual.contact()
+    el('contact').value = fresh
+    contactCreatedAt = Date.now()
+    if (showStatus) {
+      el('manualHint').textContent = 'Fresh contact code generated.'
+    }
+    return fresh
+  }
+
   el('recipient').onchange = syncOutgoingField
-  el('copyContact').onclick = () => copyText(el('contact').value, 'copyContact', 'contact')
+  el('refreshContact')?.addEventListener('click', async () => {
+    const manualErr = el('manualError')
+    if (manualErr) manualErr.textContent = ''
+    try {
+      await refreshContactCard(true)
+    } catch (error) {
+      if (manualErr) manualErr.textContent = error?.message || 'Failed to refresh contact code.'
+    }
+  })
+  el('copyContact').onclick = async () => {
+    try {
+      let text = el('contact').value
+      if (
+        getMesh()?.manual &&
+        (!text || Date.now() - contactCreatedAt >= manualContactAutoRefreshMs)
+      ) {
+        text = await refreshContactCard(false)
+      }
+      await copyText(text, 'copyContact', 'contact')
+    } catch (error) {
+      const manualErr = el('manualError')
+      if (manualErr) manualErr.textContent = error?.message || 'Failed to prepare contact code.'
+    }
+  }
   el('copyOutgoing').onclick = () => copyText(el('outgoing').value, 'copyOutgoing', 'outgoing')
   el('copyInvite').onclick = () => copyText(inviteUrl, 'copyInvite')
   el('shareInvite').onclick = async () => {
@@ -485,13 +563,13 @@ export function createSetupController({
     if (manualErr && manualErr.textContent) manualErr.textContent = ''
   })
 
-  el('exchange').onsubmit = (event) => {
+  el('exchange').onsubmit = async (event) => {
     event.preventDefault()
     el('error').textContent = ''
     const manualErr = el('manualError')
     if (manualErr) manualErr.textContent = ''
     try {
-      getMesh()?.manual?.accept(el('incoming').value)
+      await getMesh()?.manual?.accept(el('incoming').value)
       el('incoming').value = ''
       el('incoming').removeAttribute('aria-invalid')
     } catch (error) {
@@ -547,8 +625,9 @@ export function createSetupController({
     setInviteUrl(url) {
       inviteUrl = url
     },
-    bindManual(manual) {
-      el('contact').value = manual ? manual.contact() : ''
+    async bindManual(manual) {
+      el('contact').value = manual ? await manual.contact() : ''
+      contactCreatedAt = manual ? Date.now() : 0
       el('manual').hidden = !manual
       const details = el('manualDetails')
       if (details) details.open = true
@@ -582,7 +661,12 @@ export function createSetupController({
       el('displayName').value = loadSavedName()
       el('name').addEventListener('input', updateModeToggleHref)
       el('password').addEventListener('input', () => syncPrivateTopicAvailability())
-      el('privateTopic').addEventListener('change', updateAdvancedSummary)
+      el('privateTopic').addEventListener('change', () => {
+        if (!el('privateTopic').disabled) {
+          privateTopicPreference = el('privateTopic').checked
+        }
+        updateAdvancedSummary()
+      })
       el('publicTransport').addEventListener('change', updateAdvancedSummary)
       el('turnUrl').addEventListener('input', updateAdvancedSummary)
       el('wsUrl').addEventListener('input', updateAdvancedSummary)
@@ -591,7 +675,8 @@ export function createSetupController({
       })
 
       const invite = decodeInvite(query)
-      if (!invite && !query.has('c')) {
+      const invalidInvite = (query.has('c') || query.has('pass')) && !invite
+      if (!invite && !invalidInvite) {
         const saved = loadSession()
         if (saved) {
           void onAutoRejoin(saved)
@@ -603,11 +688,16 @@ export function createSetupController({
         generateDefaultPassword: !invite?.hasRoom,
         allowSavedTurnFallback: !invite?.hasTurn
       })
+      if (invalidInvite) {
+        el('error').textContent =
+          'Invalid or corrupted invite link. Check the URL or create a new room.'
+      }
       setInviteGuestMode(invite)
     },
     resetSessionUi() {
       disarmLeave()
       clearCopyTimers()
+      contactCreatedAt = 0
       activeRelay = null
       inviteUrl = ''
       replies.clear()

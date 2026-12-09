@@ -16,9 +16,9 @@ import {
   normalizeWsRelayUrl,
   resolveSessionPassword,
   resolveSessionWebSocket,
-  validateCommonSignalingOptions,
-  validatePositiveTimeout
+  validateCommonSignalingOptions
 } from './relay-core.js'
+import { validatePositiveTimeout } from './limits.js'
 import {
   namespaceHash,
   type Discovery,
@@ -38,12 +38,11 @@ export interface NostrSignalingOptions {
   urls?: readonly string[]
   /** Application namespace mixed into the hashed room tag. */
   appId?: string
-  /** Optional shared password to encrypt signaling payloads with AES-256-GCM (requires secure context). */
-  password?: string
   /**
-   * Derive the Nostr room tag cryptographically from `password` so room activity is hidden from outsiders
-   * (disables `'decrypt-failed'` detection when a peer enters the wrong password).
-   * @default false
+   * Derive the Nostr room tag cryptographically from the room `password` so room activity is hidden
+   * from outsiders on shared relays. Defaults to `true` when `joinRoom(..., { password })` is set,
+   * and `false` for open rooms. Set `false` explicitly to keep a room-name-derived tag (enabling
+   * `'decrypt-failed'` wrong-password detection while keeping AES-256-GCM encryption mandatory).
    */
   privateTopic?: boolean
   /** Maximum time in milliseconds to wait for WebSocket open -> REQ -> EOSE per relay. @default 10000 */
@@ -59,6 +58,10 @@ const ephemeralKind = 25050
 const maxFrameChars = 128 * 1024
 const maxContentChars = 96 * 1024
 const maxSeenEventIds = 2048
+/** How long a seen event id is remembered for de-duplication. */
+const seenEventTtlMs = 120_000
+/** A subscription also asks for events this far back (tolerates relay/peer clock skew). */
+const subscriptionLookbackSec = 60
 const maxSchnorrVerifiesPerSec = 64
 const maxCreatedAtSkewSec = 120
 const defaultHandshakeTimeoutMs = 10_000
@@ -137,11 +140,7 @@ export function nostrSignaling(options: NostrSignalingOptions = {}): Signaling {
   return (discovery: Discovery) => {
     const WsCtor = resolveSessionWebSocket(options.WebSocket)
     const appId = options.appId ?? discovery.appId
-    const privateTopic = options.privateTopic ?? false
-    const { password } = resolveSessionPassword(
-      options.password ?? discovery.password,
-      privateTopic
-    )
+    const { privateTopic } = resolveSessionPassword(discovery.password, options.privateTopic)
 
     const { secretKey, pubkeyHex } = generateSessionKeypair()
     const baseScope = appId + ':' + discovery.room
@@ -157,9 +156,9 @@ export function nostrSignaling(options: NostrSignalingOptions = {}): Signaling {
 
     const envelope = createRelayEnvelope({
       discovery,
-      password,
-      baseScope,
-      transportLabel: 'Nostr'
+      transport: 'nostr',
+      transportLabel: 'Nostr',
+      ...(options.appId !== undefined ? { appId } : {})
     })
 
     const recordEventId = (eventId: string, now = Date.now()) => {
@@ -188,7 +187,7 @@ export function nostrSignaling(options: NostrSignalingOptions = {}): Signaling {
     ) => {
       if (pool.isClosed() || !roomTag) return
       const targetTag = body.to ? roomTag + ':' + body.to : roomTag
-      const sealed = await envelope.sealJson(body, 'meshpost/1/nostr:' + targetTag, fixedMid)
+      const sealed = await envelope.sealJson(body, { transport: 'nostr', tag: targetTag }, fixedMid)
       if (!sealed || pool.isClosed()) return
       const content = envelope.isEncrypted ? toBase64Url(sealed.bytes) : sealed.plainJson
       const frame = buildSignedFrame(targetTag, content)
@@ -246,19 +245,23 @@ export function nostrSignaling(options: NostrSignalingOptions = {}): Signaling {
         }
         inFlightEventIds.add(eventId)
         void envelope
-          .openEncrypted(boxed, 'meshpost/1/nostr:' + tTag, {
-            isClosed: () => pool.isClosed() || seenEventIds.has(eventId),
-            afterDecrypt() {
-              if (!verifySchnorr(hexToBytes(sigHex), idBytes, hexToBytes(peerPubkeyHex))) {
-                return false
+          .openEncrypted(
+            boxed,
+            { transport: 'nostr', tag: tTag },
+            {
+              isClosed: () => pool.isClosed() || seenEventIds.has(eventId),
+              afterDecrypt() {
+                if (!verifySchnorr(hexToBytes(sigHex), idBytes, hexToBytes(peerPubkeyHex))) {
+                  return false
+                }
+                recordEventId(eventId)
+                return true
+              },
+              onFinally() {
+                inFlightEventIds.delete(eventId)
               }
-              recordEventId(eventId)
-              return true
-            },
-            onFinally() {
-              inFlightEventIds.delete(eventId)
             }
-          })
+          )
           .then((data) => {
             if (data && !pool.isClosed()) presence.dispatch(data)
           })
@@ -331,7 +334,7 @@ export function nostrSignaling(options: NostrSignalingOptions = {}): Signaling {
             {
               kinds: [ephemeralKind],
               '#t': [roomTag, inboxTag],
-              since: Math.floor(Date.now() / 1000) - 60
+              since: Math.floor(Date.now() / 1000) - subscriptionLookbackSec
             }
           ])
         }
@@ -389,13 +392,13 @@ export function nostrSignaling(options: NostrSignalingOptions = {}): Signaling {
         void publishEvent({ type: 'hello' }, [ws], isInitial ? initialHelloMid : undefined)
       },
       onPrivateKeys(keys) {
-        roomTag = 'mp1_p_' + keys.privateId
+        roomTag = 'mp2_p_' + keys.privateId
         inboxTag = roomTag + ':' + discovery.self
       },
       onSweep(now, hasReadySockets) {
         presence.prune(now)
         for (const [evId, at] of seenEventIds) {
-          if (now - at >= 120_000) seenEventIds.delete(evId)
+          if (now - at >= seenEventTtlMs) seenEventIds.delete(evId)
         }
         envelope.prune(now)
         if (hasReadySockets) void publishEvent({ type: 'heartbeat' })
@@ -411,7 +414,7 @@ export function nostrSignaling(options: NostrSignalingOptions = {}): Signaling {
           if (!readySet.has(ws)) shutdownSocket(ws, subIds.get(ws))
         }
         envelope.flushBye({
-          aad: roomTag ? 'meshpost/1/nostr:' + roomTag : undefined,
+          scope: roomTag ? { transport: 'nostr', tag: roomTag } : undefined,
           hasReadyTargets: readySockets.length > 0,
           onPlain(byeJson) {
             const frame = roomTag ? buildSignedFrame(roomTag, byeJson) : undefined

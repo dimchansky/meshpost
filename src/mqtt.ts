@@ -5,9 +5,9 @@ import {
   normalizeWsRelayUrl,
   resolveSessionPassword,
   resolveSessionWebSocket,
-  validateCommonSignalingOptions,
-  validatePositiveTimeout
+  validateCommonSignalingOptions
 } from './relay-core.js'
+import { validatePositiveTimeout } from './limits.js'
 import {
   namespaceHash,
   type Discovery,
@@ -27,12 +27,11 @@ export interface MqttSignalingOptions {
   urls?: readonly string[]
   /** Application namespace mixed into the hashed room topic. */
   appId?: string
-  /** Optional shared password to encrypt signaling payloads with AES-256-GCM (requires secure context). */
-  password?: string
   /**
-   * Derive the MQTT room topic cryptographically from `password` so room activity is hidden from outsiders
-   * (disables `'decrypt-failed'` detection when a peer enters the wrong password).
-   * @default false
+   * Derive the MQTT room topic cryptographically from the room `password` so room activity is hidden
+   * from outsiders on shared relays. Defaults to `true` when `joinRoom(..., { password })` is set,
+   * and `false` for open rooms. Set `false` explicitly to keep a room-name-derived topic (enabling
+   * `'decrypt-failed'` wrong-password detection while keeping AES-256-GCM encryption mandatory).
    */
   privateTopic?: boolean
   /** Maximum time in milliseconds to wait for CONNECT -> CONNACK -> SUBACK per broker. @default 10000 */
@@ -202,11 +201,7 @@ export function mqttSignaling(options: MqttSignalingOptions = {}): Signaling {
   return (discovery: Discovery) => {
     const WsCtor = resolveSessionWebSocket(options.WebSocket)
     const appId = options.appId ?? discovery.appId
-    const privateTopic = options.privateTopic ?? false
-    const { password } = resolveSessionPassword(
-      options.password ?? discovery.password,
-      privateTopic
-    )
+    const { privateTopic } = resolveSessionPassword(discovery.password, options.privateTopic)
 
     const baseScope = appId + ':' + discovery.room
     let roomTopic = privateTopic ? '' : 'meshpost/1/' + namespaceHash(baseScope)
@@ -216,9 +211,9 @@ export function mqttSignaling(options: MqttSignalingOptions = {}): Signaling {
 
     const envelope = createRelayEnvelope({
       discovery,
-      password,
-      baseScope,
-      transportLabel: 'MQTT'
+      transport: 'mqtt',
+      transportLabel: 'MQTT',
+      ...(options.appId !== undefined ? { appId } : {})
     })
 
     const presence = createPresenceTracker(discovery, (to) => {
@@ -232,7 +227,11 @@ export function mqttSignaling(options: MqttSignalingOptions = {}): Signaling {
     ) => {
       if (pool.isClosed() || !roomTopic) return
       const targetTopic = body.to ? roomTopic + '/' + body.to : roomTopic
-      const sealed = await envelope.sealJson(body, targetTopic, fixedMid)
+      const sealed = await envelope.sealJson(
+        body,
+        { transport: 'mqtt', topic: targetTopic },
+        fixedMid
+      )
       if (!sealed || pool.isClosed()) return
       const frame = buildPublish(targetTopic, sealed.bytes)
       for (const ws of targetSockets ?? pool.readySockets) {
@@ -253,9 +252,11 @@ export function mqttSignaling(options: MqttSignalingOptions = {}): Signaling {
         if (data) presence.dispatch(data)
         return
       }
-      void envelope.openEncrypted(raw, msgTopic, { isClosed: pool.isClosed }).then((data) => {
-        if (data && !pool.isClosed()) presence.dispatch(data)
-      })
+      void envelope
+        .openEncrypted(raw, { transport: 'mqtt', topic: msgTopic }, { isClosed: pool.isClosed })
+        .then((data) => {
+          if (data && !pool.isClosed()) presence.dispatch(data)
+        })
     }
 
     const shutdownSocket = (ws: WebSocket, byeFrame?: Uint8Array) => {
@@ -365,7 +366,7 @@ export function mqttSignaling(options: MqttSignalingOptions = {}): Signaling {
         void publishRaw({ type: 'hello' }, [ws], isInitial ? initialHelloMid : undefined)
       },
       onPrivateKeys(keys) {
-        roomTopic = 'meshpost/1/p/' + keys.privateId
+        roomTopic = 'meshpost/2/p/' + keys.privateId
         inboxTopic = roomTopic + '/' + discovery.self
       },
       onSweep(now, hasReadySockets) {
@@ -382,7 +383,7 @@ export function mqttSignaling(options: MqttSignalingOptions = {}): Signaling {
           if (!readySet.has(ws)) shutdownSocket(ws)
         }
         envelope.flushBye({
-          aad: roomTopic || undefined,
+          scope: roomTopic ? { transport: 'mqtt', topic: roomTopic } : undefined,
           hasReadyTargets: readySockets.length > 0,
           onPlain(byeJson) {
             const frame = roomTopic ? buildPublish(roomTopic, encoder.encode(byeJson)) : undefined
