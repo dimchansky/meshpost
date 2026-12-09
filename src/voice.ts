@@ -1,13 +1,18 @@
 import { bindAbort, createListeners, reportAsyncError } from './listeners.js'
-import {
-  getRoomRemoteStreams,
-  isRoomClosed,
-  onRoomClose,
-  type ListenOptions,
-  type Room
-} from './room.js'
+import { bindRoomLifecycle, getRoomRemoteStreams, type ListenOptions, type Room } from './room.js'
 import { createLocalMic, defaultAudioConstraints, normalizeDeviceIdArg } from './voice-mic.js'
 import { createRemoteAudio } from './voice-remote.js'
+
+const sameList = (a: readonly string[], b: readonly string[]): boolean =>
+  a.length === b.length && a.every((value, i) => value === b[i])
+
+const sameRecord = (
+  a: Readonly<Record<string, number>>,
+  b: Readonly<Record<string, number>>
+): boolean => {
+  const keys = Object.keys(a)
+  return keys.length === Object.keys(b).length && keys.every((key) => b[key] === a[key])
+}
 
 /** Current state of the local microphone managed by `createVoice()`. */
 export type MicStatus = 'off' | 'requesting' | 'live' | 'muted' | 'error'
@@ -97,20 +102,26 @@ export interface VoiceOptions {
   /**
    * Stream tag attached to outgoing microphone streams and matched on incoming streams.
    * Incoming audio streams whose `meta.tag` equals `streamTag` (or is `undefined` when
-   * `strictStreamTag` is `false`) are played; streams tagged with another value (e.g. `'screen'`) are ignored.
+   * `strictStreamTag` is `false` and the stream has no video) are played; streams tagged with another value (e.g. `'screen'`) are ignored.
    * @default 'voice'
    */
   streamTag?: string
   /**
-   * When `true`, ignore untagged (`meta.tag === undefined`) incoming audio streams as well.
-   * @default false
+   * When `true` (default), ignore untagged (`meta.tag === undefined`) incoming streams. When `false`,
+   * untagged streams are played too, unless they carry a video track (or gain one): those are
+   * camera streams, not voice.
+   * @default true
    */
   strictStreamTag?: boolean
 }
 
 /** Headless P2P voice chat controller built on top of a `Room`. */
 export interface Voice extends VoiceSnapshot {
-  /** Return an immutable snapshot of all current voice states (synchronous and always current). */
+  /**
+   * Return an immutable snapshot of all current voice states (synchronous and always current). The
+   * same object (with the same array/record fields) is returned until something changes, so it can
+   * back React's `useSyncExternalStore`.
+   */
   getSnapshot(): VoiceSnapshot
   /**
    * Acquire microphone on first call (`'off' | 'error'` -> `'requesting'` -> `'live'`),
@@ -365,7 +376,7 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
   if (options?.strictStreamTag !== undefined && typeof options.strictStreamTag !== 'boolean') {
     throw new TypeError('Expected strictStreamTag to be a boolean')
   }
-  const strictStreamTag = options?.strictStreamTag ?? false
+  const strictStreamTag = options?.strictStreamTag ?? true
 
   if (
     options?.fallbackToDefaultOnNotFound !== undefined &&
@@ -410,6 +421,37 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
   let deferredFlush: ReturnType<typeof setTimeout> | null = null
   const changes = createListeners<[VoiceSnapshot]>()
 
+  // Stable snapshots (React useSyncExternalStore): every call rebuilds the state, but each array
+  // or record field keeps its previous object while its content is equal, and the whole snapshot
+  // keeps its previous object while every field is identical. Nothing can go stale.
+  let cachedSnapshot: VoiceSnapshot | null = null
+
+  function getSnapshot(): VoiceSnapshot {
+    const next = buildSnapshot()
+    const prev = cachedSnapshot
+    if (prev) {
+      const shared = {
+        ...next,
+        remotePeers: sameList(prev.remotePeers, next.remotePeers)
+          ? prev.remotePeers
+          : next.remotePeers,
+        speakingPeers: sameList(prev.speakingPeers, next.speakingPeers)
+          ? prev.speakingPeers
+          : next.speakingPeers,
+        mutedPeers: sameList(prev.mutedPeers, next.mutedPeers) ? prev.mutedPeers : next.mutedPeers,
+        peerVolumes: sameRecord(prev.peerVolumes, next.peerVolumes)
+          ? prev.peerVolumes
+          : next.peerVolumes
+      }
+      const keys = Object.keys(shared) as Array<keyof VoiceSnapshot>
+      if (keys.every((key) => prev[key] === shared[key])) return prev
+      cachedSnapshot = Object.freeze(shared)
+    } else {
+      cachedSnapshot = next
+    }
+    return cachedSnapshot
+  }
+
   function buildSnapshot(): VoiceSnapshot {
     return Object.freeze({
       micStatus: mic.status,
@@ -433,7 +475,7 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
     if (closed) return
     firingChanges = true
     try {
-      changes.fire(buildSnapshot())
+      changes.fire(getSnapshot())
     } finally {
       firingChanges = false
     }
@@ -472,7 +514,6 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
 
   let offStream = () => {}
   let offStreamEnd = () => {}
-  let offRoomClose = () => {}
 
   function closeInternal(roomClosing: boolean): void {
     if (closed) return
@@ -481,18 +522,16 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
     deferredFlush = null
     offStream()
     offStreamEnd()
-    offRoomClose()
     mic.close(roomClosing)
     remote.close()
     changes.clear()
   }
 
-  if (isRoomClosed(room)) {
-    closeInternal(true)
-  } else {
+  // Shuts voice down with the room (synchronously here if it is already closed).
+  const lifecycle = bindRoomLifecycle(room, () => closeInternal(true))
+  if (!lifecycle.isClosed()) {
     offStream = room.onPeerStream(remote.addRemoteStream)
     offStreamEnd = room.onPeerStreamEnd(remote.removeRemoteStream)
-    offRoomClose = onRoomClose(room, () => closeInternal(true))
     for (const [peerId, stream, meta] of getRoomRemoteStreams(room)) {
       remote.addRemoteStream(peerId, stream, meta)
     }
@@ -524,18 +563,18 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
       return remote.selfSpeaking
     },
     get remotePeers() {
-      return remote.remotePeers
+      return getSnapshot().remotePeers
     },
     get speakingPeers() {
-      return remote.speakingPeers
+      return getSnapshot().speakingPeers
     },
     get mutedPeers() {
-      return remote.mutedPeers
+      return getSnapshot().mutedPeers
     },
     get peerVolumes() {
-      return remote.peerVolumes
+      return getSnapshot().peerVolumes
     },
-    getSnapshot: buildSnapshot,
+    getSnapshot,
     toggleMic: mic.toggleMic,
     startMic: mic.startMic,
     setMuted: mic.setMuted,
@@ -553,6 +592,7 @@ export function createVoice(room: Room, options?: VoiceOptions): Voice {
     },
     close(): void {
       closeInternal(false)
+      lifecycle.close()
     }
   }
 }

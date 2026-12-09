@@ -795,6 +795,135 @@ describe('Room media: stream tags', () => {
 // =============================================================================================
 
 describe('createVoice over a real Room', () => {
+  it('plays only voice-tagged streams by default (no untagged camera or mic audio)', async () => {
+    await withVoiceEnv(async (env) => {
+      const mesh = await createMesh('voice-strict-default', 2)
+      const [A, B] = mesh.peers
+      const tagged = makeTrack('audio')
+      const untaggedMic = makeTrack('audio')
+      const camMic = makeTrack('audio')
+      A.room.addStream(makeStream([tagged]), { tag: 'voice' })
+      A.room.addStream(makeStream([untaggedMic]))
+      A.room.addStream(makeStream([camMic, makeTrack('video')]))
+      const voice = createVoice(B.room, voiceOpts)
+      try {
+        await waitFor(() => elementsCarrying(env, tagged).length === 1)
+        await sleep(50)
+        assert.equal(env.liveElements().length, 1)
+        assert.equal(elementsCarrying(env, untaggedMic).length, 0)
+        assert.equal(elementsCarrying(env, camMic).length, 0)
+      } finally {
+        voice.close()
+        mesh.close()
+      }
+    })
+  })
+
+  it('strictStreamTag: false never plays an untagged camera stream, even when its video arrives later', async () => {
+    await withVoiceEnv(async (env) => {
+      const mesh = await createMesh('voice-untagged-video', 2)
+      const [A, B] = mesh.peers
+      const voice = createVoice(B.room, { ...voiceOpts, strictStreamTag: false })
+      try {
+        // Free an audio m-section only, so the camera's video add is deferred: B receives the
+        // stream audio-first and its video joins later.
+        const old = makeStream([makeTrack('video')])
+        A.room.addStream(old)
+        await waitFor(() => streamEvents(B.log).length === 1)
+        const mic = makeTrack('audio')
+        const cam = makeStream([mic, makeTrack('video')])
+        A.room.removeStream(old)
+        A.room.addStream(cam)
+        await waitFor(() => {
+          const [active] = activeStreams(B.log, A.room.id)
+          return active?.getVideoTracks().length === 1 && active.id === cam.id
+        })
+        await sleep(50)
+        assert.equal(elementsCarrying(env, mic).length, 0)
+        assert.deepEqual(voice.remotePeers, [])
+      } finally {
+        voice.close()
+        mesh.close()
+      }
+    })
+  })
+
+  it('getSnapshot() and its array getters are stable until something changes', async () => {
+    await withVoiceEnv(async () => {
+      const mesh = await createMesh('voice-snapshot', 2)
+      const [A, B] = mesh.peers
+      A.room.addStream(makeStream([makeTrack('audio')]), { tag: 'voice' })
+      const voice = createVoice(B.room, voiceOpts)
+      try {
+        await waitFor(() => voice.remotePeers.length === 1)
+        const s1 = voice.getSnapshot()
+        assert.equal(voice.getSnapshot(), s1)
+        for (const key of ['remotePeers', 'speakingPeers', 'mutedPeers', 'peerVolumes']) {
+          assert.equal(voice[key], voice[key], key)
+          assert.equal(voice[key], s1[key], key)
+        }
+        voice.setVolume(voice.volume) // no-op
+        assert.equal(voice.getSnapshot(), s1)
+        voice.setPeerMuted(A.room.id, true)
+        const s2 = voice.getSnapshot()
+        assert.notEqual(s2, s1)
+        assert.deepEqual(s2.mutedPeers, [A.room.id])
+        assert.equal(s2.remotePeers, s1.remotePeers, 'unchanged fields keep their identity')
+        assert.equal(s2.peerVolumes, s1.peerVolumes)
+        voice.setPeerVolume(A.room.id, 0.5)
+        const s3 = voice.getSnapshot()
+        assert.notEqual(s3.peerVolumes, s2.peerVolumes)
+        assert.equal(s3.mutedPeers, s2.mutedPeers)
+        // onChange delivers the very object getSnapshot() returns.
+        const seen = []
+        voice.onChange((snap) => seen.push(snap === voice.getSnapshot()))
+        voice.setDeafened(true)
+        await waitFor(() => seen.length === 1)
+        assert.deepEqual(seen, [true])
+        // useSyncExternalStore: two reads without a change are identical.
+        assert.equal(voice.getSnapshot(), voice.getSnapshot())
+      } finally {
+        voice.close()
+        mesh.close()
+      }
+    })
+  })
+
+  it('closes with the room; works on an already closed room; close() inside a listener is safe', async () => {
+    await withVoiceEnv(async (env) => {
+      const mesh = await createMesh('voice-lifecycle', 2)
+      const [A, B] = mesh.peers
+      A.room.addStream(makeStream([makeTrack('audio')]), { tag: 'voice' })
+      const made = []
+      env.setGetUserMedia(micDevices(made))
+      const voice = createVoice(B.room, voiceOpts)
+      await waitFor(() => voice.remotePeers.length === 1)
+      assert.equal(await voice.startMic(), 'live')
+      let calls = 0
+      voice.onChange(() => {
+        calls++
+        voice.close()
+      })
+      voice.setDeafened(true)
+      await waitFor(() => calls === 1)
+      await sleep(20)
+      assert.equal(calls, 1, 'nothing after close()')
+      assert.equal(made[0].readyState, 'ended')
+      assert.equal(env.liveElements().length, 0)
+      B.room.leave() // after voice.close(): no double close, no throw
+
+      const other = createVoice(A.room, voiceOpts)
+      A.room.leave()
+      assert.equal(other.micStatus, 'off')
+      assert.equal(await other.startMic(), 'off')
+      const closedRoomVoice = createVoice(A.room, voiceOpts)
+      assert.equal(closedRoomVoice.micStatus, 'off')
+      assert.deepEqual(closedRoomVoice.remotePeers, [])
+      closedRoomVoice.close()
+      mesh.close()
+    })
+  })
+
   it('a mic track the UA ends is unpublished by Room; voice reports ended without an error', async () => {
     await withVoiceEnv(async (env) => {
       const mesh = await createMesh('voice-ended', 2)
@@ -1125,7 +1254,7 @@ describe('createVoice over a real Room', () => {
         const fromC = makeTrack('audio')
         fromA.loud = true
         A.room.addStream(makeStream([fromA]), { tag: 'voice' })
-        C.room.addStream(makeStream([fromC]))
+        C.room.addStream(makeStream([fromC]), { tag: 'voice' })
         const voice = createVoice(B.room, { autoUnlock: false, speakingIntervalMs: 50 })
         try {
           await waitFor(

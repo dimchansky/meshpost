@@ -77,7 +77,14 @@ interface RemoteStreamEntry {
   readonly audio: AudioElementLike
   blocked: boolean
   readonly meter: MeterNode | null
+  /** Stops watching an untagged stream for a video track (it is then not a voice stream). */
+  unwatch: () => void
 }
+
+const hasVideoTrack = (stream: MediaStream): boolean =>
+  typeof stream.getVideoTracks === 'function'
+    ? stream.getVideoTracks().length > 0
+    : stream.getTracks().some((track) => track.kind === 'video')
 
 function applyAudioVolume(audio: AudioElementLike, volume: number): void {
   try {
@@ -419,6 +426,7 @@ export function createRemoteAudio(config: RemoteAudioConfig): RemoteAudio {
   }
 
   function teardownRemoteEntry(entry: RemoteStreamEntry): void {
+    entry.unwatch()
     disconnectMeter(entry.meter)
     try {
       entry.audio.pause()
@@ -464,7 +472,14 @@ export function createRemoteAudio(config: RemoteAudioConfig): RemoteAudio {
       if (closed) return
       if (!stream || typeof stream.getAudioTracks !== 'function') return
       const incomingTag = meta?.tag
-      if (incomingTag === undefined ? strictStreamTag : incomingTag !== streamTag) return
+      const untagged = incomingTag === undefined
+      if (untagged ? strictStreamTag : incomingTag !== streamTag) return
+      // An untagged stream with video (e.g. camera + mic) is not a voice stream: playing it would
+      // double the peer's voice.
+      if (untagged && hasVideoTrack(stream)) {
+        stopWaiting(peerId, stream)
+        return
+      }
       if (stream.getAudioTracks().length === 0) {
         if (typeof stream.addEventListener !== 'function') return
         let byPeer = waitingForAudio.get(peerId)
@@ -479,6 +494,10 @@ export function createRemoteAudio(config: RemoteAudioConfig): RemoteAudio {
         }
         if (byPeer.size >= maxPlayedAudioStreamsPerPeer) return
         const onAddTrack = () => {
+          if (untagged && hasVideoTrack(stream)) {
+            stopWaiting(peerId, stream)
+            return
+          }
           if (stream.getAudioTracks().length === 0) return
           stopWaiting(peerId, stream)
           api.addRemoteStream(peerId, stream, meta)
@@ -515,9 +534,19 @@ export function createRemoteAudio(config: RemoteAudioConfig): RemoteAudio {
         stream,
         audio,
         blocked: false,
-        meter: createMeterNode(stream)
+        meter: createMeterNode(stream),
+        unwatch: () => {}
       }
       byPeer.set(stream.id, entry)
+      if (untagged && typeof stream.addEventListener === 'function') {
+        // A video track joining later (e.g. a deferred or restored video slot) makes it a
+        // camera stream: stop playing it. Losing video later does not bring it back.
+        const onAddTrack = () => {
+          if (hasVideoTrack(stream)) api.removeRemoteStream(peerId, stream)
+        }
+        stream.addEventListener('addtrack', onAddTrack)
+        entry.unwatch = () => stream.removeEventListener('addtrack', onAddTrack)
+      }
 
       const onPlaybackAccepted = () => {
         if (closed || remotePeers.get(peerId)?.get(stream.id) !== entry || entry.audio.paused)

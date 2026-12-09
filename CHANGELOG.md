@@ -17,6 +17,7 @@ All notable security and API changes to `@dimchansky/meshpost` are documented he
 
 ### Fixed
 
+- **`voice.getSnapshot()` is stable:** it returned a new object on every call (and the array getters new arrays), which makes React's `useSyncExternalStore` warn and re-render endlessly. It now returns the same object, and unchanged fields keep their identity, until something changes.
 - **Frozen tiles after "Stop sharing" or an unplugged camera:** a published track the browser ended stayed published, so peers kept a frozen tile forever. Room now drops an ended track from its stream (or unpublishes the stream with its last track); `replaceStreamTrack(stream, endedTrack, newTrack)` restores the slot.
 - **Media links no longer grow without bound:** every unpublished stream left a dead m-section behind (`removeTrack()` keeps it, and `addTrack()` never reuses a sender that has sent), so toggling a camera or microphone grew every renegotiation until the link hit the description limits and reconnected. A link now reuses a detached sender for the next track of the same kind once its removal is negotiated, so its m-sections stay bounded by the peak number of tracks published at once.
 - **Media control never fails silently:** a peer used to drop an in-band control frame it could not accept (too large, a full queue, more than 32 stream tags, malformed) without a word, so the sender waited `15 s`, reported a misleading "offer was not answered" and reconnected — forever, if the cause persisted. A malformed or excess control frame now drops the link at once with `'media-error'` naming the reason, the sender checks the same limits before sending (and fails a failed answer send at once), descriptions may carry up to `256 KiB` (or the peer's SCTP limit) and `64` audio/video m-sections, and a dropped link stops its RTP senders and resets its reliable channel so the peer learns promptly.
@@ -31,6 +32,7 @@ All notable security and API changes to `@dimchansky/meshpost` are documented he
 
 ### Changed
 
+- **`createVoice()` plays only `'voice'`-tagged streams by default** (`strictStreamTag` now defaults to `true`): an untagged camera stream's microphone used to be played as voice too (double audio / echo). Apps that publish their own untagged microphone streams must tag them (`room.addStream(mic, { tag: 'voice' })`, or their `streamTag`) or pass `strictStreamTag: false`; `createVoice()` itself has tagged its streams since v0.4.0. With `strictStreamTag: false`, untagged streams that carry (or gain) a video track are not played.
 - `room.addStream()` throws `Error('Cannot publish an ended track')` for a new stream with an ended track (it used to publish it). `addStream()` / `replaceStreamTrack()` require tracks with `addEventListener` / `removeEventListener` (real or react-native-webrtc tracks; duck-typed objects without them throw `TypeError`).
 - **Remote tracks may be reused:** because freed m-sections are reused, a later stream from the same peer may arrive on the same remote `MediaStreamTrack` object (same `id`) as an earlier, ended stream. Detach remote tracks on `onPeerStreamEnd`; never `stop()` them.
 

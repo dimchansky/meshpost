@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { createLocalMic, defaultAudioConstraints } from '../../dist/voice-mic.js'
 import { createRemoteAudio } from '../../dist/voice-remote.js'
 import { createMockMesh } from './helpers/mock-room.mjs'
+import { FakeMediaStream, makeFakeTrack as makeLocalTrack } from './helpers/fake-webrtc.mjs'
 
 function makeFakeTrack(id, deviceId = id) {
   const listeners = new Map()
@@ -486,7 +487,7 @@ describe('RemoteAudio: tag filtering, autoplay unlock, per-peer mixer, and speak
       onChange() {}
     })
     const peerId = '22222222-0000-4000-8000-000000000002'
-    // A camera+mic stream announced on its first (video) track.
+    // A tagged camera+mic stream announced on its first (video) track.
     const tracks = [{ id: 'v', kind: 'video' }]
     const listeners = new Set()
     const stream = {
@@ -500,7 +501,7 @@ describe('RemoteAudio: tag filtering, autoplay unlock, per-peer mixer, and speak
       tracks.push(t)
       for (const fn of [...listeners]) fn({ track: t })
     }
-    remote.addRemoteStream(peerId, stream, {})
+    remote.addRemoteStream(peerId, stream, { tag: 'voice' })
     assert.deepEqual(remote.remotePeers, [])
     addTrack({ id: 'v2', kind: 'video' })
     assert.deepEqual(remote.remotePeers, [], 'still no audio')
@@ -518,7 +519,7 @@ describe('RemoteAudio: tag filtering, autoplay unlock, per-peer mixer, and speak
       addEventListener: (type, fn) => type === 'addtrack' && lateListeners.add(fn),
       removeEventListener: (type, fn) => type === 'addtrack' && lateListeners.delete(fn)
     })
-    remote.addRemoteStream(peerId, late, {})
+    remote.addRemoteStream(peerId, late, { tag: 'voice' })
     assert.equal(lateListeners.size, 1)
     remote.removeRemoteStream(peerId, late)
     assert.equal(lateListeners.size, 0)
@@ -556,12 +557,12 @@ describe('RemoteAudio: tag filtering, autoplay unlock, per-peer mixer, and speak
     assert.equal(screen.listeners.size, 0)
     // Same stream announced twice: one listener.
     const s1 = videoOnly('s1')
-    remote.addRemoteStream(peerId, s1, {})
-    remote.addRemoteStream(peerId, s1, {})
+    remote.addRemoteStream(peerId, s1, { tag: 'voice' })
+    remote.addRemoteStream(peerId, s1, { tag: 'voice' })
     assert.equal(s1.listeners.size, 1)
     // A newer object with the same id replaces the waiting one.
     const s1b = videoOnly('s1')
-    remote.addRemoteStream(peerId, s1b, {})
+    remote.addRemoteStream(peerId, s1b, { tag: 'voice' })
     assert.equal(s1.listeners.size, 0)
     assert.equal(s1b.listeners.size, 1)
     // Removing the stale object does not detach the newer one.
@@ -569,7 +570,7 @@ describe('RemoteAudio: tag filtering, autoplay unlock, per-peer mixer, and speak
     assert.equal(s1b.listeners.size, 1)
     // At most 4 waiting streams per peer.
     const more = ['s2', 's3', 's4', 's5'].map(videoOnly)
-    for (const st of more) remote.addRemoteStream(peerId, st, {})
+    for (const st of more) remote.addRemoteStream(peerId, st, { tag: 'voice' })
     assert.deepEqual(
       more.map((st) => st.listeners.size),
       [1, 1, 1, 0]
@@ -640,5 +641,78 @@ describe('RemoteAudio: tag filtering, autoplay unlock, per-peer mixer, and speak
 
     remote.close()
     assert.equal(fake.elements[0].removed, true)
+  })
+
+  describe('createRemoteAudio: untagged streams with video are not voice (strictStreamTag: false)', () => {
+    const peerId = '22222222-0000-4000-8000-000000000002'
+    const setup = () => {
+      const fake = makeFakeRemoteAdapter({})
+      const remote = createRemoteAudio({
+        initialVolume: 1,
+        initialDeafened: false,
+        autoUnlock: false,
+        speakingDetection: false,
+        speakingThreshold: 0.03,
+        speakingIntervalMs: 50,
+        streamTag: 'voice',
+        strictStreamTag: false,
+        adapter: fake.adapter,
+        onChange() {}
+      })
+      return { fake, remote }
+    }
+
+    it('plays an untagged audio-only stream but not an untagged camera + mic stream', () => {
+      const { fake, remote } = setup()
+      remote.addRemoteStream(peerId, new FakeMediaStream('mic', [makeLocalTrack('a1')]), {})
+      remote.addRemoteStream(
+        peerId,
+        new FakeMediaStream('cam', [makeLocalTrack('a2'), makeLocalTrack('v2', 'video')]),
+        {}
+      )
+      assert.equal(fake.elements.length, 1)
+      assert.equal(fake.elements[0].srcObject.id, 'mic')
+      remote.close()
+    })
+
+    it('stops playing an untagged stream once a video track joins it, and never plays it again', () => {
+      const { fake, remote } = setup()
+      const stream = new FakeMediaStream('later-video', [makeLocalTrack('a')])
+      remote.addRemoteStream(peerId, stream, {})
+      assert.equal(fake.elements.length, 1)
+      assert.equal(stream._listenerCount('addtrack'), 1)
+      stream._uaAddTrack(makeLocalTrack('v', 'video'))
+      assert.deepEqual(remote.remotePeers, [])
+      assert.equal(fake.elements[0].removed, true)
+      assert.equal(stream._listenerCount('addtrack'), 0)
+      // Losing the video later does not bring it back (conservative).
+      stream._uaRemoveTrack(stream.getVideoTracks()[0])
+      remote.addRemoteStream(peerId, stream, {})
+      assert.deepEqual(remote.remotePeers, [peerId], 're-announced audio-only: played again')
+      remote.close()
+      assert.equal(stream._listenerCount('addtrack'), 0, 'close() removes the watch')
+    })
+
+    it('an untagged stream announced on its video track is skipped outright (no wait for audio)', () => {
+      const { fake, remote } = setup()
+      const stream = new FakeMediaStream('video-first', [makeLocalTrack('v', 'video')])
+      remote.addRemoteStream(peerId, stream, {})
+      assert.equal(stream._listenerCount('addtrack'), 0)
+      stream._uaAddTrack(makeLocalTrack('a'))
+      assert.equal(fake.elements.length, 0)
+      remote.close()
+    })
+
+    it('a tagged voice stream with video still plays its audio', () => {
+      const { fake, remote } = setup()
+      const stream = new FakeMediaStream('tagged-av', [
+        makeLocalTrack('a'),
+        makeLocalTrack('v', 'video')
+      ])
+      remote.addRemoteStream(peerId, stream, { tag: 'voice' })
+      assert.equal(fake.elements.length, 1)
+      assert.equal(stream._listenerCount('addtrack'), 0, 'tagged streams are not watched')
+      remote.close()
+    })
   })
 })

@@ -39,7 +39,7 @@ autoplayBanner.addEventListener('click', () => voice.unlockAudio())
 
 `voice.close()` runs automatically when `room.leave()` is called — you do not need to close it manually unless you tear down voice while staying in the room.
 
-`onChange()` is **asynchronous and coalesced**: listeners run on a microtask after the change with a snapshot of the committed state at that moment, so several changes made in one task produce one call and a listener never sees a half-applied transition. Changes made inside a listener are delivered as a follow-up call on the next macrotask (later listeners of the same call still receive the earlier snapshot). Nothing is delivered after `close()`. `voice.getSnapshot()` and the `voice.*` properties are always synchronous and current. _(Breaking in `0.8.0`: listeners used to run synchronously inside each mutation.)_
+`onChange()` is **asynchronous and coalesced**: listeners run on a microtask after the change with a snapshot of the committed state at that moment, so several changes made in one task produce one call and a listener never sees a half-applied transition. Changes made inside a listener are delivered as a follow-up call on the next macrotask (later listeners of the same call still receive the earlier snapshot). Nothing is delivered after `close()`. `voice.getSnapshot()` and the `voice.*` properties are always synchronous and current; `getSnapshot()` returns the same object (and the same arrays) until something changes, so it works directly with React's `useSyncExternalStore(voice.onChange, voice.getSnapshot)`. _(Breaking in `0.8.0`: listeners used to run synchronously inside each mutation.)_
 
 ---
 
@@ -234,7 +234,7 @@ A published track that the browser ends (`'ended'`: "Stop sharing", an unplugged
 
 `room.addStream()` snapshots the stream's tracks on its first call; tracks you add to the `MediaStream` later are not sent. `addStream()` / `removeStream()` apply asynchronously on each peer link, and `replaceStreamTrack()` resolves once every link has converged (a link that cannot converge is dropped with `'media-error'` and reconnected). See [behavior.md](./behavior.md#media-streams-addstream-removestream-replacestreamtrack) for the full contract.
 
-If your app mixes untagged legacy streams with `createVoice()`, set `strictStreamTag: true` on `createVoice()` so only streams explicitly tagged with `streamTag` (`'voice'`) are played by the voice controller.
+`createVoice()` plays only remote streams tagged with its `streamTag` (`'voice'`; its own microphone streams are tagged so since v0.4.0). If your app publishes its own untagged microphone streams with `room.addStream()`, tag them (`{ tag: 'voice' }`) or pass `strictStreamTag: false`; even then an untagged stream carrying video (a camera with its microphone) is never played as voice.
 
 ---
 
