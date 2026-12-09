@@ -6,7 +6,7 @@
 //
 // The local and the remote direction progress independently, so the state is two phase values
 // instead of a set of booleans. Every async step re-checks that the handshake is still running
-// after each await. The wire format is unchanged from the inline implementation it replaces.
+// after each await.
 
 import { parseJsonObject, signPeerAuthMac, toBase64Url, verifyPeerAuthMac } from './crypto.js'
 import {

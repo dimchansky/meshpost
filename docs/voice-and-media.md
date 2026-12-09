@@ -39,7 +39,7 @@ autoplayBanner.addEventListener('click', () => voice.unlockAudio())
 
 `voice.close()` runs automatically when `room.leave()` is called — you do not need to close it manually unless you tear down voice while staying in the room.
 
-`onChange()` is **asynchronous and coalesced**: listeners run on a microtask after the change with a snapshot of the committed state at that moment, so several changes made in one task produce one call and a listener never sees a half-applied transition. Changes made inside a listener are delivered as a follow-up call on the next macrotask (later listeners of the same call still receive the earlier snapshot). Nothing is delivered after `close()`. `voice.getSnapshot()` and the `voice.*` properties are always synchronous and current; `getSnapshot()` returns the same object (and the same arrays) until something changes, so it works directly with React's `useSyncExternalStore(voice.onChange, voice.getSnapshot)`. _(Breaking in `0.8.0`: listeners used to run synchronously inside each mutation.)_
+`onChange()` is **asynchronous and coalesced**: listeners run on a microtask after the change with a snapshot of the committed state at that moment, so several changes made in one task produce one call and a listener never sees a half-applied transition. Changes made inside a listener are delivered as a follow-up call on the next macrotask (later listeners of the same call still receive the earlier snapshot). Nothing is delivered after `close()`. `voice.getSnapshot()` and the `voice.*` properties are always synchronous and current; `getSnapshot()` returns the same object (and the same arrays) until something changes, so it works directly with React's `useSyncExternalStore(voice.onChange, voice.getSnapshot)`.
 
 ---
 
