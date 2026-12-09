@@ -294,3 +294,70 @@ test('playground chat: a newcomer gets everyone’s own room-wide history, in or
     await ctx.close()
   }
 })
+
+test('playground chat: delete a message or all of mine, for everyone and for newcomers', async ({
+  browser
+}) => {
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } })
+  const [a, b] = [await ctx.newPage(), await ctx.newPage()]
+  const room = 'pg-delete-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6)
+  const say = async (page, text) => {
+    await page.getByTestId('chat-input').fill(text)
+    await page.getByTestId('chat-input').press('Enter')
+  }
+  const remove = async (page, text) => {
+    const msg = page.getByTestId('msg').filter({ hasText: text })
+    await msg.hover()
+    await msg.getByTestId('msg-more').click()
+    await page.getByTestId('msg-delete').click()
+    await expect(page.getByTestId('msg-delete')).toHaveText('Tap again to delete')
+    await page.getByTestId('msg-delete').click()
+  }
+  try {
+    await join(a, room, 'Alice')
+    await join(b, room, 'Bob')
+    await expect(b.getByTestId('tile')).toHaveCount(1, { timeout: 30_000 })
+    for (const p of [a, b]) await p.getByTestId('chat-toggle').click()
+    await say(a, 'keep this')
+    await say(a, 'oops, wrong room')
+    await a.getByTestId('chat-target').selectOption({ label: 'Bob' })
+    await say(a, 'private oops')
+    await a.getByTestId('chat-target').selectOption('')
+    await say(b, 'bob was here')
+    await expect(b.getByTestId('msg')).toHaveCount(4)
+
+    // Only my own messages have actions.
+    await expect(
+      a.getByTestId('msg').filter({ hasText: 'bob was here' }).getByTestId('msg-more')
+    ).toHaveCount(0)
+
+    // Delete one room-wide and one private message: gone for Bob too.
+    await remove(a, 'oops, wrong room')
+    await remove(a, 'private oops')
+    await expect(b.getByTestId('chat-messages')).not.toContainText('oops')
+    await expect(b.getByTestId('msg')).toHaveCount(2)
+    await expect(a.getByTestId('chat-input')).toBeFocused()
+
+    // A newcomer never gets the deleted message in the history.
+    const c = await ctx.newPage()
+    await join(c, room, 'Carol')
+    await expect(c.getByTestId('tile')).toHaveCount(2, { timeout: 30_000 })
+    await c.getByTestId('chat-toggle').click()
+    await expect(c.getByTestId('msg')).toHaveCount(2, { timeout: 15_000 })
+    await expect(c.getByTestId('chat-messages')).not.toContainText('oops')
+
+    // Delete all mine (two-step, like clearing the canvas): Bob's message stays everywhere.
+    await a.getByTestId('chat-more').click()
+    await a.getByTestId('chat-delete-mine').click()
+    await expect(a.getByTestId('chat-delete-mine')).toContainText('Tap again to delete 1 message')
+    await a.getByTestId('chat-delete-mine').click()
+    for (const p of [a, b, c]) {
+      await expect(p.getByTestId('msg')).toHaveCount(1)
+      await expect(p.getByTestId('msg')).toContainText('bob was here')
+    }
+    await a.getByTestId('chat-more').click()
+    await expect(a.getByTestId('chat-delete-mine')).toBeDisabled()
+  } finally {
+    await ctx.close()
+  }
+})

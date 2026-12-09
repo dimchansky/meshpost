@@ -41,6 +41,7 @@ onRoomStart((signalAbort) => {
       if (
         next.hasAny !== prev.hasAny ||
         next.hasMine !== prev.hasMine ||
+        next.hasUndo !== prev.hasUndo ||
         next.hasRedo !== prev.hasRedo
       ) {
         inkCounts.value = next
@@ -92,7 +93,7 @@ onRoomStart((signalAbort) => {
       stop()
       engine.cancel()
       if (canvasEngine.peek() === engine) canvasEngine.value = null
-      inkCounts.value = { hasMine: false, hasAny: false, hasRedo: false }
+      inkCounts.value = { hasMine: false, hasAny: false, hasUndo: false, hasRedo: false }
     },
     { once: true }
   )

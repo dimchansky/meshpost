@@ -2,7 +2,17 @@
 import { useSignal } from '@preact/signals'
 import { useEffect, useRef } from 'preact/hooks'
 import { presetColors, type WidthIndex } from '../lib/canvas/codec'
-import { color, inkCounts, tool, width, type ToolKind } from '../state/canvas'
+import {
+  color,
+  eraserMode,
+  inkCounts,
+  setEraserMode,
+  tool,
+  width,
+  type EraserMode,
+  type ToolKind
+} from '../state/canvas'
+import { useMenuKeys, type CloseMenu } from './useMenuKeys'
 import { Icon, type IconName } from './icons'
 import { openShortcuts } from './Shortcuts'
 import { inkOnPaper } from '../lib/colors'
@@ -37,6 +47,101 @@ function ToolButton(props: { kind: ToolKind; icon: IconName; label: string; keyH
     >
       <Icon name={props.icon} />
     </button>
+  )
+}
+
+const eraserModes: Array<{ mode: EraserMode; icon: IconName; label: string; hint: string }> = [
+  { mode: 'area', icon: 'eraser', label: 'Erase ink', hint: 'Rubs out whatever it passes over' },
+  {
+    mode: 'strokes',
+    icon: 'eraserStroke',
+    label: 'Erase whole strokes',
+    hint: 'Removes your strokes it touches'
+  }
+]
+
+function EraserMenu({ onClose }: { onClose: CloseMenu }) {
+  const { ref, onKeyDown } = useMenuKeys(onClose)
+  return (
+    <div
+      class="popover glass menu start eraser-menu"
+      role="menu"
+      aria-label="Eraser"
+      data-testid="eraser-menu"
+      ref={ref}
+      onKeyDown={onKeyDown}
+    >
+      {eraserModes.map((m) => (
+        <button
+          key={m.mode}
+          type="button"
+          role="menuitemradio"
+          tabIndex={-1}
+          aria-checked={eraserMode.value === m.mode}
+          data-testid={`eraser-${m.mode}`}
+          onClick={() => {
+            setEraserMode(m.mode)
+            onClose(true)
+          }}
+        >
+          <Icon name={m.icon} size={18} />
+          <span class="menu-text">
+            <span>{m.label}</span>
+            <span class="menu-hint">{m.hint}</span>
+          </span>
+          <span class="menu-check">
+            {eraserMode.value === m.mode && <Icon name="check" size={16} />}
+          </span>
+        </button>
+      ))}
+    </div>
+  )
+}
+
+/** Eraser tool: a click picks it; a click on the active eraser opens its mode menu. */
+function EraserButton() {
+  const open = useSignal(false)
+  const anchorRef = useRef<HTMLDivElement>(null)
+  const buttonRef = useRef<HTMLButtonElement>(null)
+  const active = tool.value === 'eraser'
+  const whole = eraserMode.value === 'strokes'
+  const label = whole ? 'Eraser, whole strokes' : 'Eraser'
+  const close: CloseMenu = (returnFocus) => {
+    open.value = false
+    if (returnFocus) buttonRef.current?.focus()
+  }
+  useEffect(() => {
+    if (!active) open.value = false
+  }, [active])
+  useEffect(() => {
+    const onDown = (e: PointerEvent) => {
+      if (open.value && !anchorRef.current?.contains(e.target as Node)) open.value = false
+    }
+    document.addEventListener('pointerdown', onDown)
+    return () => document.removeEventListener('pointerdown', onDown)
+  }, [])
+  return (
+    <div class="tb-anchor" ref={anchorRef}>
+      <button
+        type="button"
+        class={'tb-btn has-menu' + (active ? ' active' : '')}
+        aria-pressed={active}
+        aria-haspopup="menu"
+        aria-expanded={open.value}
+        aria-label={label}
+        title={`${label} (E) — click again for eraser modes`}
+        data-testid="tool-eraser"
+        data-mode={eraserMode.value}
+        ref={buttonRef}
+        onClick={() => {
+          if (active) open.value = !open.value
+          else tool.value = 'eraser'
+        }}
+      >
+        <Icon name={whole ? 'eraserStroke' : 'eraser'} />
+      </button>
+      {open.value && <EraserMenu onClose={close} />}
+    </div>
   )
 }
 
@@ -97,7 +202,7 @@ export function CanvasToolbar({ actions }: { actions: ToolbarActions }) {
   return (
     <div class="toolbar glass" role="toolbar" aria-label="Drawing tools" data-testid="toolbar">
       <ToolButton kind="pen" icon="pen" label="Pen" keyHint="B" />
-      <ToolButton kind="eraser" icon="eraser" label="Eraser" keyHint="E" />
+      <EraserButton />
       <ToolButton kind="hand" icon="hand" label="Move canvas" keyHint="H or hold Space" />
       <span class="tb-sep" aria-hidden="true" />
       <div class="tb-colors" role="radiogroup" aria-label="Colour">
@@ -218,7 +323,7 @@ export function CanvasToolbar({ actions }: { actions: ToolbarActions }) {
         class="tb-btn"
         aria-label="Undo"
         title="Undo (⌘Z)"
-        disabled={!counts.hasMine}
+        disabled={!counts.hasUndo}
         data-testid="undo"
         onClick={actions.undo}
       >

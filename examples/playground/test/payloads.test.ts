@@ -3,7 +3,10 @@ import { sanitizeFileName, sanitizeName } from '../src/lib/format'
 import {
   decodeFileEnvelope,
   encodeFileEnvelope,
+  decodeHistoryBundle,
+  encodeHistoryBundle,
   isChatPayload,
+  isDeletePayload,
   isPresencePayload,
   servedMimeType
 } from '../src/lib/payloads'
@@ -57,5 +60,19 @@ describe('payloads', () => {
     expect(isPresencePayload({ name: 'A', tool: 'laser', color: '#00ff88' })).toBe(false)
     expect(isPresencePayload({ name: 'A', tool: 'brush', color: 'red' })).toBe(false)
     expect(sanitizeName('  Ali   ce  ')).toBe('Ali ce')
+  })
+
+  it('validates deletes and history bundles', () => {
+    const id = 'abcdefghijklmnop'
+    expect(isDeletePayload({ ids: [id] })).toBe(true)
+    expect(isDeletePayload({ upTo: 9 })).toBe(true)
+    expect(isDeletePayload({ ids: [] })).toBe(false)
+    expect(isDeletePayload({ ids: ['bad id'] })).toBe(false)
+    expect(isDeletePayload({ ids: [id], upTo: 1 })).toBe(false) // one kind per message
+    expect(isDeletePayload({ upTo: -1 })).toBe(false)
+    const bundle = { now: 3, items: [{ text: 'a', id, lc: 2 }], deleted: [id], upTo: 1 }
+    expect(decodeHistoryBundle(encodeHistoryBundle(bundle))).toEqual(bundle)
+    const bad = new TextEncoder().encode(JSON.stringify({ ...bundle, deleted: ['x'] }))
+    expect(decodeHistoryBundle(bad)).toBeNull()
   })
 })

@@ -45,11 +45,30 @@
   font-size: 12px;
   color: var(--on-glass-2);
 }
+.chat-target {
+  position: relative;
+}
+/* Our own chevron, inset like the text: the native arrow hugs the select's right edge. */
+.chat-target::after {
+  content: '';
+  position: absolute;
+  right: 10px;
+  top: 50%;
+  width: 12px;
+  height: 12px;
+  translate: 0 -50%;
+  background: var(--on-glass-2);
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E")
+    center / contain no-repeat;
+  pointer-events: none;
+}
 .chat-target select {
+  appearance: none;
   min-width: 0;
   flex: 1;
   height: 30px;
-  padding: 0 8px;
+  padding: 0 30px 0 10px;
+  text-overflow: ellipsis;
   border: 0;
   border-radius: 8px;
   background: var(--glass-fill);
@@ -87,6 +106,7 @@
   font-size: 13px;
 }
 .msg {
+  position: relative;
   align-self: flex-start;
   max-width: 86%;
   padding: 7px 11px 8px;
@@ -263,6 +283,74 @@
   white-space: nowrap;
   font-size: 13px;
 }
+/* ---- actions on my own messages ---- */
+.msg.mine {
+  -webkit-touch-callout: none; /* long press opens our menu, not the system one */
+}
+.msg-actions {
+  position: absolute;
+  top: 50%;
+  right: 100%;
+  translate: 0 -50%;
+  /* the padding bridges the gap, so moving to the button keeps the bubble hovered */
+  padding-right: 6px;
+}
+.msg-more {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border: 0;
+  border-radius: 50%;
+  background: var(--glass-fill);
+  color: var(--on-glass);
+  opacity: 0;
+  transition: opacity 140ms var(--ease);
+}
+.msg-more:hover {
+  background: var(--glass-fill-hover);
+}
+.msg:hover .msg-more,
+.msg:focus-within .msg-more,
+.msg.menu-open .msg-more {
+  opacity: 1;
+}
+@media (hover: none) {
+  .msg-more {
+    opacity: 0.6;
+  }
+}
+.msg-menu,
+.chat-menu {
+  /* solid: these open over messages, where see-through glass would mix two texts */
+  background: var(--glass-strong);
+}
+.msg-menu {
+  top: calc(100% + 6px);
+  right: 0;
+  min-width: 220px;
+  color: var(--on-glass);
+}
+.msg-menu.up {
+  top: auto;
+  bottom: calc(100% + 6px);
+}
+.chat-more {
+  position: relative;
+  flex: none;
+}
+.chat-menu {
+  top: calc(100% + 8px);
+  right: 0;
+  min-width: 290px;
+  color: var(--on-glass);
+}
+.chat-menu button {
+  height: auto;
+  min-height: 52px;
+  padding: 8px 12px;
+}
+
 .msg-link {
   color: inherit;
   text-decoration: underline;

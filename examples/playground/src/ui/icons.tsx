@@ -9,6 +9,19 @@ const paths = {
       <path d="M22 21H7M5 11l9 9" />
     </>
   ),
+  /** A drawn stroke struck through: the eraser that removes whole strokes. */
+  eraserStroke: (
+    <>
+      <path d="M3 16c2.4-6 4.8-6 7.2 0s4.8 6 7.2 0c.9-2.2 1.8-3.4 2.6-3.6" />
+      <path d="M4 4l16 16" />
+    </>
+  ),
+  copy: (
+    <>
+      <rect x="9" y="9" width="13" height="13" rx="2" />
+      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+    </>
+  ),
   undo: <path d="M9 14 4 9l5-5M4 9h10.5a5.5 5.5 0 0 1 0 11H11" />,
   redo: <path d="m15 14 5-5-5-5M20 9H9.5a5.5 5.5 0 0 0 0 11H13" />,
   trash: (

@@ -260,6 +260,11 @@
   overflow: auto;
   overscroll-behavior: contain;
   scrollbar-width: thin;
+  /* room for the tiles' shadow inside the scroller, which would clip it otherwise; the
+     scroller keeps its pointer events so its scrollbar and swipes between tiles work */
+  padding: 12px 14px 36px;
+  margin: -12px -14px -36px;
+  pointer-events: auto;
 }
 .tile {
   position: relative;

@@ -33,7 +33,9 @@ import {
   servedMimeType,
   decodeHistoryBundle,
   encodeHistoryBundle,
-  type ChatPayload
+  maxDeletedIds,
+  type ChatPayload,
+  type DeletePayload
 } from '../lib/payloads'
 import { showNotice } from './notices'
 import { displayName } from './people'
@@ -78,6 +80,12 @@ const seen = createSeen()
 const awaiting = new Map<string, { until: number; bundle: boolean; files: number }>()
 /** My history replay to each peer; aborted when they leave or ask again. */
 const replays = new Map<string, AbortController>()
+/** Ids of my messages I deleted, newest last (told to peers returning after a blip). */
+let myDeleted: string[] = []
+/** I deleted all my messages up to this Lamport time (0: never). */
+let myUpTo = 0
+/** Peers that deleted all their messages up to a Lamport time: older copies are dropped. */
+const peerUpTo = new Map<string, number>()
 
 function push(item: ChatItem, at?: number): void {
   const next = [...items.peek()]
@@ -98,22 +106,38 @@ export function addSystem(text: string, error = false): number {
   return id
 }
 
-function bumpUnread(): void {
-  if (!chatOpen.peek()) unread.value = unread.peek() + 1
+/** Messages counted in the unread badge and the tab title, so deleting one takes it back off. */
+const unreadItems = new Set<number>()
+const titleItems = new Set<number>()
+
+function showTitleUnread(): void {
+  titleUnread = titleItems.size
+  if (typeof document !== 'undefined')
+    document.title = titleUnread > 0 ? `(${titleUnread}) ${baseTitle}` : baseTitle
+}
+
+function bumpUnread(itemId: number): void {
+  if (!chatOpen.peek()) {
+    unreadItems.add(itemId)
+    unread.value = unreadItems.size
+  }
   if (typeof document !== 'undefined' && document.visibilityState !== 'visible') {
-    titleUnread++
-    document.title = `(${titleUnread}) ${baseTitle}`
+    titleItems.add(itemId)
+    showTitleUnread()
   }
 }
 
 function clearTitleUnread(): void {
-  titleUnread = 0
-  if (typeof document !== 'undefined') document.title = baseTitle
+  titleItems.clear()
+  showTitleUnread()
 }
 
 export function setChatOpen(open: boolean): void {
   chatOpen.value = open
-  if (open) unread.value = 0
+  if (open) {
+    unreadItems.clear()
+    unread.value = 0
+  }
 }
 
 function setTransfer(key: string, label: string, pct: number, timeoutMs?: number): void {
@@ -184,7 +208,8 @@ export function sendText(raw: string): boolean {
     direct: Boolean(target),
     meta: textDeliveryMeta(results, target ? displayName(target.id) : null),
     text,
-    stamp: { lc: payload.lc, from: mesh.id, id: payload.id }
+    stamp: { lc: payload.lc, from: mesh.id, id: payload.id },
+    ...(target ? { to: target.id } : {})
   })
   return true
 }
@@ -215,6 +240,7 @@ export async function sendFile(file: File): Promise<void> {
     return
   }
   if (session.peek() !== mesh) return
+  if (lc <= myUpTo) return // "Delete my messages" ran while the file was being read
   if (target && !mesh.peers.includes(target.id)) {
     // Only mark the captured recipient offline if the user hasn't picked someone else since.
     if (directTarget.peek()?.id === target.id) directTarget.value = { ...target, offline: true }
@@ -240,6 +266,7 @@ export async function sendFile(file: File): Promise<void> {
     })
     delivered = true
     if (session.peek() !== mesh) return
+    if (lc <= myUpTo) return // deleted with all my messages mid-upload; peers drop it too
     push({
       kind: 'message',
       id: ++nextId,
@@ -249,7 +276,8 @@ export async function sendFile(file: File): Promise<void> {
       direct: Boolean(target),
       meta: fileDeliveryMeta(results, target ? displayName(target.id) : null, data.byteLength),
       file: makeFile(name, type, data),
-      stamp: { lc, from: mesh.id, id }
+      stamp: { lc, from: mesh.id, id },
+      ...(target ? { to: target.id } : {})
     })
   } catch (error) {
     if (session.peek() === mesh) {
@@ -266,6 +294,7 @@ export async function sendFile(file: File): Promise<void> {
 function accept(stamp: Stamp): boolean {
   if (!clock.plausible(stamp.lc)) return false
   clock.observe(stamp.lc)
+  if ((peerUpTo.get(stamp.from) ?? 0) >= stamp.lc) return false // deleted by its author
   if (seen.has(stamp.from, stamp.id)) return false
   seen.add(stamp.from, stamp.id)
   return true
@@ -276,7 +305,7 @@ const stampOf = (i: ChatItem) => (i.kind === 'message' ? i.stamp : undefined)
 /** A received message: live ones append (arrival order); history goes in Lamport order. */
 function pushReceived(item: ChatItem & { kind: 'message'; stamp: Stamp }, history: boolean): void {
   push(item, history ? historyIndex(items.peek(), stampOf, item.stamp) : undefined)
-  if (!history) bumpUnread()
+  if (!history) bumpUnread(item.id)
 }
 
 /** The open history request to this peer, if any. */
@@ -294,13 +323,16 @@ function awaitingFrom(peerId: string) {
 async function replay(peerId: string, have: ReadonlySet<string>, signal: AbortSignal) {
   const mesh = session.peek()
   const missing = outbox.entries().filter((e) => !have.has(e.id))
-  if (!mesh || missing.length === 0) return
+  const deleted = myDeleted.filter((id) => have.has(id))
+  const upTo = have.size > 0 ? myUpTo : 0
+  if (!mesh || (missing.length === 0 && deleted.length === 0 && upTo === 0)) return
   const items = missing.flatMap((e) => ('text' in e ? [{ text: e.text, id: e.id, lc: e.lc }] : []))
+  const bundle = encodeHistoryBundle({ now: clock.now, items, deleted, upTo })
   try {
-    await mesh.sendHistoryBundle(encodeHistoryBundle({ now: clock.now, items }), peerId, signal)
+    await mesh.sendHistoryBundle(bundle, peerId, signal)
     for (const e of missing) {
       if (signal.aborted) return
-      if (!('file' in e)) continue
+      if (!('file' in e) || !outbox.has(e.id)) continue // deleted while replaying
       const meta = { ...e.file, direct: false, id: e.id, lc: e.lc, history: true }
       await mesh.sendFile(encodeFileEnvelope(meta, e.file.data), { to: peerId, signal })
     }
@@ -312,6 +344,73 @@ async function replay(peerId: string, have: ReadonlySet<string>, signal: AbortSi
 function stopReplay(peerId: string): void {
   replays.get(peerId)?.abort()
   replays.delete(peerId)
+}
+
+/** Removes feed items `drop` selects, revoking their blob URLs and their unread count. */
+function removeItems(drop: (item: ChatItem & { kind: 'message' }) => boolean): number {
+  const gone = items.peek().filter((i) => i.kind === 'message' && drop(i))
+  if (gone.length === 0) return 0
+  for (const i of gone) {
+    if (i.kind === 'message' && i.file) URL.revokeObjectURL(i.file.url)
+    if (i.id === previewId.peek()) previewId.value = null
+    unreadItems.delete(i.id)
+    titleItems.delete(i.id)
+  }
+  unread.value = chatOpen.peek() ? 0 : unreadItems.size
+  if (titleUnread !== titleItems.size) showTitleUnread()
+  const ids = new Set(gone.map((i) => i.id))
+  items.value = items.peek().filter((i) => !ids.has(i.id))
+  return gone.length
+}
+
+function rememberDeleted(id: string): void {
+  myDeleted.push(id)
+  if (myDeleted.length > maxDeletedIds) myDeleted = myDeleted.slice(-maxDeletedIds)
+}
+
+/** My messages still in the feed (what "Delete my messages" would remove). */
+export const myMessageCount = computed(
+  () => items.value.filter((i) => i.kind === 'message' && i.mine).length
+)
+
+/**
+ * Deletes one of my messages for everyone who got it: everybody for a room-wide message, the
+ * recipient for a private one. It also leaves my history, so newcomers never receive it.
+ */
+export function deleteMessage(itemId: number): void {
+  const mesh = session.peek()
+  const item = items.peek().find((i) => i.id === itemId)
+  if (!mesh || item?.kind !== 'message' || !item.mine || !item.stamp) return
+  const id = item.stamp.id
+  removeItems((i) => i.id === itemId)
+  outbox.remove(id)
+  rememberDeleted(id)
+  if (item.direct) {
+    if (item.to) mesh.sendDelete({ ids: [id] }, item.to)
+  } else mesh.sendDelete({ ids: [id] })
+}
+
+/** Deletes all my messages (room-wide and private) for everyone, like "Clear my drawing". */
+export function deleteAllMine(): void {
+  const mesh = session.peek()
+  if (!mesh) return
+  removeItems((i) => i.mine)
+  outbox.clear()
+  myUpTo = clock.now // every message I sent so far has a Lamport time at or below this
+  mesh.sendDelete({ upTo: myUpTo })
+}
+
+/** A peer deleted its own messages: drop them here (never anyone else's). */
+function applyDelete(from: string, payload: DeletePayload): void {
+  if ('upTo' in payload) {
+    const upTo = Math.max(peerUpTo.get(from) ?? 0, payload.upTo)
+    peerUpTo.set(from, upTo)
+    removeItems((i) => !i.mine && i.from === from && (i.stamp?.lc ?? 0) <= upTo)
+    return
+  }
+  const ids = new Set(payload.ids)
+  for (const id of ids) seen.add(from, id) // a copy arriving later (history) is dropped too
+  removeItems((i) => !i.mine && i.from === from && i.stamp !== undefined && ids.has(i.stamp.id))
 }
 
 function postJoin(peerId: string): void {
@@ -419,6 +518,9 @@ onRoomStart((signal) => {
         joinNotices.delete(peerId)
         stopReplay(peerId)
         awaiting.delete(peerId)
+        // A peer that comes back after a reload starts its clock over; if it returns after a
+        // blip instead, its history bundle carries the deletion again.
+        peerUpTo.delete(peerId)
         clearTransfer('in:' + peerId)
         const t = directTarget.peek()
         if (t?.id === peerId) directTarget.value = { ...t, offline: true, label }
@@ -426,6 +528,10 @@ onRoomStart((signal) => {
       },
       onChat(from, payload) {
         receiveText(from, payload, false)
+      },
+      onDelete(from, payload) {
+        if ('upTo' in payload && !clock.plausible(payload.upTo)) return
+        applyDelete(from, payload)
       },
       onHistoryRequest(from, request) {
         stopReplay(from)
@@ -442,6 +548,9 @@ onRoomStart((signal) => {
         const bundle = decodeHistoryBundle(bytes)
         if (!bundle) return
         if (clock.plausible(bundle.now)) clock.observe(bundle.now)
+        if (bundle.upTo > 0 && clock.plausible(bundle.upTo))
+          applyDelete(from, { upTo: bundle.upTo })
+        if (bundle.deleted.length) applyDelete(from, { ids: bundle.deleted })
         for (const item of bundle.items) receiveText(from, item, true)
       },
       onDirect(from, payload) {
@@ -521,6 +630,10 @@ onRoomStart((signal) => {
       joinNotices.clear()
       outbox.clear()
       seen.clear()
+      myDeleted = []
+      myUpTo = 0
+      peerUpTo.clear()
+      unreadItems.clear()
       awaiting.clear()
       for (const c of replays.values()) c.abort()
       replays.clear()
@@ -532,6 +645,7 @@ onRoomStart((signal) => {
       unread.value = 0
       chatOpen.value = false
       titleUnread = 0
+      titleItems.clear()
       baseTitle = appTitle
       document.title = appTitle
     },

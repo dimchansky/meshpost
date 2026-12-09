@@ -30,6 +30,7 @@ import { createPeerState, type PeerState } from '@dimchansky/meshpost/state'
 import { createVoice, type Voice } from '@dimchansky/meshpost/voice'
 import {
   isChatPayload,
+  isDeletePayload,
   isHistoryRequest,
   isPingRequest,
   isPingResponse,
@@ -37,6 +38,7 @@ import {
   maxFileBytes,
   maxHistoryBundleBytes,
   type ChatPayload,
+  type DeletePayload,
   type HistoryRequest,
   type PingResponse,
   type PresencePayload
@@ -71,6 +73,8 @@ export interface MeshHandlers {
   onHistoryRequest(from: string, request: HistoryRequest): void
   /** A peer's own earlier room-wide text messages, in one bundle (answer to my request). */
   onHistoryBundle(from: string, bytes: Uint8Array): void
+  /** A peer deleted some or all of its own messages. */
+  onDelete(from: string, payload: DeletePayload): void
   onFile(from: string, bytes: Uint8Array): void
   onFileProgress(from: string, progress: BlobProgress): void
   onDraw(from: string, op: DrawOp): void
@@ -102,6 +106,8 @@ export interface MeshSession {
   sendChat(payload: ChatPayload): ReadonlyMap<string, SendResult>
   sendDirect(payload: ChatPayload, to: string): ReadonlyMap<string, SendResult>
   requestHistory(request: HistoryRequest, to: string): ReadonlyMap<string, SendResult>
+  /** Deletes my messages for everyone, or for one peer (a private message). */
+  sendDelete(payload: DeletePayload, to?: string): ReadonlyMap<string, SendResult>
   /** Sends my text history bundle (blob channel: chunked, with backpressure). */
   sendHistoryBundle(
     bytes: Uint8Array,
@@ -183,6 +189,9 @@ export function connectMesh(config: MeshConfig, handlers: MeshHandlers): MeshSes
       jsonCodec(isHistoryRequest),
       { delivery: 'reliable' }
     )
+    const deletes = createCodecChannel(room, 'chat-delete', jsonCodec(isDeletePayload), {
+      delivery: 'reliable'
+    })
     const historyBundles = createBlobChannel(room, 'chat-history', {
       maxReceiveBytes: maxHistoryBundleBytes
     })
@@ -207,6 +216,7 @@ export function connectMesh(config: MeshConfig, handlers: MeshHandlers): MeshSes
     direct.onMessage((from, value) => handlers.onDirect(from, value), listen)
     historyRequests.onMessage((from, value) => handlers.onHistoryRequest(from, value), listen)
     historyBundles.onBlob((from, bytes) => handlers.onHistoryBundle(from, bytes), listen)
+    deletes.onMessage((from, value) => handlers.onDelete(from, value), listen)
     files.onProgress((from, progress) => handlers.onFileProgress(from, progress), listen)
     files.onBlob((from, bytes) => handlers.onFile(from, bytes), listen)
     ping.handle(() => ({ serverNow: Date.now() }), listen)
@@ -239,6 +249,7 @@ export function connectMesh(config: MeshConfig, handlers: MeshHandlers): MeshSes
       sendChat: (payload) => chat.send(payload),
       sendDirect: (payload, to) => direct.send(payload, { to }),
       requestHistory: (request, to) => historyRequests.send(request, { to }),
+      sendDelete: (payload, to) => deletes.send(payload, to ? { to } : {}),
       sendHistoryBundle: (bytes, to, signal) => historyBundles.send(bytes, { to, signal }),
       sendFile: (bytes, options = {}) =>
         files.send(bytes, {

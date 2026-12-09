@@ -37,7 +37,7 @@ const touchSlopPx = 4
 
 export interface StageHooks {
   engine: CanvasEngine
-  getTool(): { kind: ToolKind; hex: string; width: 0 | 1 | 2 }
+  getTool(): { kind: ToolKind; hex: string; width: 0 | 1 | 2; wholeStrokes: boolean }
   onView(view: View): void
   sendCursor(point: Point): void
   sendRipple(point: Point): void
@@ -204,6 +204,7 @@ export function createStage(root: HTMLElement, hooks: StageHooks) {
     const d = Math.max(4, w)
     ring.hidden = false
     ring.classList.toggle('eraser', t.kind === 'eraser')
+    ring.classList.toggle('whole', t.kind === 'eraser' && t.wholeStrokes)
     ring.style.width = ring.style.height = `${d}px`
     ring.style.transform = `translate(${sx - d / 2}px, ${sy - d / 2}px)`
     ring.style.setProperty('--ring-color', t.kind === 'eraser' ? 'var(--ink-3)' : show(t.hex))
@@ -318,7 +319,12 @@ export function createStage(root: HTMLElement, hooks: StageHooks) {
   function startDraw(pointerId: number, sx: number, sy: number): boolean {
     const t = hooks.getTool()
     const [wx, wy] = screenToWorld(view, sx, sy)
-    const tool = { eraser: t.kind === 'eraser', width: t.width, hex: t.hex }
+    const tool = {
+      eraser: t.kind === 'eraser',
+      wholeStrokes: t.wholeStrokes,
+      width: t.width,
+      hex: t.hex
+    }
     if (!hooks.engine.begin(tool, wx, wy)) {
       gesture = null
       return false

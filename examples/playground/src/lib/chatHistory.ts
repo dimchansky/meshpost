@@ -112,6 +112,9 @@ export function createOutbox(maxItems = maxOutboxItems, maxFileBytes = maxOutbox
         })
       }
     },
+    has(id: string): boolean {
+      return entries.some((e) => e.id === id)
+    },
     remove(id: string): void {
       entries = entries.filter((e) => e.id !== id)
     },

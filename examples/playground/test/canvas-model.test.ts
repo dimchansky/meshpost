@@ -39,21 +39,89 @@ describe('canvas model: ordering, append plans, undo/redo', () => {
     const s1 = doc.beginStroke({ mode: 0, width: 1, hex: '#000000' })
     doc.applyLocalPoints('me', s1, 0, [0, 0])
     const undone = doc.undoLocal('me')
-    expect(undone?.strokeId).toBe(s1.id)
-    expect(doc.counts('me')).toEqual({ hasMine: false, hasAny: false, hasRedo: true })
-    expect(doc.redoLocal('me')?.strokes.map((s) => s.id)).toEqual([s1.id])
+    expect(undone?.removed).toEqual([s1.id])
+    expect(doc.counts('me')).toEqual({
+      hasMine: false,
+      hasAny: false,
+      hasUndo: false,
+      hasRedo: true
+    })
+    expect(doc.redoLocal('me')?.restored.map((s) => s.id)).toEqual([s1.id])
     expect(doc.counts('me').hasMine).toBe(true)
 
     const s2 = doc.beginStroke({ mode: 0, width: 2, hex: '#000000' })
     doc.applyLocalPoints('me', s2, 0, [3, 3])
     expect(doc.clearMineLocal('me')).not.toBeNull()
     expect(doc.counts('me').hasMine).toBe(false)
-    expect(doc.redoLocal('me')?.strokes.map((s) => s.id)).toEqual([s1.id, s2.id])
+    expect(doc.redoLocal('me')?.restored.map((s) => s.id)).toEqual([s1.id, s2.id])
     expect(doc.counts('me').hasMine).toBe(true)
     // New ink clears redo.
     doc.undoLocal('me')
     doc.applyLocalPoints('me', doc.beginStroke({ mode: 0, width: 0, hex: '#000000' }), 0, [1, 1])
     expect(doc.counts('me').hasRedo).toBe(false)
+  })
+
+  it('erasing whole strokes is one undoable action between drawing actions', () => {
+    const doc = createCanvasDocument()
+    const draw = (x: number) => {
+      const s = doc.beginStroke({ mode: 0, width: 1, hex: '#000000' })
+      doc.applyLocalPoints('me', s, 0, [x, 0, x, 10])
+      return s.id
+    }
+    const ids = () => doc.orderedStrokes().map((s) => s.id)
+    const [a, b, c] = [draw(0), draw(20), draw(40)]
+    doc.applyRemoteOp('peer', chunk(9, 1, 0, [20, 5]), []) // someone else's ink: never erased
+    const erased = doc.eraseLocal('me', (s) => s.points[0]! <= 20)
+    expect(erased.map((s) => s.id)).toEqual([a, b])
+    doc.recordErase(erased)
+    expect(ids()).toEqual([9, c])
+
+    // Undo brings both back in one step (to be re-sent), keeping their z-order.
+    const undone = doc.undoLocal('me')
+    expect(undone?.restored.map((s) => s.id)).toEqual([a, b])
+    expect(ids()).toEqual([a, 9, b, c]) // Lamport order, as before the erase
+    // Redo erases them again; the next undo restores them again.
+    expect(doc.redoLocal('me')?.removed).toEqual([a, b])
+    expect(new Set(ids())).toEqual(new Set([9, c]))
+    expect(doc.undoLocal('me')?.restored.map((s) => s.id)).toEqual([a, b])
+    // Then undo walks back the drawing: c, b, a.
+    expect(doc.undoLocal('me')?.removed).toEqual([c])
+    expect(doc.undoLocal('me')?.removed).toEqual([b])
+    expect(doc.undoLocal('me')?.removed).toEqual([a])
+    expect(doc.undoLocal('me')).toBeNull()
+  })
+
+  it('a stroke restored by undo goes back to its place, so caps evict the same one everywhere', () => {
+    const doc = createCanvasDocument({ strokesPerPeer: 3 })
+    const draw = (x: number) => {
+      const s = doc.beginStroke({ mode: 0, width: 1, hex: '#000000' })
+      doc.applyLocalPoints('me', s, 0, [x, 0])
+      return s.id
+    }
+    const [a, b, c] = [draw(0), draw(20), draw(40)]
+    doc.recordErase(doc.eraseLocal('me', (s) => s.id === a))
+    doc.undoLocal('me')
+    // A late joiner rebuilds my strokes from a snapshot, in drawing order.
+    const joiner = createCanvasDocument({ strokesPerPeer: 3 })
+    joiner.applyRemoteSnapshot('me', doc.exportSnapshot('me'))
+    const d = draw(60)
+    const last = doc.orderedStrokes().at(-1)!
+    joiner.applyRemoteOp('me', chunk(d, last.order, 0, [60, 0]), [])
+    const mine = (x: typeof doc) => x.orderedStrokes().map((s) => s.id)
+    expect(mine(doc)).toEqual([b, c, d]) // the oldest stroke goes, not the restored one's neighbour
+    expect(mine(joiner)).toEqual(mine(doc))
+  })
+
+  it('a new erase clears redo; undo skips strokes that are already gone', () => {
+    const doc = createCanvasDocument()
+    const s = doc.beginStroke({ mode: 0, width: 1, hex: '#000000' })
+    doc.applyLocalPoints('me', s, 0, [0, 0])
+    const t = doc.beginStroke({ mode: 0, width: 1, hex: '#000000' })
+    doc.applyLocalPoints('me', t, 0, [9, 9])
+    doc.undoLocal('me') // t
+    doc.recordErase(doc.eraseLocal('me', () => true)) // s
+    expect(doc.counts('me')).toMatchObject({ hasMine: false, hasUndo: true, hasRedo: false })
+    expect(doc.undoLocal('me')?.restored.map((x) => x.id)).toEqual([s.id])
   })
 
   it('bumps version on every visible change', () => {

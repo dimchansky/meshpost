@@ -66,10 +66,35 @@ export function isHistoryRequest(value: unknown): value is HistoryRequest {
 export interface HistoryBundle {
   now: number
   items: ChatPayload[]
+  /** Ids of my messages I deleted (so a peer returning after a blip drops them too). */
+  deleted: string[]
+  /** I deleted all my messages up to this Lamport time (0: never). */
+  upTo: number
 }
 
+/** "Delete these messages of mine" or "delete all my messages up to this Lamport time". */
+export type DeletePayload = { ids: string[] } | { upTo: number }
+
+export function isDeletePayload(value: unknown): value is DeletePayload {
+  if (!isRecord(value)) return false
+  const keys = Object.keys(value)
+  if (keys.length !== 1) return false
+  if (keys[0] === 'upTo') return isLamport(value.upTo)
+  return (
+    keys[0] === 'ids' &&
+    Array.isArray(value.ids) &&
+    value.ids.length > 0 &&
+    value.ids.length <= maxDeletedIds &&
+    value.ids.every(isMessageId)
+  )
+}
+
+/** Deleted ids I remember (and accept from a peer in one bundle). */
+export const maxDeletedIds = maxOutboxItems * 2
+
 /** Upper bound for a bundle on the wire (every message at the length limit, UTF-8). */
-export const maxHistoryBundleBytes = maxOutboxItems * (maxChatChars * 3 + 96) + 64
+export const maxHistoryBundleBytes =
+  maxOutboxItems * (maxChatChars * 3 + 96) + maxDeletedIds * 40 + 128
 
 export function encodeHistoryBundle(bundle: HistoryBundle): Uint8Array {
   return encoder.encode(JSON.stringify(bundle))
@@ -80,7 +105,10 @@ export function decodeHistoryBundle(bytes: Uint8Array): HistoryBundle | null {
     const value: unknown = JSON.parse(decoder.decode(bytes))
     if (!isRecord(value) || !isLamport(value.now) || !Array.isArray(value.items)) return null
     if (value.items.length > maxOutboxItems || !value.items.every(isChatPayload)) return null
-    return { now: value.now, items: value.items }
+    const { deleted, upTo } = value
+    if (!Array.isArray(deleted) || deleted.length > maxDeletedIds) return null
+    if (!deleted.every(isMessageId) || !isLamport(upTo)) return null
+    return { now: value.now, items: value.items, deleted, upTo }
   } catch {
     return null
   }

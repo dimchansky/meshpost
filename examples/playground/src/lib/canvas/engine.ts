@@ -5,6 +5,7 @@
 import {
   decodeSnapshot,
   encodeSnapshot,
+  eraserWidths,
   maxPointsPerPeer,
   pointsPerChunk,
   strokeMode,
@@ -12,13 +13,16 @@ import {
   type StrokeMeta,
   type WidthIndex
 } from './codec'
-import { createCanvasDocument, type RenderPlan, type Stroke } from './model'
+import { strokeTouchesPath } from './hit'
+import { createCanvasDocument, type LocalChange, type RenderPlan, type Stroke } from './model'
 
 /** Minimum distance between captured points, in screen pixels (converted by zoom). */
 export const minStepPx = 1.5
 
 export interface Tool {
   eraser: boolean
+  /** With the eraser: remove my whole strokes it touches instead of erasing ink under it. */
+  wholeStrokes?: boolean
   width: WidthIndex
   hex: string
 }
@@ -40,6 +44,30 @@ export function createCanvasEngine(hooks: EngineHooks) {
   let pendingStart = 0
   let lastX = 0
   let lastY = 0
+  /** Stroke-eraser gesture in progress: its radius and the strokes removed so far. */
+  let erasing: { radius: number; removed: Stroke[] } | null = null
+
+  /** Removes my brush strokes the eraser touches on its way from (ax, ay) to (bx, by). */
+  function eraseAlong(selfId: string, ax: number, ay: number, bx: number, by: number): void {
+    if (!erasing) return
+    const r = erasing.radius
+    const removed = doc.eraseLocal(
+      selfId,
+      (s) => s.mode === strokeMode.brush && strokeTouchesPath(s, ax, ay, bx, by, r)
+    )
+    if (removed.length === 0) return
+    erasing.removed.push(...removed)
+    hooks.render({ kind: 'redraw' })
+    for (const s of removed) hooks.sendDraw({ kind: 'undo', id: s.id })
+  }
+
+  /** Render and broadcast a local undo/redo. */
+  function publish(change: LocalChange | null): void {
+    if (!change) return
+    hooks.render(change.plan)
+    for (const id of change.removed) hooks.sendDraw({ kind: 'undo', id })
+    for (const s of change.restored) sendChunks(s, s.start, s.points)
+  }
 
   function sendChunks(meta: StrokeMeta, start: number, points: readonly number[]): void {
     const per = pointsPerChunk(hooks.maxDrawPayloadBytes()) * 2
@@ -69,7 +97,7 @@ export function createCanvasEngine(hooks: EngineHooks) {
     doc,
 
     get drawing(): boolean {
-      return active !== null
+      return active !== null || erasing !== null
     },
 
     /** Begin a stroke at a world point; the first point alone renders as a dot. */
@@ -77,6 +105,13 @@ export function createCanvasEngine(hooks: EngineHooks) {
       const selfId = hooks.selfId()
       if (!selfId) return false
       engine.end()
+      if (tool.eraser && tool.wholeStrokes) {
+        erasing = { radius: eraserWidths[tool.width] / 2, removed: [] }
+        lastX = x
+        lastY = y
+        eraseAlong(selfId, x, y, x, y)
+        return true
+      }
       active = doc.beginStroke({
         mode: tool.eraser ? strokeMode.eraser : strokeMode.brush,
         width: tool.width,
@@ -91,6 +126,12 @@ export function createCanvasEngine(hooks: EngineHooks) {
     /** Extend the active stroke; points closer than minStepPx on screen are skipped. */
     extend(x: number, y: number, zoom: number): void {
       const selfId = hooks.selfId()
+      if (erasing && selfId) {
+        eraseAlong(selfId, lastX, lastY, x, y)
+        lastX = x
+        lastY = y
+        return
+      }
       if (!active || !selfId) return
       const step = minStepPx / zoom
       if (Math.hypot(x - lastX, y - lastY) < step) return
@@ -106,6 +147,11 @@ export function createCanvasEngine(hooks: EngineHooks) {
     },
 
     end(): void {
+      if (erasing) {
+        doc.recordErase(erasing.removed) // one gesture = one undo step
+        erasing = null
+        hooks.render({ kind: 'noop' }) // undo/redo availability changed
+      }
       if (!active) return
       engine.flush()
       active = null
@@ -114,6 +160,7 @@ export function createCanvasEngine(hooks: EngineHooks) {
     /** Drop the active stroke locally without sending more (used on remote clear-all). */
     cancel(): void {
       active = null
+      erasing = null
       pending = []
     },
 
@@ -121,20 +168,14 @@ export function createCanvasEngine(hooks: EngineHooks) {
       const selfId = hooks.selfId()
       if (!selfId) return
       engine.end()
-      const res = doc.undoLocal(selfId)
-      if (!res) return
-      hooks.render(res.plan)
-      hooks.sendDraw({ kind: 'undo', id: res.strokeId })
+      publish(doc.undoLocal(selfId))
     },
 
     redo(): void {
       const selfId = hooks.selfId()
       if (!selfId) return
       engine.end()
-      const res = doc.redoLocal(selfId)
-      if (!res) return
-      hooks.render(res.plan)
-      for (const s of res.strokes) sendChunks(s, s.start, s.points)
+      publish(doc.redoLocal(selfId))
     },
 
     clearMine(): void {

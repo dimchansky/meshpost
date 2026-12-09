@@ -5,7 +5,7 @@ import { useEffect, useRef } from 'preact/hooks'
 import { createStage, isTyping, type Stage } from '../canvas/stage'
 import { colorForKey } from '../lib/colors'
 import { sanitizeName } from '../lib/format'
-import { color, tool, view, width } from '../state/canvas'
+import { color, eraserMode, setEraserMode, tool, view, width } from '../state/canvas'
 import { bindStage, canvasEngine } from '../state/canvasRoom'
 import { activeConfig, presenceByPeer, session } from '../state/room'
 import { theme } from '../state/theme'
@@ -41,7 +41,12 @@ export function CanvasStage({ topLeft }: { topLeft: ComponentChildren }) {
     if (!host || !engine) return
     const stage = createStage(host, {
       engine,
-      getTool: () => ({ kind: tool.peek(), hex: color.peek(), width: width.peek() }),
+      getTool: () => ({
+        kind: tool.peek(),
+        hex: color.peek(),
+        width: width.peek(),
+        wholeStrokes: eraserMode.peek() === 'strokes'
+      }),
       onView: (v) => (view.value = v),
       sendCursor: (p) => {
         try {
@@ -73,8 +78,12 @@ export function CanvasStage({ topLeft }: { topLeft: ComponentChildren }) {
       } else if (mod || e.altKey) {
         return
       } else if (e.code === 'KeyB') tool.value = 'pen'
-      else if (e.code === 'KeyE') tool.value = 'eraser'
-      else if (e.code === 'KeyH') tool.value = 'hand'
+      else if (e.code === 'KeyE') {
+        // E picks the eraser; E again switches its mode (part of the ink ↔ whole strokes).
+        if (tool.peek() === 'eraser')
+          setEraserMode(eraserMode.peek() === 'strokes' ? 'area' : 'strokes')
+        else tool.value = 'eraser'
+      } else if (e.code === 'KeyH') tool.value = 'hand'
       else if (e.key === '+' || e.key === '=') stage.zoomIn()
       else if (e.key === '-' || e.key === '_') stage.zoomOut()
       else if (e.key === '0') stage.resetZoom()

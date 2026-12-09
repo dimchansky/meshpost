@@ -49,6 +49,7 @@ let bundles: {
   signal: AbortSignal
 }[] = []
 let failFiles = false
+let deletes: { payload: object; to?: string }[] = []
 let lcSeq = 0
 const { newMessageId } = await import('../src/lib/chatHistory')
 const { decodeFileEnvelope, encodeFileEnvelope } = await import('../src/lib/payloads')
@@ -82,6 +83,10 @@ function start(peerIds: string[] = ['bob']): void {
     sendChat: ({ text }: { text: string }) => {
       sent.push({ kind: 'chat', text })
       return new Map(room.peers.value.map((p) => [p, 'accepted']))
+    },
+    sendDelete: (payload: object, to?: string) => {
+      deletes.push({ payload, ...(to ? { to } : {}) })
+      return new Map()
     },
     requestHistory: (request: { have: string[] }, to: string) => {
       requests.push({ ...request, to })
@@ -124,6 +129,7 @@ beforeEach(() => {
   requests = []
   bundles = []
   failFiles = false
+  deletes = []
   doc.visibilityState = 'visible'
   doc.title = 'Meshpost playground'
   start()
@@ -267,7 +273,7 @@ describe('chat store', () => {
     const texts = () =>
       chat.items.value.flatMap((i) => (i.kind === 'message' ? [i.text ?? i.file?.name] : []))
     const bundleOf = (items: ReturnType<typeof msg>[], now = 0) =>
-      encodeHistoryBundle({ now, items })
+      encodeHistoryBundle({ now, items, deleted: [], upTo: 0 })
     const ask = async (from: string, have: string[] = []) => {
       emit('onHistoryRequest', from, { have })
       await vi.advanceTimersByTimeAsync(0)
@@ -380,6 +386,123 @@ describe('chat store', () => {
       start(['bob'])
       await ask('bob')
       expect(bundles).toEqual([])
+    })
+  })
+
+  describe('deleting messages', () => {
+    const texts = () =>
+      chat.items.value.flatMap((i) => (i.kind === 'message' ? [i.text ?? i.file?.name] : []))
+    const mineId = (text: string) =>
+      chat.items.value.find((i) => i.kind === 'message' && i.mine && i.text === text)!.id
+
+    it('deletes a room-wide message for everyone and from the history for newcomers', async () => {
+      chat.sendText('keep')
+      chat.sendText('oops')
+      const oops = chat.items.value.find((i) => i.kind === 'message' && i.text === 'oops')
+      const wireId = oops?.kind === 'message' ? oops.stamp!.id : ''
+      chat.deleteMessage(mineId('oops'))
+      expect(texts()).toEqual(['keep'])
+      expect(deletes).toEqual([{ payload: { ids: [wireId] } }])
+      bundles = []
+      emit('onHistoryRequest', 'carol', { have: [] })
+      await vi.advanceTimersByTimeAsync(0)
+      expect(bundles[0]!.bundle.items.map((i) => i.text)).toEqual(['keep'])
+    })
+
+    it('deletes a private message only for its recipient', () => {
+      setPresence('bob', 'Bob')
+      chat.chooseTarget('bob')
+      chat.sendText('psst')
+      chat.deleteMessage(mineId('psst'))
+      expect(deletes).toHaveLength(1)
+      expect(deletes[0]!.to).toBe('bob')
+    })
+
+    it("removes a peer's message when its author deletes it, never anyone else's", () => {
+      const a = msg('from bob')
+      emit('onChat', 'bob', a)
+      emit('onChat', 'dan', msg('from dan'))
+      chat.sendText('mine')
+      // Dan cannot delete Bob's message (the channel says who sent the delete)
+      emit('onDelete', 'dan', { ids: [a.id] })
+      expect(texts()).toEqual(['from bob', 'from dan', 'mine'])
+      emit('onDelete', 'bob', { ids: [a.id] })
+      expect(texts()).toEqual(['from dan', 'mine'])
+      expect(chat.unread.value).toBe(1) // the deleted unread message no longer counts
+      // a late copy (e.g. replayed history) stays deleted
+      emit('onPeerJoin', 'bob')
+      emit(
+        'onHistoryBundle',
+        'bob',
+        encodeHistoryBundle({ now: a.lc, items: [a], deleted: [], upTo: 0 })
+      )
+      expect(texts()).toEqual(['from dan', 'mine'])
+    })
+
+    it('delete-all removes every message of mine for everyone, and of a peer up to its time', () => {
+      chat.sendText('one')
+      chat.chooseTarget('bob')
+      chat.sendText('private')
+      chat.chooseTarget(null)
+      emit('onChat', 'bob', msg('bob old', 5))
+      expect(chat.myMessageCount.value).toBe(2)
+      chat.deleteAllMine()
+      expect(texts()).toEqual(['bob old'])
+      expect(deletes.at(-1)).toEqual({ payload: { upTo: expect.any(Number) } })
+      emit('onDelete', 'bob', { upTo: 5 })
+      emit('onChat', 'bob', msg('bob older, late', 4)) // sent before the delete-all
+      emit('onChat', 'bob', msg('bob new', 6))
+      expect(texts()).toEqual(['bob new'])
+    })
+
+    it("a peer's delete-all does not mute it after it reloads (its clock starts over)", () => {
+      emit('onChat', 'bob', msg('before', 5))
+      emit('onDelete', 'bob', { upTo: 7 })
+      emit('onPeerLeave', 'bob')
+      emit('onPeerJoin', 'bob')
+      emit('onChat', 'bob', msg('after reload', 1))
+      expect(texts()).toEqual(['after reload'])
+    })
+
+    it('a file still uploading when I delete all my messages never shows up', async () => {
+      let finish!: () => void
+      ;(room.session.value as { sendFile: unknown }).sendFile = () =>
+        new Promise((r) => (finish = () => r(new Map([['bob', 'sent']]))))
+      const p = chat.sendFile(new File([png], 'late.png', { type: 'image/png' }))
+      await vi.advanceTimersByTimeAsync(0)
+      chat.deleteAllMine()
+      finish()
+      await p
+      expect(texts()).toEqual([])
+      expect(chat.myMessageCount.value).toBe(0)
+      bundles = []
+      emit('onHistoryRequest', 'carol', { have: [] })
+      await vi.advanceTimersByTimeAsync(0)
+      expect(bundles).toEqual([]) // nothing left to hand a newcomer
+    })
+
+    it('a deleted message also leaves the unread count in the tab title', () => {
+      const hidden = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden')
+      try {
+        const a = msg('hi')
+        emit('onChat', 'bob', a)
+        expect(document.title).toMatch(/^\(1\) /)
+        emit('onDelete', 'bob', { ids: [a.id] })
+        expect(document.title).not.toMatch(/^\(\d+\) /)
+      } finally {
+        hidden.mockRestore()
+      }
+    })
+
+    it('tells a peer returning after a blip which of the messages it has I deleted', async () => {
+      chat.sendText('a')
+      chat.sendText('b')
+      const ids = chat.items.value.flatMap((i) => (i.kind === 'message' ? [i.stamp!.id] : []))
+      chat.deleteMessage(chat.items.value[0]!.id)
+      bundles = []
+      emit('onHistoryRequest', 'bob', { have: ids })
+      await vi.advanceTimersByTimeAsync(0)
+      expect(bundles[0]!.bundle).toMatchObject({ items: [], deleted: [ids[0]], upTo: 0 })
     })
   })
 })

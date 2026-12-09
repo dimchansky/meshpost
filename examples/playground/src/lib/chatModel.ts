@@ -32,6 +32,8 @@ export type ChatItem =
       file?: ChatFile
       /** Lamport stamp: places history from newcomers' peers in causal order. */
       stamp?: Stamp
+      /** My private message: who it went to (deleting it tells only them). */
+      to?: string
     }
 
 /** Meta line for my own text message, from per-peer send results. */

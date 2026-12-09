@@ -25,43 +25,10 @@ import { chatOpen, hasMessages, setChatOpen, unread } from '../state/chat'
 import { badgeText } from '../lib/chatModel'
 import { Icon } from './icons'
 import { isTyping } from '../canvas/stage'
-
-/** Close callback: `returnFocus` puts keyboard focus back on the chevron. */
-type CloseMenu = (returnFocus: boolean) => void
+import { useMenuKeys, type CloseMenu } from './useMenuKeys'
 
 function MicMenu({ onClose }: { onClose: CloseMenu }) {
-  const menuRef = useRef<HTMLDivElement>(null)
-  const items = () => [
-    ...(menuRef.current?.querySelectorAll<HTMLElement>('[role^="menuitem"]') ?? [])
-  ]
-  // Keyboard model of a menu: focus the checked item on open, arrows/Home/End move,
-  // Escape closes back to the chevron, Tab closes and continues from the chevron.
-  useEffect(() => {
-    const all = items()
-    ;(all.find((el) => el.getAttribute('aria-checked') === 'true') ?? all[0])?.focus()
-  }, [])
-  const onKeyDown = (e: KeyboardEvent) => {
-    const all = items()
-    const at = all.indexOf(document.activeElement as HTMLElement)
-    let next = -1
-    if (e.key === 'ArrowDown') next = (at + 1) % all.length
-    else if (e.key === 'ArrowUp') next = (at - 1 + all.length) % all.length
-    else if (e.key === 'Home') next = 0
-    else if (e.key === 'End') next = all.length - 1
-    else if (e.key === 'Escape') {
-      e.preventDefault()
-      e.stopPropagation()
-      onClose(true)
-      return
-    } else if (e.key === 'Tab') {
-      onClose(true)
-      return
-    }
-    if (next >= 0) {
-      e.preventDefault()
-      all[next]?.focus()
-    }
-  }
+  const { ref: menuRef, onKeyDown } = useMenuKeys(onClose)
   const snap = voiceSnapshot.value
   const current = snap.deviceId
   const devices = selectableDevices.value

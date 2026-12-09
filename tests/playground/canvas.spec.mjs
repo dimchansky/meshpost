@@ -452,6 +452,14 @@ test.describe('playground canvas', () => {
     const paper = () =>
       page.getByTestId('stage').evaluate((el) => getComputedStyle(el).backgroundColor)
     expect(await paper()).toBe('rgb(247, 247, 248)')
+    // Native controls (checkboxes, selects, scrollbars) follow the app theme, not the OS.
+    const scheme = () => page.evaluate(() => getComputedStyle(document.documentElement).colorScheme)
+    expect(await scheme()).toBe('light')
+    // The participant tiles' shadow is not clipped by their scrolling column.
+    const strip = await page
+      .locator('.people-strip')
+      .evaluate((el) => [getComputedStyle(el).paddingBottom, getComputedStyle(el).overflowY])
+    expect(strip).toEqual(['36px', 'auto'])
 
     // Dark theme from the room details: dark paper, Ink shown light; stored colour unchanged.
     await page.getByTestId('room-info-toggle').click()
@@ -459,6 +467,7 @@ test.describe('playground canvas', () => {
     await expect(page.getByTestId('theme-dark')).toHaveAttribute('aria-pressed', 'true')
     await page.keyboard.press('Escape')
     expect(await paper()).toBe('rgb(28, 28, 33)')
+    expect(await scheme()).toBe('dark')
     await expect.poll(() => rgbaAt(page, 400, 300)).toEqual([217, 217, 221, 255])
     expect(await page.evaluate(() => localStorage.getItem('meshpost-theme'))).toBe('dark')
 
@@ -468,5 +477,70 @@ test.describe('playground canvas', () => {
     await expect(page.getByTestId('theme-auto')).toHaveAttribute('aria-pressed', 'true')
     expect(await page.evaluate(() => localStorage.getItem('meshpost-theme'))).toBeNull()
     await ctx.close()
+  })
+
+  test('whole-stroke eraser removes only my touched strokes, for everyone, and undoes as one', async ({
+    browser
+  }) => {
+    const room = 'pg-erase-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6)
+    const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } })
+    try {
+      const [a, b] = [await ctx.newPage(), await ctx.newPage()]
+      await join(a, room, 'Ann')
+      await join(b, room, 'Ben')
+      await expect(a.getByTestId('room-status')).toHaveText('Connected peers: 1', {
+        timeout: 30_000
+      })
+      await stroke(a, [150, 300], [350, 300])
+      await stroke(a, [150, 400], [350, 400])
+      await stroke(b, [150, 350], [350, 350])
+      for (const p of [a, b]) {
+        await expectInk(p, 170, 300).toBeGreaterThan(0)
+        await expectInk(p, 170, 400).toBeGreaterThan(0)
+        await expectInk(p, 170, 350).toBeGreaterThan(0)
+      }
+
+      // The eraser's second click opens its modes; whole strokes is remembered.
+      await a.getByTestId('tool-eraser').click()
+      await a.getByTestId('tool-eraser').click()
+      await expect(a.getByTestId('eraser-menu')).toBeVisible()
+      await a.getByTestId('eraser-strokes').click()
+      await expect(a.getByTestId('eraser-menu')).toHaveCount(0)
+      await expect(a.getByTestId('tool-eraser')).toHaveAttribute('data-mode', 'strokes')
+      await expect(a.getByTestId('tool-eraser')).toBeFocused()
+
+      // One swipe across all three lines: my two go entirely, Ben's stays.
+      await stroke(a, [250, 280], [250, 420])
+      for (const p of [a, b]) {
+        await expectInk(p, 170, 300).toBe(0)
+        await expectInk(p, 330, 400).toBe(0)
+        expect(await inkAt(p, 250, 350)).toBeGreaterThan(0)
+      }
+      await expect(a.getByTestId('brush-ring')).toHaveClass(/whole/)
+
+      // Undo puts both back for everyone in one step; redo removes them again.
+      await a.getByTestId('undo').click()
+      for (const p of [a, b]) {
+        await expectInk(p, 170, 300).toBeGreaterThan(0)
+        await expectInk(p, 330, 400).toBeGreaterThan(0)
+      }
+      await a.getByTestId('redo').click()
+      for (const p of [a, b]) {
+        await expectInk(p, 170, 300).toBe(0)
+        await expectInk(p, 330, 400).toBe(0)
+      }
+      // Undo stays available even with none of my strokes on the board.
+      await expect(a.getByTestId('undo')).toBeEnabled()
+
+      // E toggles the mode while the eraser is active; the choice survives a reload.
+      await a.keyboard.press('e')
+      await expect(a.getByTestId('tool-eraser')).toHaveAttribute('data-mode', 'area')
+      await a.keyboard.press('e')
+      await a.reload()
+      await expect(a.getByTestId('stage')).toHaveAttribute('data-view', /.+/)
+      await expect(a.getByTestId('tool-eraser')).toHaveAttribute('data-mode', 'strokes')
+    } finally {
+      await ctx.close()
+    }
   })
 })

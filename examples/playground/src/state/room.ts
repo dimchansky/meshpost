@@ -123,6 +123,7 @@ export function joinRoomSession({ config, name, turnConfig, identity }: JoinPara
     onDirect: (from, payload) => emit('onDirect', from, payload),
     onHistoryRequest: (from, request) => emit('onHistoryRequest', from, request),
     onHistoryBundle: (from, bytes) => emit('onHistoryBundle', from, bytes),
+    onDelete: (from, payload) => emit('onDelete', from, payload),
     onFile: (from, bytes) => emit('onFile', from, bytes),
     onFileProgress: (from, progress) => emit('onFileProgress', from, progress),
     onManualOutgoing: (peerId, text) => emit('onManualOutgoing', peerId, text),

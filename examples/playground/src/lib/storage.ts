@@ -8,6 +8,8 @@ export const storageKeys = {
   identity: 'meshpost-identity',
   name: 'meshpost-name',
   theme: 'meshpost-theme',
+  /** Eraser mode: 'strokes' erases whole own strokes; absent = erase the ink under it. */
+  eraser: 'meshpost-eraser',
   micDevice: 'meshpost-mic-device',
   turn: 'meshpost-turn'
 } as const

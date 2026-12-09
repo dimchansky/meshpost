@@ -21,7 +21,7 @@ const groups: [string, [string[], string][]][] = [
     'Drawing',
     [
       [['B'], 'Brush'],
-      [['E'], 'Eraser'],
+      [['E'], 'Eraser (again: erase part of the ink ↔ whole strokes)'],
       [['H'], 'Hand (pan)'],
       [['Space'], 'Hold to pan'],
       [[mod, 'Z'], 'Undo'],

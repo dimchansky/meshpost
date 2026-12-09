@@ -1,5 +1,6 @@
 // Zero-DOM distributed stroke document for the shared canvas.
-// Owns Lamport z-order, per-peer and global caps, local undo/redo, snapshot merging (idempotent
+// Owns Lamport z-order, per-peer and global caps, local undo/redo (drawing and erasing whole
+// strokes are actions on one history), snapshot merging (idempotent
 // by point index, so a late joiner's snapshot and live chunks can arrive in any interleaving),
 // and incremental render plans.
 
@@ -32,7 +33,21 @@ export type RenderPlan =
   | { kind: 'append'; stroke: Stroke; from: number }
   | { kind: 'redraw' }
 
-type RedoEntry = { kind: 'stroke'; stroke: Stroke } | { kind: 'batch'; strokes: Stroke[] }
+/** Undone actions: re-adding strokes (drawn, cleared) or erasing them again. */
+type RedoEntry =
+  | { kind: 'stroke'; stroke: Stroke }
+  | { kind: 'batch'; strokes: Stroke[] }
+  | { kind: 'erase'; strokes: Stroke[] }
+
+/** My actions, newest last: what Undo walks back through. */
+type Action = { kind: 'draw'; id: number } | { kind: 'erase'; strokes: Stroke[] }
+
+/** What a local undo/redo changed: stroke ids to retract and strokes to re-send in full. */
+export interface LocalChange {
+  removed: number[]
+  restored: Stroke[]
+  plan: RenderPlan
+}
 
 export function compareStrokeOrder(
   a: Pick<Stroke, 'order' | 'peerId' | 'id'>,
@@ -75,6 +90,7 @@ export function createCanvasDocument(options: CanvasDocumentOptions = {}) {
 
   const peerStrokes = new Map<string, Stroke[]>()
   const redo: RedoEntry[] = []
+  const actions: Action[] = []
   const activePeers = new Set<string>()
   const tombstones = new Map<string, Set<number>>()
   const snapshotSuperseded = new Set<string>()
@@ -198,7 +214,11 @@ export function createCanvasDocument(options: CanvasDocumentOptions = {}) {
     let from: number
     if (!target) {
       target = { ...meta, peerId, start, points: points.slice() }
-      strokes.push(target)
+      // Keep each peer's strokes in drawing order, as a snapshot delivers them: a stroke
+      // restored by undo goes back to its place, so caps evict the same stroke everywhere.
+      let at = strokes.length
+      while (at > 0 && compareStrokeOrder(strokes[at - 1]!, target) > 0) at--
+      strokes.splice(at, 0, target)
       tombstones.get(peerId)?.delete(meta.id)
       from = 0
     } else {
@@ -231,6 +251,7 @@ export function createCanvasDocument(options: CanvasDocumentOptions = {}) {
   function clearAllInternal(knownPeers: Iterable<string>): void {
     peerStrokes.clear()
     redo.length = 0
+    actions.length = 0
     tombstones.clear()
     for (const id of activePeers) snapshotSuperseded.add(id)
     for (const id of knownPeers) snapshotSuperseded.add(id)
@@ -243,6 +264,31 @@ export function createCanvasDocument(options: CanvasDocumentOptions = {}) {
     if (redo.length > maxRedo) redo.shift()
   }
 
+  function pushAction(action: Action): void {
+    actions.push(action)
+    if (actions.length > maxRedo) actions.shift()
+  }
+
+  /** Removes own strokes by id; returns the ones that were there. */
+  function removeOwn(selfId: string, ids: ReadonlySet<number>): Stroke[] {
+    const strokes = peerStrokes.get(selfId)
+    if (!strokes) return []
+    const removed = strokes.filter((s) => ids.has(s.id))
+    if (removed.length === 0) return []
+    const kept = strokes.filter((s) => !ids.has(s.id))
+    if (kept.length) peerStrokes.set(selfId, kept)
+    else peerStrokes.delete(selfId)
+    return removed
+  }
+
+  /** Puts own strokes back (those not already there); returns the ones re-added. */
+  function restoreOwn(selfId: string, strokes: readonly Stroke[]): Stroke[] {
+    const present = new Set(peerStrokes.get(selfId)?.map((s) => s.id))
+    const back = strokes.filter((s) => !present.has(s.id))
+    for (const s of back) appendPoints(selfId, s, s.start, s.points, true)
+    return back
+  }
+
   return {
     /** Monotonic counter bumped on every visible change (cheap dirty check for the UI). */
     get version() {
@@ -250,7 +296,9 @@ export function createCanvasDocument(options: CanvasDocumentOptions = {}) {
     },
 
     beginStroke(meta: Omit<StrokeMeta, 'id' | 'order'>): StrokeMeta {
-      return { ...meta, id: nextStrokeId++ >>> 0, order: nextLocalOrder() }
+      const stroke = { ...meta, id: nextStrokeId++ >>> 0, order: nextLocalOrder() }
+      pushAction({ kind: 'draw', id: stroke.id })
+      return stroke
     },
 
     applyLocalPoints(selfId: string, meta: StrokeMeta, start: number, points: readonly number[]) {
@@ -258,29 +306,73 @@ export function createCanvasDocument(options: CanvasDocumentOptions = {}) {
       return appendPoints(selfId, meta, start, points, true)
     },
 
-    /** Undo own last stroke; returns its id to broadcast, or null. */
-    undoLocal(selfId: string): { strokeId: number; plan: RenderPlan } | null {
+    /**
+     * Undo my last action: a drawn stroke is retracted, an erase puts its strokes back.
+     * Falls back to my newest stroke when the history no longer covers it.
+     */
+    undoLocal(selfId: string): LocalChange | null {
+      while (actions.length > 0) {
+        const action = actions.pop()!
+        if (action.kind === 'draw') {
+          const [stroke] = removeOwn(selfId, new Set([action.id]))
+          if (!stroke) continue // gone already (evicted, cleared)
+          pushRedo({ kind: 'stroke', stroke })
+          return { removed: [stroke.id], restored: [], plan: redrawPlan() }
+        }
+        const restored = restoreOwn(selfId, action.strokes)
+        if (restored.length === 0) continue
+        pushRedo({ kind: 'erase', strokes: restored })
+        return { removed: [], restored, plan: redrawPlan() }
+      }
       const strokes = peerStrokes.get(selfId)
-      const popped = strokes?.pop()
-      if (!strokes || !popped) return null
-      if (strokes.length === 0) peerStrokes.delete(selfId)
-      pushRedo({ kind: 'stroke', stroke: popped })
-      return { strokeId: popped.id, plan: redrawPlan() }
+      const last = strokes?.[strokes.length - 1]
+      if (!last) return null
+      removeOwn(selfId, new Set([last.id]))
+      pushRedo({ kind: 'stroke', stroke: last })
+      return { removed: [last.id], restored: [], plan: redrawPlan() }
     },
 
-    /** Redo; returns the strokes to re-send in full. */
-    redoLocal(selfId: string): { strokes: Stroke[]; plan: RenderPlan } | null {
+    /** Redo the last undone action. */
+    redoLocal(selfId: string): LocalChange | null {
       const entry = redo.pop()
       if (!entry) return null
+      if (entry.kind === 'erase') {
+        const removed = removeOwn(selfId, new Set(entry.strokes.map((s) => s.id)))
+        if (removed.length === 0) return null
+        pushAction({ kind: 'erase', strokes: removed })
+        return { removed: removed.map((s) => s.id), restored: [], plan: redrawPlan() }
+      }
       const strokes = entry.kind === 'batch' ? entry.strokes : [entry.stroke]
-      for (const s of strokes) appendPoints(selfId, s, s.start, s.points, true)
-      return { strokes, plan: redrawPlan() }
+      const restored = restoreOwn(selfId, strokes)
+      for (const s of restored) pushAction({ kind: 'draw', id: s.id })
+      return { removed: [], restored, plan: redrawPlan() }
+    },
+
+    /**
+     * Erase my strokes that `hit` selects (the whole stroke, not the touched part). Returns the
+     * removed strokes; finish the gesture with recordErase() so Undo restores them in one go.
+     */
+    eraseLocal(selfId: string, hit: (stroke: Stroke) => boolean): Stroke[] {
+      const strokes = peerStrokes.get(selfId)
+      if (!strokes) return []
+      const ids = new Set(strokes.filter(hit).map((s) => s.id))
+      if (ids.size === 0) return []
+      const removed = removeOwn(selfId, ids)
+      redrawPlan()
+      return removed
+    },
+
+    recordErase(strokes: Stroke[]): void {
+      if (strokes.length === 0) return
+      redo.length = 0
+      pushAction({ kind: 'erase', strokes })
     },
 
     clearMineLocal(selfId: string): RenderPlan | null {
       const cleared = peerStrokes.get(selfId)
       if (!cleared || cleared.length === 0) return null
       peerStrokes.delete(selfId)
+      actions.length = 0
       pushRedo({ kind: 'batch', strokes: cleared.slice() })
       return redrawPlan()
     },
@@ -347,7 +439,10 @@ export function createCanvasDocument(options: CanvasDocumentOptions = {}) {
       let hasAny = false
       for (const strokes of peerStrokes.values()) if (strokes.length > 0) hasAny = true
       const mine = selfId ? peerStrokes.get(selfId) : undefined
-      return { hasMine: Boolean(mine?.length), hasAny, hasRedo: redo.length > 0 }
+      const hasMine = Boolean(mine?.length)
+      // an erase can be undone even when none of my strokes are left on the board
+      const hasUndo = hasMine || actions.some((a) => a.kind === 'erase')
+      return { hasMine, hasAny, hasUndo, hasRedo: redo.length > 0 }
     },
 
     markPeerActive(peerId: string): void {
@@ -367,6 +462,7 @@ export function createCanvasDocument(options: CanvasDocumentOptions = {}) {
       lastRendered = null
       localPeerId = null
       redo.length = 0
+      actions.length = 0
       peerStrokes.clear()
       activePeers.clear()
       tombstones.clear()

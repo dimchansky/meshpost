@@ -16,12 +16,16 @@ import {
   sendFile,
   sendText,
   setChatOpen,
-  transfers
+  transfers,
+  deleteAllMine,
+  deleteMessage,
+  myMessageCount
 } from '../state/chat'
 import { displayName } from '../state/people'
 import { peers, presenceByPeer } from '../state/room'
 import { peerColor } from './CanvasStage'
 import { Icon } from './icons'
+import { useMenuKeys, type CloseMenu } from './useMenuKeys'
 
 function Lightbox({ file, onClose }: { file: { url: string; name: string }; onClose: () => void }) {
   const ref = useRef<HTMLDialogElement>(null)
@@ -88,7 +92,124 @@ function MessageText({ text }: { text: string }) {
   )
 }
 
-function Message({ item, onPreview }: { item: ChatItem; onPreview: (id: number) => void }) {
+type MessageItem = ChatItem & { kind: 'message' }
+
+/** Actions on one of my messages: copy its text, delete it for whoever received it. */
+function MessageMenu(props: { item: MessageItem; up: boolean; onClose: CloseMenu }) {
+  const { item, onClose } = props
+  const { ref, onKeyDown } = useMenuKeys(onClose)
+  const armed = useSignal(false)
+  const who = item.direct && item.to ? displayName(item.to) : null
+  return (
+    <div
+      class={'popover glass menu msg-menu' + (props.up ? ' up' : '')}
+      role="menu"
+      aria-label="Message actions"
+      data-testid="msg-menu"
+      tabIndex={-1}
+      ref={ref}
+      onKeyDown={onKeyDown}
+    >
+      {item.text !== undefined && navigator.clipboard && (
+        <button
+          type="button"
+          role="menuitem"
+          tabIndex={-1}
+          data-testid="msg-copy"
+          onClick={() => {
+            void navigator.clipboard.writeText(item.text ?? '').catch(() => {})
+            onClose(true)
+          }}
+        >
+          <Icon name="copy" size={18} /> Copy text
+        </button>
+      )}
+      <button
+        type="button"
+        role="menuitem"
+        tabIndex={-1}
+        class={'danger' + (armed.value ? ' confirming' : '')}
+        data-testid="msg-delete"
+        onClick={() => {
+          if (!armed.value) {
+            armed.value = true
+            return
+          }
+          deleteMessage(item.id)
+          onClose(false) // the message and its button are gone: focus moves to the input
+        }}
+      >
+        <Icon name="trash" size={18} />
+        <span aria-live="polite">
+          {armed.value
+            ? 'Tap again to delete'
+            : who
+              ? `Delete for you and ${who}`
+              : 'Delete for everyone'}
+        </span>
+      </button>
+    </div>
+  )
+}
+
+/** Chat-wide actions: delete all my messages, as "Clear my drawing" does for ink. */
+function ChatMenu({ onClose }: { onClose: CloseMenu }) {
+  const { ref, onKeyDown } = useMenuKeys(onClose)
+  const armed = useSignal(false)
+  const count = myMessageCount.value
+  return (
+    <div
+      class="popover glass menu chat-menu"
+      role="menu"
+      aria-label="Chat actions"
+      data-testid="chat-menu"
+      tabIndex={-1}
+      ref={ref}
+      onKeyDown={onKeyDown}
+    >
+      <button
+        type="button"
+        role="menuitem"
+        tabIndex={-1}
+        class={'danger' + (armed.value ? ' confirming' : '')}
+        disabled={count === 0}
+        data-testid="chat-delete-mine"
+        onClick={() => {
+          if (!armed.value) {
+            armed.value = true
+            return
+          }
+          deleteAllMine()
+          onClose(true)
+        }}
+      >
+        <Icon name="trash" size={18} />
+        <span class="menu-text">
+          <span>
+            {armed.value
+              ? `Tap again to delete ${count} ${count === 1 ? 'message' : 'messages'}`
+              : 'Delete my messages…'}
+          </span>
+          <span class="menu-hint">For everyone. Files people saved stay with them.</span>
+        </span>
+      </button>
+    </div>
+  )
+}
+
+const longPressMs = 500
+
+function Message(props: {
+  item: ChatItem
+  onPreview: (id: number) => void
+  menuOpen: boolean
+  onMenu: (itemId: number | null) => void
+}) {
+  const { item, onPreview } = props
+  const moreRef = useRef<HTMLButtonElement>(null)
+  const press = useRef<{ timer: ReturnType<typeof setTimeout>; x: number; y: number } | null>(null)
+  const up = useSignal(false)
+  useEffect(() => () => clearTimeout(press.current?.timer), [])
   if (item.kind === 'system') {
     return (
       <li class={'msg-system' + (item.error ? ' error' : '')} data-testid="msg-system">
@@ -99,12 +220,81 @@ function Message({ item, onPreview }: { item: ChatItem; onPreview: (id: number) 
   // Live name while the author is here (renames show up); the name they had otherwise.
   const live = item.mine || presenceByPeer.value.has(item.from)
   const author = live ? displayName(item.from) : item.author
+  const actionable = item.mine && item.stamp !== undefined
+  const openMenu = (li: Element) => {
+    // open upwards near the bottom of the feed, which would clip a menu below the bubble
+    const feed = li.closest('.chat-feed')?.getBoundingClientRect()
+    up.value = Boolean(feed && li.getBoundingClientRect().bottom > feed.bottom - 130)
+    props.onMenu(item.id)
+  }
+  const cancelPress = () => {
+    if (press.current) clearTimeout(press.current.timer)
+    press.current = null
+  }
   return (
     <li
-      class={'msg' + (item.mine ? ' mine' : '') + (item.direct ? ' direct' : '')}
+      class={
+        'msg' +
+        (item.mine ? ' mine' : '') +
+        (item.direct ? ' direct' : '') +
+        (props.menuOpen ? ' menu-open' : '')
+      }
       data-testid="msg"
       data-direct={item.direct || undefined}
+      onContextMenu={(e) => {
+        // links and images keep the browser's own menu (copy link, save image)
+        if (!actionable || (e.target as Element).closest('a, img')) return
+        e.preventDefault()
+        openMenu(e.currentTarget)
+      }}
+      onPointerDown={(e) => {
+        // touch: a long press opens the actions (iOS Safari has no contextmenu event)
+        if (!actionable || e.pointerType !== 'touch') return
+        const li = e.currentTarget
+        cancelPress()
+        press.current = {
+          timer: setTimeout(() => openMenu(li), longPressMs),
+          x: e.clientX,
+          y: e.clientY
+        }
+      }}
+      onPointerMove={(e) => {
+        const p = press.current
+        if (p && Math.hypot(e.clientX - p.x, e.clientY - p.y) > 10) cancelPress()
+      }}
+      onPointerUp={cancelPress}
+      onPointerCancel={cancelPress}
     >
+      {actionable && (
+        <div class="msg-actions">
+          <button
+            type="button"
+            class="msg-more"
+            aria-label="Message actions"
+            aria-haspopup="menu"
+            aria-expanded={props.menuOpen}
+            data-testid="msg-more"
+            ref={moreRef}
+            onClick={(e) => {
+              const li = e.currentTarget.closest('li')
+              if (props.menuOpen) props.onMenu(null)
+              else if (li) openMenu(li)
+            }}
+          >
+            <Icon name="more" size={16} />
+          </button>
+        </div>
+      )}
+      {props.menuOpen && item.kind === 'message' && (
+        <MessageMenu
+          item={item}
+          up={up.value}
+          onClose={(returnFocus) => {
+            props.onMenu(null)
+            if (returnFocus) moreRef.current?.focus()
+          }}
+        />
+      )}
       <div class="msg-head">
         <span
           class="msg-author"
@@ -149,6 +339,9 @@ function Message({ item, onPreview }: { item: ChatItem; onPreview: (id: number) 
 
 export function ChatSheet() {
   const text = useSignal('')
+  const menuFor = useSignal<number | null>(null)
+  const chatMenu = useSignal(false)
+  const chatMenuBtn = useRef<HTMLButtonElement>(null)
   const dragging = useSignal(false)
   const listRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLTextAreaElement>(null)
@@ -170,6 +363,21 @@ export function ChatSheet() {
   useEffect(() => {
     if (open && matchMedia('(pointer: fine)').matches) inputRef.current?.focus()
   }, [open])
+
+  // A click anywhere else closes an open message or chat menu.
+  useEffect(() => {
+    const onDown = (e: PointerEvent) => {
+      const t = e.target instanceof Element ? e.target : null
+      if (menuFor.value !== null && !t?.closest('.msg.menu-open')) menuFor.value = null
+      if (chatMenu.value && !t?.closest('.chat-more')) chatMenu.value = false
+    }
+    document.addEventListener('pointerdown', onDown)
+    return () => document.removeEventListener('pointerdown', onDown)
+  }, [])
+  // The message whose menu is open was deleted (by its author or evicted): forget it.
+  useEffect(() => {
+    if (menuFor.peek() !== null && !feed.some((i) => i.id === menuFor.peek())) menuFor.value = null
+  }, [feed])
 
   if (!open) return null
   // The lightbox follows the store: an evicted image (blob URL revoked) closes it.
@@ -248,6 +456,28 @@ export function ChatSheet() {
             )}
           </select>
         </label>
+        <div class="chat-more">
+          <button
+            type="button"
+            class="icon-btn"
+            aria-label="Chat actions"
+            aria-haspopup="menu"
+            aria-expanded={chatMenu.value}
+            data-testid="chat-more"
+            ref={chatMenuBtn}
+            onClick={() => (chatMenu.value = !chatMenu.value)}
+          >
+            <Icon name="more" size={18} />
+          </button>
+          {chatMenu.value && (
+            <ChatMenu
+              onClose={(returnFocus) => {
+                chatMenu.value = false
+                if (returnFocus) chatMenuBtn.current?.focus()
+              }}
+            />
+          )}
+        </div>
         <button
           type="button"
           class="icon-btn"
@@ -279,7 +509,17 @@ export function ChatSheet() {
             <li class="chat-empty">No messages yet. Say hi, or drop a file here.</li>
           )}
           {feed.map((it) => (
-            <Message key={it.id} item={it} onPreview={(id) => (previewId.value = id)} />
+            <Message
+              key={it.id}
+              item={it}
+              onPreview={(id) => (previewId.value = id)}
+              menuOpen={menuFor.value === it.id}
+              onMenu={(id) => {
+                menuFor.value = id
+                if (id === null && !items.peek().some((i) => i.id === it.id))
+                  inputRef.current?.focus() // deleted: keep focus in the chat
+              }}
+            />
           ))}
         </ol>
       </div>

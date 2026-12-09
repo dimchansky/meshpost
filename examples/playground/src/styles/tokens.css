@@ -1,6 +1,8 @@
 /* In-Call Screen world: near-black frosted glass chrome over a light canvas.
    Call green = live mic and speaking, red = leave / mic off / unread, blue = selection. */
 :root {
+  /* native controls (checkboxes, selects, scrollbars) follow the app's theme, not the OS */
+  color-scheme: light;
   --font: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif;
   --mono: ui-monospace, 'SF Mono', Menlo, monospace;
 
@@ -40,6 +42,7 @@
 }
 
 :root[data-theme='dark'] {
+  color-scheme: dark;
   /* dark paper: hard-to-see ink is shown lighter (lib/colors inkOnPaper) */
   --paper: #1c1c21;
   --paper-dot: rgb(255 255 255 / 0.12);
