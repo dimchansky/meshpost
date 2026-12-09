@@ -5,7 +5,8 @@
   left: 14px;
   top: 76px;
   bottom: 14px;
-  width: 340px;
+  /* at least as wide as the room bar above it (--chip-w, set by RoomChip) */
+  width: min(max(380px, var(--chip-w, 0px)), calc(100% - 28px));
   display: flex;
   flex-direction: column;
   border-radius: var(--radius-panel);
@@ -261,6 +262,19 @@
   text-overflow: ellipsis;
   white-space: nowrap;
   font-size: 13px;
+}
+.msg-link {
+  color: inherit;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  text-decoration-thickness: 1px;
+  overflow-wrap: anywhere;
+}
+.msg-link:hover {
+  text-decoration-thickness: 2px;
+}
+.msg:not(.mine) .msg-link {
+  color: #7cc0ff;
 }
 .lightbox .chip-btn {
   text-decoration: none;

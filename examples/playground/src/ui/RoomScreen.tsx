@@ -173,6 +173,23 @@ function RoomChip() {
     nameRef.current?.focus({ preventScroll: true })
   }, [])
 
+  // Publish the room bar's width so the chat sheet below it can line up (at least as wide).
+  const chipRef = useRef<HTMLElement>(null)
+  useEffect(() => {
+    const chip = chipRef.current
+    const room = chip?.closest<HTMLElement>('.room')
+    if (!chip || !room || typeof ResizeObserver !== 'function') return
+    const ro = new ResizeObserver(([entry]) => {
+      const w = entry?.borderBoxSize?.[0]?.inlineSize ?? chip.offsetWidth
+      room.style.setProperty('--chip-w', `${Math.ceil(w)}px`)
+    })
+    ro.observe(chip)
+    return () => {
+      ro.disconnect()
+      room.style.removeProperty('--chip-w')
+    }
+  }, [])
+
   return (
     <div
       class="room-chip-wrap"
@@ -182,7 +199,7 @@ function RoomChip() {
         if (open.value && next instanceof Node && !rootRef.current?.contains(next)) close(false)
       }}
     >
-      <header class="room-chip glass" data-testid="room-chip">
+      <header class="room-chip glass" data-testid="room-chip" ref={chipRef}>
         <span class={'dot ' + statusTone.value} aria-hidden="true" />
         <div class="room-chip-text">
           <strong data-testid="room-name" tabIndex={-1} ref={nameRef}>

@@ -11,13 +11,27 @@ import {
 describe('payloads', () => {
   it('round-trips file envelopes and sanitizes peer-supplied names', () => {
     const env = encodeFileEnvelope(
-      { name: '../evil‮/pic.png', type: 'image/png', direct: true },
+      {
+        name: '../evil‮/pic.png',
+        type: 'image/png',
+        direct: true,
+        id: 'abcdefghijklmnop',
+        lc: 7,
+        history: true
+      },
       new Uint8Array([1, 2, 3, 4])
     )
     const decoded = decodeFileEnvelope(env)
     expect(decoded?.name).toBe('.._evil__pic.png')
     expect(decoded?.type).toBe('image/png')
     expect(decoded?.direct).toBe(true)
+    expect([decoded?.id, decoded?.lc, decoded?.history]).toEqual(['abcdefghijklmnop', 7, true])
+    // a file without a valid id or Lamport time is dropped
+    const bad = encodeFileEnvelope(
+      { name: 'a', type: 'b', direct: false, id: 'short', lc: -1, history: false },
+      new Uint8Array([1])
+    )
+    expect(decodeFileEnvelope(bad)).toBeNull()
     expect([...(decoded?.data ?? [])]).toEqual([1, 2, 3, 4])
     expect(sanitizeFileName('   ')).toBe('file')
     expect(decodeFileEnvelope(new Uint8Array([0]))).toBeNull()
@@ -31,9 +45,14 @@ describe('payloads', () => {
   })
 
   it('validates chat and presence payloads', () => {
-    expect(isChatPayload({ text: 'hi' })).toBe(true)
-    expect(isChatPayload({ text: '' })).toBe(false)
-    expect(isChatPayload({ text: 'x'.repeat(4001) })).toBe(false)
+    const id = 'abcdefghijklmnop'
+    expect(isChatPayload({ text: 'hi', id, lc: 0 })).toBe(true)
+    expect(isChatPayload({ text: '', id, lc: 0 })).toBe(false)
+    expect(isChatPayload({ text: 'x'.repeat(4001), id, lc: 0 })).toBe(false)
+    expect(isChatPayload({ text: 'hi' })).toBe(false)
+    expect(isChatPayload({ text: 'hi', id: 'a/b', lc: 0 })).toBe(false)
+    expect(isChatPayload({ text: 'hi', id, lc: 1.5 })).toBe(false)
+    expect(isChatPayload({ text: 'hi', id, lc: 2 ** 60 })).toBe(false)
     expect(isPresencePayload({ name: 'A', tool: 'brush', color: '#00ff88' })).toBe(true)
     expect(isPresencePayload({ name: 'A', tool: 'laser', color: '#00ff88' })).toBe(false)
     expect(isPresencePayload({ name: 'A', tool: 'brush', color: 'red' })).toBe(false)

@@ -40,7 +40,23 @@ const doc = {
 let revoked: string[] = []
 let urlSeq = 0
 let abort: AbortController
-let sent: { kind: string; text: string; to?: string }[] = []
+let sent: { kind: string; text: string; to?: string; lc?: number }[] = []
+let files: { bytes: Uint8Array; to?: string; signal?: AbortSignal }[] = []
+let requests: { have: string[]; to: string }[] = []
+let bundles: {
+  bundle: { now: number; items: { text: string; id: string; lc: number }[] }
+  to: string
+  signal: AbortSignal
+}[] = []
+let failFiles = false
+let lcSeq = 0
+const { newMessageId } = await import('../src/lib/chatHistory')
+const { decodeFileEnvelope, encodeFileEnvelope } = await import('../src/lib/payloads')
+const { maxRetainedItems } = await import('../src/lib/chatModel')
+const { maxLamportJump } = await import('../src/lib/chatHistory')
+const { decodeHistoryBundle, encodeHistoryBundle } = await import('../src/lib/payloads')
+/** A wire chat payload; Lamport time defaults to an increasing counter. */
+const msg = (text: string, lc = ++lcSeq, id = newMessageId()) => ({ text, id, lc })
 
 function emit(name: string, ...args: unknown[]): void {
   for (const h of [...fake.hooks]) (h[name] as ((...a: unknown[]) => void) | undefined)?.(...args)
@@ -63,16 +79,28 @@ function start(peerIds: string[] = ['bob']): void {
     get peers() {
       return room.peers.value
     },
-    sendChat: (text: string) => {
+    sendChat: ({ text }: { text: string }) => {
       sent.push({ kind: 'chat', text })
       return new Map(room.peers.value.map((p) => [p, 'accepted']))
     },
-    sendDirect: (text: string, to: string) => {
+    requestHistory: (request: { have: string[] }, to: string) => {
+      requests.push({ ...request, to })
+      return new Map([[to, 'accepted']])
+    },
+    sendHistoryBundle: async (bytes: Uint8Array, to: string, signal: AbortSignal) => {
+      bundles.push({ bundle: decodeHistoryBundle(bytes)!, to, signal })
+      return new Map([[to, 'sent']])
+    },
+    sendDirect: ({ text }: { text: string }, to: string) => {
       sent.push({ kind: 'direct', text, to })
       return new Map([[to, 'accepted']])
     },
     getStats: async () => null,
-    sendFile: async () => new Map(room.peers.value.map((p) => [p, 'sent']))
+    sendFile: async (bytes: Uint8Array, options: { to?: string; signal?: AbortSignal } = {}) => {
+      files.push({ bytes, ...options })
+      if (failFiles) throw new Error('link down')
+      return new Map(room.peers.value.map((p) => [p, 'sent']))
+    }
   }
 }
 
@@ -92,6 +120,10 @@ beforeEach(() => {
   URL.revokeObjectURL = (u: string) => void revoked.push(u)
   revoked = []
   sent = []
+  files = []
+  requests = []
+  bundles = []
+  failFiles = false
   doc.visibilityState = 'visible'
   doc.title = 'Meshpost playground'
   start()
@@ -103,25 +135,24 @@ afterEach(() => {
 })
 
 const png = new Uint8Array([1, 2, 3])
-async function envelope(name: string, type: string) {
-  const { encodeFileEnvelope } = await import('../src/lib/payloads')
-  return encodeFileEnvelope({ name, type, direct: true }, png)
+async function envelope(name: string, type: string, history = false, lc = ++lcSeq) {
+  return encodeFileEnvelope({ name, type, direct: true, id: newMessageId(), lc, history }, png)
 }
 
 describe('chat store', () => {
   it('counts unread only while closed, and in the tab title only while hidden', async () => {
     await vi.advanceTimersByTimeAsync(0) // title microtask
     expect(doc.title).toBe('r1 · Meshpost playground')
-    emit('onChat', 'bob', { text: 'hi' })
+    emit('onChat', 'bob', msg('hi'))
     expect(chat.unread.value).toBe(1)
     expect(doc.title).toBe('r1 · Meshpost playground')
     doc.visibilityState = 'hidden'
-    emit('onDirect', 'bob', { text: 'psst' })
+    emit('onDirect', 'bob', msg('psst'))
     expect(chat.unread.value).toBe(2)
     expect(doc.title).toBe('(1) r1 · Meshpost playground')
     chat.setChatOpen(true)
     expect(chat.unread.value).toBe(0)
-    emit('onChat', 'bob', { text: 'open now' })
+    emit('onChat', 'bob', msg('open now'))
     expect(chat.unread.value).toBe(0)
     stop()
     expect(doc.title).toBe('Meshpost playground')
@@ -131,10 +162,10 @@ describe('chat store', () => {
 
   it('keeps the author name after the peer leaves, live name while present', () => {
     setPresence('bob', 'Bob')
-    emit('onChat', 'bob', { text: 'x' })
-    const msg = chat.items.value.find((i) => i.kind === 'message')
-    expect(msg).toMatchObject({ author: 'Bob', from: 'bob' })
-    emit('onChat', 'dan', { text: 'early' })
+    emit('onChat', 'bob', msg('x'))
+    const first = chat.items.value.find((i) => i.kind === 'message')
+    expect(first).toMatchObject({ author: 'Bob', from: 'bob' })
+    emit('onChat', 'dan', msg('early'))
     setPresence('dan', 'Dan')
     expect(chat.items.value.at(-1)).toMatchObject({ author: 'Dan', from: 'dan' })
   })
@@ -186,10 +217,10 @@ describe('chat store', () => {
     emit('onFile', 'bob', await envelope('a.png', 'image/png'))
     const first = chat.items.value.find((i) => i.kind === 'message')!
     chat.previewId.value = first.id
-    for (let i = 0; i < 60; i++) emit('onChat', 'bob', { text: 'm' + i })
+    for (let i = 0; i < maxRetainedItems + 10; i++) emit('onChat', 'bob', msg('m' + i))
     expect(revoked).toContain('blob:' + urlSeq)
     expect(chat.previewId.value).toBeNull()
-    expect(chat.items.value).toHaveLength(50)
+    expect(chat.items.value).toHaveLength(maxRetainedItems)
   })
 
   it('revokes every blob URL and resets on leave', async () => {
@@ -230,5 +261,125 @@ describe('chat store', () => {
     finish()
     await p
     expect(chat.items.value.filter((i) => i.kind === 'message')).toHaveLength(0)
+  })
+
+  describe('history for newcomers', () => {
+    const texts = () =>
+      chat.items.value.flatMap((i) => (i.kind === 'message' ? [i.text ?? i.file?.name] : []))
+    const bundleOf = (items: ReturnType<typeof msg>[], now = 0) =>
+      encodeHistoryBundle({ now, items })
+    const ask = async (from: string, have: string[] = []) => {
+      emit('onHistoryRequest', from, { have })
+      await vi.advanceTimersByTimeAsync(0)
+    }
+
+    it('asks a joining peer for history, listing what I already have from them', () => {
+      const m = msg('x')
+      emit('onChat', 'bob', m)
+      emit('onPeerJoin', 'bob')
+      expect(requests).toEqual([{ have: [m.id], to: 'bob' }])
+    })
+
+    it('answers with only my own room-wide messages: text in one bundle, then files', async () => {
+      setPresence('bob', 'Bob')
+      chat.sendText('one')
+      chat.chooseTarget('bob')
+      chat.sendText('secret') // private: never replayed
+      chat.chooseTarget(null)
+      emit('onChat', 'bob', msg('from bob')) // someone else's: never forwarded
+      await chat.sendFile(new File([png], 'pic.png', { type: 'image/png' }))
+      chat.sendText('two')
+      files = []
+      await ask('carol')
+      expect(bundles).toHaveLength(1)
+      const { bundle, to } = bundles[0]!
+      expect(to).toBe('carol')
+      expect(bundle.items.map((i) => i.text)).toEqual(['one', 'two'])
+      expect(bundle.now).toBe(bundle.items[1]!.lc) // my clock, for the newcomer to catch up
+      expect(files).toHaveLength(1)
+      expect(files[0]!.to).toBe('carol')
+      const file = decodeFileEnvelope(files[0]!.bytes)!
+      expect([file.name, file.history, file.direct]).toEqual(['pic.png', true, false])
+      expect(bundle.items[0]!.lc < file.lc && file.lc < bundle.items[1]!.lc).toBe(true)
+
+      // After a blip the peer lists what it has: only the rest is sent.
+      bundles = []
+      files = []
+      await ask('carol', [bundle.items[0]!.id, file.id])
+      expect(bundles[0]!.bundle.items.map((i) => i.text)).toEqual(['two'])
+      expect(files).toHaveLength(0)
+      bundles = []
+      await ask('carol', [bundle.items[0]!.id, bundle.items[1]!.id, file.id])
+      expect(bundles).toHaveLength(0) // nothing missing: nothing sent
+    })
+
+    it('stops a replay when the peer leaves, and drops failed uploads from the outbox', async () => {
+      await chat.sendFile(new File([png], 'a.png', { type: 'image/png' }))
+      emit('onHistoryRequest', 'carol', { have: [] })
+      const signal = bundles[0]!.signal
+      emit('onPeerLeave', 'carol')
+      expect(signal.aborted).toBe(true)
+      await vi.advanceTimersByTimeAsync(0)
+      expect(files.filter((f) => f.to === 'carol')).toHaveLength(0)
+
+      failFiles = true
+      await chat.sendFile(new File([png], 'lost.png', { type: 'image/png' }))
+      failFiles = false
+      files = []
+      await ask('dan')
+      expect(files.map((f) => decodeFileEnvelope(f.bytes)!.name)).toEqual(['a.png'])
+    })
+
+    it('stamps my messages after everything I have seen (Lamport)', () => {
+      emit('onChat', 'bob', msg('late clock', 41))
+      chat.sendText('reply')
+      const mine = chat.items.value.at(-1)
+      expect(mine?.kind === 'message' && mine.stamp?.lc).toBe(42)
+    })
+
+    it('drops a message whose clock jumps implausibly far ahead', () => {
+      emit('onChat', 'bob', msg('pin everyone', Number.MAX_SAFE_INTEGER))
+      emit('onChat', 'bob', msg('fine', maxLamportJump))
+      expect(texts()).toEqual(['fine'])
+    })
+
+    it('places requested history in causal order, without duplicates or unread', async () => {
+      setPresence('bob', 'Bob')
+      chat.sendText('mine, concurrent') // lc 1
+      emit('onPeerJoin', 'bob')
+      const live = msg('live', 100)
+      emit('onChat', 'bob', live)
+      // `live` is already here: its replayed copy is dropped
+      emit('onHistoryBundle', 'bob', bundleOf([msg('older', 3), msg('newer', 7), live], 100))
+      emit('onFile', 'bob', await envelope('mid.png', 'image/png', true, 5))
+      expect(texts()).toEqual(['mine, concurrent', 'older', 'mid.png', 'newer', 'live'])
+      expect(chat.unread.value).toBe(1) // only the live one
+      // my next message sorts after everything seen
+      chat.sendText('next')
+      const mine = chat.items.value.at(-1)
+      expect(mine?.kind === 'message' && mine.stamp!.lc).toBe(101)
+    })
+
+    it('ignores history nobody asked for, and treats unasked "history" files as live', async () => {
+      emit('onHistoryBundle', 'bob', bundleOf([msg('forged', 1)])) // no request
+      expect(texts()).toEqual([])
+      emit('onPeerJoin', 'bob')
+      emit('onHistoryBundle', 'bob', bundleOf([msg('real', 1)]))
+      emit('onHistoryBundle', 'bob', bundleOf([msg('second bundle', 1)]))
+      expect(texts()).toEqual(['real'])
+      vi.advanceTimersByTime(121_000) // the window closes
+      emit('onChat', 'bob', msg('q?', 10))
+      emit('onFile', 'bob', await envelope('backdated.png', 'image/png', true, 2))
+      expect(texts()).toEqual(['real', 'q?', 'backdated.png']) // appended, not inserted
+      expect(chat.unread.value).toBe(2)
+    })
+
+    it('forgets the outbox when the room ends', async () => {
+      chat.sendText('before')
+      stop()
+      start(['bob'])
+      await ask('bob')
+      expect(bundles).toEqual([])
+    })
   })
 })

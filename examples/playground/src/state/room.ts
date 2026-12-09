@@ -121,6 +121,8 @@ export function joinRoomSession({ config, name, turnConfig, identity }: JoinPara
     onRipple: (from, point) => emit('onRipple', from, point),
     onChat: (from, payload) => emit('onChat', from, payload),
     onDirect: (from, payload) => emit('onDirect', from, payload),
+    onHistoryRequest: (from, request) => emit('onHistoryRequest', from, request),
+    onHistoryBundle: (from, bytes) => emit('onHistoryBundle', from, bytes),
     onFile: (from, bytes) => emit('onFile', from, bytes),
     onFileProgress: (from, progress) => emit('onFileProgress', from, progress),
     onManualOutgoing: (peerId, text) => emit('onManualOutgoing', peerId, text),

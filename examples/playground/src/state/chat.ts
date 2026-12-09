@@ -1,5 +1,7 @@
 // Room-scoped chat store: feed (messages, files, system lines), private-message target,
 // transfers with progress, unread badge + tab-title counter, join/leave notices and room errors.
+// History: my own room-wide messages are replayed to every newcomer, and theirs to me, placed
+// in Lamport order and de-duplicated by id (see lib/chatHistory.ts).
 // Blob URLs are owned here and revoked on eviction and when the room ends.
 import { computed, signal } from '@preact/signals'
 import {
@@ -11,6 +13,16 @@ import {
   type ChatFile,
   type ChatItem
 } from '../lib/chatModel'
+import {
+  createClock,
+  createOutbox,
+  createSeen,
+  historyIndex,
+  historyWindowMs,
+  maxOutboxItems,
+  newMessageId,
+  type Stamp
+} from '../lib/chatHistory'
 import { formatBytes, sanitizeFileName } from '../lib/format'
 import {
   decodeFileEnvelope,
@@ -18,7 +30,10 @@ import {
   maxChatChars,
   maxFileBytes,
   safePreviewTypes,
-  servedMimeType
+  servedMimeType,
+  decodeHistoryBundle,
+  encodeHistoryBundle,
+  type ChatPayload
 } from '../lib/payloads'
 import { showNotice } from './notices'
 import { displayName } from './people'
@@ -51,9 +66,23 @@ let baseTitle = typeof document === 'undefined' ? '' : document.title
 const transferTimers = new Map<string, ReturnType<typeof setTimeout>>()
 const joinTimers = new Map<string, ReturnType<typeof setTimeout>>()
 const joinNotices = new Map<string, number>() // peerId -> system item id
+const clock = createClock()
+const outbox = createOutbox()
+/** Messages already in the feed, per author, so replayed history never shows twice. */
+const seen = createSeen()
+/**
+ * Peers whose history I asked for: accepted only in answer to my request (one text bundle,
+ * a bounded number of files) and only for a while after they joined, so nobody can slip
+ * back-dated messages into the middle of the feed later.
+ */
+const awaiting = new Map<string, { until: number; bundle: boolean; files: number }>()
+/** My history replay to each peer; aborted when they leave or ask again. */
+const replays = new Map<string, AbortController>()
 
-function push(item: ChatItem): void {
-  const { kept, evicted } = retain([...items.peek(), item])
+function push(item: ChatItem, at?: number): void {
+  const next = [...items.peek()]
+  next.splice(at ?? next.length, 0, item)
+  const { kept, evicted } = retain(next)
   for (const e of evicted) {
     if (e.kind === 'message' && e.file) URL.revokeObjectURL(e.file.url)
     if (e.id === previewId.peek()) previewId.value = null
@@ -142,7 +171,10 @@ export function sendText(raw: string): boolean {
   const text = raw.trim().slice(0, maxChatChars)
   if (!text || !mesh || offlineGuard()) return false
   const target = directTarget.peek()
-  const results = target ? mesh.sendDirect(text, target.id) : mesh.sendChat(text)
+  const payload = { text, id: newMessageId(), lc: clock.tick() }
+  const results = target ? mesh.sendDirect(payload, target.id) : mesh.sendChat(payload)
+  // Room-wide messages are kept for people who join later; private ones never are.
+  if (!target) outbox.add(payload)
   push({
     kind: 'message',
     id: ++nextId,
@@ -151,7 +183,8 @@ export function sendText(raw: string): boolean {
     mine: true,
     direct: Boolean(target),
     meta: textDeliveryMeta(results, target ? displayName(target.id) : null),
-    text
+    text,
+    stamp: { lc: payload.lc, from: mesh.id, id: payload.id }
   })
   return true
 }
@@ -167,11 +200,16 @@ export async function sendFile(file: File): Promise<void> {
   const name = sanitizeFileName(file.name)
   const type = file.type || 'application/octet-stream'
   const target = directTarget.peek()
+  const id = newMessageId()
+  const lc = clock.tick()
   let data: Uint8Array
   let envelope: Uint8Array
   try {
     data = new Uint8Array(await file.arrayBuffer())
-    envelope = encodeFileEnvelope({ name, type, direct: Boolean(target) }, data)
+    envelope = encodeFileEnvelope(
+      { name, type, direct: Boolean(target), id, lc, history: false },
+      data
+    )
   } catch {
     addSystem(`Could not read “${name}”. Check file permissions or choose another file.`, true)
     return
@@ -187,6 +225,9 @@ export async function sendFile(file: File): Promise<void> {
   const recipients = target ? 1 : Math.max(1, mesh.peers.length)
   const sentByPeer = new Map<string, number>()
   setTransfer(key, `Sending ${name}… 0%`, 0)
+  // In the outbox from the start: someone joining mid-upload gets it as history.
+  if (!target) outbox.add({ id, lc, file: { name, type, data } })
+  let delivered = false
   try {
     const results = await mesh.sendFile(envelope, {
       ...(target ? { to: target.id } : {}),
@@ -197,6 +238,7 @@ export async function sendFile(file: File): Promise<void> {
         setTransfer(key, `Sending ${name}… ${pct}%`, pct)
       }
     })
+    delivered = true
     if (session.peek() !== mesh) return
     push({
       kind: 'message',
@@ -206,7 +248,8 @@ export async function sendFile(file: File): Promise<void> {
       mine: true,
       direct: Boolean(target),
       meta: fileDeliveryMeta(results, target ? displayName(target.id) : null, data.byteLength),
-      file: makeFile(name, type, data)
+      file: makeFile(name, type, data),
+      stamp: { lc, from: mesh.id, id }
     })
   } catch (error) {
     if (session.peek() === mesh) {
@@ -214,12 +257,84 @@ export async function sendFile(file: File): Promise<void> {
       addSystem(`Could not send “${name}”${detail}. Check your connection and try again.`, true)
     }
   } finally {
+    if (!delivered) outbox.remove(id)
     if (session.peek() === mesh) clearTransfer(key)
   }
 }
 
+/** Records a received stamp; false when it is implausible or already in the feed. */
+function accept(stamp: Stamp): boolean {
+  if (!clock.plausible(stamp.lc)) return false
+  clock.observe(stamp.lc)
+  if (seen.has(stamp.from, stamp.id)) return false
+  seen.add(stamp.from, stamp.id)
+  return true
+}
+
+const stampOf = (i: ChatItem) => (i.kind === 'message' ? i.stamp : undefined)
+
+/** A received message: live ones append (arrival order); history goes in Lamport order. */
+function pushReceived(item: ChatItem & { kind: 'message'; stamp: Stamp }, history: boolean): void {
+  push(item, history ? historyIndex(items.peek(), stampOf, item.stamp) : undefined)
+  if (!history) bumpUnread()
+}
+
+/** The open history request to this peer, if any. */
+function awaitingFrom(peerId: string) {
+  const w = awaiting.get(peerId)
+  if (w && Date.now() > w.until) awaiting.delete(peerId)
+  return awaiting.get(peerId)
+}
+
+/**
+ * Answers a history request with my own room-wide messages the peer doesn't have yet: all
+ * text in one bundle (with my clock, so the newcomer's next message sorts after it), then the
+ * files one by one. Stops when the peer leaves, asks again or the room ends.
+ */
+async function replay(peerId: string, have: ReadonlySet<string>, signal: AbortSignal) {
+  const mesh = session.peek()
+  const missing = outbox.entries().filter((e) => !have.has(e.id))
+  if (!mesh || missing.length === 0) return
+  const items = missing.flatMap((e) => ('text' in e ? [{ text: e.text, id: e.id, lc: e.lc }] : []))
+  try {
+    await mesh.sendHistoryBundle(encodeHistoryBundle({ now: clock.now, items }), peerId, signal)
+    for (const e of missing) {
+      if (signal.aborted) return
+      if (!('file' in e)) continue
+      const meta = { ...e.file, direct: false, id: e.id, lc: e.lc, history: true }
+      await mesh.sendFile(encodeFileEnvelope(meta, e.file.data), { to: peerId, signal })
+    }
+  } catch {
+    // The link failed: the peer asks again (listing what it got) when it reconnects.
+  }
+}
+
+function stopReplay(peerId: string): void {
+  replays.get(peerId)?.abort()
+  replays.delete(peerId)
+}
+
 function postJoin(peerId: string): void {
   joinNotices.set(peerId, addSystem(`${displayName(peerId)} joined`))
+}
+
+function receiveText(from: string, payload: ChatPayload, history: boolean): void {
+  const stamp = { lc: payload.lc, from, id: payload.id }
+  if (!accept(stamp)) return
+  pushReceived(
+    {
+      kind: 'message',
+      id: ++nextId,
+      from,
+      author: displayName(from),
+      mine: false,
+      direct: false,
+      meta: '',
+      text: payload.text,
+      stamp
+    },
+    history
+  )
 }
 
 onRoomStart((signal) => {
@@ -247,6 +362,10 @@ onRoomStart((signal) => {
   addRoomHooks(
     {
       onPeerJoin(peerId) {
+        // Ask for their history, listing what I already have from them (after a blip: most).
+        stopReplay(peerId)
+        awaiting.set(peerId, { until: Date.now() + historyWindowMs, bundle: true, files: 0 })
+        session.peek()?.requestHistory({ have: seen.newest(peerId) }, peerId)
         // A private recipient who reconnects (same identity-bound id) is reachable again.
         const t = directTarget.peek()
         if (t?.id === peerId && t.offline) {
@@ -298,36 +417,50 @@ onRoomStart((signal) => {
         clearTimeout(joinTimers.get(peerId))
         joinTimers.delete(peerId)
         joinNotices.delete(peerId)
+        stopReplay(peerId)
+        awaiting.delete(peerId)
         clearTransfer('in:' + peerId)
         const t = directTarget.peek()
         if (t?.id === peerId) directTarget.value = { ...t, offline: true, label }
         addSystem(`${label} left`)
       },
       onChat(from, payload) {
-        push({
-          kind: 'message',
-          id: ++nextId,
-          from,
-          author: displayName(from),
-          mine: false,
-          direct: false,
-          meta: '',
-          text: payload.text
+        receiveText(from, payload, false)
+      },
+      onHistoryRequest(from, request) {
+        stopReplay(from)
+        const ctrl = new AbortController()
+        replays.set(from, ctrl)
+        void replay(from, new Set(request.have), ctrl.signal).finally(() => {
+          if (replays.get(from) === ctrl) replays.delete(from)
         })
-        bumpUnread()
+      },
+      onHistoryBundle(from, bytes) {
+        const w = awaitingFrom(from)
+        if (!w?.bundle) return // unasked, or a second bundle
+        w.bundle = false
+        const bundle = decodeHistoryBundle(bytes)
+        if (!bundle) return
+        if (clock.plausible(bundle.now)) clock.observe(bundle.now)
+        for (const item of bundle.items) receiveText(from, item, true)
       },
       onDirect(from, payload) {
-        push({
-          kind: 'message',
-          id: ++nextId,
-          from,
-          author: displayName(from),
-          mine: false,
-          direct: true,
-          meta: 'Private',
-          text: payload.text
-        })
-        bumpUnread()
+        const stamp = { lc: payload.lc, from, id: payload.id }
+        if (!accept(stamp)) return
+        pushReceived(
+          {
+            kind: 'message',
+            id: ++nextId,
+            from,
+            author: displayName(from),
+            mine: false,
+            direct: true,
+            meta: 'Private',
+            text: payload.text,
+            stamp
+          },
+          false
+        )
       },
       onFileProgress(from, p) {
         const pct = p.totalBytes > 0 ? Math.round((p.receivedBytes / p.totalBytes) * 100) : 100
@@ -342,20 +475,28 @@ onRoomStart((signal) => {
         clearTransfer('in:' + from)
         const decoded = decodeFileEnvelope(bytes)
         if (!decoded) return
-        const size = formatBytes(decoded.data.byteLength)
-        push({
-          kind: 'message',
-          id: ++nextId,
-          from,
-          author: displayName(from),
-          mine: false,
-          // The envelope's `direct` flag is the sender's claim and can't be verified for blobs,
-          // so received files are never labelled private.
-          direct: false,
-          meta: size,
-          file: makeFile(decoded.name, decoded.type, decoded.data)
-        })
-        bumpUnread()
+        const stamp = { lc: decoded.lc, from, id: decoded.id }
+        // History only as an answer to my request; anything else counts as a live message.
+        const w = decoded.history ? awaitingFrom(from) : undefined
+        const history = Boolean(w && w.files < maxOutboxItems)
+        if (!accept(stamp)) return
+        if (w && history) w.files++
+        pushReceived(
+          {
+            kind: 'message',
+            id: ++nextId,
+            from,
+            author: displayName(from),
+            mine: false,
+            // The envelope's `direct` flag is the sender's claim and can't be verified for
+            // blobs, so received files are never labelled private.
+            direct: false,
+            meta: formatBytes(decoded.data.byteLength),
+            file: makeFile(decoded.name, decoded.type, decoded.data),
+            stamp
+          },
+          history
+        )
       },
       onError(err) {
         const who = err.peerId ? displayName(err.peerId) : 'a peer'
@@ -378,6 +519,12 @@ onRoomStart((signal) => {
       transferTimers.clear()
       joinTimers.clear()
       joinNotices.clear()
+      outbox.clear()
+      seen.clear()
+      awaiting.clear()
+      for (const c of replays.values()) c.abort()
+      replays.clear()
+      clock.reset()
       items.value = []
       previewId.value = null
       transfers.value = new Map()

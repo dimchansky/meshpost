@@ -181,3 +181,116 @@ test('playground chat: phone bottom sheet stays clear of the dock and the strip'
     await ctx.close()
   }
 })
+
+test('playground chat: links open safely in a new tab; other schemes stay text; width', async ({
+  browser
+}) => {
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } })
+  const [a, b] = [await ctx.newPage(), await ctx.newPage()]
+  const room = 'pg-links-with-a-longer-room-name-' + Date.now().toString(36)
+  try {
+    await join(a, room, 'Alice')
+    await join(b, room, 'Bob')
+    await expect(b.getByTestId('tile')).toHaveCount(1, { timeout: 30_000 })
+
+    // The chat sheet is at least as wide as the room bar above it.
+    await b.getByTestId('chat-toggle').click()
+    await expect
+      .poll(async () => {
+        const chip = await b.getByTestId('room-chip').boundingBox()
+        const sheet = await b.getByTestId('chat-panel').boundingBox()
+        return sheet.width - Math.floor(chip.width)
+      })
+      .toBeGreaterThanOrEqual(0)
+
+    const target = `${origin}/minimal-chat.html`
+    await a.getByTestId('chat-toggle').click()
+    await a
+      .getByTestId('chat-input')
+      .fill(`docs: ${target}. Not these: javascript:alert(1) https://u:p@example.com/`)
+    await a.getByTestId('chat-input').press('Enter')
+
+    const link = b.getByTestId('msg-link')
+    await expect(link).toHaveCount(1)
+    await expect(link).toHaveText(target)
+    await expect(link).toHaveAttribute('href', target)
+    await expect(link).toHaveAttribute('target', '_blank')
+    await expect(link).toHaveAttribute('rel', 'noopener noreferrer nofollow')
+    await expect(link).toHaveAttribute('referrerpolicy', 'no-referrer')
+    await expect(link).toHaveAttribute('dir', 'ltr')
+    await expect(b.getByTestId('msg').last()).toContainText('javascript:alert(1)')
+
+    // Opens in a new tab with no opener and no referrer.
+    const [popup] = await Promise.all([ctx.waitForEvent('page'), link.click()])
+    await expect(popup).toHaveURL(target)
+    expect(await popup.evaluate(() => [window.opener, document.referrer])).toEqual([null, ''])
+    await expect(b.getByTestId('room')).toBeVisible() // the call stays put
+  } finally {
+    await ctx.close()
+  }
+})
+
+test('playground chat: a newcomer gets everyone’s own room-wide history, in order', async ({
+  browser
+}) => {
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } })
+  const [a, b] = [await ctx.newPage(), await ctx.newPage()]
+  const room = 'pg-history-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6)
+  const say = async (page, text) => {
+    await page.getByTestId('chat-input').fill(text)
+    await page.getByTestId('chat-input').press('Enter')
+  }
+  try {
+    await join(a, room, 'Alice')
+    await a.getByTestId('chat-toggle').click()
+    await say(a, 'before anyone came') // sent alone: still history for later joiners
+    await join(b, room, 'Bob')
+    await expect(b.getByTestId('tile')).toHaveCount(1, { timeout: 30_000 })
+    await b.getByTestId('chat-toggle').click()
+    // Bob got Alice's earlier message as history.
+    await expect(b.getByTestId('msg')).toHaveCount(1)
+    await expect(b.getByTestId('msg')).toContainText('before anyone came')
+
+    await say(b, 'hi from bob')
+    await expect(a.getByTestId('msg').last()).toContainText('hi from bob')
+    await say(a, 'reply from alice')
+    await a.getByTestId('chat-file-input').setInputFiles({
+      name: 'dot.png',
+      mimeType: 'image/png',
+      buffer: png
+    })
+    await expect(a.getByTestId('msg').last()).toContainText('Sent')
+    await a.getByTestId('chat-target').selectOption({ label: 'Bob' })
+    await say(a, 'secret for bob')
+    await expect(b.getByTestId('msg').last()).toContainText('secret for bob')
+
+    // Carol joins late: Alice's and Bob's own room-wide messages, in causal order, no secret.
+    const c = await ctx.newPage()
+    await join(c, room, 'Carol')
+    await expect(c.getByTestId('tile')).toHaveCount(2, { timeout: 30_000 })
+    // History is not "unread": the badge stays empty while it arrives (chat still closed).
+    await c.waitForTimeout(1500)
+    await expect(c.getByTestId('chat-badge')).toHaveCount(0)
+    await c.getByTestId('chat-toggle').click()
+    const feed = c.getByTestId('msg')
+    await expect(feed).toHaveCount(4, { timeout: 15_000 })
+    await expect(feed.nth(0)).toContainText('before anyone came')
+    await expect(feed.nth(1)).toContainText('hi from bob')
+    await expect(feed.nth(2)).toContainText('reply from alice')
+    await expect(feed.nth(3)).toContainText('dot.png')
+    await expect(c.getByTestId('chat-messages')).not.toContainText('secret for bob')
+
+    // Bob leaves; Dan joins after: only people still in the room share their history.
+    await b.close()
+    await expect(a.getByTestId('tile')).toHaveCount(1, { timeout: 15_000 })
+    const d = await ctx.newPage()
+    await join(d, room, 'Dan')
+    await expect(d.getByTestId('tile')).toHaveCount(2, { timeout: 30_000 })
+    await d.getByTestId('chat-toggle').click()
+    await expect(d.getByTestId('msg')).toHaveCount(3, { timeout: 15_000 })
+    await expect(d.getByTestId('chat-messages')).not.toContainText('hi from bob')
+    await expect(d.getByTestId('msg').nth(2)).toContainText('dot.png')
+  } finally {
+    await ctx.close()
+  }
+})

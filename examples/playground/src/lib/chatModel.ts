@@ -2,9 +2,10 @@
 // and room-error wording. Unit-tested; the chat store wires it to the room.
 import type { RoomError, SendResult } from '@dimchansky/meshpost/room'
 import type { BlobSendStatus } from '@dimchansky/meshpost/blob'
+import type { Stamp } from './chatHistory'
 import { formatBytes } from './format'
 
-export const maxRetainedItems = 50
+export const maxRetainedItems = 200
 export const maxRetainedBlobBytes = 32 * 1024 * 1024
 
 export interface ChatFile {
@@ -29,6 +30,8 @@ export type ChatItem =
       meta: string
       text?: string
       file?: ChatFile
+      /** Lamport stamp: places history from newcomers' peers in causal order. */
+      stamp?: Stamp
     }
 
 /** Meta line for my own text message, from per-peer send results. */

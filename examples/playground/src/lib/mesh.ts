@@ -2,7 +2,7 @@
 // meshpost integration facade: start here to see every room primitive wired in one place.
 //   - joinRoom() with password E2E encryption, verified identities, F5 reclaim
 //   - createPeerState() for auto-hydrated presence
-//   - createCodecChannel() for chat and direct messages
+//   - createCodecChannel() for chat, direct messages and chat history for newcomers
 //   - createBlobChannel() for files and images larger than one 16 KiB packet
 //   - createRpc() for request/response ping with clock-offset diagnostics
 //   - createVoice() for voice with mic device switching, per-peer volume and mute
@@ -30,11 +30,14 @@ import { createPeerState, type PeerState } from '@dimchansky/meshpost/state'
 import { createVoice, type Voice } from '@dimchansky/meshpost/voice'
 import {
   isChatPayload,
+  isHistoryRequest,
   isPingRequest,
   isPingResponse,
   isPresencePayload,
   maxFileBytes,
+  maxHistoryBundleBytes,
   type ChatPayload,
+  type HistoryRequest,
   type PingResponse,
   type PresencePayload
 } from './payloads'
@@ -64,6 +67,10 @@ export interface MeshHandlers {
   onPresenceChange(peerId: string, next: PresencePayload | undefined): void
   onChat(from: string, payload: ChatPayload): void
   onDirect(from: string, payload: ChatPayload): void
+  /** A peer asks for my own room-wide history, listing what it already has from me. */
+  onHistoryRequest(from: string, request: HistoryRequest): void
+  /** A peer's own earlier room-wide text messages, in one bundle (answer to my request). */
+  onHistoryBundle(from: string, bytes: Uint8Array): void
   onFile(from: string, bytes: Uint8Array): void
   onFileProgress(from: string, progress: BlobProgress): void
   onDraw(from: string, op: DrawOp): void
@@ -92,11 +99,22 @@ export interface MeshSession {
   peerUserId(peerId: string): string | null
   getStats(peerId: string): Promise<PeerStats | null>
   pingPeer(peerId: string, options?: { signal?: AbortSignal }): Promise<PingResponse>
-  sendChat(text: string): ReadonlyMap<string, SendResult>
-  sendDirect(text: string, to: string): ReadonlyMap<string, SendResult>
+  sendChat(payload: ChatPayload): ReadonlyMap<string, SendResult>
+  sendDirect(payload: ChatPayload, to: string): ReadonlyMap<string, SendResult>
+  requestHistory(request: HistoryRequest, to: string): ReadonlyMap<string, SendResult>
+  /** Sends my text history bundle (blob channel: chunked, with backpressure). */
+  sendHistoryBundle(
+    bytes: Uint8Array,
+    to: string,
+    signal: AbortSignal
+  ): Promise<ReadonlyMap<string, BlobSendStatus>>
   sendFile(
     bytes: Uint8Array,
-    options?: { to?: string; onProgress?: (peerId: string, sent: number, total: number) => void }
+    options?: {
+      to?: string
+      signal?: AbortSignal
+      onProgress?: (peerId: string, sent: number, total: number) => void
+    }
   ): Promise<ReadonlyMap<string, BlobSendStatus>>
   leave(): void
 }
@@ -159,6 +177,15 @@ export function connectMesh(config: MeshConfig, handlers: MeshHandlers): MeshSes
     const direct = createCodecChannel(room, 'direct', jsonCodec(isChatPayload), {
       delivery: 'reliable'
     })
+    const historyRequests = createCodecChannel(
+      room,
+      'chat-history-req',
+      jsonCodec(isHistoryRequest),
+      { delivery: 'reliable' }
+    )
+    const historyBundles = createBlobChannel(room, 'chat-history', {
+      maxReceiveBytes: maxHistoryBundleBytes
+    })
     const files = createBlobChannel(room, 'file', { maxReceiveBytes: maxFileBytes + 4096 })
     const ping = createRpc(room, 'ping', {
       timeoutMs: 4_000,
@@ -178,6 +205,8 @@ export function connectMesh(config: MeshConfig, handlers: MeshHandlers): MeshSes
     snapshots.onBlob((from, bytes) => handlers.onSnapshot(from, bytes), listen)
     chat.onMessage((from, value) => handlers.onChat(from, value), listen)
     direct.onMessage((from, value) => handlers.onDirect(from, value), listen)
+    historyRequests.onMessage((from, value) => handlers.onHistoryRequest(from, value), listen)
+    historyBundles.onBlob((from, bytes) => handlers.onHistoryBundle(from, bytes), listen)
     files.onProgress((from, progress) => handlers.onFileProgress(from, progress), listen)
     files.onBlob((from, bytes) => handlers.onFile(from, bytes), listen)
     ping.handle(() => ({ serverNow: Date.now() }), listen)
@@ -207,11 +236,14 @@ export function connectMesh(config: MeshConfig, handlers: MeshHandlers): MeshSes
       peerUserId: (peerId) => room.peerUserId(peerId),
       getStats: (peerId) => room.getStats(peerId),
       pingPeer: (peerId, options) => ping.call(peerId, { sentAt: Date.now() }, options),
-      sendChat: (text) => chat.send({ text }),
-      sendDirect: (text, to) => direct.send({ text }, { to }),
+      sendChat: (payload) => chat.send(payload),
+      sendDirect: (payload, to) => direct.send(payload, { to }),
+      requestHistory: (request, to) => historyRequests.send(request, { to }),
+      sendHistoryBundle: (bytes, to, signal) => historyBundles.send(bytes, { to, signal }),
       sendFile: (bytes, options = {}) =>
         files.send(bytes, {
           ...(options.to ? { to: options.to } : {}),
+          ...(options.signal ? { signal: options.signal } : {}),
           ...(options.onProgress ? { onProgress: options.onProgress } : {})
         }),
       leave() {

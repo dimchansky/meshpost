@@ -2,7 +2,8 @@
 // peer privately; text, files (button, drag-and-drop, pasted images) with progress; images
 // open in a lightbox. The feed is an aria-live log; your own messages always scroll into view.
 import { useSignal } from '@preact/signals'
-import { useEffect, useLayoutEffect, useRef } from 'preact/hooks'
+import { linkify } from '../lib/links'
+import { useEffect, useLayoutEffect, useMemo, useRef } from 'preact/hooks'
 import type { ChatItem } from '../lib/chatModel'
 import { pastedImageName } from '../lib/chatModel'
 import { maxChatChars } from '../lib/payloads'
@@ -58,6 +59,35 @@ function Lightbox({ file, onClose }: { file: { url: string; name: string }; onCl
   )
 }
 
+/** Message text with web links made clickable (see lib/links.ts for the safety rules). */
+function MessageText({ text }: { text: string }) {
+  // Parsed once per message, not on every chat re-render (text is attacker-controlled).
+  const parts = useMemo(() => linkify(text), [text])
+  return (
+    <div class="msg-text">
+      {parts.map((part, i) =>
+        part.kind === 'text' ? (
+          part.text
+        ) : (
+          <a
+            key={i}
+            class="msg-link"
+            dir="ltr" /* isolates the link: bidi controls around it cannot reorder it */
+            href={part.href}
+            title={part.href}
+            target="_blank"
+            rel="noopener noreferrer nofollow"
+            referrerpolicy="no-referrer"
+            data-testid="msg-link"
+          >
+            {part.text}
+          </a>
+        )
+      )}
+    </div>
+  )
+}
+
 function Message({ item, onPreview }: { item: ChatItem; onPreview: (id: number) => void }) {
   if (item.kind === 'system') {
     return (
@@ -84,7 +114,7 @@ function Message({ item, onPreview }: { item: ChatItem; onPreview: (id: number) 
         </span>
         {item.meta && <span class="msg-meta">· {item.meta}</span>}
       </div>
-      {item.text !== undefined && <div class="msg-text">{item.text}</div>}
+      {item.text !== undefined && <MessageText text={item.text} />}
       {item.file && (
         <div class="msg-file">
           {item.file.preview && (

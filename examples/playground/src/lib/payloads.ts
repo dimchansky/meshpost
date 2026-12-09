@@ -1,10 +1,16 @@
 // Application payload validators and the file envelope. meshpost moves bytes; the playground
 // defines what those bytes mean and validates everything it receives from peers.
 
+import { isLamport, isMessageId, maxOutboxItems } from './chatHistory'
 import { decoder, encoder, sanitizeFileName } from './format'
 
+/** A chat message on the wire: live (chat, direct) and replayed to newcomers (history). */
 export interface ChatPayload {
   text: string
+  /** Random id: de-duplicates history against what already arrived. */
+  id: string
+  /** Lamport time: orders history causally (see chatHistory.ts). */
+  lc: number
 }
 export interface PresencePayload {
   name: string
@@ -36,8 +42,48 @@ export function isChatPayload(value: unknown): value is ChatPayload {
     isRecord(value) &&
     typeof value.text === 'string' &&
     value.text.length > 0 &&
-    value.text.length <= maxChatChars
+    value.text.length <= maxChatChars &&
+    isMessageId(value.id) &&
+    isLamport(value.lc)
   )
+}
+
+/** "Send me your history; I already have these of your messages." */
+export interface HistoryRequest {
+  have: string[]
+}
+
+export function isHistoryRequest(value: unknown): value is HistoryRequest {
+  return (
+    isRecord(value) &&
+    Array.isArray(value.have) &&
+    value.have.length <= maxOutboxItems &&
+    value.have.every(isMessageId)
+  )
+}
+
+/** A peer's own room-wide text history: its clock and messages, oldest first. */
+export interface HistoryBundle {
+  now: number
+  items: ChatPayload[]
+}
+
+/** Upper bound for a bundle on the wire (every message at the length limit, UTF-8). */
+export const maxHistoryBundleBytes = maxOutboxItems * (maxChatChars * 3 + 96) + 64
+
+export function encodeHistoryBundle(bundle: HistoryBundle): Uint8Array {
+  return encoder.encode(JSON.stringify(bundle))
+}
+
+export function decodeHistoryBundle(bytes: Uint8Array): HistoryBundle | null {
+  try {
+    const value: unknown = JSON.parse(decoder.decode(bytes))
+    if (!isRecord(value) || !isLamport(value.now) || !Array.isArray(value.items)) return null
+    if (value.items.length > maxOutboxItems || !value.items.every(isChatPayload)) return null
+    return { now: value.now, items: value.items }
+  } catch {
+    return null
+  }
 }
 
 export function isPresencePayload(value: unknown): value is PresencePayload {
@@ -63,12 +109,16 @@ export interface FileMeta {
   name: string
   type: string
   direct: boolean
+  id: string
+  lc: number
+  /** Replayed to a newcomer rather than sent live. */
+  history: boolean
 }
 export interface DecodedFile extends FileMeta {
   data: Uint8Array
 }
 
-/** File envelope: [metaLen u16 BE][utf8 JSON {name, type, direct}][file bytes]. */
+/** File envelope: [metaLen u16 BE][utf8 JSON {name, type, direct, id, lc, history}][bytes]. */
 export function encodeFileEnvelope(meta: FileMeta, fileBytes: Uint8Array): Uint8Array {
   const metaBytes = encoder.encode(JSON.stringify(meta))
   if (metaBytes.byteLength > 0xffff) throw new Error('File metadata too large')
@@ -86,11 +136,14 @@ export function decodeFileEnvelope(bytes: Uint8Array): DecodedFile | null {
   if (bytes.length < 2 + metaLen) return null
   try {
     const meta: unknown = JSON.parse(decoder.decode(bytes.subarray(2, 2 + metaLen)))
-    if (!isRecord(meta)) return null
+    if (!isRecord(meta) || !isMessageId(meta.id) || !isLamport(meta.lc)) return null
     return {
       name: sanitizeFileName(meta.name),
       type: typeof meta.type === 'string' ? meta.type.slice(0, 128) : 'application/octet-stream',
       direct: Boolean(meta.direct),
+      id: meta.id,
+      lc: meta.lc,
+      history: meta.history === true,
       data: bytes.subarray(2 + metaLen)
     }
   } catch {
