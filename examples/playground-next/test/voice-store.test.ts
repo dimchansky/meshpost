@@ -9,6 +9,7 @@ vi.mock('@dimchansky/meshpost/voice', () => ({
 
 const { session } = await import('../src/state/room')
 const voice = await import('../src/state/voice')
+const notices = await import('../src/state/notices')
 
 function memoryStorage(): Storage {
   const map = new Map<string, string>()
@@ -70,7 +71,7 @@ function fakeVoice(
 
 beforeEach(() => {
   vi.stubGlobal('localStorage', memoryStorage())
-  voice.voiceNotice.value = null
+  notices.notice.value = null
 })
 afterEach(() => {
   session.value = null
@@ -82,7 +83,7 @@ describe('voice store', () => {
     const v = fakeVoice()
     await voice.pressMic()
     expect(v.micStatus).toBe('live')
-    expect(voice.voiceNotice.value?.text).toBe('Microphone on')
+    expect(notices.notice.value?.text).toBe('Microphone on')
     await voice.pressMic()
     expect(v.micStatus).toBe('muted')
   })
@@ -91,7 +92,7 @@ describe('voice store', () => {
     localStorage.setItem('meshpost-mic-device', 'usb')
     fakeVoice({ startDevice: 'builtin' })
     await voice.pressMic()
-    expect(voice.voiceNotice.value).toMatchObject({
+    expect(notices.notice.value).toMatchObject({
       text: 'Saved microphone unavailable; using default',
       error: false
     })
@@ -101,7 +102,7 @@ describe('voice store', () => {
   it('surfaces start errors as error notices', async () => {
     fakeVoice({ failStart: 'Permission denied' })
     await voice.pressMic()
-    expect(voice.voiceNotice.value).toMatchObject({ text: 'Permission denied', error: true })
+    expect(notices.notice.value).toMatchObject({ text: 'Permission denied', error: true })
   })
 
   it('remembers a chosen device whether or not the mic is on', async () => {
@@ -121,7 +122,7 @@ describe('voice store', () => {
     v.calls.length = 0
     await voice.chooseDevice('usb')
     expect(localStorage.getItem('meshpost-mic-device')).toBeNull()
-    expect(voice.voiceNotice.value).toMatchObject({ text: 'Device busy', error: true })
+    expect(notices.notice.value).toMatchObject({ text: 'Device busy', error: true })
     expect(voice.switchingDevice.value).toBe(false)
   })
 
@@ -132,7 +133,7 @@ describe('voice store', () => {
     await voice.pressMic()
     voice.turnMicOff()
     expect(v.micStatus).toBe('off')
-    expect(voice.voiceNotice.value?.text).toBe('Microphone off')
+    expect(notices.notice.value?.text).toBe('Microphone off')
   })
 
   it('ignores results that arrive after the room changed', async () => {
@@ -141,7 +142,7 @@ describe('voice store', () => {
     session.value = null
     await pending
     expect(v.micStatus).toBe('live')
-    expect(voice.voiceNotice.value).toBeNull()
+    expect(notices.notice.value).toBeNull()
   })
 
   it('selectable devices hide the browser default alias', () => {

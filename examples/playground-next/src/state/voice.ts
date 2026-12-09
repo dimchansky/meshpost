@@ -5,6 +5,7 @@ import { computed, signal } from '@preact/signals'
 import type { AudioInputDevice, Voice, VoiceSnapshot } from '@dimchansky/meshpost/voice'
 import { listAudioInputs, onAudioInputsChange } from '@dimchansky/meshpost/voice'
 import { loadSavedMicDevice, saveMicDevice } from '../lib/session'
+import { showNotice } from './notices'
 import { onRoomStart, session } from './room'
 
 const idle: VoiceSnapshot = {
@@ -25,17 +26,12 @@ const idle: VoiceSnapshot = {
 export const voiceSnapshot = signal<VoiceSnapshot>(idle)
 export const micDevices = signal<readonly AudioInputDevice[]>([])
 export const switchingDevice = signal(false)
-/** Latest user-facing notice ({ text, error }), shown as a toast above the call dock. */
-export const voiceNotice = signal<{ id: number; text: string; error: boolean } | null>(null)
 
 export const micStatus = computed(() => voiceSnapshot.value.micStatus)
 export const hasMic = computed(() => micStatus.value === 'live' || micStatus.value === 'muted')
 export const speaking = computed(() => new Set(voiceSnapshot.value.speakingPeers))
 
-let noticeId = 0
-function notice(text: string, error = false): void {
-  voiceNotice.value = { id: ++noticeId, text, error }
-}
+const notice = showNotice
 
 function voice(): Voice | null {
   return session.peek()?.voice ?? null
@@ -141,7 +137,6 @@ onRoomStart((signal) => {
     'abort',
     () => {
       voiceSnapshot.value = idle
-      voiceNotice.value = null
       micDevices.value = []
       switchingDevice.value = false
     },

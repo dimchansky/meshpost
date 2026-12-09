@@ -8,11 +8,11 @@ export function sanitizeName(raw: unknown): string {
   return typeof raw === 'string' ? raw.replace(/\s+/g, ' ').trim().slice(0, 24) : ''
 }
 
-/** File names from peers: no control, slash, or bidi-override characters; at most 128 chars. */
+/** File names from peers: no control, slash, bidi-override or zero-width characters; at most 128 chars. */
 export function sanitizeFileName(raw: unknown): string {
   if (typeof raw !== 'string') return 'file'
   const clean = raw
-    .replace(/[\x00-\x1f\x7f/\\\u202a-\u202e\u2066-\u2069]/g, '_')
+    .replace(/[\x00-\x1f\x7f/\\\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, '_')
     .trim()
     .slice(0, 128)
   return clean || 'file'

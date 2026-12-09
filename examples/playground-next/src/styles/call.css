@@ -10,6 +10,8 @@
   align-items: center;
   gap: 8px;
   pointer-events: none;
+  /* above the chat sheet so notices and the mic menu stay visible */
+  z-index: 2;
 }
 .call-dock-wrap > * {
   pointer-events: auto;
@@ -74,6 +76,10 @@
   opacity: 0.6;
   cursor: progress;
 }
+.call-badge.unread {
+  background: var(--red);
+  color: #fff;
+}
 .call-badge {
   position: absolute;
   top: -2px;
@@ -90,7 +96,7 @@
   font-variant-numeric: tabular-nums;
   box-shadow: 0 0 0 2px var(--glass-strong);
 }
-.call-btn.is-on .call-badge {
+.call-btn.is-on .call-badge:not(.unread) {
   background: var(--glass-strong);
   color: #fff;
 }
@@ -496,8 +502,10 @@
   color: var(--on-glass-2);
   font-size: 12px;
 }
-.peer-card .chip-btn {
-  align-self: flex-start;
+.peer-card-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 
 @media (max-width: 1100px) {
@@ -520,8 +528,23 @@
     flex-direction: row;
     overflow-x: auto;
     overflow-y: hidden;
-    padding: 4px;
-    margin: -4px;
+    padding: 6px;
+    margin: -6px;
+  }
+  /* a tight shadow that the scroll container doesn't visibly clip */
+  .tile {
+    box-shadow: 0 2px 6px rgb(0 0 0 / 0.2);
+  }
+  .tile.speaking {
+    box-shadow: 0 0 0 3px var(--green);
+  }
+  .tile.focused {
+    box-shadow: 0 0 0 3px var(--blue);
+  }
+  .tile.speaking.focused {
+    box-shadow:
+      0 0 0 3px var(--green),
+      0 0 0 5px var(--blue);
   }
   .tile {
     width: 132px;

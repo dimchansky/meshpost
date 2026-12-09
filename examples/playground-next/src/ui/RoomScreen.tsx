@@ -1,5 +1,6 @@
 import { CallDock } from './CallDock'
 import { CanvasStage } from './CanvasStage'
+import { ChatSheet } from './ChatSheet'
 import { People } from './People'
 import { activeConfig, session, statusText, statusTone, transportSummary } from '../state/room'
 
@@ -38,6 +39,7 @@ export function RoomScreen() {
     <div class="room" data-testid="room">
       <CanvasStage topLeft={<RoomChip />} />
       <People />
+      <ChatSheet />
       <CallDock />
     </div>
   )

@@ -20,6 +20,7 @@ import {
 import { peers, presenceByPeer, session } from '../state/room'
 import { setPeerMuted, setPeerVolume, voiceSnapshot } from '../state/voice'
 import { peerColor } from './CanvasStage'
+import { messagePrivately } from '../state/chat'
 import { Icon } from './icons'
 
 type AudioState = 'muted' | 'live' | 'idle'
@@ -292,15 +293,25 @@ function PeerCard({ peerId }: { peerId: string }) {
           <li key={f}>{f}</li>
         ))}
       </ul>
-      <button
-        type="button"
-        class="chip-btn"
-        data-testid="peer-ping"
-        aria-disabled={busy || undefined}
-        onClick={() => !busy && void pingPeer(peerId)}
-      >
-        <Icon name="activity" size={15} /> {busy ? 'Pinging…' : 'Ping (RPC)'}
-      </button>
+      <div class="peer-card-actions">
+        <button
+          type="button"
+          class="chip-btn"
+          data-testid="peer-message"
+          onClick={() => messagePrivately(peerId)}
+        >
+          <Icon name="message" size={15} /> Message privately
+        </button>
+        <button
+          type="button"
+          class="chip-btn"
+          data-testid="peer-ping"
+          aria-disabled={busy || undefined}
+          onClick={() => !busy && void pingPeer(peerId)}
+        >
+          <Icon name="activity" size={15} /> {busy ? 'Pinging…' : 'Ping (RPC)'}
+        </button>
+      </div>
     </section>
   )
 }

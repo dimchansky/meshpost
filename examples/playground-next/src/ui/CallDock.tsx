@@ -16,10 +16,12 @@ import {
   switchingDevice,
   turnMicOff,
   unlockAudio,
-  voiceNotice,
   voiceSnapshot
 } from '../state/voice'
 import { micLabel } from '../lib/callText'
+import { notice } from '../state/notices'
+import { chatOpen, hasMessages, setChatOpen, unread } from '../state/chat'
+import { badgeText } from '../lib/chatModel'
 import { Icon } from './icons'
 import { isTyping } from '../canvas/stage'
 
@@ -126,7 +128,7 @@ function MicMenu({ onClose }: { onClose: CloseMenu }) {
 function Toast() {
   const shown = useSignal<{ id: number; text: string; error: boolean } | null>(null)
   useSignalEffect(() => {
-    const n = voiceNotice.value
+    const n = notice.value
     if (!n) return
     shown.value = n
     const t = setTimeout(() => {
@@ -193,7 +195,7 @@ export function CallDock() {
   }, [])
 
   const onLeave = () => {
-    const wouldLose = peers.peek().length > 0 || inkCounts.peek().hasAny
+    const wouldLose = peers.peek().length > 0 || inkCounts.peek().hasAny || hasMessages.peek()
     if (!leaveArmed.peek() && wouldLose) {
       leaveArmed.value = true
       return
@@ -275,6 +277,28 @@ export function CallDock() {
           </button>
           <span class="dock-label" aria-hidden="true">
             {deafened ? 'Sound off' : 'Sound'}
+          </span>
+        </div>
+
+        <div class="dock-item">
+          <button
+            type="button"
+            class={'call-btn' + (chatOpen.value ? ' is-on' : '')}
+            data-testid="chat-toggle"
+            aria-pressed={chatOpen.value}
+            aria-label={unread.value ? `Chat, ${unread.value} unread` : 'Chat'}
+            title="Show or hide chat"
+            onClick={() => setChatOpen(!chatOpen.value)}
+          >
+            <Icon name="message" size={22} />
+            {unread.value > 0 && (
+              <span class="call-badge unread" aria-hidden="true" data-testid="chat-badge">
+                {badgeText(unread.value)}
+              </span>
+            )}
+          </button>
+          <span class="dock-label" aria-hidden="true">
+            Chat
           </span>
         </div>
 
