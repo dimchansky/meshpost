@@ -26,7 +26,8 @@ export const transportSummary = computed(() => summarizeTransports(transports.va
 
 export const statusText = computed(() => {
   const count = peers.value.length
-  if (count > 0) return 'Connected peers: ' + count
+  // short enough for the room chip's narrowest name stub; the green dot says "connected"
+  if (count > 0) return `${count} ${count === 1 ? 'peer' : 'peers'}`
   if (activeConfig.value?.mode === 'manual') return 'Waiting for offline code exchange'
   switch (signalingState.value) {
     case 'online':

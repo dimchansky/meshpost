@@ -81,11 +81,15 @@ export function historyIndex<T>(
   stampOf: (item: T) => Stamp | undefined,
   stamp: Stamp
 ): number {
-  const i = items.findIndex((it) => {
+  let i = items.findIndex((it) => {
     const s = stampOf(it)
     return s !== undefined && compareStamps(s, stamp) > 0
   })
-  return i < 0 ? items.length : i
+  if (i < 0) i = items.length
+  // History happened before the system lines just above that point ("Ben joined" is written
+  // when I arrive, after everything Ben already said), so it goes above them.
+  while (i > 0 && stampOf(items[i - 1]!) === undefined) i--
+  return i
 }
 
 export type OutboxEntry =

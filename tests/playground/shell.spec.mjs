@@ -29,7 +29,7 @@ test('playground shell: two tabs join an encrypted room over WS and tabs signali
       await expect(page.getByTestId('room-name')).toHaveText(room)
       await expect(page.getByTestId('room-lock')).toHaveText('E2E · Private')
       await expect(page.getByTestId('room-transport')).toHaveText('WS · Tabs', { timeout: 15_000 })
-      await expect(page.getByTestId('room-status')).toHaveText('Connected peers: 1', {
+      await expect(page.getByTestId('room-status')).toHaveText('1 peer', {
         timeout: 30_000
       })
     }

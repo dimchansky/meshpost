@@ -56,6 +56,9 @@ export async function pressMic(): Promise<void> {
     } else notice('Microphone on')
     const devices = await listAudioInputs()
     if (voice() === v) micDevices.value = devices
+  } else if (!wasInactive && (next === 'muted' || next === 'live')) {
+    // the toast must follow the mic: an old "Microphone on" must not linger while muted
+    notice(next === 'muted' ? 'Muted' : 'Unmuted')
   } else if (next === 'error') {
     notice(v.micError?.message || 'Could not access microphone (check browser permissions)', true)
   }

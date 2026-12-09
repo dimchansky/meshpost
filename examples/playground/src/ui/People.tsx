@@ -19,7 +19,6 @@ import {
 } from '../state/people'
 import { color as myColor, tool as myTool } from '../state/canvas'
 import { inkOnPaper } from '../lib/colors'
-import { theme } from '../state/theme'
 import { peers, presenceByPeer, session } from '../state/room'
 import { setPeerMuted, setPeerVolume, voiceSnapshot } from '../state/voice'
 import { peerColor } from './CanvasStage'
@@ -145,9 +144,7 @@ function SelfTile() {
           <span
             class="tile-tool"
             style={
-              myTool.value === 'eraser'
-                ? undefined
-                : { color: inkOnPaper(myColor.value, theme.value === 'dark') }
+              myTool.value === 'eraser' ? undefined : { color: inkOnPaper(myColor.value, true) } // the tile is dark in both themes
             }
             title={myTool.value === 'eraser' ? 'Drawing with the eraser' : 'Your pen colour'}
             data-testid="self-tool"

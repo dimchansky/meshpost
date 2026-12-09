@@ -56,13 +56,13 @@ test('invite link: guest banner, private-topic choice, clean URL, reload rejoins
     await b.getByTestId('join-name').fill('Bob')
     await b.getByTestId('join-submit').click()
     await expect(b.getByTestId('room-lock')).toHaveText('E2E encrypted')
-    await expect(b.getByTestId('room-status')).toHaveText('Connected peers: 1', { timeout: 30_000 })
+    await expect(b.getByTestId('room-status')).toHaveText('1 peer', { timeout: 30_000 })
     expect(new URL(b.url()).hash).toBe('')
 
     // The tab remembers its room: a reload rejoins without the invite.
     await b.reload()
     await expect(b.getByTestId('room-name')).toHaveText(room)
-    await expect(b.getByTestId('room-status')).toHaveText('Connected peers: 1', { timeout: 30_000 })
+    await expect(b.getByTestId('room-status')).toHaveText('1 peer', { timeout: 30_000 })
     expect(errors).toEqual([])
   } finally {
     await ctx.close()
@@ -142,7 +142,7 @@ test('offline mode: two people connect by exchanging text codes', async ({ brows
           const states = await Promise.all(
             [a, b].map((p) => p.getByTestId('room-status').textContent())
           )
-          return states.every((t) => t === 'Connected peers: 1')
+          return states.every((t) => t === '1 peer')
         },
         { timeout: 40_000 }
       )

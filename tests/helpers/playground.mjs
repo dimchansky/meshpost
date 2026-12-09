@@ -28,7 +28,7 @@ export async function joinRoom(page, { url = app, name, room, password } = {}) {
 
 export async function expectPeers(page, n, timeout = 30_000) {
   await expect(page.getByTestId('room-status')).toHaveText(
-    n === 0 ? /Waiting/ : `Connected peers: ${n}`,
+    n === 0 ? /Waiting/ : `${n} ${n === 1 ? 'peer' : 'peers'}`,
     { timeout }
   )
 }

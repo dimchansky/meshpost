@@ -17,6 +17,8 @@
 
   --glass: rgb(20 20 24 / 0.74);
   --glass-strong: rgb(20 20 24 / 0.9);
+  /* opaque: for menus that open over text, where even 10% show-through stays legible */
+  --glass-solid: rgb(30 30 35);
   --glass-edge: rgb(255 255 255 / 0.1);
   --glass-fill: rgb(255 255 255 / 0.1);
   --glass-fill-hover: rgb(255 255 255 / 0.18);
@@ -54,6 +56,7 @@
   --ink-3: #85858f;
   --glass: rgb(44 44 50 / 0.72);
   --glass-strong: rgb(44 44 50 / 0.92);
+  --glass-solid: rgb(48 48 54);
   --surface: #2a2a30;
   --surface-2: #232328;
   --line: rgb(255 255 255 / 0.1);

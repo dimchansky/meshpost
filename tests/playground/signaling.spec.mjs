@@ -83,7 +83,7 @@ test('file:// offline mode: text codes only, wrong-room check, zero network', as
             await apply(to, text)
           }
           const s = await Promise.all([a, b].map((p) => p.getByTestId('room-status').textContent()))
-          return s.every((t) => t === 'Connected peers: 1')
+          return s.every((t) => t === '1 peer')
         },
         { timeout: 40_000 }
       )

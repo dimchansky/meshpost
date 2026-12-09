@@ -80,10 +80,10 @@ test.describe('playground canvas', () => {
       const b = await ctxB.newPage()
       await join(a, room, 'Ann')
       await join(b, room, 'Ben')
-      await expect(a.getByTestId('room-status')).toHaveText('Connected peers: 1', {
+      await expect(a.getByTestId('room-status')).toHaveText('1 peer', {
         timeout: 30_000
       })
-      await expect(b.getByTestId('room-status')).toHaveText('Connected peers: 1', {
+      await expect(b.getByTestId('room-status')).toHaveText('1 peer', {
         timeout: 30_000
       })
 
@@ -121,7 +121,7 @@ test.describe('playground canvas', () => {
       // Late joiner on a retina screen hydrates A's stroke from the snapshot.
       const c = await ctxC.newPage()
       await join(c, room, 'Cy')
-      await expect(c.getByTestId('room-status')).toHaveText('Connected peers: 2', {
+      await expect(c.getByTestId('room-status')).toHaveText('2 peers', {
         timeout: 30_000
       })
       await expectInk(c, 250, 300).toBeGreaterThan(0)
@@ -310,7 +310,7 @@ test.describe('playground canvas', () => {
       const [a, b] = [await ctxA.newPage(), await ctxB.newPage()]
       await join(a, room, 'Ann')
       await join(b, room, 'Ben')
-      await expect(a.getByTestId('room-status')).toHaveText('Connected peers: 1', {
+      await expect(a.getByTestId('room-status')).toHaveText('1 peer', {
         timeout: 30_000
       })
 
@@ -333,9 +333,11 @@ test.describe('playground canvas', () => {
       await a.keyboard.press('Escape')
       await stroke(a, [300, 360], [380, 360])
       await expect.poll(() => rgbaAt(b, 340, 360)).toEqual([0x12, 0x34, 0x56, 255])
+      // My tile is dark in both themes: it shows the colour as ink on dark paper (lightened
+      // enough to read), not the raw dark navy that would vanish on it.
       await expect(a.getByTestId('self-tool')).toHaveAttribute(
         'style',
-        /color: (rgb\(18, 52, 86\)|#123456)/
+        /color: rgb\(169, 203, 237\)/
       )
 
       // Brush ring follows the pointer; the other side sees a named cursor.
@@ -455,6 +457,11 @@ test.describe('playground canvas', () => {
     // Native controls (checkboxes, selects, scrollbars) follow the app theme, not the OS.
     const scheme = () => page.evaluate(() => getComputedStyle(document.documentElement).colorScheme)
     expect(await scheme()).toBe('light')
+    // The chrome is frosted glass: the blur survives minification (prefixed and unprefixed).
+    const blur = await page
+      .locator('.toolbar')
+      .evaluate((el) => getComputedStyle(el).backdropFilter)
+    expect(blur).toContain('blur(')
     // The participant tiles' shadow is not clipped by their scrolling column.
     const strip = await page
       .locator('.people-strip')
@@ -488,7 +495,7 @@ test.describe('playground canvas', () => {
       const [a, b] = [await ctx.newPage(), await ctx.newPage()]
       await join(a, room, 'Ann')
       await join(b, room, 'Ben')
-      await expect(a.getByTestId('room-status')).toHaveText('Connected peers: 1', {
+      await expect(a.getByTestId('room-status')).toHaveText('1 peer', {
         timeout: 30_000
       })
       await stroke(a, [150, 300], [350, 300])

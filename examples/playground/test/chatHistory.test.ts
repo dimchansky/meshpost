@@ -41,13 +41,14 @@ describe('chat history', () => {
     expect(sorted).toEqual([s(1, 'a', 'x'), s(1, 'a', 'y'), s(1, 'b', 'x'), s(2, 'a', 'x')])
   })
 
-  it('places history before the first later stamped item; system lines do not count', () => {
+  it('places history before the first later message and above the system lines before it', () => {
     const at = (lc: number) => ({ lc, from: 'p', id: 'i' + lc })
     const feed = [{ stamp: at(1) }, {}, { stamp: at(5) }, {}]
     const of = (x: { stamp?: Stamp }) => x.stamp
-    expect(historyIndex(feed, of, at(3))).toBe(2)
+    expect(historyIndex(feed, of, at(3))).toBe(1)
     expect(historyIndex(feed, of, at(0))).toBe(0)
-    expect(historyIndex(feed, of, at(9))).toBe(4)
+    expect(historyIndex(feed, of, at(9))).toBe(3) // above the trailing "… joined"
+    expect(historyIndex([{}, {}], of, at(2))).toBe(0) // only join lines so far
   })
 
   it('outbox keeps the newest messages and drops the oldest files past the byte limit', () => {

@@ -5,3 +5,5 @@ playwright-report/
 package-lock.json
 ai-context/
 examples/playground/.out/
+# Impeccable design-tool working files (shots, mocks, briefs), not shipped
+**/.impeccable/

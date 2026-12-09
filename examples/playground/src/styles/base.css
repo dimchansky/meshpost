@@ -45,8 +45,9 @@ button {
 }
 .glass {
   background: var(--glass);
-  backdrop-filter: var(--blur);
+  /* prefixed first: the minifier keeps only the last of the pair, and Chrome needs this one */
   -webkit-backdrop-filter: var(--blur);
+  backdrop-filter: var(--blur);
   color: var(--on-glass);
   border: 1px solid var(--glass-edge);
   box-shadow: var(--shadow);

@@ -320,10 +320,11 @@
     opacity: 0.6;
   }
 }
-.msg-menu,
-.chat-menu {
-  /* solid: these open over messages, where see-through glass would mix two texts */
-  background: var(--glass-strong);
+.glass.msg-menu,
+.glass.chat-menu {
+  /* solid: these open over messages, where see-through glass would mix two texts (the
+     doubled class outranks .glass, which is declared later) */
+  background: var(--glass-solid);
 }
 .msg-menu {
   top: calc(100% + 6px);

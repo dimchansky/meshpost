@@ -152,7 +152,8 @@
 .tb-btn:hover:not(:disabled) {
   background: var(--glass-fill-hover);
 }
-.tb-btn.active {
+.tb-btn.active,
+.tb-btn.active:hover:not(:disabled) {
   background: var(--blue);
 }
 .tb-btn:disabled {

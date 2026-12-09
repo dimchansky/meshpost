@@ -98,42 +98,55 @@
 .room-chip-text {
   display: grid;
   line-height: 1.15;
-  min-width: 0;
-  /* the name gives way first when the chip runs out of room */
+  /* the name gives way first, down to a readable stub; the badges stay whole */
+  min-width: 72px;
   flex: 1 1 auto;
 }
-/* Never wider than its column, so its button never slides under the toolbar beside it: the
-   name gives way, then the transport badge (also shown in the room details) shrinks and goes
-   before the security and TURN badges. */
+/* Never wider than its column, so its button never slides under the toolbar beside it. */
 .room-chip {
   overflow: hidden;
 }
 .room-chip .badge {
   flex: none;
 }
-.room-chip .badge[data-testid='room-transport'] {
-  flex: 0 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-/* Beside the toolbar there is no room for three badges; with TURN shown, the transport badge
-   (repeated in the room details) steps aside so the room name stays readable. */
+/* Beside the toolbar: the toolbar stays centred on the call dock's axis, and the chip's column
+   is never narrower than the chip's minimum (whole badges, a 72px name). Only when that minimum
+   exceeds half the free row does the toolbar shift, by just the shortfall. */
 @media (min-width: 1101px) {
-  .room-chip:has([data-testid='room-turn-badge']) [data-testid='room-transport'] {
-    display: none;
+  .topbar {
+    grid-template-columns: minmax(auto, 1fr) auto minmax(0, 1fr);
+  }
+  .topbar .room-chip-wrap {
+    min-width: min-content; /* outranks the base min-width: 0 declared further down */
+  }
+}
+/* Phones: no row to spare, so the transport badge (also in the room details) may shrink. */
+@media (max-width: 760px) {
+  .room-chip .badge[data-testid='room-transport'] {
+    flex: 0 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 }
 .room-chip-text strong {
+  display: flex;
+  min-width: 0;
   font-size: 14px;
+  white-space: nowrap;
 }
-.room-chip-text strong,
-.room-chip-text span {
+/* the name is cut in the middle: its tail (the part that tells rooms apart) stays visible */
+.room-name-head,
+.room-chip-text > span {
+  min-width: 0;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.room-chip-text span {
+.room-name-tail {
+  flex: none;
+}
+.room-chip-text > span {
   font-size: 12px;
   color: var(--on-glass-2);
 }

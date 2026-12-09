@@ -139,6 +139,17 @@ function RoomInfo() {
   )
 }
 
+/** Shown cut in the middle when it doesn't fit, keeping its last characters (the unique part). */
+const nameTail = 6
+function RoomName({ name }: { name: string }) {
+  if (name.length <= nameTail * 2) return <span class="room-name-head">{name}</span>
+  return (
+    <>
+      <span class="room-name-head">{name.slice(0, -nameTail)}</span>
+      <span class="room-name-tail">{name.slice(-nameTail)}</span>
+    </>
+  )
+}
 function RoomChip() {
   const config = activeConfig.value
   const transport = transportSummary.value
@@ -202,8 +213,8 @@ function RoomChip() {
       <header class="room-chip glass" data-testid="room-chip" ref={chipRef}>
         <span class={'dot ' + statusTone.value} aria-hidden="true" />
         <div class="room-chip-text">
-          <strong data-testid="room-name" tabIndex={-1} ref={nameRef}>
-            {config?.room}
+          <strong data-testid="room-name" tabIndex={-1} ref={nameRef} title={config?.room}>
+            <RoomName name={config?.room ?? ''} />
           </strong>
           <span role="status" data-testid="room-status">
             {statusText.value}

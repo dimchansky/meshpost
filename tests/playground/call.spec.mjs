@@ -73,8 +73,10 @@ test('playground call: mic states, device menu, KeyM, sound, per-peer volume/mut
     await a.keyboard.press('m')
     await expect(mic).toHaveAttribute('data-state', 'muted')
     await expect(mic).toHaveAccessibleName('Unmute microphone (M)')
+    await expect(a.getByTestId('call-notice')).toHaveText('Muted') // the toast follows the mic
     await a.keyboard.press('m')
     await expect(mic).toHaveAttribute('data-state', 'live')
+    await expect(a.getByTestId('call-notice')).toHaveText('Unmuted')
 
     // B hears A: A's tile on B turns live.
     const aOnB = b.getByTestId('tile')
@@ -414,7 +416,7 @@ test('playground call: audio elements follow controls, autoplay unlock, typing, 
     await a.reload()
     await expect(a.getByTestId('room')).toBeVisible()
     await expect(b.getByTestId('tile')).toHaveCount(1, { timeout: 30_000 })
-    await expect(b.getByTestId('room-status')).toHaveText('Connected peers: 1', { timeout: 30_000 })
+    await expect(b.getByTestId('room-status')).toHaveText('1 peer', { timeout: 30_000 })
     await b.getByTestId('tile').click()
     await expect(b.getByTestId('peer-card')).toContainText(id, { timeout: 15_000 })
     await b.waitForTimeout(1500)
