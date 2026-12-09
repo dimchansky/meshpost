@@ -18,7 +18,7 @@ const voice = createVoice(room, {
 
 voice.onChange((snap) => {
   // snap: VoiceSnapshot
-  // { micStatus, micError, deviceId, autoplayBlocked, deafened, volume,
+  // { micStatus, micError, micStopReason, deviceId, autoplayBlocked, deafened, volume,
   //   selfSpeaking, remotePeers, speakingPeers, mutedPeers, peerVolumes }
   micBtn.textContent =
     snap.micStatus === 'live'
@@ -150,7 +150,7 @@ micSelect.addEventListener('change', async () => {
 
 Key details:
 
-- `listAudioInputs()` safely returns `[]` on non-DOM runtimes or if `enumerateDevices()` rejects, filters to `kind === 'audioinput'` entries with non-empty `deviceId`, deduplicates by `deviceId`, and trims labels (if you render a separate `"Default microphone"` option in your UI, you can filter synthetic `'default'` / `'communications'` aliases when real hardware devices are present, as in [examples/playground/voice.js](../examples/playground/voice.js)).
+- `listAudioInputs()` safely returns `[]` on non-DOM runtimes or if `enumerateDevices()` rejects, filters to `kind === 'audioinput'` entries with non-empty `deviceId`, deduplicates by `deviceId`, and trims labels (if you render a separate `"Default microphone"` option in your UI, you can filter the synthetic `'default'` alias (and `'communications'` on Windows), as [examples/playground/voice.js](../examples/playground/voice.js) does for `'default'`).
 - `fallbackToDefaultOnNotFound: true` applies **only** to initial mic acquisition (`startMic()` / `toggleMic()`). An explicit live `switchDevice(brokenId)` still reports `'not-found'` so your UI can inform the user.
 - Calling `voice.switchDevice(nextId)` while `micStatus === 'requesting'` abandons the pending `getUserMedia()` (its late track is stopped and never published) and starts requesting `nextId`. The superseded `startMic()` / `toggleMic()` / `switchDevice()` promise resolves with the final settled status, not necessarily `'off'`.
 - A failed live switch (for example `'not-found'`) keeps the current device live and sets `micError`. If the room refuses the swap (for example, the new track already ended), the current device also stays.
@@ -183,7 +183,7 @@ console.log(voice.isPeerMuted(peerId)) // true
 
 ## 6. Custom `MediaStream`s (video & screen sharing)
 
-For camera video, screen sharing, or custom Web Audio pipelines, use the room's low-level media API directly. Always pass a distinct `tag` (e.g. `'screen'` or `'camera'`) so `createVoice()` (which defaults to `streamTag: 'voice'`) does not attach your screen-share audio as a voice peer!
+For camera video, screen sharing, or custom Web Audio pipelines, use the room's low-level media API directly. Pass a distinct `tag` (e.g. `'screen'` or `'camera'`) so receivers can tell streams apart. `createVoice()` plays only streams tagged with its `streamTag` (`'voice'` by default), so never tag screen-share or camera audio `'voice'`.
 
 ```ts
 // Broadcast screen share to all connected and future peers (or pass { to: peerId, tag: 'screen' })
