@@ -328,7 +328,7 @@ type Timer = ReturnType<typeof setTimeout>
 /** Per-peer connection state owned by Room; admission policy lives in `room-admission.ts`. */
 interface Conn {
   link?: PeerLink
-  /** Attempt of the last accepted link (sent with `need`, baseline for incoming attempts). */
+  /** Attempt of the last committed link (sent with `need`, baseline for incoming attempts). */
   previous: number | null
   earlyIce?: { attempt: number; candidates: IceCandidatePayload[] }
   retry?: Timer
@@ -722,7 +722,7 @@ export function joinRoom(name: string, options: RoomOptions): Room {
     const conn = conns.get(id)
     if (!conn || conn.link !== link) return
     delete conn.link
-    if (link.accepted) conn.previous = link.attempt
+    if (link.attemptCommitted) conn.previous = link.attempt
     if (conn.earlyIce?.attempt === link.attempt) delete conn.earlyIce
     // Leave events exactly for a joined peer (onPeerJoin before onPeerLeave, room.peers in sync).
     if (joined.delete(id)) {

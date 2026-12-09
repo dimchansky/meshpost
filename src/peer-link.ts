@@ -156,7 +156,11 @@ export interface PeerLink {
   readonly ready: boolean
   /** This link's initial offer carried media (0-RTT). */
   readonly initialMedia: boolean
-  readonly accepted: boolean
+  /**
+   * The attempt got past setting its descriptions up (it reached createOffer/createAnswer): Room
+   * then makes it the baseline it sends as `previous` and checks incoming attempts against.
+   */
+  readonly attemptCommitted: boolean
   readonly userId: string | null
   readonly reclaimCommit: string | null
   start(remoteOffer?: string, earlyCandidates?: readonly IceCandidatePayload[]): Promise<void>
@@ -243,7 +247,7 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
   let ready = false
   /** The initial offer carried media (0-RTT). */
   let initialMedia = false
-  let accepted = false
+  let attemptCommitted = false
   let published = false
   let answerApplied = false
   let remoteDescApplied = false
@@ -251,7 +255,7 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
   let reclaimCommit: string | null = null
 
   const pendingCandidates: IceCandidatePayload[] = []
-  const early: [Uint8Array, Delivery][] = []
+  const earlyPackets: [Uint8Array, Delivery][] = []
   /** Validated control frames received before ready (replayed in order on ready). */
   const earlyRtc: Array<[RtcFrame, number]> = []
   let earlyBytes = 0
@@ -619,7 +623,7 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
     syncWaiters = []
     for (const resolve of waiters) resolve()
     pendingCandidates.length = 0
-    early.length = 0
+    earlyPackets.length = 0
     earlyRtc.length = 0
     handshake.close()
     return endedStreams
@@ -664,11 +668,11 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
       processRtcFrame(frame, chars)
     }
     earlyRtc.length = 0
-    for (const [bytes, mode] of early) {
+    for (const [bytes, mode] of earlyPackets) {
       if (closed) break
       onPacket(bytes, mode)
     }
-    early.length = 0
+    earlyPackets.length = 0
     requestSync()
   }
 
@@ -772,12 +776,12 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
         : new Uint8Array(data)
       if (ready) onPacket(bytes, delivery)
       else if (
-        early.length >= maxEarlyPackets ||
+        earlyPackets.length >= maxEarlyPackets ||
         earlyBytes + bytes.byteLength > maxEarlyPacketBytes
       ) {
         if (delivery === 'reliable') dropInternal({ shouldRetry: true })
       } else {
-        early.push([bytes, delivery])
+        earlyPackets.push([bytes, delivery])
         earlyBytes += bytes.byteLength
       }
     }
@@ -891,8 +895,8 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
     get initialMedia() {
       return initialMedia
     },
-    get accepted() {
-      return accepted
+    get attemptCommitted() {
+      return attemptCommitted
     },
     get userId() {
       return userId
@@ -918,7 +922,7 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
             applyCandidates(pendingCandidates.splice(0))
           }
         }
-        accepted = true
+        attemptCommitted = true
         const description =
           remoteOffer === undefined ? await pc.createOffer() : await pc.createAnswer()
         if (closed) return

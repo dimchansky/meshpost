@@ -354,7 +354,8 @@ export function createRemoteAudio(config: RemoteAudioConfig): RemoteAudio {
     }, speakingIntervalMs)
   }
 
-  function stopMeterIfEmpty(): void {
+  /** With no remote peer left: clear speaking/autoplay state and release the meter and AudioContext. */
+  function releaseIdleAudio(): void {
     if (remotePeers.size === 0) {
       speakingPeers.clear()
       autoplayBlocked = false
@@ -574,7 +575,7 @@ export function createRemoteAudio(config: RemoteAudioConfig): RemoteAudio {
         remotePeers.delete(peerId)
         speakingPeers.delete(peerId)
       }
-      stopMeterIfEmpty()
+      releaseIdleAudio()
       reconcileUnlockState()
       onChange()
     },
@@ -586,7 +587,7 @@ export function createRemoteAudio(config: RemoteAudioConfig): RemoteAudio {
         disconnectMeter(localMeter)
         localMeter = null
         localStreamRef = null
-        stopMeterIfEmpty()
+        releaseIdleAudio()
         return
       }
       if (stream !== localStreamRef || rebindAnalyser) {
@@ -711,7 +712,7 @@ export function createRemoteAudio(config: RemoteAudioConfig): RemoteAudio {
       peerVolumes.clear()
       mutedPeers.clear()
       autoplayBlocked = false
-      stopMeterIfEmpty()
+      releaseIdleAudio()
     }
   }
   return api
