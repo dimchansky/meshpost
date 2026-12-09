@@ -82,68 +82,78 @@ test('TURN broker: key check, relay servers, invite, reload, and no key borrowin
     await browser.newContext()
   ]
   try {
-    for (const ctx of [ctxA, ctxB]) await ctx.addInitScript(capturePeerConfigs)
-    const a = await ctxA.newPage()
-    await a.goto(app)
-    await a.getByTestId('join-room').fill('pg-turn-' + uid())
-    await a.getByTestId('join-advanced').locator('summary').click()
-    await a.getByTestId('join-turn-url').fill(broker.url)
-    await a.getByTestId('join-turn-key').fill('wrong-key')
-    await a.getByTestId('join-submit').click()
-    await expect(a.getByTestId('join-error')).toContainText('401')
-    await expect(a.getByTestId('room')).toHaveCount(0)
+    let a, b, link
+    await test.step('wrong key stays on the form, valid key joins', async () => {
+      for (const ctx of [ctxA, ctxB]) await ctx.addInitScript(capturePeerConfigs)
+      a = await ctxA.newPage()
+      await a.goto(app)
+      await a.getByTestId('join-room').fill('pg-turn-' + uid())
+      await a.getByTestId('join-advanced').locator('summary').click()
+      await a.getByTestId('join-turn-url').fill(broker.url)
+      await a.getByTestId('join-turn-key').fill('wrong-key')
+      await a.getByTestId('join-submit').click()
+      await expect(a.getByTestId('join-error')).toContainText('401')
+      await expect(a.getByTestId('room')).toHaveCount(0)
 
-    await a.getByTestId('join-turn-key').fill(validKey)
-    await a.getByTestId('join-remember-turn').check()
-    await a.getByTestId('join-submit').click()
-    await expect(a.getByTestId('room-turn-badge')).toBeVisible()
-    expect(await a.evaluate(() => JSON.parse(localStorage.getItem('meshpost-turn')))).toEqual({
-      url: broker.url,
-      key: validKey
+      await a.getByTestId('join-turn-key').fill(validKey)
+      await a.getByTestId('join-remember-turn').check()
+      await a.getByTestId('join-submit').click()
+      await expect(a.getByTestId('room-turn-badge')).toBeVisible()
+      expect(await a.evaluate(() => JSON.parse(localStorage.getItem('meshpost-turn')))).toEqual({
+        url: broker.url,
+        key: validKey
+      })
     })
-    const link = await inviteOf(a)
-    expect(link).toContain('#c=')
-    const payload = JSON.parse(Buffer.from(link.split('#c=')[1], 'base64url').toString())
-    expect(payload).toMatchObject({ tu: broker.url, tk: validKey }) // shared on purpose
-    await a.getByTestId('room-info-toggle').click()
-    await expect(a.getByTestId('room-invite-warning')).toContainText('TURN access key')
-    await a.keyboard.press('Escape')
-
-    const b = await ctxB.newPage()
-    await b.goto(link)
-    await expect(b.getByTestId('invite-servers')).toContainText('TURN 127.0.0.1')
-    await b.getByTestId('join-submit').click()
-    await expect(b.getByTestId('room-turn-badge')).toBeVisible()
-    await expectPeers(a, 1)
-    await expectPeers(b, 1)
-    expect(await usesMockTurn(b)).toBe(true)
-
-    // A reload rejoins and fetches fresh short-lived credentials.
-    const before = broker.auths.length
-    await a.reload()
-    await expect(a.getByTestId('room-turn-badge')).toBeVisible()
-    expect(broker.auths.length).toBeGreaterThan(before)
-    await expectPeers(a, 1)
-    await expect.poll(() => usesMockTurn(a)).toBe(true)
-
-    // An invite naming only a TURN URL must not borrow (or wipe) this device's saved key.
-    const c = await ctxC.newPage()
-    await c.goto(app)
-    const saved = { url: broker.url, key: 'personal-secret-do-not-leak' }
-    await c.evaluate((v) => localStorage.setItem('meshpost-turn', JSON.stringify(v)), saved)
-    const crafted = Buffer.from(JSON.stringify({ r: 'crafted-' + uid(), tu: broker.url })).toString(
-      'base64url'
-    )
-    await c.goto('about:blank')
-    await c.goto(app + '#c=' + crafted)
-    await c.getByTestId('invite-edit').click()
-    await c.getByTestId('join-advanced').locator('summary').click()
-    await expect(c.getByTestId('join-turn-key')).toHaveValue('')
-    await expect(c.getByTestId('join-remember-turn')).not.toBeChecked()
-    await c.getByTestId('join-submit').click()
-    await expect(c.getByTestId('join-error')).toContainText('401')
-    expect(broker.auths).not.toContain('Bearer personal-secret-do-not-leak')
-    expect(await c.evaluate(() => JSON.parse(localStorage.getItem('meshpost-turn')))).toEqual(saved)
+    await test.step('invite carries the broker URL and key', async () => {
+      link = await inviteOf(a)
+      expect(link).toContain('#c=')
+      const payload = JSON.parse(Buffer.from(link.split('#c=')[1], 'base64url').toString())
+      expect(payload).toMatchObject({ tu: broker.url, tk: validKey }) // shared on purpose
+      await a.getByTestId('room-info-toggle').click()
+      await expect(a.getByTestId('room-invite-warning')).toContainText('TURN access key')
+      await a.keyboard.press('Escape')
+    })
+    await test.step('invitee joins through the relay servers', async () => {
+      b = await ctxB.newPage()
+      await b.goto(link)
+      await expect(b.getByTestId('invite-servers')).toContainText('TURN 127.0.0.1')
+      await b.getByTestId('join-submit').click()
+      await expect(b.getByTestId('room-turn-badge')).toBeVisible()
+      await expectPeers(a, 1)
+      await expectPeers(b, 1)
+      expect(await usesMockTurn(b)).toBe(true)
+    })
+    await test.step('reload re-fetches credentials', async () => {
+      // A reload rejoins and fetches fresh short-lived credentials.
+      const before = broker.auths.length
+      await a.reload()
+      await expect(a.getByTestId('room-turn-badge')).toBeVisible()
+      expect(broker.auths.length).toBeGreaterThan(before)
+      await expectPeers(a, 1)
+      await expect.poll(() => usesMockTurn(a)).toBe(true)
+    })
+    await test.step('an invite never borrows a saved key', async () => {
+      // An invite naming only a TURN URL must not borrow (or wipe) this device's saved key.
+      const c = await ctxC.newPage()
+      await c.goto(app)
+      const saved = { url: broker.url, key: 'personal-secret-do-not-leak' }
+      await c.evaluate((v) => localStorage.setItem('meshpost-turn', JSON.stringify(v)), saved)
+      const crafted = Buffer.from(
+        JSON.stringify({ r: 'crafted-' + uid(), tu: broker.url })
+      ).toString('base64url')
+      await c.goto('about:blank')
+      await c.goto(app + '#c=' + crafted)
+      await c.getByTestId('invite-edit').click()
+      await c.getByTestId('join-advanced').locator('summary').click()
+      await expect(c.getByTestId('join-turn-key')).toHaveValue('')
+      await expect(c.getByTestId('join-remember-turn')).not.toBeChecked()
+      await c.getByTestId('join-submit').click()
+      await expect(c.getByTestId('join-error')).toContainText('401')
+      expect(broker.auths).not.toContain('Bearer personal-secret-do-not-leak')
+      expect(await c.evaluate(() => JSON.parse(localStorage.getItem('meshpost-turn')))).toEqual(
+        saved
+      )
+    })
   } finally {
     await Promise.all([ctxA.close(), ctxB.close(), ctxC.close()])
     await broker.close()

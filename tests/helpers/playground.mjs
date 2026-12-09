@@ -38,7 +38,13 @@ export async function inviteOf(page) {
   await page.getByTestId('room-info-toggle').click()
   await page.getByTestId('room-copy-invite').click()
   await expect(page.getByTestId('room-copy-invite')).toContainText('Copied!')
-  const link = await page.evaluate(() => navigator.clipboard.readText())
+  // page.evaluate has no timeout of its own: a clipboard read that never settles must fail fast.
+  const link = await Promise.race([
+    page.evaluate(() => navigator.clipboard.readText()),
+    new Promise((_, reject) =>
+      setTimeout(() => reject(new Error('clipboard read did not settle in 10 s')), 10_000)
+    )
+  ])
   await page.keyboard.press('Escape')
   return link
 }
