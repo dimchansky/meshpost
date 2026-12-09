@@ -38,6 +38,7 @@ import {
   type PingResponse,
   type PresencePayload
 } from './payloads'
+import { drawCodec, maxSnapshotBytes, pointCodec, type DrawOp, type Point } from './canvas/codec'
 import { pickSignaling } from './relay'
 import type { PublicTransport } from './session'
 
@@ -65,6 +66,10 @@ export interface MeshHandlers {
   onDirect(from: string, payload: ChatPayload): void
   onFile(from: string, bytes: Uint8Array): void
   onFileProgress(from: string, progress: BlobProgress): void
+  onDraw(from: string, op: DrawOp): void
+  onSnapshot(from: string, bytes: Uint8Array): void
+  onCursorChange(from: string, point: Point | undefined): void
+  onRipple(from: string, point: Point): void
   onManualOutgoing?(peerId: string, text: string): void
   onTransportChange?(event: PublicTransportEvent): void
 }
@@ -78,6 +83,12 @@ export interface MeshSession {
   readonly privateTopic: boolean
   readonly voice: Voice
   readonly presence: PeerState<PresencePayload>
+  readonly cursors: PeerState<Point>
+  readonly maxDrawPayloadBytes: number
+  /** Best-effort broadcast; never throws (a closed room just drops the op). */
+  sendDraw(op: DrawOp): void
+  sendSnapshot(bytes: Uint8Array, to: string): Promise<unknown>
+  sendRipple(point: Point): void
   peerUserId(peerId: string): string | null
   getStats(peerId: string): Promise<PeerStats | null>
   pingPeer(peerId: string, options?: { signal?: AbortSignal }): Promise<PingResponse>
@@ -133,6 +144,15 @@ export function connectMesh(config: MeshConfig, handlers: MeshHandlers): MeshSes
       codec: jsonCodec(isPresencePayload),
       initial: config.initialPresence
     })
+    // Canvas: world-coordinate wire format v2 (see canvas/codec.ts).
+    const cursors = createPeerState(room, 'cursor2', {
+      delivery: 'unreliable',
+      coalesce: true,
+      codec: pointCodec
+    })
+    const ripples = createCodecChannel(room, 'ripple2', pointCodec, { delivery: 'unreliable' })
+    const draw = createCodecChannel(room, 'draw2', drawCodec, { delivery: 'reliable' })
+    const snapshots = createBlobChannel(room, 'draw-snap2', { maxReceiveBytes: maxSnapshotBytes })
     const chat = createCodecChannel(room, 'chat', jsonCodec(isChatPayload), {
       delivery: 'reliable'
     })
@@ -152,6 +172,10 @@ export function connectMesh(config: MeshConfig, handlers: MeshHandlers): MeshSes
 
     // 4. Inbound subscriptions, all bound to the same AbortController.
     presence.onChange((peerId, next) => handlers.onPresenceChange(peerId, next), listen)
+    cursors.onChange((peerId, next) => handlers.onCursorChange(peerId, next), listen)
+    ripples.onMessage((from, point) => handlers.onRipple(from, point), listen)
+    draw.onMessage((from, op) => handlers.onDraw(from, op), listen)
+    snapshots.onBlob((from, bytes) => handlers.onSnapshot(from, bytes), listen)
     chat.onMessage((from, value) => handlers.onChat(from, value), listen)
     direct.onMessage((from, value) => handlers.onDirect(from, value), listen)
     files.onProgress((from, progress) => handlers.onFileProgress(from, progress), listen)
@@ -175,6 +199,11 @@ export function connectMesh(config: MeshConfig, handlers: MeshHandlers): MeshSes
       privateTopic: effectivePrivateTopic,
       voice,
       presence,
+      cursors,
+      maxDrawPayloadBytes: draw.maxPayloadBytes,
+      sendDraw: (op) => void trySend(() => draw.send(op)),
+      sendSnapshot: (bytes, to) => snapshots.send(bytes, { to }),
+      sendRipple: (point) => void trySend(() => ripples.send(point)),
       peerUserId: (peerId) => room.peerUserId(peerId),
       getStats: (peerId) => room.getStats(peerId),
       pingPeer: (peerId, options) => ping.call(peerId, { sentAt: Date.now() }, options),
@@ -194,5 +223,14 @@ export function connectMesh(config: MeshConfig, handlers: MeshHandlers): MeshSes
     abort.abort()
     room.leave()
     throw error
+  }
+}
+
+function trySend(fn: () => unknown): boolean {
+  try {
+    fn()
+    return true
+  } catch {
+    return false
   }
 }

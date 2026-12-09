@@ -42,9 +42,12 @@ export const statusTone = computed<'connected' | 'waiting' | 'offline'>(() => {
 
 /** Extra handlers other stores attach (chat, canvas, people) without the room store knowing them. */
 export type RoomHandlerHooks = Partial<MeshHandlers>
-const hooks: RoomHandlerHooks[] = []
-export function addRoomHooks(h: RoomHandlerHooks): void {
-  hooks.push(h)
+const hooks = new Set<RoomHandlerHooks>()
+/** Attach handlers until `signal` aborts (components detach on unmount). */
+export function addRoomHooks(h: RoomHandlerHooks, signal: AbortSignal): void {
+  if (signal.aborted) return
+  hooks.add(h)
+  signal.addEventListener('abort', () => hooks.delete(h), { once: true })
 }
 type Handler<K extends keyof MeshHandlers> = NonNullable<MeshHandlers[K]>
 function emit<K extends keyof MeshHandlers>(key: K, ...args: Parameters<Handler<K>>): void {
@@ -53,6 +56,16 @@ function emit<K extends keyof MeshHandlers>(key: K, ...args: Parameters<Handler<
     fn?.(...args)
   }
 }
+
+/**
+ * Room-scoped modules (canvas, chat, people) start here before the mesh connects, so no early
+ * message is missed; `signal` aborts when the room is left.
+ */
+const starters = new Set<(signal: AbortSignal) => void>()
+export function onRoomStart(start: (signal: AbortSignal) => void): void {
+  starters.add(start)
+}
+let roomAbort: AbortController | null = null
 
 function syncPeers(mesh: MeshSession): void {
   peers.value = [...mesh.peers]
@@ -67,6 +80,9 @@ export function joinRoomSession({ config, name }: JoinParams): MeshSession {
   transports.value = new Map()
   presenceByPeer.value = new Map()
   signalingState.value = 'connecting'
+  roomAbort?.abort()
+  roomAbort = new AbortController()
+  for (const start of starters) start(roomAbort.signal)
   const initialPresence: PresencePayload = { name, tool: 'brush', color: '#0b0b0f' }
   let mesh: MeshSession | null = null
   const handlers: MeshHandlers = {
@@ -92,6 +108,10 @@ export function joinRoomSession({ config, name }: JoinParams): MeshSession {
       presenceByPeer.value = map
       emit('onPresenceChange', peerId, next)
     },
+    onDraw: (from, op) => emit('onDraw', from, op),
+    onSnapshot: (from, bytes) => emit('onSnapshot', from, bytes),
+    onCursorChange: (from, point) => emit('onCursorChange', from, point),
+    onRipple: (from, point) => emit('onRipple', from, point),
     onChat: (from, payload) => emit('onChat', from, payload),
     onDirect: (from, payload) => emit('onDirect', from, payload),
     onFile: (from, bytes) => emit('onFile', from, bytes),
@@ -130,6 +150,8 @@ export function leaveRoomSession(): void {
   session.value = null
   clearSession()
   mesh?.leave()
+  roomAbort?.abort()
+  roomAbort = null
   peers.value = []
   activeConfig.value = null
   phase.value = 'setup'

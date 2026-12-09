@@ -65,23 +65,30 @@
   inset: 0;
   overflow: hidden;
 }
-.stage {
-  position: absolute;
-  inset: 0;
-  background:
-    radial-gradient(circle, var(--canvas-dot) 1px, transparent 1.5px) 0 0 / 24px 24px,
-    var(--canvas);
-}
-.room-chip {
+/* Top bar: chip on the left, tools centred; the chip shrinks (ellipsis) before it overlaps. */
+.topbar {
   position: absolute;
   top: 14px;
   left: 14px;
+  right: 14px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: start;
+  gap: 10px;
+  pointer-events: none;
+}
+.topbar > * {
+  pointer-events: auto;
+}
+.room-chip {
+  justify-self: start;
+  min-width: 0;
   display: flex;
   align-items: center;
   gap: 10px;
   padding: 8px 12px 8px 14px;
   border-radius: var(--radius-pill);
-  max-width: calc(100% - 28px);
+  max-width: 100%;
 }
 .room-chip-text {
   display: grid;
@@ -90,6 +97,12 @@
 }
 .room-chip-text strong {
   font-size: 14px;
+}
+.room-chip-text strong,
+.room-chip-text span {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .room-chip-text span {
   font-size: 12px;
