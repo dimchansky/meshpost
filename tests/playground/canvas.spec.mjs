@@ -326,14 +326,17 @@ test.describe('playground canvas', () => {
       await expect.poll(() => rgbaAt(b, 340, 300)).toEqual([255, 59, 48, 255])
       await a.getByTestId('color-more').click()
       await a.getByTestId('palette').getByRole('button', { name: 'Blue', exact: true }).click()
-      await expect(a.getByTestId('palette')).toHaveCount(0)
+      await expect(a.getByTestId('palette')).toBeHidden()
       await expect(a.getByTestId('color-more')).toBeFocused()
       await a.getByTestId('color-more').click()
       await a.getByTestId('color-custom').fill('#123456')
       await a.keyboard.press('Escape')
       await stroke(a, [300, 360], [380, 360])
       await expect.poll(() => rgbaAt(b, 340, 360)).toEqual([0x12, 0x34, 0x56, 255])
-      await expect(a.getByTestId('self-tool')).toHaveAttribute('style', /rgb\(18, 52, 86\)|#123456/)
+      await expect(a.getByTestId('self-tool')).toHaveAttribute(
+        'style',
+        /color: (rgb\(18, 52, 86\)|#123456)/
+      )
 
       // Brush ring follows the pointer; the other side sees a named cursor.
       const [mx, my] = await toScreen(a, 500, 500)
@@ -389,5 +392,81 @@ test.describe('playground canvas', () => {
       await ctxA.close()
       await ctxB.close()
     }
+  })
+
+  test('ripple stays at the pointer; dark theme darkens the paper and lightens Ink', async ({
+    browser
+  }) => {
+    // Wide screen: the palette hides the toolbar's colours only above 760px.
+    const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } })
+    const page = await ctx.newPage()
+    await join(
+      page,
+      'pg-dark-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+      'Dee'
+    )
+    // Palette: the six toolbar colours are not repeated on wide screens.
+    await page.getByTestId('color-more').click()
+    await expect(
+      page.getByTestId('palette').getByRole('button', { name: 'Red', exact: true })
+    ).toBeHidden()
+    await expect(
+      page.getByTestId('palette').getByRole('button', { name: 'Blue', exact: true })
+    ).toBeVisible()
+    await page.keyboard.press('Escape')
+
+    // The ripple ring is centred on the tap for its whole animation.
+    const [sx, sy] = await toScreen(page, 400, 300)
+    await page.evaluate(() => {
+      window.__centres = new Promise((resolve) => {
+        const out = []
+        new MutationObserver((records, obs) => {
+          for (const r of records) {
+            for (const n of r.addedNodes) {
+              if (!n.classList?.contains('ripple')) continue
+              obs.disconnect()
+              const t0 = performance.now()
+              const tick = () => {
+                const b = n.getBoundingClientRect()
+                out.push([b.x + b.width / 2, b.y + b.height / 2])
+                if (performance.now() - t0 < 300) requestAnimationFrame(tick)
+                else resolve(out)
+              }
+              tick()
+            }
+          }
+        }).observe(document.querySelector('.stage-overlay'), { childList: true })
+      })
+    })
+    await page.mouse.click(sx, sy)
+    for (const [cx, cy] of await page.evaluate(() => window.__centres)) {
+      expect(Math.abs(cx - sx)).toBeLessThan(2)
+      expect(Math.abs(cy - sy)).toBeLessThan(2)
+    }
+
+    // Light theme: black Ink on light paper.
+    await page.getByTestId('room-info-toggle').click()
+    await page.getByTestId('theme-light').click()
+    await page.keyboard.press('Escape')
+    await expect.poll(() => rgbaAt(page, 400, 300)).toEqual([11, 11, 15, 255])
+    const paper = () =>
+      page.getByTestId('stage').evaluate((el) => getComputedStyle(el).backgroundColor)
+    expect(await paper()).toBe('rgb(247, 247, 248)')
+
+    // Dark theme from the room details: dark paper, Ink shown light; stored colour unchanged.
+    await page.getByTestId('room-info-toggle').click()
+    await page.getByTestId('theme-dark').click()
+    await expect(page.getByTestId('theme-dark')).toHaveAttribute('aria-pressed', 'true')
+    await page.keyboard.press('Escape')
+    expect(await paper()).toBe('rgb(28, 28, 33)')
+    await expect.poll(() => rgbaAt(page, 400, 300)).toEqual([217, 217, 221, 255])
+    expect(await page.evaluate(() => localStorage.getItem('meshpost-theme'))).toBe('dark')
+
+    // Auto follows the system and forgets the saved choice.
+    await page.getByTestId('room-info-toggle').click()
+    await page.getByTestId('theme-auto').click()
+    await expect(page.getByTestId('theme-auto')).toHaveAttribute('aria-pressed', 'true')
+    expect(await page.evaluate(() => localStorage.getItem('meshpost-theme'))).toBeNull()
+    await ctx.close()
   })
 })

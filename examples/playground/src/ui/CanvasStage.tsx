@@ -1,5 +1,6 @@
 import type { ComponentChildren } from 'preact'
 // Mounts the imperative canvas stage for the current room and wires it to the mesh.
+import { effect } from '@preact/signals'
 import { useEffect, useRef } from 'preact/hooks'
 import { createStage, isTyping, type Stage } from '../canvas/stage'
 import { colorForKey } from '../lib/colors'
@@ -7,17 +8,22 @@ import { sanitizeName } from '../lib/format'
 import { color, tool, view, width } from '../state/canvas'
 import { bindStage, canvasEngine } from '../state/canvasRoom'
 import { activeConfig, presenceByPeer, session } from '../state/room'
+import { theme } from '../state/theme'
 import { CanvasToolbar } from './CanvasToolbar'
 import { ZoomPill } from './ZoomPill'
 
 /** Live stage for tests and the room screen (one room at a time). */
 export let activeStage: Stage | null = null
 
-/** A peer's colour; `on` picks the palette for what it is drawn on (canvas theme or dark glass). */
-export function peerColor(peerId: string, on: 'canvas' | 'glass' = 'canvas'): string {
+/**
+ * A peer's colour; `on` picks the palette for what it is drawn on: the paper (follows the
+ * theme), dark glass (light tones), or an avatar fill under white text (deep tones).
+ */
+export function peerColor(peerId: string, on: 'canvas' | 'glass' | 'avatar' = 'canvas'): string {
   const mesh = session.peek()
   const key = (mesh && (peerId === mesh.id ? mesh.userId : mesh.peerUserId(peerId))) || peerId
-  return colorForKey(key, on === 'glass' ? 'dark' : 'light')
+  if (on === 'avatar') return colorForKey(key, 'light')
+  return colorForKey(key, on === 'glass' || theme.peek() === 'dark' ? 'dark' : 'light')
 }
 
 export function peerLabel(peerId: string): string {
@@ -51,6 +57,7 @@ export function CanvasStage({ topLeft }: { topLeft: ComponentChildren }) {
     stageRef.current = stage
     activeStage = stage
     const unbind = bindStage(stage)
+    const unwatchTheme = effect(() => stage.setDarkPaper(theme.value === 'dark'))
     for (const [peerId, p] of session.peek()?.cursors.getAll() ?? []) stage.remoteCursor(peerId, p)
 
     const onKey = (e: KeyboardEvent) => {
@@ -77,6 +84,7 @@ export function CanvasStage({ topLeft }: { topLeft: ComponentChildren }) {
 
     return () => {
       window.removeEventListener('keydown', onKey)
+      unwatchTheme()
       unbind()
       stage.dispose()
       stageRef.current = null

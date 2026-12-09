@@ -50,20 +50,31 @@ export function setViewTransform(ctx: InkContext, view: View, dpr: number): void
  * Paint `stroke` from point index `from` (array-relative). When from > 0 the segment from the
  * previous point is included so incremental appends join seamlessly.
  */
-export function paintStroke(ctx: InkContext, s: Stroke, zoom: number, dpr: number, from = 0): void {
+/** Maps a stroke's stored colour to the colour shown (e.g. lighter ink on dark paper). */
+export type ShowColor = (hex: string) => string
+const asIs: ShowColor = (hex) => hex
+
+export function paintStroke(
+  ctx: InkContext,
+  s: Stroke,
+  zoom: number,
+  dpr: number,
+  from = 0,
+  show: ShowColor = asIs
+): void {
   const n = s.points.length / 2
   if (n === 0 || from >= n) return
   const w = effectiveWidth(s, zoom, dpr)
   ctx.globalCompositeOperation = s.mode === strokeMode.eraser ? 'destination-out' : 'source-over'
   if (n === 1) {
-    ctx.fillStyle = s.hex
+    ctx.fillStyle = show(s.hex)
     ctx.beginPath()
     ctx.arc(s.points[0]!, s.points[1]!, w / 2, 0, Math.PI * 2)
     ctx.fill()
     return
   }
   const begin = Math.max(0, from - 1)
-  ctx.strokeStyle = s.hex
+  ctx.strokeStyle = show(s.hex)
   ctx.lineWidth = w
   ctx.lineCap = 'round'
   ctx.lineJoin = 'round'
@@ -123,7 +134,8 @@ export function paintAll(
   view: View,
   dpr: number,
   clip: Bounds | null,
-  clearSize: { w: number; h: number }
+  clearSize: { w: number; h: number },
+  show: ShowColor = asIs
 ): number {
   ctx.save()
   ctx.setTransform(1, 0, 0, 1, 0, 0)
@@ -137,7 +149,7 @@ export function paintAll(
       const raw = cachedPointBounds(s)
       if (!raw || !intersects(padded(raw, effectiveWidth(s, view.zoom, dpr) / 2), clip)) continue
     }
-    paintStroke(ctx, s, view.zoom, dpr)
+    paintStroke(ctx, s, view.zoom, dpr, 0, show)
     painted++
   }
   ctx.restore()

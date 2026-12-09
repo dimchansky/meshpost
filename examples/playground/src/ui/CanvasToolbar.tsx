@@ -5,6 +5,8 @@ import { presetColors, type WidthIndex } from '../lib/canvas/codec'
 import { color, inkCounts, tool, width, type ToolKind } from '../state/canvas'
 import { Icon, type IconName } from './icons'
 import { openShortcuts } from './Shortcuts'
+import { inkOnPaper } from '../lib/colors'
+import { theme } from '../state/theme'
 
 const quickColors = presetColors.slice(0, 6)
 const widthLabels: Array<[WidthIndex, string, string]> = [
@@ -46,6 +48,10 @@ export function CanvasToolbar({ actions }: { actions: ToolbarActions }) {
   const paletteRef = useRef<HTMLDivElement>(null)
   const colorMoreRef = useRef<HTMLButtonElement>(null)
   const moreButtonRef = useRef<HTMLButtonElement>(null)
+  const customRef = useRef<HTMLInputElement>(null)
+  const initialColor = useRef(color.peek()).current // uncontrolled; synced when the palette opens
+  /** The system colour window is open: keep the palette (and its input) in place meanwhile. */
+  const picking = useRef(false)
   const counts = inkCounts.value
 
   useEffect(() => {
@@ -59,13 +65,18 @@ export function CanvasToolbar({ actions }: { actions: ToolbarActions }) {
         moreOpen.value = false
         confirmClear.value = false
       }
-      if (paletteOpen.value && !paletteRef.current?.contains(t)) paletteOpen.value = false
+      if (paletteOpen.value && !paletteRef.current?.contains(t)) {
+        // The first click back on the page after the colour window may only dismiss that
+        // window; ignore it once, then close as usual.
+        if (picking.current) picking.current = false
+        else paletteOpen.value = false
+      }
     }
     const esc = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return
       moreOpen.value = false
       if (paletteOpen.value && paletteRef.current?.contains(document.activeElement)) {
-        colorMoreRef.current?.focus() // focus was inside the palette, which unmounts
+        colorMoreRef.current?.focus() // focus was inside the palette, which hides
       }
       paletteOpen.value = false
       confirmClear.value = false
@@ -99,7 +110,7 @@ export function CanvasToolbar({ actions }: { actions: ToolbarActions }) {
             aria-label={name}
             title={name}
             class={'swatch' + (color.value === hex ? ' active' : '')}
-            style={{ '--swatch': hex }}
+            style={{ '--swatch': inkOnPaper(hex, theme.value === 'dark') }}
             data-testid={`color-${hex.slice(1)}`}
             onClick={() => pickColor(hex)}
           />
@@ -110,58 +121,77 @@ export function CanvasToolbar({ actions }: { actions: ToolbarActions }) {
             class={
               'swatch more' + (quickColors.some(([, h]) => h === color.value) ? '' : ' active')
             }
-            style={{ '--swatch': color.value }}
+            style={{ '--swatch': inkOnPaper(color.value, theme.value === 'dark') }}
             aria-label="More colours"
             aria-expanded={paletteOpen.value}
             title="More colours"
             ref={colorMoreRef}
             data-testid="color-more"
-            onClick={() => (paletteOpen.value = !paletteOpen.value)}
+            onClick={() => {
+              const open = !paletteOpen.value
+              // Uncontrolled input: sync it on open, never while the system picker is showing.
+              if (open && customRef.current) customRef.current.value = color.value
+              paletteOpen.value = open
+            }}
           />
-          {paletteOpen.value && (
-            <div class="popover glass palette" data-testid="palette">
-              {presetColors.map(([name, hex]) => (
+          {/* Always mounted (hidden when closed): unmounting or re-rendering the colour input
+              closes the browser's colour window mid-pick. */}
+          <div class="popover glass palette" data-testid="palette" hidden={!paletteOpen.value}>
+            {presetColors.map(([name, hex], i) => (
+              <button
+                key={hex}
+                type="button"
+                aria-label={name}
+                title={name}
+                class={
+                  'swatch' +
+                  (i < quickColors.length ? ' quick' : '') +
+                  (color.value === hex ? ' active' : '')
+                }
+                style={{ '--swatch': inkOnPaper(hex, theme.value === 'dark') }}
+                onClick={() => {
+                  pickColor(hex)
+                  paletteOpen.value = false
+                  colorMoreRef.current?.focus() // the picked swatch hides with the palette
+                }}
+              />
+            ))}
+            <div class="palette-widths" role="radiogroup" aria-label="Stroke width">
+              {widthLabels.map(([idx, short, long]) => (
                 <button
-                  key={hex}
+                  key={idx}
                   type="button"
-                  aria-label={name}
-                  title={name}
-                  class={'swatch' + (color.value === hex ? ' active' : '')}
-                  style={{ '--swatch': hex }}
-                  onClick={() => {
-                    pickColor(hex)
-                    paletteOpen.value = false
-                    colorMoreRef.current?.focus() // the picked swatch unmounts with the palette
-                  }}
-                />
+                  role="radio"
+                  aria-checked={width.value === idx}
+                  aria-label={long}
+                  class={'tb-btn width' + (width.value === idx ? ' active' : '')}
+                  data-testid={`palette-width-${short.toLowerCase()}`}
+                  onClick={() => (width.value = idx)}
+                >
+                  <span class={'width-dot w' + idx} aria-hidden="true" />
+                </button>
               ))}
-              <div class="palette-widths" role="radiogroup" aria-label="Stroke width">
-                {widthLabels.map(([idx, short, long]) => (
-                  <button
-                    key={idx}
-                    type="button"
-                    role="radio"
-                    aria-checked={width.value === idx}
-                    aria-label={long}
-                    class={'tb-btn width' + (width.value === idx ? ' active' : '')}
-                    data-testid={`palette-width-${short.toLowerCase()}`}
-                    onClick={() => (width.value = idx)}
-                  >
-                    <span class={'width-dot w' + idx} aria-hidden="true" />
-                  </button>
-                ))}
-              </div>
-              <label class="custom-color">
-                <span>Custom</span>
-                <input
-                  type="color"
-                  value={color.value}
-                  data-testid="color-custom"
-                  onInput={(e) => pickColor(e.currentTarget.value)}
-                />
-              </label>
             </div>
-          )}
+            <label class="custom-color">
+              <span>Custom</span>
+              <input
+                type="color"
+                ref={customRef}
+                defaultValue={initialColor}
+                data-testid="color-custom"
+                onClick={() => (picking.current = true)}
+                onInput={(e) => pickColor(e.currentTarget.value)}
+                onChange={(e) => {
+                  picking.current = false
+                  pickColor(e.currentTarget.value)
+                }}
+                onBlur={() => {
+                  // A native colour window blurs the page too: that is not the end of picking.
+                  if (document.hasFocus()) picking.current = false
+                }}
+              />
+            </label>
+          </div>
         </div>
       </div>
       <span class="tb-sep" aria-hidden="true" />

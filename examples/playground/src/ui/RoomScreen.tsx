@@ -20,7 +20,7 @@ import { Icon } from './icons'
 import { ManualPanel } from './ManualPanel'
 import { People } from './People'
 import { ShortcutsDialog } from './Shortcuts'
-import { ThemeToggle } from './ThemeToggle'
+import { ThemeSwitch } from './ThemeToggle'
 
 const securityDetail: Record<string, string> = {
   'Open room': 'No password: anyone who knows the room name can join and read along.',
@@ -126,7 +126,7 @@ function RoomInfo() {
         )}
         <dt>Appearance</dt>
         <dd>
-          <ThemeToggle class="chip-btn inline" />
+          <ThemeSwitch />
         </dd>
         <dt>Session</dt>
         <dd>
@@ -214,7 +214,7 @@ function RoomChip() {
         <button
           type="button"
           ref={toggleRef}
-          class="chip-btn"
+          class="round-btn"
           data-testid="room-info-toggle"
           aria-expanded={open.value}
           aria-haspopup="dialog"

@@ -67,6 +67,8 @@ const usesMockTurn = (page) =>
 test('TURN broker: key check, relay servers, invite, reload, and no key borrowing', async ({
   browser
 }) => {
+  // Two rounds of peer connections with an unreachable TURN server: slow on CI runners.
+  test.setTimeout(180_000)
   const broker = await startBroker()
   const perms = { permissions: ['clipboard-read', 'clipboard-write'] }
   const [ctxA, ctxB, ctxC] = [

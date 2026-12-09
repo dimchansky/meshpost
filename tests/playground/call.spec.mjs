@@ -156,6 +156,13 @@ test('playground call: mic states, device menu, KeyM, sound, per-peer volume/mut
     await expect(a.getByTestId('tile-self')).toContainText('Alice')
     await a.getByTestId('tile-self').click()
     await a.getByTestId('rename-input').fill('Alice Cooper')
+    // Save and Cancel are text pills whose labels fit (not squeezed into round icon buttons).
+    for (const id of ['rename-save', 'rename-cancel']) {
+      const fits = await a
+        .getByTestId(id)
+        .evaluate((el) => el.scrollWidth <= el.clientWidth && el.clientWidth > el.clientHeight)
+      expect(fits, id).toBe(true)
+    }
     await a.getByTestId('rename-save').click()
     await expect(a.getByTestId('tile-self')).toContainText('Alice Cooper')
     await expect(b.getByTestId('tile')).toContainText('Alice Cooper')

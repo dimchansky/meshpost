@@ -25,6 +25,7 @@ import {
 } from '../lib/canvas/view'
 import { brushWidths, eraserWidths } from '../lib/canvas/codec'
 import type { ToolKind } from '../state/canvas'
+import { inkOnPaper } from '../lib/colors'
 
 const gridStep = 24
 const cursorMinIntervalMs = 20
@@ -53,6 +54,9 @@ interface Gesture {
 }
 
 export function createStage(root: HTMLElement, hooks: StageHooks) {
+  /** Dark paper shows hard-to-see ink lighter; strokes keep their stored colour. */
+  let darkPaper = false
+  const show = (hex: string) => inkOnPaper(hex, darkPaper)
   const canvas = document.createElement('canvas')
   canvas.className = 'ink'
   canvas.setAttribute('aria-hidden', 'true')
@@ -103,14 +107,22 @@ export function createStage(root: HTMLElement, hooks: StageHooks) {
     if (fullRepaint) {
       fullRepaint = false
       appends.length = 0
-      paintAll(ctx, hooks.engine.strokes(), view, dpr, visibleBounds(view, cssW, cssH), {
-        w: canvas.width,
-        h: canvas.height
-      })
+      paintAll(
+        ctx,
+        hooks.engine.strokes(),
+        view,
+        dpr,
+        visibleBounds(view, cssW, cssH),
+        {
+          w: canvas.width,
+          h: canvas.height
+        },
+        show
+      )
     } else if (appends.length) {
       ctx.save()
       setViewTransform(ctx, view, dpr)
-      for (const { plan } of appends) paintStroke(ctx, plan.stroke, view.zoom, dpr, plan.from)
+      for (const { plan } of appends) paintStroke(ctx, plan.stroke, view.zoom, dpr, plan.from, show)
       ctx.restore()
       appends.length = 0
     }
@@ -194,7 +206,7 @@ export function createStage(root: HTMLElement, hooks: StageHooks) {
     ring.classList.toggle('eraser', t.kind === 'eraser')
     ring.style.width = ring.style.height = `${d}px`
     ring.style.transform = `translate(${sx - d / 2}px, ${sy - d / 2}px)`
-    ring.style.setProperty('--ring-color', t.kind === 'eraser' ? 'var(--ink-3)' : t.hex)
+    ring.style.setProperty('--ring-color', t.kind === 'eraser' ? 'var(--ink-3)' : show(t.hex))
   }
 
   function ripple(wx: number, wy: number, colorValue: string): void {
@@ -204,7 +216,8 @@ export function createStage(root: HTMLElement, hooks: StageHooks) {
     const el = document.createElement('span')
     el.className = 'ripple'
     el.style.setProperty('--ripple-color', colorValue)
-    el.style.transform = `translate(${sx}px, ${sy}px)`
+    // The `translate` property, not `transform`: the animation's `scale` would scale the offset too.
+    el.style.translate = `${sx}px ${sy}px`
     overlay.append(el)
     activeRipples++
     const timer = setTimeout(() => {
@@ -312,7 +325,7 @@ export function createStage(root: HTMLElement, hooks: StageHooks) {
     }
     gesture = { kind: 'draw', pointerId, lastX: sx, lastY: sy }
     root.classList.add('is-drawing')
-    ripple(wx, wy, t.kind === 'eraser' ? 'var(--ink-3)' : t.hex)
+    ripple(wx, wy, t.kind === 'eraser' ? 'var(--ink-3)' : show(t.hex))
     hooks.sendRipple({ x: wx, y: wy })
     queueCursor(wx, wy, true)
     return true
@@ -518,7 +531,17 @@ export function createStage(root: HTMLElement, hooks: StageHooks) {
       }
     },
 
-    /** PNG of all ink on white, scaled to fit; null when the canvas is empty. */
+    /** Paper colour follows the app theme; repaint with the matching ink colours. */
+    setDarkPaper(dark: boolean): void {
+      if (dark === darkPaper) return
+      darkPaper = dark
+      for (const [id, c] of cursors) c.el.style.setProperty('--peer-color', hooks.peerColor(id))
+      ring.hidden = true // recoloured on the next pointer move
+      fullRepaint = true
+      schedule()
+    },
+
+    /** PNG of all ink on white (stored colours), scaled to fit; null when the canvas is empty. */
     async exportPng(): Promise<Blob | null> {
       const strokes = hooks.engine.strokes()
       const b = inkBounds(strokes)

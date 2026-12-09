@@ -18,6 +18,8 @@ import {
   rename
 } from '../state/people'
 import { color as myColor, tool as myTool } from '../state/canvas'
+import { inkOnPaper } from '../lib/colors'
+import { theme } from '../state/theme'
 import { peers, presenceByPeer, session } from '../state/room'
 import { setPeerMuted, setPeerVolume, voiceSnapshot } from '../state/voice'
 import { peerColor } from './CanvasStage'
@@ -48,7 +50,11 @@ const audioText: Record<AudioState, string> = {
 
 function Avatar({ peerId, name }: { peerId: string; name: string }) {
   return (
-    <span class="tile-avatar" style={{ background: peerColor(peerId) }} aria-hidden="true">
+    <span
+      class="tile-avatar"
+      style={{ background: peerColor(peerId, 'avatar') }}
+      aria-hidden="true"
+    >
       {initials(name)}
     </span>
   )
@@ -106,6 +112,7 @@ function SelfTile() {
           <button
             type="button"
             class="chip-btn"
+            data-testid="rename-cancel"
             onClick={() => {
               editing.value = false
               focusTile('[data-testid="tile-self"]')
@@ -136,11 +143,18 @@ function SelfTile() {
         </span>
         {myTool.value !== 'hand' && (
           <span
-            class={'tile-tool' + (myTool.value === 'eraser' ? ' eraser' : '')}
-            style={myTool.value === 'eraser' ? undefined : { background: myColor.value }}
+            class="tile-tool"
+            style={
+              myTool.value === 'eraser'
+                ? undefined
+                : { color: inkOnPaper(myColor.value, theme.value === 'dark') }
+            }
+            title={myTool.value === 'eraser' ? 'Drawing with the eraser' : 'Your pen colour'}
             data-testid="self-tool"
             aria-hidden="true"
-          />
+          >
+            <Icon name={myTool.value === 'eraser' ? 'eraser' : 'pen'} size={13} />
+          </span>
         )}
         <span class="tile-name">{name}</span>
         {session.value?.userId && (

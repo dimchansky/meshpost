@@ -90,7 +90,7 @@ export function ShortcutsDialog() {
           <h2 id="shortcuts-title">Keyboard shortcuts</h2>
           <button
             type="button"
-            class="chip-btn"
+            class="round-btn"
             aria-label="Close"
             data-testid="shortcuts-close"
             onClick={() => (shortcutsOpen.value = false)}

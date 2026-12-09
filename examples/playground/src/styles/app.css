@@ -343,7 +343,7 @@
   min-width: 0;
   max-width: 100%;
 }
-.chip-btn {
+.round-btn {
   flex: none;
   width: 34px;
   height: 34px;
@@ -354,8 +354,8 @@
   background: var(--glass-fill);
   color: var(--on-glass);
 }
-.chip-btn:hover,
-.chip-btn[aria-expanded='true'] {
+.round-btn:hover,
+.round-btn[aria-expanded='true'] {
   background: var(--glass-fill-hover);
 }
 .room-info {
@@ -417,9 +417,32 @@
 .room-facts code {
   font: 11px var(--mono);
 }
-.chip-btn.inline {
-  width: 30px;
-  height: 30px;
+.segmented {
+  display: inline-flex;
+  padding: 2px;
+  gap: 2px;
+  border-radius: var(--radius-pill);
+  background: var(--glass-fill);
+}
+.segmented button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--on-glass-2);
+  font-size: 12px;
+  font-weight: 600;
+}
+.segmented button:hover {
+  color: var(--on-glass);
+}
+.segmented button.active {
+  background: var(--glass-fill-hover);
+  color: var(--on-glass);
 }
 
 /* Offline mode: text-code exchange */

@@ -28,6 +28,8 @@ textarea {
 }
 button {
   cursor: pointer;
+  /* no UA padding: it silently off-centres icons in small round buttons */
+  padding: 0;
 }
 :focus-visible {
   outline: none;

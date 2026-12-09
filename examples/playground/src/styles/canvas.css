@@ -7,7 +7,7 @@
   user-select: none;
   -webkit-user-select: none;
   cursor: crosshair;
-  /* the paper stays light in both themes: ink colours are absolute */
+  /* the paper follows the theme; dark paper shows Ink/Graphite lighter (inkOnPaper) */
   background-color: var(--paper);
   background-image: radial-gradient(circle, var(--paper-dot) 1px, transparent 1.5px);
   background-size: var(--grid-size, 24px) var(--grid-size, 24px);
@@ -84,6 +84,9 @@
   max-width: 160px;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+:root[data-theme='dark'] .remote-cursor-label {
+  color: #0b0b0f; /* peer colours are light tones on dark paper */
 }
 .remote-cursor.offscreen {
   opacity: 0.55;
@@ -236,6 +239,16 @@
 }
 .palette {
   animation-name: pop-centered;
+}
+/* The first six colours are already on the toolbar; the palette repeats them only on phones,
+   where the toolbar hides them. */
+.palette .swatch.quick {
+  display: none;
+}
+@media (max-width: 760px) {
+  .palette .swatch.quick {
+    display: block;
+  }
 }
 .custom-color {
   grid-column: 1 / -1;
