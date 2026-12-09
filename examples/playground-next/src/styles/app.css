@@ -1,0 +1,134 @@
+/* Join screen */
+.join {
+  min-height: 100%;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background:
+    radial-gradient(circle, var(--canvas-dot) 1px, transparent 1.5px) 0 0 / 24px 24px,
+    var(--canvas);
+}
+.join-card {
+  width: min(420px, 100%);
+  display: grid;
+  gap: 14px;
+  padding: 28px;
+  border-radius: 24px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  box-shadow: var(--shadow);
+}
+.join-title {
+  margin: 0;
+  font-size: 28px;
+  letter-spacing: -0.02em;
+}
+.join-lead {
+  margin: 0 0 4px;
+  color: var(--ink-2);
+}
+.field {
+  display: grid;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-2);
+}
+.field input,
+.field select {
+  font-size: 16px;
+  font-weight: 400;
+  color: var(--ink);
+  padding: 11px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+}
+.join-error {
+  margin: 0;
+  color: var(--red);
+  font-size: 14px;
+}
+.btn-primary {
+  height: 48px;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: var(--blue);
+  color: #fff;
+  font-weight: 600;
+  font-size: 16px;
+}
+
+/* Room */
+.room {
+  position: fixed;
+  inset: 0;
+  overflow: hidden;
+}
+.stage {
+  position: absolute;
+  inset: 0;
+  background:
+    radial-gradient(circle, var(--canvas-dot) 1px, transparent 1.5px) 0 0 / 24px 24px,
+    var(--canvas);
+}
+.room-chip {
+  position: absolute;
+  top: 14px;
+  left: 14px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px 8px 14px;
+  border-radius: var(--radius-pill);
+  max-width: calc(100% - 28px);
+}
+.room-chip-text {
+  display: grid;
+  line-height: 1.15;
+  min-width: 0;
+}
+.room-chip-text strong {
+  font-size: 14px;
+}
+.room-chip-text span {
+  font-size: 12px;
+  color: var(--on-glass-2);
+}
+.dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--on-glass-2);
+}
+.dot.connected {
+  background: var(--green);
+}
+.dot.offline {
+  background: var(--red);
+}
+.badge {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 3px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--glass-fill);
+  white-space: nowrap;
+}
+.badge.degraded {
+  color: var(--amber);
+}
+.leave-btn {
+  position: absolute;
+  bottom: 18px;
+  left: 50%;
+  transform: translateX(-50%);
+  height: 48px;
+  padding: 0 22px;
+  border: 0;
+  border-radius: var(--radius-pill);
+  background: var(--red);
+  color: #fff;
+  font-weight: 600;
+}

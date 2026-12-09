@@ -431,7 +431,8 @@ test('playground auto-rejoins active room on reload until explicit Leave room', 
     await expect(a.locator('#roomTitle')).toHaveText('rejoin-room')
 
     // Explicit Leave room clears sessionStorage; reload then offers a fresh random room.
-    await a.locator('#leave').click()
+    // B may already be reconnected, so Leave can ask for confirmation.
+    await leavePlayground(a)
     await expect(a.locator('#setupCard')).toBeVisible()
     await a.reload()
     await expect(a.locator('#setupCard')).toBeVisible()
