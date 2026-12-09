@@ -1,8 +1,8 @@
 // Media semantics of a real Room (and createVoice on top of it) over the spec-faithful fake
 // WebRTC hub: what a receiving application observes (onPeerStream / onPeerStreamEnd order, tags,
 // remote stream identity, which sending track a remote track carries) and what voice does with
-// it. These are the unit-level counterparts of the browser suites (tests/room.spec.mjs,
-// tests/security-e2e.spec.mjs): remote tracks are the receiver's own objects and
+// it. These are the unit-level counterparts of the browser suites (tests/lib/room.spec.mjs,
+// tests/lib/security.spec.mjs): remote tracks are the receiver's own objects and
 // `remoteTrack._source` names the sending track they carry, like decoding audio in a browser.
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'

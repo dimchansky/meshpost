@@ -1,7 +1,7 @@
 // Protocol helpers (channel / codec channel / RPC / PeerState / blob / ListenOptions) exercised over
 // REAL password-protected Rooms (dist/room.js joinRoom) on the spec-faithful fake WebRTC hub, plus
 // hardening checks for fetchTurnCredentials, the identity store, BIP-340 and package exports.
-// Node counterparts of the browser checks in tests/room.spec.mjs (chat, ListenOptions, blob, RPC,
+// Node counterparts of the browser checks in tests/lib/room.spec.mjs (chat, ListenOptions, blob, RPC,
 // PeerState, TURN, identity store, BIP-340, subpath exports).
 import { describe, it } from 'node:test'
 import assert from 'node:assert/strict'

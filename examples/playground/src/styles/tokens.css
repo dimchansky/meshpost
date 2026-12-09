@@ -1,0 +1,63 @@
+/* In-Call Screen world: near-black frosted glass chrome over a light canvas.
+   Call green = live mic and speaking, red = leave / mic off / unread, blue = selection. */
+:root {
+  /* native controls (checkboxes, selects, scrollbars) follow the app's theme, not the OS */
+  color-scheme: light;
+  --font: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', system-ui, sans-serif;
+  --mono: ui-monospace, 'SF Mono', Menlo, monospace;
+
+  --canvas: #f7f7f8;
+  --paper: #f7f7f8;
+  --paper-dot: rgb(11 11 15 / 0.14);
+  --paper-ink: #0b0b0f;
+  --canvas-dot: rgb(11 11 15 / 0.14);
+  --ink: #0b0b0f;
+  --ink-2: #4a4a52;
+  --ink-3: #8a8a93;
+
+  --glass: rgb(20 20 24 / 0.74);
+  --glass-strong: rgb(20 20 24 / 0.9);
+  /* opaque: for menus that open over text, where even 10% show-through stays legible */
+  --glass-solid: rgb(30 30 35);
+  --glass-edge: rgb(255 255 255 / 0.1);
+  --glass-fill: rgb(255 255 255 / 0.1);
+  --glass-fill-hover: rgb(255 255 255 / 0.18);
+  --on-glass: #fff;
+  --on-glass-2: rgb(255 255 255 / 0.66);
+
+  --green: #34c759;
+  --red: #ff3b30;
+  --blue: #0a84ff;
+  --amber: #ff9f0a;
+
+  --radius-pill: 999px;
+  --radius-tile: 16px;
+  --radius-panel: 18px;
+  --shadow: 0 10px 30px rgb(0 0 0 / 0.22);
+  --blur: saturate(160%) blur(18px);
+
+  --surface: #fff;
+  --surface-2: #f0f0f3;
+  --line: rgb(11 11 15 / 0.1);
+  --focus: 0 0 0 3px rgb(10 132 255 / 0.45);
+  --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  /* dark paper: hard-to-see ink is shown lighter (lib/colors inkOnPaper) */
+  --paper: #1c1c21;
+  --paper-dot: rgb(255 255 255 / 0.12);
+  --paper-ink: #f0f0f4;
+  --canvas: #1c1c21;
+  --canvas-dot: rgb(255 255 255 / 0.12);
+  --ink: #f5f5f7;
+  --ink-2: #b9b9c2;
+  --ink-3: #85858f;
+  --glass: rgb(44 44 50 / 0.72);
+  --glass-strong: rgb(44 44 50 / 0.92);
+  --glass-solid: rgb(48 48 54);
+  --surface: #2a2a30;
+  --surface-2: #232328;
+  --line: rgb(255 255 255 / 0.1);
+}

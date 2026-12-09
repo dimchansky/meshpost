@@ -27,6 +27,16 @@ describe('release & specification hygiene', () => {
     assert.equal(lock.packages?.['']?.version, pkg.version)
   })
 
+  it('keeps the published library free of runtime dependencies', () => {
+    // Playground and test tooling live in devDependencies only; the npm package ships zero deps.
+    const pkg = JSON.parse(read('package.json'))
+    for (const field of ['dependencies', 'peerDependencies', 'optionalDependencies']) {
+      assert.equal(pkg[field], undefined, `package.json must not declare ${field}`)
+    }
+    const lock = JSON.parse(read('package-lock.json'))
+    assert.equal(lock.packages?.['']?.dependencies, undefined)
+  })
+
   it('keeps docs/behavior.md auth frame size aligned with the implementation', () => {
     const limit = String(maxAuthFrameBytes)
     const behavior = read('docs/behavior.md')

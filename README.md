@@ -92,7 +92,7 @@ When `password` is set via `joinRoom(name, { password })`, Meshpost derives per-
 
 - [examples/minimal-chat.html](https://github.com/dimchansky/meshpost/blob/main/examples/minimal-chat.html) — zero-build single-file P2P chat using `<script type="importmap">`
 - [examples/headless-bot.mjs](https://github.com/dimchansky/meshpost/blob/main/examples/headless-bot.mjs) — Headless Node.js 22+ peer with pinned `werift@0.29.3`, Verified ID, chat echo, and RPC `ping`
-- [examples/playground/](https://github.com/dimchansky/meshpost/blob/main/examples/playground/README.md) — full interactive playground (start with [mesh.js](https://github.com/dimchansky/meshpost/blob/main/examples/playground/mesh.js))
+- [examples/playground/](https://github.com/dimchansky/meshpost/blob/main/examples/playground/README.md) — full interactive playground (start with [src/lib/mesh.ts](https://github.com/dimchansky/meshpost/blob/main/examples/playground/src/lib/mesh.ts))
 - [examples/ws-worker/](https://github.com/dimchansky/meshpost/blob/main/examples/ws-worker/README.md) — ready-to-deploy Cloudflare Worker + Durable Object (WebSocket Hibernation) signaling relay
 - [examples/turn-worker/](https://github.com/dimchansky/meshpost/blob/main/examples/turn-worker/README.md) — ready-to-deploy Cloudflare Worker short-lived TURN credential broker
 

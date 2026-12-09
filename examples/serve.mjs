@@ -8,6 +8,12 @@ import { readFile } from 'node:fs/promises'
 const file = new URL('../dist/playground.html', import.meta.url)
 const minimalChatFile = new URL('./minimal-chat.html', import.meta.url)
 const distDir = new URL('../dist/', import.meta.url)
+// Blank same-origin host page for library e2e tests (no app, no media elements, nothing clickable).
+// The body fills the viewport so a user-activation click on `body` (autoplay) has a target.
+const harnessHtml =
+  '<!doctype html>\n<html lang="en">\n<head>\n<meta charset="utf-8">\n' +
+  '<title>meshpost test harness</title>\n' +
+  '<style>html,body{margin:0;height:100%}</style>\n</head>\n<body></body>\n</html>\n'
 const distModulePattern = /^\/dist\/([a-z0-9-]+\.js)$/
 const roomName = /^[a-zA-Z0-9_-]{1,64}$/
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
@@ -134,6 +140,15 @@ const server = createServer(async (req, res) => {
     } catch {
       res.writeHead(500).end('Run npm run demo first.')
     }
+    return
+  }
+
+  if (url.pathname === '/harness.html' && (req.method === 'GET' || req.method === 'HEAD')) {
+    res.writeHead(200, {
+      'Content-Type': 'text/html; charset=utf-8',
+      'Cache-Control': 'no-store'
+    })
+    res.end(req.method === 'HEAD' ? undefined : harnessHtml)
     return
   }
 

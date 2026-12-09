@@ -1,46 +1,39 @@
-import { build, transform } from 'esbuild'
-import { readFile, writeFile } from 'node:fs/promises'
+// Build the Vite + Preact playground into one self-contained HTML file: dist/playground.html.
+// Vite writes only to examples/playground/.out; this script verifies the result and copies it,
+// so the library's tsc output in dist/ is never touched by Vite.
+import { copyFile, mkdir, readFile, stat } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
+import { build } from 'vite'
 
-const root = new URL('./playground/', import.meta.url)
-const [html, rawCss, bundle] = await Promise.all([
-  readFile(new URL('index.html', root), 'utf8'),
-  readFile(new URL('style.css', root), 'utf8'),
-  build({
-    entryPoints: [fileURLToPath(new URL('app.js', root))],
-    bundle: true,
-    format: 'iife',
-    target: 'es2022',
-    write: false,
-    minify: true
-  })
-])
-const css = (await transform(rawCss, { loader: 'css', minify: true })).code.replace(
-  /<\/style/gi,
-  '<\\/style'
-)
-const script = bundle.outputFiles[0].text.replace(/<\/script/gi, '<\\/script')
+const appRoot = fileURLToPath(new URL('./playground/', import.meta.url))
+const outFile = new URL('./playground/.out/index.html', import.meta.url)
+const target = new URL('../dist/playground.html', import.meta.url)
 
-function replaceOnce(source, pattern, replacer, label) {
-  let matched = false
-  const next = source.replace(pattern, (...args) => {
-    matched = true
-    return typeof replacer === 'function' ? replacer(...args) : replacer
-  })
-  if (!matched) throw new Error(`Missing placeholder in index.html: ${label}`)
-  return next
+const startedAt = Date.now()
+await build({ root: appRoot, configFile: appRoot + 'vite.config.ts', logLevel: 'warn' })
+
+const info = await stat(outFile).catch(() => null)
+if (!info || info.mtimeMs < startedAt - 1000) {
+  throw new Error('Vite did not produce a fresh .out/index.html')
 }
-
-let page = html
-page = replaceOnce(
-  page,
-  /<link\b[^>]*href="\.\/style\.css"[^>]*>/,
-  () => '<style>' + css + '</style>',
-  'style.css link'
+const html = await readFile(outFile, 'utf8')
+// The page must be fully self-contained: file://, GitHub Pages and serve.mjs serve one file only.
+const external = [...html.matchAll(/\b(?:src|href)\s*=\s*["']([^"']*)["']/gi)]
+  .map((m) => m[1])
+  .filter((url) => url && !url.startsWith('data:') && !url.startsWith('#'))
+// ...and the inlined CSS must not pull anything in either.
+for (const [, css] of html.matchAll(/<style[^>]*>([\s\S]*?)<\/style>/gi)) {
+  for (const m of css.matchAll(/@import\b|url\(\s*(?!["']?data:)([^)]*)\)/gi)) external.push(m[0])
+}
+if (external.length > 0) {
+  throw new Error('Playground build references external resources: ' + external.join(', '))
+}
+await mkdir(new URL('.', target), { recursive: true })
+await copyFile(outFile, target)
+console.log(
+  'Built (open it directly or via npm run demo:tabs): ' +
+    fileURLToPath(target) +
+    ' (' +
+    Math.round(html.length / 1024) +
+    ' KiB)'
 )
-page = replaceOnce(page, /<script\b[^>]*src="\.\/app\.js"[^>]*>\s*<\/script>/, '', 'app.js script')
-page = replaceOnce(page, '</body>', () => '<script>' + script + '</script></body>', '</body> tag')
-
-const output = new URL('../dist/playground.html', import.meta.url)
-await writeFile(output, page)
-console.log('Open this file in a browser: ' + fileURLToPath(output))

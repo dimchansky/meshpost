@@ -6,8 +6,8 @@ import { createHash, randomUUID } from 'node:crypto'
 import { createServer } from 'node:http'
 import { createServer as createTcpServer } from 'node:net'
 
-export { startMqttBroker } from '../../mqtt-broker.mjs'
-export { startNostrRelay } from '../../nostr-relay.mjs'
+export { startMqttBroker } from '../../helpers/mqtt-broker.mjs'
+export { startNostrRelay } from '../../helpers/nostr-relay.mjs'
 
 const wsGuid = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
 const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/

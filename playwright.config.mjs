@@ -13,6 +13,10 @@ export default defineConfig({
   retries: process.env.CI ? 1 : 0,
   use: {
     browserName: 'chromium',
+    // A step that can never succeed fails fast and names itself, instead of hanging until the
+    // test timeout with only a teardown error to show for it.
+    actionTimeout: 15_000,
+    navigationTimeout: 30_000,
     launchOptions: process.env.MESHPOST_CHROME_CHANNEL
       ? { channel: process.env.MESHPOST_CHROME_CHANNEL }
       : {}
