@@ -20,10 +20,16 @@ export function buildProtectedReclaimStorageKey(scopeId: string): string {
   return `meshpost/2/reclaim/p:${scopeId}`
 }
 
+/** @internal A reload's pending reclaim: the old peer id and its secret. */
+export interface ReclaimCandidate {
+  readonly id: string
+  readonly secret: string
+}
+
 /** @internal */
 export interface SessionReclaim {
   readonly localCommitPromise: Promise<string | null>
-  getPendingReclaim(): Promise<{ readonly id: string; readonly secret: string } | null>
+  getPendingReclaim(): Promise<ReclaimCandidate | null>
   isSuperseded(id: string): boolean
   markSuperseded(id: string): void
   attachWindowListeners(): void

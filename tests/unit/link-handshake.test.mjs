@@ -9,6 +9,15 @@ import { createIdentity } from '../../dist/identity.js'
 const A = '11111111-0000-4000-8000-000000000001'
 const B = '22222222-0000-4000-8000-000000000002'
 // Same shape as extractUniqueDtlsFingerprint() output: '<algo> <HEX>'.
+const sdpWith = (fp) => `v=0\r\na=fingerprint:${fp}\r\n`
+/** The handshake pinned `fps`: renegotiation with them passes, with anything else fails. */
+const assertPinned = (hs, fps) => {
+  assert.equal(hs.checkRenegotiation('local-sdp', sdpWith(fps.localFp)), null)
+  assert.equal(hs.checkRenegotiation('remote-sdp', sdpWith(fps.remoteFp)), null)
+  assert.notEqual(hs.checkRenegotiation('local-sdp', 'v=0\r\n'), null)
+}
+/** Nothing was pinned: renegotiation is not guarded at all. */
+const assertNotPinned = (hs) => assert.equal(hs.checkRenegotiation('local-sdp', 'v=0\r\n'), null)
 const FP_A = 'sha-256 AA:' + '01:'.repeat(30) + '01'
 const FP_B = 'sha-256 BB:' + '02:'.repeat(30) + '02'
 
@@ -46,7 +55,7 @@ function makeSide(self, peerId, opts = {}) {
     peerAuthKeyPromise: opts.key,
     identity: opts.identity,
     localReclaimCommitPromise: Promise.resolve(opts.rc ?? null),
-    getPendingReclaim: () => opts.pendingReclaim ?? null,
+    getPendingReclaim: async () => opts.pendingReclaim ?? null,
     getLocalStreamTags: () => opts.tags,
     readFingerprints: () => (side.fps ? { ...side.fps } : null),
     send(frame) {
@@ -93,7 +102,7 @@ describe('LinkHandshake: happy paths', () => {
       ])
     }
     assert.equal(b.completed[0].reclaimCommit, 'A'.repeat(43))
-    assert.deepEqual(a.hs.pinned, a.fps)
+    assertPinned(a.hs, a.fps)
   })
 
   it('open room: only hello, no pinning without identity', async () => {
@@ -105,7 +114,7 @@ describe('LinkHandshake: happy paths', () => {
     assert.deepEqual(prefixes(a), ['meshpost/1/hello:'])
     assert.equal(a.completed.length + b.completed.length, 2)
     assert.deepEqual(b.tags, [['s1', 'voice']])
-    assert.equal(a.hs.pinned, null)
+    assertNotPinned(a.hs)
   })
 
   it('verifies identity proofs bound to the DTLS fingerprints', async () => {
@@ -394,7 +403,6 @@ describe('LinkHandshake: adversarial', () => {
     b.hs.channelsOpened()
     await settle()
     assert.equal(a.completed.length, 1)
-    const sdpWith = (fp) => `v=0\r\na=fingerprint:${fp}\r\n`
     const other = 'sha-256 CC:' + '03:'.repeat(30) + '03'
     // Unchanged binding passes on every step.
     assert.equal(a.hs.checkRenegotiation('local-sdp', sdpWith(FP_A)), null)
@@ -432,7 +440,7 @@ describe('LinkHandshake: adversarial', () => {
     a.hs.channelsOpened()
     b.hs.channelsOpened()
     await settle()
-    assert.equal(a.hs.pinned, null)
+    assertNotPinned(a.hs)
     assert.equal(a.hs.checkRenegotiation('local-sdp', 'v=0\r\n'), null)
     assert.equal(a.hs.checkRenegotiation('remote-sdp', 'v=0\r\n'), null)
     assert.equal(a.hs.checkRenegotiation('applied'), null)

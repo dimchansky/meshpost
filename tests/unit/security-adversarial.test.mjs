@@ -1639,7 +1639,7 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
           identity: undefined,
           peerAuthKeyPromise: keyPromise,
           localReclaimCommitPromise: Promise.resolve(null),
-          getPendingReclaim: () => null
+          getPendingReclaim: async () => null
         },
         peerId,
         attempt: 1,

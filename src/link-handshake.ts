@@ -17,7 +17,7 @@ import {
   type PeerIdentity
 } from './identity.js'
 import { maxAuthFrameBytes, maxHelloBytes } from './limits.js'
-import { computeReclaimCommit } from './room-reclaim.js'
+import { computeReclaimCommit, type ReclaimCandidate } from './room-reclaim.js'
 import { isUuid } from './signaling.js'
 import { parseIncomingStreamTags } from './stream-tags.js'
 
@@ -75,10 +75,7 @@ export interface LinkHandshakeConfig {
   readonly peerAuthKeyPromise: Promise<CryptoKey> | undefined
   readonly identity: PeerIdentity | undefined
   readonly localReclaimCommitPromise: Promise<string | null>
-  readonly getPendingReclaim: () =>
-    | Promise<{ readonly id: string; readonly secret: string } | null>
-    | { readonly id: string; readonly secret: string }
-    | null
+  readonly getPendingReclaim: () => Promise<ReclaimCandidate | null>
   /** Tags of streams already published to this peer (hello `st`). */
   readonly getLocalStreamTags: () => Record<string, string> | undefined
   /** Current DTLS fingerprints from the local/remote descriptions, or null if not unique. */
@@ -101,10 +98,6 @@ export interface LinkHandshakeConfig {
 export interface LinkHandshake {
   /** Password rooms: the peer proved the room secret. Always true in open rooms. */
   readonly authenticated: boolean
-  /** DTLS fingerprints pinned by the handshake (null until something needed them). */
-  readonly pinned: Fingerprints | null
-  /** Pin the current fingerprints, or check them against the pins. Null on mismatch. */
-  verifyFingerprints(): Fingerprints | null
   /**
    * Guard for every in-band renegotiation step after the handshake: does the DTLS binding still
    * match the pins? Returns the `auth-failed` message to fail the link with, or null if it holds
@@ -143,7 +136,7 @@ type RemotePhase =
 
 interface ParsedHello {
   readonly rc: string | null
-  readonly reclaimCandidate: { readonly id: string; readonly secret: string } | null
+  readonly reclaimCandidate: ReclaimCandidate | null
   readonly initialStreamTags: Array<[string, string]> | null
   readonly idProof: { readonly pub: unknown; readonly sig: unknown } | null
 }
@@ -533,10 +526,6 @@ export function createLinkHandshake(config: LinkHandshakeConfig): LinkHandshake 
     get authenticated() {
       return remote === 'verified' || remote === 'hello-verifying' || remote === 'hello-verified'
     },
-    get pinned() {
-      return pinned
-    },
-    verifyFingerprints,
     checkRenegotiation(step, sdp) {
       if (pinned === null) return null
       if (step === 'applied') {

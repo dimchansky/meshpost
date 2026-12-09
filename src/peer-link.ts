@@ -11,6 +11,7 @@ import type {
   SendResult
 } from './room.js'
 import { parsePeerStats } from './room-stats.js'
+import type { ReclaimCandidate } from './room-reclaim.js'
 import { reportAsyncError } from './listeners.js'
 import {
   initialOfferMediaChars,
@@ -118,10 +119,7 @@ export interface PeerLinkEnvironment {
   readonly identity: PeerIdentity | undefined
   readonly peerAuthKeyPromise: Promise<CryptoKey> | undefined
   readonly localReclaimCommitPromise: Promise<string | null>
-  readonly getPendingReclaim: () =>
-    | Promise<{ readonly id: string; readonly secret: string } | null>
-    | { readonly id: string; readonly secret: string }
-    | null
+  readonly getPendingReclaim: () => Promise<ReclaimCandidate | null>
 }
 
 /** @internal What the link reports back to `Room`. */
