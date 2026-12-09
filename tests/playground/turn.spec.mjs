@@ -7,7 +7,8 @@ import { expect, test } from '@playwright/test'
 import { app, expectPeers, inviteOf, uid } from '../helpers/playground.mjs'
 
 const validKey = 'secret-turn-key-42'
-const turnUrl = 'turn:mock.turn.example:443?transport=tcp'
+// Loopback on a closed port: fails at once, with no DNS lookup to stall teardown on CI.
+const turnUrl = 'turn:127.0.0.1:9?transport=tcp'
 
 function startBroker() {
   const auths = []
@@ -39,7 +40,11 @@ function startBroker() {
       resolve({
         url: `http://127.0.0.1:${server.address().port}`,
         auths,
-        close: () => new Promise((r) => server.close(r))
+        close: () =>
+          new Promise((r) => {
+            server.close(r)
+            server.closeAllConnections()
+          })
       })
     )
   )
