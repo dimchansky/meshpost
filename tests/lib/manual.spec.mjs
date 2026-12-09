@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test'
-import { manualSignaling, withLoopbackFallback } from '../dist/index.js'
+import { manualSignaling, withLoopbackFallback } from '../../dist/index.js'
 
 test('withLoopbackFallback appends low-priority loopback candidates for .local hosts only', () => {
   const host = 'a=candidate:host 1 udp 100 peer.local 54123 typ host'

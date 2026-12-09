@@ -1156,7 +1156,7 @@ const browser = await chromium.launch(
 )
 try {
   const page = await browser.newPage()
-  await page.goto('http://127.0.0.1:${port}/')
+  await page.goto('http://127.0.0.1:${port}/harness.html')
   const result = await page.evaluate(async ({ roomName, secret, wsUrl }) => {
     const { joinRoom } = await import('/dist/room.js')
     const { wsSignaling } = await import('/dist/ws.js')

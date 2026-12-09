@@ -51,7 +51,7 @@ test('real coturn TURN relay E2E: relay-only ICE, post-auth data & audio RTP, ra
 
   const ctx = await browser.newContext()
   const [pA, pB, pAtk] = await Promise.all([ctx.newPage(), ctx.newPage(), ctx.newPage()])
-  const baseUrl = `http://127.0.0.1:${process.env.MESHPOST_TEST_PORT ?? '4174'}/`
+  const baseUrl = `http://127.0.0.1:${process.env.MESHPOST_TEST_PORT ?? '4174'}/harness.html`
 
   try {
     await Promise.all([pA.goto(baseUrl), pB.goto(baseUrl), pAtk.goto(baseUrl)])

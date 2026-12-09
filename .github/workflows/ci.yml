@@ -32,7 +32,7 @@ jobs:
       - run: npm test
 
   test-firefox:
-    name: Test (Firefox security & manual)
+    name: Test (Firefox security, manual & playground fail-closed)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -49,10 +49,10 @@ jobs:
           sudo apt-get update && sudo apt-get install -y --no-install-recommends pulseaudio pulseaudio-utils
           pulseaudio --start --exit-idle-time=-1
           pactl load-module module-null-sink sink_name=meshpost_null || true
-      - run: npx playwright test tests/security-e2e.spec.mjs tests/manual.spec.mjs --browser=firefox
+      - run: npx playwright test tests/lib/security.spec.mjs tests/lib/manual.spec.mjs tests/playground/fail-closed.spec.mjs --browser=firefox
 
   test-webkit:
-    name: Test (WebKit security & manual)
+    name: Test (WebKit security, manual & playground fail-closed)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -64,7 +64,7 @@ jobs:
       - run: npm ci
       - run: npm run demo
       - run: npx playwright install --with-deps webkit
-      - run: npx playwright test tests/security-e2e.spec.mjs tests/manual.spec.mjs --browser=webkit
+      - run: npx playwright test tests/lib/security.spec.mjs tests/lib/manual.spec.mjs tests/playground/fail-closed.spec.mjs --browser=webkit
 
   test-turn-coturn:
     name: Test (Real coturn TURN E2E)

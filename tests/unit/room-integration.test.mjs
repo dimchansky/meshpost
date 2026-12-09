@@ -1,5 +1,5 @@
 // Room-level integration properties over the spec-faithful fake WebRTC hub and memory buses.
-// Each block mirrors a browser e2e scenario (tests/room.spec.mjs, tests/security-e2e.spec.mjs) so a
+// Each block mirrors a browser e2e scenario (tests/lib/room.spec.mjs, tests/lib/security.spec.mjs) so a
 // regression shows up here first: F5 session reclaim, MITM splice, transport resilience, the
 // Room.send contract, media replace/failure, getStats and onError reporting.
 import { describe, it } from 'node:test'
