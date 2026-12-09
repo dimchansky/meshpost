@@ -526,6 +526,35 @@ function createMemorySignaling() {
   }
 }
 
+// Test 4b: SCTP max-message-size. werift advertises (and enforces) the RFC 8841 default, smaller
+// than libwebrtc's 256 KiB. PeerLink sizes in-band rtc: frames and packets by
+// pc.sctp.maxMessageSize, so werift must expose it once the data channel is open.
+{
+  const pc1 = new RTCPeerConnection({ iceServers: [] })
+  const pc2 = new RTCPeerConnection({ iceServers: [] })
+  try {
+    pc1.onicecandidate = (e) => e.candidate && pc2.addIceCandidate(e.candidate)
+    pc2.onicecandidate = (e) => e.candidate && pc1.addIceCandidate(e.candidate)
+    const dc1 = pc1.createDataChannel('mms', { negotiated: true, id: 1 })
+    const dc2 = pc2.createDataChannel('mms', { negotiated: true, id: 1 })
+    await pc1.setLocalDescription(await pc1.createOffer())
+    await pc2.setRemoteDescription(pc1.localDescription)
+    await pc2.setLocalDescription(await pc2.createAnswer())
+    await pc1.setRemoteDescription(pc2.localDescription)
+    await waitFor(() => dc1.readyState === 'open' && dc2.readyState === 'open')
+    const advertised = Number((pc1.localDescription.sdp.match(/a=max-message-size:(\\d+)/) || [])[1])
+    const max = pc1.sctp?.maxMessageSize
+    console.log('werift SCTP max-message-size: advertised ' + advertised + ', pc.sctp.maxMessageSize ' + max)
+    assert.ok(Number.isSafeInteger(max) && max > 0, 'werift exposes pc.sctp.maxMessageSize')
+    assert.ok(max >= 16 * 1024, 'meshpost 16 KiB data packets fit')
+    assert.throws(() => dc1.send('a'.repeat(max + 1)), 'werift rejects frames above its limit')
+    console.log('PASS 4b: werift exposes and enforces SCTP maxMessageSize (' + max + ' bytes)')
+  } finally {
+    await pc1.close()
+    await pc2.close()
+  }
+}
+
 // Test 5: Strict RFC 8122 DTLS certificate fingerprint verification probe (PASS / FAIL / INCONCLUSIVE)
 // - Two separate positive controls (answer=active AND answer=passive) verify actual DTLS roles & message flow.
 // - Four negative cases check BOTH DTLS roles & BOTH directions (tampered offer & tampered answer).
