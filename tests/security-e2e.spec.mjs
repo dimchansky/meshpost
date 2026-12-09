@@ -1976,10 +1976,17 @@ test('real browser WebRTC: replaceStreamTrack() updates pre-ready open-room send
         partialErrorName = err?.name ?? String(err)
       }
 
-      // Synchronously after the promise settles (I4): the failing link is closed and no open
-      // sender carries anything other than the new snapshot track.
-      const failingPcClosedOnSettle =
-        failingPc.connectionState === 'closed' || failingPc.signalingState === 'closed'
+      // Synchronously after the promise settles (I4): the failing link sends nothing (its senders
+      // were stopped at once; the link then resets its reliable channel and closes shortly
+      // after) and no open sender carries anything other than the new snapshot track.
+      const failingPcStoppedOnSettle =
+        failingPc.signalingState === 'closed' ||
+        failingPc.getSenders().every((s) => s.track === null)
+      await waitFor(
+        () => failingPc.connectionState === 'closed' || failingPc.signalingState === 'closed',
+        2_000,
+        'failing link closed'
+      )
       const healthySenderTrackOnSettle = healthySender.track?.id ?? null
       const openSenderTracksOnSettle = senderTracker.pcs
         .filter((pc) => pc.connectionState !== 'closed' && pc.signalingState !== 'closed')
@@ -2022,7 +2029,7 @@ test('real browser WebRTC: replaceStreamTrack() updates pre-ready open-room send
         partialResolved,
         mediaErrorEmitted,
         droppedPeerId,
-        failingPcClosedOnSettle,
+        failingPcStoppedOnSettle,
         healthySenderTrackOnSettle,
         openSenderTracksOnSettle,
         openSenderTracksAfterRetry,
@@ -2077,7 +2084,7 @@ test('real browser WebRTC: replaceStreamTrack() updates pre-ready open-room send
   expect(result.case3.partialResolved).toBe(true)
   expect(result.case3.mediaErrorEmitted).toBe(true)
   expect(result.case3.droppedPeerId).not.toBe(null)
-  expect(result.case3.failingPcClosedOnSettle).toBe(true)
+  expect(result.case3.failingPcStoppedOnSettle).toBe(true)
   expect(result.case3.healthySenderTrackOnSettle).toBe(result.case3.newTrackId)
   expect(result.case3.openSenderTracksOnSettle.length).toBeGreaterThan(0)
   for (const id of result.case3.openSenderTracksOnSettle) expect(id).toBe(result.case3.newTrackId)
@@ -2895,8 +2902,16 @@ test('real browser WebRTC: concurrent/stale replaceStreamTrack() never publishes
       }
 
       const sender1TrackOnSettle = labelOf(sender1.track?.id ?? null)
-      const latePcClosedOnSettle =
-        latePcOnSender.connectionState === 'closed' || latePcOnSender.signalingState === 'closed'
+      // The failed link sends nothing at once and closes shortly after (reliable channel reset).
+      const latePcStoppedOnSettle =
+        latePcOnSender.signalingState === 'closed' ||
+        latePcOnSender.getSenders().every((s) => s.track === null)
+      await waitFor(
+        () =>
+          latePcOnSender.connectionState === 'closed' || latePcOnSender.signalingState === 'closed',
+        2_000,
+        'failed late link closed'
+      )
       const openSendersOnSettle = sTracker.pcs
         .filter((pc) => pc.connectionState !== 'closed' && pc.signalingState !== 'closed')
         .flatMap((pc) => pc.getSenders().map((s) => labelOf(s.track?.id ?? null)))
@@ -2933,7 +2948,7 @@ test('real browser WebRTC: concurrent/stale replaceStreamTrack() never publishes
         mediaErrorEmitted,
         droppedPeers,
         latePeerId: latePeer.id,
-        latePcClosedOnSettle,
+        latePcStoppedOnSettle,
         localStreamTracks: stream.getTracks().map((t) => labelOf(t.id)),
         sender1TrackOnSettle,
         openSendersOnSettle,
@@ -2978,7 +2993,7 @@ test('real browser WebRTC: concurrent/stale replaceStreamTrack() never publishes
   expect(result.failRes.rollbackAttempted).toBe(false)
   expect(result.failRes.mediaErrorEmitted).toBe(true)
   expect(result.failRes.droppedPeers).toEqual([result.failRes.latePeerId])
-  expect(result.failRes.latePcClosedOnSettle).toBe(true)
+  expect(result.failRes.latePcStoppedOnSettle).toBe(true)
   expect(result.failRes.localStreamTracks).toEqual(['A'])
   expect(result.failRes.sender1TrackOnSettle).toBe('D')
   expect(result.failRes.openSendersOnSettle).toEqual(['D'])
