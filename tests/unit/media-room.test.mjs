@@ -794,6 +794,27 @@ describe('Room media: stream tags', () => {
 // =============================================================================================
 
 describe('createVoice over a real Room', () => {
+  it("startMic() past the per-peer track limit reports Room's reason and releases the mic", async () => {
+    await withVoiceEnv(async (env) => {
+      const mesh = await createMesh('voice-track-cap', 2)
+      const [A] = mesh.peers
+      const made = []
+      env.setGetUserMedia(micDevices(made))
+      for (let i = 0; i < 16; i++) A.room.addStream(makeStream([makeTrack('audio')]))
+      const voice = createVoice(A.room, voiceOpts)
+      try {
+        const result = await voice.startMic()
+        assert.notEqual(result, 'live')
+        assert.equal(voice.micError?.code, 'unknown')
+        assert.match(voice.micError?.message ?? '', /Too many tracks published to one peer/)
+        assert.equal(made[0]?.readyState, 'ended', 'the acquired mic is released')
+      } finally {
+        voice.close()
+        mesh.close()
+      }
+    })
+  })
+
   it('createVoice() created inside onPeerJoin hydrates already-announced 0-RTT tagged streams exactly once (and ignores screen)', async () => {
     await withVoiceEnv(async (env) => {
       const hub = createFakeWebRtcHub()

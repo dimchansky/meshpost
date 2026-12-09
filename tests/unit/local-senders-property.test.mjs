@@ -54,8 +54,11 @@ async function runSeed(initialSeed, runs) {
           fail('result ' + r)
           return
         }
-        const { resync } = ls.offerSent()
-        if (!resync) return
+        // One offer/answer round trip (PeerLink): ends ride on the offer, the retag gate opens
+        // when its answer is applied.
+        const offered = ls.offerSent()
+        const answered = ls.answerApplied()
+        if (!offered.resync && !answered.resync) return
       }
       fail('no settle')
     }

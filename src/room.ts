@@ -1,6 +1,7 @@
 import { attachRoomCrypto, createRoomCrypto, toBase64Url } from './crypto.js'
 import { isValidPeerIdentity, type PeerIdentity } from './identity.js'
 import { createListeners, reportAsyncError } from './listeners.js'
+import { maxTracksPerPeer } from './limits.js'
 import {
   createPeerLink,
   maxTrickleCandidates,
@@ -330,6 +331,29 @@ interface Publication {
   readonly targets: Set<string>
 }
 
+/**
+ * Every peer may see at most `maxTracksPerPeer` published tracks (what the peer accepts; a
+ * publication has at least one track, so this also keeps it within `maxStreamsPerPeer`). A
+ * publication visible to a peer is broadcast or targeted at it; one that is both counts once.
+ */
+function publicationLimitExceeded(publications: Iterable<Publication>): string | null {
+  let broadcastTracks = 0
+  const targeted = new Map<string, number>()
+  for (const p of publications) {
+    const tracks = p.media.tracks.length
+    if (p.broadcast) {
+      broadcastTracks += tracks
+      continue
+    }
+    for (const peer of p.targets) targeted.set(peer, (targeted.get(peer) ?? 0) + tracks)
+  }
+  let tracks = broadcastTracks
+  for (const count of targeted.values()) tracks = Math.max(tracks, broadcastTracks + count)
+  return tracks > maxTracksPerPeer
+    ? `Too many tracks published to one peer (max ${maxTracksPerPeer})`
+    : null
+}
+
 function isMediaStreamLike(value: unknown): value is MediaStream {
   return (
     typeof value === 'object' &&
@@ -472,6 +496,8 @@ export function joinRoom(name: string, options: RoomOptions): Room {
     }
     return desired
   }
+
+  const publicationLimitError = () => publicationLimitExceeded(publications.values())
 
   const publishedTrackOwner = (track: MediaStreamTrack): MediaStream | undefined => {
     for (const [stream, publication] of publications) {
@@ -834,6 +860,7 @@ export function joinRoom(name: string, options: RoomOptions): Room {
       const { to, tag } = parseStreamTarget(toOrOptions, true)
       if (to === self) return
       let publication = publications.get(stream)
+      const isNew = publication === undefined
       if (publication) {
         if (tag !== undefined && tag !== publication.media.tag) {
           throw new Error(
@@ -856,8 +883,18 @@ export function joinRoom(name: string, options: RoomOptions): Room {
         }
         publications.set(stream, publication)
       }
+      const wasBroadcast = publication.broadcast
+      const addedTarget = to !== undefined && !publication.targets.has(to)
       if (to === undefined) publication.broadcast = true
       else publication.targets.add(to)
+      const overLimit = publicationLimitError()
+      if (overLimit) {
+        // Undo: the call has no effect.
+        if (isNew) publications.delete(stream)
+        publication.broadcast = wasBroadcast
+        if (addedTarget) publication.targets.delete(to)
+        throw new RangeError(overLimit)
+      }
       void syncLinks()
     },
     removeStream(stream, toOrOptions) {

@@ -122,6 +122,12 @@ async function runRandomSchedule(seed, { faults, password } = {}) {
       const op = rand()
       if (op < 0.3 || model.size === 0) {
         const stream = makeStream(rand() < 0.5 ? ['audio'] : ['audio', 'video'])
+        const tracksNow = [...model.values()].reduce((n, t) => n + t.length, 0)
+        if (tracksNow + stream.tracks.length > 16) {
+          // Past the per-peer track limit: refused, and nothing changes.
+          assert.throws(() => publisher.addStream(stream, { tag: `tag-${step}` }), RangeError)
+          continue
+        }
         publisher.addStream(stream, { tag: `tag-${step}` })
         model.set(stream, [...stream.tracks])
       } else if (op < 0.5) {

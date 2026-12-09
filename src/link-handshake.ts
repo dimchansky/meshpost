@@ -16,7 +16,7 @@ import {
   verifyIdentityProof,
   type PeerIdentity
 } from './identity.js'
-import { maxAuthFrameBytes } from './limits.js'
+import { maxAuthFrameBytes, maxHelloBytes } from './limits.js'
 import { computeReclaimCommit } from './room-reclaim.js'
 import { isUuid } from './signaling.js'
 import { parseIncomingStreamTags } from './stream-tags.js'
@@ -24,7 +24,6 @@ import { parseIncomingStreamTags } from './stream-tags.js'
 const authInitPrefix = 'meshpost/2/auth-init:'
 const authProofPrefix = 'meshpost/2/auth-proof:'
 const helloPrefix = 'meshpost/1/hello:'
-const maxHelloBytes = 4096
 
 /** @internal */
 export interface Fingerprints {

@@ -65,6 +65,10 @@ function buildAudioConstraints(
 }
 
 function classifyMicError(err: unknown): MicError {
+  // Room refused to publish (per-peer stream/track limits): surface its reason as is.
+  if (err instanceof RangeError) {
+    return Object.freeze({ code: 'unknown', message: err.message })
+  }
   const name =
     err && typeof err === 'object' && 'name' in err ? String((err as { name: unknown }).name) : ''
   if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {

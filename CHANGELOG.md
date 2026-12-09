@@ -17,6 +17,10 @@ All notable security and API changes to `@dimchansky/meshpost` are documented he
 
 ### Fixed
 
+- **Media control never fails silently:** a peer used to drop an in-band control frame it could not accept (too large, a full queue, more than 32 stream tags, malformed) without a word, so the sender waited `15 s`, reported a misleading "offer was not answered" and reconnected — forever, if the cause persisted. A malformed or excess control frame now drops the link at once with `'media-error'` naming the reason, the sender checks the same limits before sending (and fails a failed answer send at once), descriptions may carry up to `256 KiB` (or the peer's SCTP limit) and `64` audio/video m-sections, and a dropped link stops its RTP senders and resets its reliable channel so the peer learns promptly.
+- **Ghost remote streams after removing many streams:** each removed stream was announced in its own `stream-end` frame and frames beyond the receiver's queue were dropped, so streams stayed on the receiver until the link ended and used up its remote-stream cap. Ended streams now ride on the offer (`ended`), settled when its answer is applied and re-announced after a glare rollback.
+- **Unexpected errors in media control:** an exception outside the guarded steps of the per-link media queue rejected the queue and silently stopped all later media changes on that link. It now fails the link's media (`'media-error'`, retried) and is reported.
+
 - **Mute during the permission prompt:** `voice.setMuted(true)` while `micStatus` was `'requesting'` was dropped, so the microphone went live once permission was granted. The mute intent is now always recorded and applied to the new track before it is published.
 - **`room-full` only for a full room:** it was also reported when just the pending-connection quota was full (no slot problem), and the peer could be admitted right after. Waiting peers are now reported when established peers actually reach `maxPeers` (at most once while they stay in the roster).
 - **Headless Node.js relays:** Node's built-in `WebSocket` never fires `close` after a failed handshake, so refused or hung MQTT/Nostr/WS relays were never reported offline or retried. A socket error is now handled as the close.
@@ -24,6 +28,8 @@ All notable security and API changes to `@dimchansky/meshpost` are documented he
 - **Join before leave:** `onPeerLeave` / `onPeerStreamEnd` fire only for peers whose `onPeerJoin` fired. A link that completes its handshake after `maxPeers` is reached is closed silently (no leave notice), reported as `'room-full'`, and parked in overflow; overflow promotion is capped by the number of free ready slots (previously it fired a spurious `onPeerLeave` and reconnected on every roster update).
 
 ### Added
+
+- `room.addStream()` throws `RangeError` when more than `16` published tracks would be visible to one peer (the receiver's limit); `createVoice()` reports it as `micError` with code `'unknown'` and Room's message.
 
 - `generateRoomSecret(): string` exported from `@dimchansky/meshpost` and `@dimchansky/meshpost/room` (generates a 128-bit / 22-char base64url random room secret).
 - Comprehensive [SECURITY.md](./SECURITY.md) threat model, preconditions, residual risks, and browser storage inventory.

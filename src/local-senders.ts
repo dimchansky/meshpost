@@ -2,6 +2,7 @@
 // published tracks, how they converge to the desired snapshot Room publishes for this peer, which
 // streams must be announced as ended, and the re-tag sequence (end, then re-add under the new tag).
 // PeerLink owns the queue, readiness and SDP; this module owns sender state and its rules.
+import { maxEndedStreamsPerOffer } from './limits.js'
 
 /** @internal The part of RTCPeerConnection that sender convergence uses. */
 export interface SenderPort {
@@ -16,8 +17,9 @@ export type ConvergeResult = 'converged' | 'not-converged' | 'closed'
 export interface LocalSenders {
   /**
    * Converge senders towards `getDesiredMedia()`. Re-reads the snapshot after every await, so
-   * changes made meanwhile are picked up. While `canAdd()` is false (link not ready yet; read on every pass) only removals
-   * and same-kind swaps run, so nothing undesired keeps flowing; additions wait.
+   * changes made meanwhile are picked up. While `canAdd()` is false (link not ready yet; read on
+   * every pass) only removals and same-kind swaps run, so nothing undesired keeps flowing;
+   * additions wait.
    * Throws if the peer connection rejects an operation (the link must then be dropped).
    */
   converge(options: {
@@ -31,10 +33,23 @@ export interface LocalSenders {
   /** `{ streamId: tag }` of streams currently sent, for offers/answers/hello (undefined if none). */
   streamTags(): Record<string, string> | undefined
   /**
-   * An offer carrying the current sender set went out. Returns the stream ids to announce as
-   * ended now, and whether re-tagged streams wait for a new convergence run (to be re-added).
+   * A local description carrying the current sender set was created (initial offer/answer over
+   * signaling, in-band answer): the streams it carries are now known to the peer.
+   */
+  descriptionSent(): void
+  /**
+   * An in-band offer carrying the current sender set is about to go out. Returns the stream ids
+   * it announces as ended (never a stream it carries) and whether re-tagged streams the peer
+   * never saw can be re-added now. Throws if more than `maxEndedStreamsPerOffer` ids are pending.
    */
   offerSent(): { readonly endedStreamIds: readonly string[]; readonly resync: boolean }
+  /**
+   * The answer to the last offer was applied: its ended streams are gone for the peer, and the
+   * re-tagged streams they gated may be re-added (`resync`).
+   */
+  answerApplied(): { readonly resync: boolean }
+  /** The last offer was rolled back (glare): its ended streams are announced again next time. */
+  rolledBack(): void
   clear(): void
 }
 
@@ -64,7 +79,7 @@ interface SenderPlan {
   readonly layout: Array<readonly [MediaStream, Map<number, RTCRtpSender>]>
   readonly replace: Array<readonly [RTCRtpSender, MediaStreamTrack]>
   readonly add: Array<readonly [MediaStream, number, MediaStreamTrack]>
-  /** Streams to end now and re-add after their stream-end was sent (tag changed). */
+  /** Streams to end now and re-add once the peer applied their end (tag changed). */
   readonly retag: MediaStream[]
 }
 
@@ -84,10 +99,17 @@ export function createLocalSenders(config: {
   const senders = new Map<MediaStream, Map<number, RTCRtpSender>>()
   /** Tag each stream was announced with to this peer. */
   const announcedTags = new Map<MediaStream, string | undefined>()
-  /** Re-tagged streams: ended, re-added only after their stream-end has been sent. */
+  /** Re-tagged streams: ended, re-added only after the peer applied their end. */
   const awaitingStreamEnd = new Set<MediaStream>()
-  /** Stream ids whose last sender went away since the last offer. */
+  /**
+   * Stream ids a description sent to the peer carried. Over-marking (a stream attached after the
+   * description was created) is harmless: ending an id the peer never saw is a no-op there.
+   */
+  const announced = new Set<string>()
+  /** Announced stream ids whose last sender went away and whose end was not sent yet. */
   const pendingStreamEnds = new Set<string>()
+  /** Stream ids ended by the offer awaiting its answer. */
+  const inFlightEnds = new Set<string>()
   /** Senders were added/removed since the last offer (possibly before ready). */
   let senderSetDirty = false
 
@@ -101,6 +123,11 @@ export function createLocalSenders(config: {
     }
     slots.set(slot, sender)
     pendingStreamEnds.delete(stream.id)
+    inFlightEnds.delete(stream.id)
+  }
+
+  const markAttachedAnnounced = () => {
+    for (const stream of senders.keys()) announced.add(stream.id)
   }
 
   const detach = (sender: RTCRtpSender) => {
@@ -119,7 +146,8 @@ export function createLocalSenders(config: {
     if (!senders.has(stream)) return
     senders.delete(stream)
     announcedTags.delete(stream)
-    pendingStreamEnds.add(stream.id)
+    // A stream the peer never saw needs no end (this also bounds the ended list).
+    if (announced.has(stream.id)) pendingStreamEnds.add(stream.id)
   }
 
   // Diff between current senders and the desired snapshot (no side effects):
@@ -142,7 +170,7 @@ export function createLocalSenders(config: {
       const slots = senders.get(stream)
       if (slots && slots.size > 0 && announcedTags.get(stream) !== tag) {
         // Re-tagged (removed and re-added with another tag): end the stream for the peer first,
-        // then publish it again under the new tag once that stream-end has been sent.
+        // then publish it again under the new tag once the peer applied that end.
         for (const sender of slots.values()) plan.remove.push([stream, sender])
         plan.layout.push([stream, new Map()])
         plan.retag.push(stream)
@@ -241,20 +269,56 @@ export function createLocalSenders(config: {
       return out
     },
 
+    descriptionSent() {
+      markAttachedAnnounced()
+    },
+
     offerSent() {
-      const endedStreamIds = [...pendingStreamEnds]
+      const attached = new Set([...senders.keys()].map((stream) => stream.id))
+      const endedStreamIds = [...pendingStreamEnds].filter((id) => !attached.has(id))
+      if (endedStreamIds.length > maxEndedStreamsPerOffer) {
+        throw new Error('Too many ended streams for one offer')
+      }
       pendingStreamEnds.clear()
+      for (const id of endedStreamIds) inFlightEnds.add(id)
+      markAttachedAnnounced()
       senderSetDirty = false
-      const resync = awaitingStreamEnd.size > 0
-      awaitingStreamEnd.clear()
+      // A re-tagged stream the peer never saw has nothing to wait for.
+      let resync = false
+      for (const stream of awaitingStreamEnd) {
+        if (announced.has(stream.id)) continue
+        awaitingStreamEnd.delete(stream)
+        resync = true
+      }
       return { endedStreamIds, resync }
+    },
+
+    answerApplied() {
+      let resync = false
+      for (const stream of awaitingStreamEnd) {
+        if (!inFlightEnds.has(stream.id)) continue
+        awaitingStreamEnd.delete(stream)
+        resync = true
+      }
+      for (const id of inFlightEnds) announced.delete(id)
+      inFlightEnds.clear()
+      return { resync }
+    },
+
+    rolledBack() {
+      const attached = new Set([...senders.keys()].map((stream) => stream.id))
+      for (const id of inFlightEnds) if (!attached.has(id)) pendingStreamEnds.add(id)
+      inFlightEnds.clear()
+      senderSetDirty = true
     },
 
     clear() {
       senders.clear()
       announcedTags.clear()
       awaitingStreamEnd.clear()
+      announced.clear()
       pendingStreamEnds.clear()
+      inFlightEnds.clear()
       senderSetDirty = false
     }
   }

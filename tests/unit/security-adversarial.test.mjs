@@ -2396,7 +2396,13 @@ describe('PeerLink adversarial security (over intentionally insecure plaintext s
 
         // Per-link failures are not caller errors: the swap is committed and the link is dropped
         await sender.replaceStreamTrack(stream, tA, tB)
-        assert.equal(broken.pc.connectionState, 'closed', `[${mode}] affected link must be dropped`)
+        // Dropped: it stops transmitting at once (every sender detached) and closes after the
+        // reset of its reliable channel.
+        assert.ok(
+          broken.pc.getSenders().every((s) => s.track === null),
+          `[${mode}] affected link must stop sending immediately`
+        )
+        await waitFor(() => broken.pc.connectionState === 'closed', 2000)
         assert.notEqual(
           healthy.pc.connectionState,
           'closed',

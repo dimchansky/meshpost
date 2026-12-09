@@ -1,6 +1,7 @@
 import type { PeerStreamMeta } from './room.js'
 
-const maxRemoteStreamsPerPeer = 4
+/** Remote audio streams voice plays per peer (a playback cap, not a wire limit). */
+const maxPlayedAudioStreamsPerPeer = 4
 const maxPeerAudioPrefs = 128
 const gestureEvents = ['pointerdown', 'pointerup', 'touchend', 'click', 'keydown'] as const
 const captureOpts: AddEventListenerOptions = { capture: true }
@@ -476,7 +477,7 @@ export function createRemoteAudio(config: RemoteAudioConfig): RemoteAudio {
           byPeer = new Map()
           waitingForAudio.set(peerId, byPeer)
         }
-        if (byPeer.size >= maxRemoteStreamsPerPeer) return
+        if (byPeer.size >= maxPlayedAudioStreamsPerPeer) return
         const onAddTrack = () => {
           if (stream.getAudioTracks().length === 0) return
           stopWaiting(peerId, stream)
@@ -496,7 +497,7 @@ export function createRemoteAudio(config: RemoteAudioConfig): RemoteAudio {
         byPeer = new Map()
         remotePeers.set(peerId, byPeer)
       }
-      if (byPeer.has(stream.id) || byPeer.size >= maxRemoteStreamsPerPeer) return
+      if (byPeer.has(stream.id) || byPeer.size >= maxPlayedAudioStreamsPerPeer) return
 
       const audio = adapter.createAudioElement()
       if (!audio) {

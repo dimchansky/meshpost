@@ -4,7 +4,7 @@
 // (0-RTT media in open rooms) are buffered and announced right after the link's onReady().
 
 import type { PeerStreamMeta } from './room.js'
-import { maxRemoteStreamsPerPeer } from './stream-tags.js'
+import { maxStreamsPerPeer } from './limits.js'
 
 /** Max remote stream tags remembered per link (tags may arrive before their streams). */
 const maxRemoteStreamTags = 64
@@ -22,7 +22,7 @@ export interface RemoteStreams {
   mergeTags(entries: ReadonlyArray<readonly [string, string]>): void
   /** Tags announced with an in-band offer/answer (replace the known tags). */
   replaceTags(entries: ReadonlyArray<readonly [string, string]> | null): void
-  /** The peer sent `stream-end` for this stream id (only acted on once ready). */
+  /** The peer's offer listed this stream id as ended (only acted on once ready). */
   streamEnded(id: string): void
   /** The link became ready: apply final tags to buffered streams (call before onReady). */
   markReady(): void
@@ -133,7 +133,7 @@ export function createRemoteStreams(config: {
         }
         return
       }
-      if (records.size >= maxRemoteStreamsPerPeer) return
+      if (records.size >= maxStreamsPerPeer) return
       const meta = metaFor(stream.id)
       records.set(stream.id, makeRecord(stream, meta, track))
       if (ready) onStream(stream, meta)
