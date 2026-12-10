@@ -116,7 +116,7 @@ test('TURN broker: key check, relay servers, invite, reload, and no key borrowin
     await test.step('invitee joins through the relay servers', async () => {
       b = await ctxB.newPage()
       await b.goto(link)
-      await expect(b.getByTestId('invite-servers')).toContainText('TURN 127.0.0.1')
+      await expect(b.getByTestId('invite-banner')).toBeVisible()
       await b.getByTestId('join-submit').click()
       await expect(b.getByTestId('room-turn-badge')).toBeVisible()
       await expectPeers(a, 1)

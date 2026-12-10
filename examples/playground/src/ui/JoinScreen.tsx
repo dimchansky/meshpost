@@ -3,7 +3,6 @@
 import { useSignal } from '@preact/signals'
 import { useEffect, useRef } from 'preact/hooks'
 import { advancedConfigured, privateTopicAllowed, securityBadge } from '../lib/joinForm'
-import type { JoinFormState } from '../lib/joinForm'
 import { generatePassword } from '../lib/session'
 import {
   blocked,
@@ -22,23 +21,6 @@ import {
 import { joinError, phase } from '../state/room'
 import { Icon } from './icons'
 import { ThemeToggle } from './ThemeToggle'
-
-/** Hosts of servers an invite asks the guest to contact (beyond the built-in public relays). */
-function customServers(c: Pick<JoinFormState, 'relay' | 'wsUrl' | 'turnUrl' | 'manual'>): string[] {
-  if (c.manual) return []
-  const host = (raw: string) => {
-    try {
-      return new URL(raw).host
-    } catch {
-      return raw
-    }
-  }
-  const out: string[] = []
-  if (c.relay) out.push('relay ' + host(c.relay))
-  if (c.wsUrl) out.push('WebSocket ' + host(c.wsUrl))
-  if (c.turnUrl) out.push('TURN ' + host(c.turnUrl))
-  return out
-}
 
 function IdentityRow() {
   const armed = useSignal(false)
@@ -143,7 +125,6 @@ export function JoinScreen() {
       })
     : guest && securityBadge(guest)
   // From the form, so edits (or offline mode) are reflected in the warning.
-  const servers = guest ? customServers(f) : []
 
   const onSubmit = (e: Event) => {
     e.preventDefault()
@@ -186,12 +167,6 @@ export function JoinScreen() {
             >
               {editInvite.value ? 'Hide room settings' : 'Edit room settings'}
             </button>
-            {servers.length > 0 && (
-              <p class="invite-servers" data-testid="invite-servers">
-                This invite connects through its own servers: {servers.join(', ')}. Join only if you
-                trust whoever sent it.
-              </p>
-            )}
           </div>
         )}
 

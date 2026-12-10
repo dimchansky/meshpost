@@ -75,7 +75,7 @@ test('invite link: corrupted links are refused without joining', async ({ page }
   await expect(page.getByTestId('room')).toHaveCount(0)
 })
 
-test('invite link: custom servers are named before the guest joins', async ({ page }) => {
+test('invite link: custom servers are carried into the room settings', async ({ page }) => {
   const payload = {
     r: 'custom-' + uid(),
     ws: 'wss://relay.example.net/ws',
@@ -83,9 +83,12 @@ test('invite link: custom servers are named before the guest joins', async ({ pa
   }
   const c = Buffer.from(JSON.stringify(payload)).toString('base64url')
   await page.goto(app + '#c=' + c)
-  await expect(page.getByTestId('invite-servers')).toContainText('WebSocket relay.example.net')
-  await expect(page.getByTestId('invite-servers')).toContainText('TURN t.example.org')
+  await expect(page.getByTestId('invite-banner')).toBeVisible()
   await expect(page.getByTestId('join-mode')).toHaveCount(0)
+  await page.getByTestId('invite-edit').click()
+  await page.getByTestId('join-advanced').locator('summary').click()
+  await expect(page.getByTestId('join-ws')).toHaveValue('wss://relay.example.net/ws')
+  await expect(page.getByTestId('join-turn-url')).toHaveValue('https://t.example.org')
 })
 
 test('offline mode: two people connect by exchanging text codes', async ({ browser }) => {

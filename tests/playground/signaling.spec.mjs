@@ -136,7 +136,7 @@ test('Nostr only: relay override and transport travel in the invite', async ({ b
     await a.getByTestId('join-submit').click()
     const link = await inviteOf(a)
     await b.goto(link)
-    await expect(b.getByTestId('invite-servers')).toContainText('relay 127.0.0.1')
+    await expect(b.getByTestId('invite-banner')).toBeVisible()
     await b.getByTestId('invite-edit').click()
     await b.getByTestId('join-advanced').locator('summary').click()
     await expect(b.getByTestId('join-transport')).toHaveValue('nostr')
