@@ -935,3 +935,148 @@ describe('attachVideo', () => {
     assert.throws(() => attachVideo({}, s1), TypeError)
   })
 })
+
+describe('peer views', () => {
+  const settle = () => sleep(300) // past the 250 ms view interval
+  async function trio(cameraOptions = {}, media = createMedia()) {
+    const mesh = await createMesh(3)
+    const [a, b, c] = mesh.peers
+    const camera = createCameraWith(a.room, cameraOptions, media)
+    const atB = createCameraWith(b.room, undefined, createMedia())
+    const atC = createCameraWith(c.room, undefined, createMedia())
+    await camera.startCamera()
+    await waitFor(
+      () => atB.getSnapshot().remote.length === 1 && atC.getSnapshot().remote.length === 1
+    )
+    await waitFor(() => mesh.encodingTo(a, b)?.maxBitrate === 2_500_000)
+    return { mesh, a, b, c, camera, atB, atC, media }
+  }
+
+  it('a small tile lowers only that viewer’s link; hidden pauses it; releasing restores it', async () => {
+    const t = await trio()
+    try {
+      const view = t.atB.viewPeer(t.a.room.id)
+      view.set({ width: 320, height: 180 })
+      await waitFor(() => t.mesh.encodingTo(t.a, t.b)?.scaleResolutionDownBy === 4)
+      assert.equal(t.mesh.encodingTo(t.a, t.b).maxBitrate, 156_250)
+      assert.equal(t.mesh.encodingTo(t.a, t.c).scaleResolutionDownBy ?? 1, 1, 'C untouched')
+      assert.equal(t.mesh.encodingTo(t.a, t.c).maxBitrate, 2_500_000)
+      await settle()
+      view.set(null)
+      await waitFor(() => t.mesh.encodingTo(t.a, t.b)?.active === false)
+      assert.notEqual(t.mesh.encodingTo(t.a, t.c).active, false)
+      await settle()
+      view.release()
+      await waitFor(
+        () =>
+          t.mesh.encodingTo(t.a, t.b)?.active !== false &&
+          (t.mesh.encodingTo(t.a, t.b)?.scaleResolutionDownBy ?? 1) === 1 &&
+          t.mesh.encodingTo(t.a, t.b)?.maxBitrate === 2_500_000
+      )
+    } finally {
+      t.mesh.close()
+    }
+  })
+
+  it('a camera change keeps the views and recomputes them against the new capture size', async () => {
+    const t = await trio({ quality: '1080p' })
+    try {
+      t.atB.viewPeer(t.a.room.id).set({ width: 320, height: 180 })
+      await waitFor(() => t.mesh.encodingTo(t.a, t.b)?.scaleResolutionDownBy === 4) // 1280×720
+      assert.equal(await t.camera.switchDevice('back'), 'live') // 1920×1080
+      await waitFor(() => t.mesh.encodingTo(t.a, t.b)?.scaleResolutionDownBy === 6)
+      assert.equal(t.mesh.encodingTo(t.a, t.b).maxBitrate, 150_000)
+    } finally {
+      t.mesh.close()
+    }
+  })
+
+  it('a restarted camera starts every link at the preset and viewers re-send by themselves', async () => {
+    const t = await trio()
+    try {
+      t.atB.viewPeer(t.a.room.id).set(null)
+      await waitFor(() => t.mesh.encodingTo(t.a, t.b)?.active === false)
+      t.camera.stopCamera()
+      await waitFor(() => t.atB.getSnapshot().remote.length === 0)
+      assert.equal(await t.camera.startCamera(), 'live')
+      await waitFor(() => t.atB.getSnapshot().remote.length === 1)
+      // The tile is still hidden: B re-sends for the new stream.
+      await waitFor(() => t.mesh.encodingTo(t.a, t.b)?.active === false)
+      assert.notEqual(t.mesh.encodingTo(t.a, t.c)?.active, false)
+    } finally {
+      t.mesh.close()
+    }
+  })
+
+  it('a recreated viewer (e.g. React StrictMode) is not ignored', async () => {
+    const t = await trio()
+    try {
+      t.atB.viewPeer(t.a.room.id).set({ width: 320, height: 180 })
+      await waitFor(() => t.mesh.encodingTo(t.a, t.b)?.scaleResolutionDownBy === 4)
+      t.atB.close()
+      const again = createCameraWith(t.b.room, undefined, createMedia())
+      await settle()
+      again.viewPeer(t.a.room.id).set({ width: 640, height: 360 })
+      await waitFor(() => t.mesh.encodingTo(t.a, t.b)?.scaleResolutionDownBy === 2)
+    } finally {
+      t.mesh.close()
+    }
+  })
+
+  it('views for another stream, another tag, or to a targeted camera from others are ignored', async () => {
+    const mesh = await createMesh(3)
+    try {
+      const [a, b, c] = mesh.peers
+      const camera = createCameraWith(a.room, { to: b.room.id }, createMedia())
+      const atB = createCameraWith(b.room, undefined, createMedia())
+      await camera.startCamera()
+      await waitFor(() => atB.getSnapshot().remote.length === 1)
+      await waitFor(() => mesh.encodingTo(a, b)?.maxBitrate === 2_500_000)
+      const streamId = atB.getSnapshot().remote[0].stream.id
+      const { createViewChannel } = await import('../../dist/video-views.js')
+      const fromC = createViewChannel(c.room)
+      const fromB = createViewChannel(b.room)
+      fromC.send({ tag: 'camera', id: streamId, view: 'hidden' }, { to: a.room.id })
+      fromB.send({ tag: 'screen', id: streamId, view: 'hidden' }, { to: a.room.id })
+      fromB.send({ tag: 'camera', id: 'other', view: 'hidden' }, { to: a.room.id })
+      await sleep(100)
+      assert.notEqual(mesh.encodingTo(a, b)?.active, false)
+      fromB.send({ tag: 'camera', id: streamId, view: 'hidden' }, { to: a.room.id })
+      await waitFor(() => mesh.encodingTo(a, b)?.active === false) // the real one applies
+    } finally {
+      mesh.close()
+    }
+  })
+
+  it('a closed viewer does not leave its link hidden', async () => {
+    const t = await trio()
+    try {
+      t.atB.viewPeer(t.a.room.id).set(null)
+      await waitFor(() => t.mesh.encodingTo(t.a, t.b)?.active === false)
+      t.atB.close()
+      await waitFor(() => t.mesh.encodingTo(t.a, t.b)?.active !== false)
+    } finally {
+      t.mesh.close()
+    }
+  })
+
+  it('views apply at most once per interval per peer; the latest wins', async () => {
+    const t = await trio()
+    try {
+      const { createViewChannel } = await import('../../dist/video-views.js')
+      const raw = createViewChannel(t.b.room)
+      const id = t.atB.getSnapshot().remote[0].stream.id
+      raw.send({ tag: 'camera', id, view: [320, 180] }, { to: t.a.room.id })
+      await waitFor(() => t.mesh.encodingTo(t.a, t.b)?.scaleResolutionDownBy === 4)
+      const applied = Date.now()
+      raw.send({ tag: 'camera', id, view: [960, 540] }, { to: t.a.room.id })
+      raw.send({ tag: 'camera', id, view: [640, 360] }, { to: t.a.room.id })
+      await sleep(120)
+      assert.equal(t.mesh.encodingTo(t.a, t.b).scaleResolutionDownBy, 4, 'held back')
+      await waitFor(() => t.mesh.encodingTo(t.a, t.b)?.scaleResolutionDownBy === 2)
+      assert.ok(Date.now() - applied >= 240, 'not before the interval')
+    } finally {
+      t.mesh.close()
+    }
+  })
+})

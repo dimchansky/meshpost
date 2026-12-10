@@ -3,6 +3,13 @@ import { listInputs, onInputsChange, type InputsChangeOptions } from './media-in
 import { bindRoomLifecycle, getRoomRemoteStreams, type ListenOptions, type Room } from './room.js'
 import { streamTagPattern } from './stream-tags.js'
 import {
+  createViewChannel,
+  createViewReceiver,
+  createViewSender,
+  type ViewReceiver,
+  type ViewSender
+} from './video-views.js'
+import {
   createVideoCapture,
   type CaptureError,
   type CaptureErrorCode,
@@ -104,6 +111,30 @@ export interface CameraOptions {
   to?: string
 }
 
+/** A size in CSS pixels. */
+export interface ViewSize {
+  readonly width: number
+  readonly height: number
+}
+
+/**
+ * One tile showing one peer's camera. Tell the sender how large the whole frame is rendered, so
+ * its link to you sends no more than that (`observeVideoView()` does it for a `<video>`).
+ */
+export interface PeerView {
+  /**
+   * The size the whole video frame is rendered at, in CSS pixels (multiplied by
+   * `devicePixelRatio`); with `object-fit: cover` that is larger than the element. `null`: not
+   * displayed (hidden, minimised); the peer then sends you no frames.
+   */
+  set(size: ViewSize | null): void
+  /**
+   * The tile is gone. With no tile left, or none sized yet, the peer sends its preset. A tile
+   * not yet sized never lets the link be hidden.
+   */
+  release(): void
+}
+
 /** Headless camera controller built on top of a `Room`. */
 export interface Camera {
   /** Synchronous, always current; the same object until something changes. */
@@ -135,6 +166,12 @@ export interface Camera {
   flip(): Promise<CameraStatus>
   /** Change the quality preset. Live: the camera is reopened with the new capture size. */
   setQuality(quality: CameraQuality): Promise<CameraStatus>
+  /**
+   * A view of `peerId`'s camera for one tile. A peer shown in several tiles gets the largest of
+   * them; hidden only when every tile is. Views reveal to that peer a coarse size tier and
+   * whether you display it. Works without starting your own camera.
+   */
+  viewPeer(peerId: string): PeerView
   /**
    * Subscribe to snapshot changes (coalesced, after the change is committed). Supports
    * `{ once, signal }`. Nothing is delivered after `close()`.
@@ -181,6 +218,88 @@ export function onVideoInputsChange(
   options?: VideoInputsChangeOptions
 ): () => void {
   return onInputsChange('videoinput', fn, options)
+}
+
+function devicePixelRatio(): number {
+  const ratio = (globalThis as { devicePixelRatio?: unknown }).devicePixelRatio
+  return typeof ratio === 'number' && Number.isFinite(ratio) && ratio > 0 ? ratio : 1
+}
+
+/**
+ * The size the whole frame of `video` is rendered at, in CSS pixels, from its content box,
+ * `object-fit` and the frame's own size; `null` when the element shows nothing. @internal
+ */
+export function renderedFrameSize(
+  box: ViewSize,
+  frame: ViewSize | null,
+  fit: string
+): ViewSize | null {
+  if (box.width <= 0 || box.height <= 0) return null
+  if (!frame || frame.width <= 0 || frame.height <= 0 || fit === 'fill') return box
+  const contain = Math.min(box.width / frame.width, box.height / frame.height)
+  // Only the frame's aspect is used, never its size: the received size is what the sender
+  // already sends, and a view built from it could never ask for more ('none', 'scale-down' are
+  // treated as 'contain').
+  const scale =
+    fit === 'cover' ? Math.max(box.width / frame.width, box.height / frame.height) : contain
+  return { width: frame.width * scale, height: frame.height * scale }
+}
+
+/**
+ * Keep `view` set to how large `video` renders its frame: follows the element's size, its
+ * `object-fit` (`cover` or `contain`-like), the frame's aspect, and the device pixel ratio. A
+ * hidden element (`display: none`, zero size) counts as not displayed. CSS transforms (a zoomed
+ * tile) are not seen: call `view.set()` yourself for those. Returns a function that stops observing (the view stays
+ * as last set; call `view.release()` when the tile goes).
+ */
+export function observeVideoView(view: PeerView, video: HTMLVideoElement): () => void {
+  if (!view || typeof view.set !== 'function') throw new TypeError('Expected a PeerView')
+  if (!video || typeof video.addEventListener !== 'function') {
+    throw new TypeError('Expected a video element')
+  }
+  // Until the first observation: the content box (client size without padding).
+  const style = globalThis.getComputedStyle?.(video)
+  const padding = (a: string | undefined, b: string | undefined) =>
+    (parseFloat(a ?? '') || 0) + (parseFloat(b ?? '') || 0)
+  let box: ViewSize = {
+    width: Math.max(0, video.clientWidth - padding(style?.paddingLeft, style?.paddingRight)),
+    height: Math.max(0, video.clientHeight - padding(style?.paddingTop, style?.paddingBottom))
+  }
+  const update = () => {
+    const fit = globalThis.getComputedStyle?.(video).objectFit ?? 'contain'
+    const frame = video.videoWidth ? { width: video.videoWidth, height: video.videoHeight } : null
+    view.set(renderedFrameSize(box, frame, fit))
+  }
+  const Observer = (globalThis as { ResizeObserver?: typeof ResizeObserver }).ResizeObserver
+  const observer = Observer
+    ? new Observer((entries) => {
+        const rect = entries[entries.length - 1]?.contentRect
+        if (rect) box = { width: rect.width, height: rect.height }
+        update()
+      })
+    : null
+  observer?.observe(video)
+  video.addEventListener('resize', update)
+  // A device pixel ratio change (zoom, another monitor) resizes nothing in CSS pixels.
+  let ratioQuery: MediaQueryList | null = null
+  const watchRatio = () => {
+    ratioQuery?.removeEventListener('change', onRatio)
+    ratioQuery = globalThis.matchMedia?.(`(resolution: ${devicePixelRatio()}dppx)`) ?? null
+    ratioQuery?.addEventListener('change', onRatio)
+  }
+  const onRatio = () => {
+    watchRatio()
+    update()
+  }
+  watchRatio()
+  // Not in the document yet: leave the view unsized until the element is laid out (a zero size
+  // now would hide the link for nothing).
+  if (video.isConnected !== false) update()
+  return () => {
+    observer?.disconnect()
+    video.removeEventListener('resize', update)
+    ratioQuery?.removeEventListener('change', onRatio)
+  }
 }
 
 /** Options for `attachVideo()`. */
@@ -459,16 +578,22 @@ export function createCameraWith(
     streamTag,
     targetPeer,
     onChange: emitChange,
+    onTrack: (stream, track, request) =>
+      views?.sender.setTrack(stream, track, (settings) =>
+        request ? cameraMaxBitrate(request.quality, settings) : 0
+      ),
     ...(internal?.restartTimeoutMs !== undefined
       ? { restartTimeoutMs: internal.restartTimeoutMs }
       : {})
   })
 
+  let views: { readonly sender: ViewSender; readonly receiver: ViewReceiver } | null = null
   let remote: readonly RemoteCamera[] = Object.freeze([])
   const addRemote = (peerId: string, stream: MediaStream, meta: { readonly tag?: string }) => {
     if (closed || meta?.tag !== streamTag) return
     if (remote.some((r) => r.peerId === peerId && r.stream === stream)) return
     remote = Object.freeze([...remote, Object.freeze({ peerId, stream })])
+    views?.receiver.streamsChanged(peerId)
     emitChange()
   }
   const removeRemote = (peerId: string, stream: MediaStream) => {
@@ -476,6 +601,7 @@ export function createCameraWith(
     const next = remote.filter((r) => !(r.peerId === peerId && r.stream === stream))
     if (next.length === remote.length) return
     remote = Object.freeze(next)
+    views?.receiver.streamsChanged(peerId)
     emitChange()
   }
 
@@ -531,11 +657,24 @@ export function createCameraWith(
     offStream()
     offStreamEnd()
     capture.close(roomClosing)
+    views?.sender.close()
+    views?.receiver.close()
+    views = null
     remote = Object.freeze([])
     changes.clear()
   }
   const lifecycle = bindRoomLifecycle(room, () => closeInternal(true))
   if (!lifecycle.isClosed()) {
+    const channel = createViewChannel(room)
+    views = {
+      sender: createViewSender({ room, channel, tag: streamTag, targetPeer }),
+      receiver: createViewReceiver({
+        room,
+        channel,
+        tag: streamTag,
+        streamIds: (peerId) => remote.filter((r) => r.peerId === peerId).map((r) => r.stream.id)
+      })
+    }
     offStream = room.onPeerStream(addRemote)
     offStreamEnd = room.onPeerStreamEnd(removeRemote)
     for (const [peerId, stream, meta] of getRoomRemoteStreams(room)) addRemote(peerId, stream, meta)
@@ -605,6 +744,38 @@ export function createCameraWith(
       const q = checkQuality(next)
       if (closed) return Promise.resolve('off')
       return withRequest({ quality: q })
+    },
+    viewPeer(peerId) {
+      if (typeof peerId !== 'string' || peerId.length === 0) {
+        throw new TypeError('Expected a peer ID')
+      }
+      const handle = views?.receiver.handle(peerId)
+      return {
+        set(size) {
+          if (
+            size !== null &&
+            (typeof size !== 'object' ||
+              typeof size.width !== 'number' ||
+              typeof size.height !== 'number' ||
+              !Number.isFinite(size.width) ||
+              !Number.isFinite(size.height) ||
+              size.width < 0 ||
+              size.height < 0)
+          ) {
+            throw new TypeError('Expected { width, height } as non-negative numbers, or null')
+          }
+          const ratio = devicePixelRatio()
+          handle?.setDevicePixels(
+            size === null
+              ? null
+              : {
+                  width: Math.min(size.width, 1e5) * ratio,
+                  height: Math.min(size.height, 1e5) * ratio
+                }
+          )
+        },
+        release: () => handle?.release()
+      }
     },
     onChange(fn, listenOptions) {
       return changes.add(fn, listenOptions)

@@ -168,7 +168,7 @@ await camera.setQuality('720p')
 await listVideoInputs() // module functions, like listAudioInputs()
 onVideoInputsChange(fn, { immediate, signal })
 
-camera.setPeerView(peerId, { width, height } | null) // Stage 3: what I display of that peer's camera
+camera.viewPeer(peerId) // Stage 3 (§3): a tile's view of that peer's camera
 camera.getSnapshot(): CameraSnapshot
 camera.onChange(fn, { signal })
 camera.close()
@@ -227,23 +227,34 @@ interface CameraSnapshot {
 
 ### 3. Peer views (viewer-driven per-link quality)
 
-- **Messages.** A viewer sends `{ streamTag, stream id, seq, width, height } | null` to the sender over the helper's codec channel `meshpost/video-view`.
-  - `width` and `height` are quantised on the viewer: the long and short edges in device pixels are rounded up to a few buckets (180, 360, 540, 720, 1080, then "full").
-  - The channel is reliable and authenticated. In protected rooms it runs only after mutual auth.
-  - The stream tag and stream id let a future screen share be viewed independently of the camera, for example a camera thumbnail next to a fullscreen screen.
-- **Sender rule.** For each link it computes the **cover-fit** factor against the _current_ `getSettings()`, comparing long edge to long edge and short edge to short edge, so phone rotation does not matter:
-  - the factor is `min(srcLong / viewLong, srcShort / viewShort)`, never below 1;
-  - it is quantised to {1, 1.5, 2, 3, 4, 6, 8} with hysteresis, so an encoder reconfiguration (often a keyframe) happens only on a real change;
-  - `null` maps to `active: false`.
+- **API.** A tile asks for a handle and keeps it while it exists:
 
-  With a bitrate preset, `maxBitrate` scales by the same pixel ratio, with a floor. Under `auto` only the resolution scales.
+  ```ts
+  const view = camera.viewPeer(peerId) // one per tile; works without starting your own camera
+  view.set({ width, height } | null) // CSS px the whole frame is rendered at; null: not displayed
+  view.release() // the tile is gone
+  const stop = observeVideoView(view, videoEl) // keeps view.set() current for a <video>
+  ```
 
+  - A **view** is the size the _whole frame_ is rendered at, in device pixels (`set()` multiplies by `devicePixelRatio`). With `object-fit: cover` that is larger than the element; `observeVideoView()` computes it from the content box, `object-fit` and the frame's **aspect** (never its received size, which is what the sender already sends: a view built from it could never ask for more, so `none` and `scale-down` count as `contain`). It follows element resizes, frame-size changes and device-pixel-ratio changes; CSS transforms are not seen. A zero-sized or `display: none` element counts as not displayed. Because the view has the frame's aspect, comparing long edge to long edge is exact whatever the orientation (a portrait phone in a landscape tile).
+  - **Several tiles of one peer** aggregate: the largest wins; hidden only when every tile is sized and hidden; a tile not yet sized does not pick the size but keeps the link from being hidden; with no sized tile there is no hint and the sender uses its preset. Handles survive a rebuilt link: the app owns them until `release()`. Closing the camera controller withdraws its views (`'unset'`; one that meets a busy channel is re-sent when it drains, until the peer leaves), so a closed viewer leaves no link hidden or small.
+
+- **Messages.** The viewer sends `{ v: 1, tag, id, view }` to that peer only, over the reliable codec channel `meshpost/video-view`. `view` is `[long, short]`, `'hidden'` or `'unset'`.
+  - Edges are quantised on the viewer, rounded **up**: short ∈ {180, 360, 540, 720, 1080}, long ∈ {320, 640, 960, 1280, 1920}, else 8192 ("full"). Hysteresis is on the viewer: growing switches at once, shrinking only when the size is below 0.85 × the smaller bucket, so a tile resized around an edge does not flap.
+  - The viewer sends at once, then at most every 250 ms per peer (the latest value). A send that returns `'busy'` (the reliable channel is shared with app traffic) is re-sent on `onDrain`. Every new stream of that peer with our tag gets the current view, so a restarted camera or a rebuilt link needs nothing from the app.
+  - No sequence numbers: the channel is ordered, and Room drops packets of an old link. A recreated viewer (React StrictMode) is therefore never "stale".
+  - The channel is authenticated; in protected rooms it runs only after mutual auth. The stream tag and id let a future screen share be viewed independently of the camera.
+- **Sender rule.** Stateless, against the **current** `getSettings()` of the running track:
+  - factor = `min(srcLong / viewLong, srcShort / viewShort)`, floored to {1, 1.5, 2, 3, 4, 6, 8}: the receiver gets at least the rendered size. Unknown capture size → 1.
+  - `maxBitrate` = `max(150 kbps, ceiling / factor²)`, where the ceiling is Stage 2's (preset, capped by the captured size), for every preset including `auto`.
+  - `'hidden'` → `active: false`; factor 1 or `'unset'` → no override (the link runs on the stream default).
+  - Recomputed whenever the running track changes (switch, flip, quality: same stream, views kept; a fresh publication after an ended track also goes through a new track, which re-writes the overrides Room dropped). While the camera is between tracks, views are kept and applied to the next track. During an open-first swap the new track briefly runs under the old track's override until it becomes the running track.
 - **Safety.**
-  - A view can only **lower** its own link; the preset stays the upper bound. Values outside `[16, 8192]`, a stale `seq`, or an unknown stream are dropped.
-  - Views are coalesced: only the latest per peer and stream is applied, at most once per 250 ms. So a flapping viewer costs at most 4 reconfigurations per second on its own link.
-  - State is one entry per joined peer and stream, cleared when the peer leaves.
-- **No sticky "hidden" state.** Views belong to a stream id. A new camera stream starts every link at the preset, and viewers re-send their view on `onPeerStream`. So a viewer whose tile was removed cannot freeze a restarted camera at `active: false`.
-- **Privacy.** Views reveal to the sender a coarse tile tier and whether the viewer shows them at all (hidden or enlarged). They are quantised so they reveal no exact size or `devicePixelRatio`. This leak is listed in SECURITY.md.
+  - A view can only **lower** its own link: Room merges the override with the default most-restrictively.
+  - Accepted only from a joined peer, for our tag and our current stream id (a targeted camera: only from its peer); decoding is strict (≤ 256 bytes, exact keys, bucket members only).
+  - Applied at most once per 250 ms per peer (the latest wins), so a flapping viewer costs at most 4 reconfigurations per second on its own link. State and timers are one per joined peer, cleared when the peer leaves or the stream changes.
+- **No sticky "hidden" state.** Views belong to a stream id. A new camera stream starts every link at the preset, and viewers re-send for it. So a viewer whose tile was removed cannot freeze a restarted camera at `active: false`.
+- **Privacy.** Views reveal to the sender a coarse size tier and whether the viewer shows them at all (hidden or enlarged). They are quantised so they reveal no exact size or `devicePixelRatio`. This leak is listed in SECURITY.md.
 
 ### 4. Internal shape, ready for screen sharing
 

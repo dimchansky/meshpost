@@ -56,7 +56,13 @@ export type {
   VoiceOptions,
   VoiceSnapshot
 } from './voice.js'
-export { attachVideo, createCamera, listVideoInputs, onVideoInputsChange } from './camera.js'
+export {
+  attachVideo,
+  createCamera,
+  listVideoInputs,
+  observeVideoView,
+  onVideoInputsChange
+} from './camera.js'
 export type {
   AttachVideoOptions,
   Camera,
@@ -69,9 +75,11 @@ export type {
   CameraSnapshot,
   CameraStatus,
   CameraStopReason,
+  PeerView,
   RemoteCamera,
   VideoInputDevice,
-  VideoInputsChangeOptions
+  VideoInputsChangeOptions,
+  ViewSize
 } from './camera.js'
 export { fetchTurnCredentials } from './turn.js'
 export type { FetchTurnOptions } from './turn.js'

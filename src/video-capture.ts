@@ -62,10 +62,14 @@ export interface VideoCaptureConfig<R> {
   readonly targetPeer: string | undefined
   readonly onChange: () => void
   /**
-   * The stream was (re)published to Room. A fresh publication starts without per-link state
-   * (e.g. per-peer encodings), which the caller re-applies here.
+   * The published stream's running track changed: a new track (with the request it was captured
+   * for), or none (`track` null: suspended or ended mid-change; `stream` null: released).
    */
-  readonly onPublished?: (stream: MediaStream) => void
+  readonly onTrack?: (
+    stream: MediaStream | null,
+    track: MediaStreamTrack | null,
+    request: R | null
+  ) => void
   /** Bound on re-acquiring after the old track was stopped (peers see a frozen frame meanwhile). */
   readonly restartTimeoutMs?: number
 }
@@ -132,7 +136,7 @@ function stopStream(stream: MediaStream): void {
  * @internal
  */
 export function createVideoCapture<R>(config: VideoCaptureConfig<R>): VideoCapture<R> {
-  const { room, source, streamTag, targetPeer, onChange, onPublished } = config
+  const { room, source, streamTag, targetPeer, onChange, onTrack } = config
   const restartTimeoutMs = config.restartTimeoutMs ?? defaultRestartTimeoutMs
 
   const intent = { on: false, request: config.initialRequest }
@@ -163,7 +167,6 @@ export function createVideoCapture<R>(config: VideoCaptureConfig<R>): VideoCaptu
     }
     if (registered) {
       applyEncoding(stream, track, request)
-      onPublished?.(stream)
     }
     return registered
   }
@@ -207,6 +210,7 @@ export function createVideoCapture<R>(config: VideoCaptureConfig<R>): VideoCaptu
     if (!current) return
     active = null
     current.unbind()
+    onTrack?.(null, null, null)
     if (detachFromRoom && !isRoomClosed(room)) room.removeStream(current.stream, targetPeer)
     stopStream(current.stream)
     current.track.stop()
@@ -221,6 +225,7 @@ export function createVideoCapture<R>(config: VideoCaptureConfig<R>): VideoCaptu
     current.unbind = () => {}
     current.track.stop()
     current.preview = null
+    onTrack?.(current.stream, null, current.request)
     onChange()
   }
 
@@ -255,6 +260,7 @@ export function createVideoCapture<R>(config: VideoCaptureConfig<R>): VideoCaptu
     active = next
     bindTrack(next)
     stopReason = null
+    onTrack?.(stream, track, request)
     // The track may have ended while the room was publishing it; 'ended' will not fire again.
     if (track.readyState === 'ended') handleTrackEnded(track)
   }
@@ -275,6 +281,7 @@ export function createVideoCapture<R>(config: VideoCaptureConfig<R>): VideoCaptu
       active.unbind()
       active.unbind = () => {}
       active.preview = null
+      onTrack?.(active.stream, null, active.request)
       onChange()
       return
     }
