@@ -1,5 +1,5 @@
 // Video stats panel: per peer, what I send (frame, scale, bitrate, paused), what I receive, and
-// how large I show them. Polls room.getVideoStats() only while the panel is shown.
+// how large I show them. Polls room.getMediaStats() only while the panel is shown.
 // Views: tiles call trackView() to wrap their camera.viewPeer() handle, so the panel can show the
 // size this device reports (public API only: observeVideoView() calls view.set()).
 import { signal } from '@preact/signals'
@@ -90,7 +90,9 @@ export async function refreshVideoStats(): Promise<void> {
   try {
     const ids = [...mesh.peers]
     const all = await Promise.all(
-      ids.map(async (id) => [id, await mesh.getVideoStats(id).catch(() => null)] as const)
+      ids.map(
+        async (id) => [id, (await mesh.getMediaStats(id).catch(() => null))?.video ?? null] as const
+      )
     )
     if (session.peek() !== mesh) return
     const live = new Set(mesh.peers)

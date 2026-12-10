@@ -16,12 +16,15 @@ export type {
 } from './identity.js'
 export type {
   AddStreamOptions,
+  AudioReceiveStats,
+  AudioSendStats,
+  AudioStreamStats,
   Delivery,
   ListenOptions,
+  PeerMediaStats,
   PeerRoute,
   PeerStats,
   PeerStreamMeta,
-  PeerVideoStats,
   RemoveStreamOptions,
   Room,
   RoomError,

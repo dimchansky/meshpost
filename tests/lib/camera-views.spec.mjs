@@ -30,8 +30,9 @@ const links = (page) =>
   })
 const params = async (page) => (await links(page)).map(({ scale, active }) => ({ scale, active }))
 const minWidth = async (page) => Math.min(...(await links(page)).map((l) => l.width))
-/** room.getVideoStats(peer) in `page`. */
-const videoStats = (page, peerId) => page.evaluate((id) => room.getVideoStats(id), peerId)
+/** room.getMediaStats(peer).video in `page`. */
+const videoStats = (page, peerId) =>
+  page.evaluate((id) => room.getMediaStats(id).then((s) => s?.video), peerId)
 
 test('a small tile lowers only that link; a hidden tile pauses it; a big one restores it', async ({
   context,
@@ -71,7 +72,7 @@ test('a small tile lowers only that link; a hidden tile pauses it; a big one res
       .toBeLessThanOrEqual(320)
     expect((await links(a))[0].width).toBeGreaterThan(320)
   }
-  // The same through room.getVideoStats(): applied encoding per link, frames on both ends.
+  // The same through room.getMediaStats(): applied encoding per link, frames on both ends.
   const toB = (await videoStats(a, bid)).sent
   expect(toB).toHaveLength(1)
   expect(toB[0]).toMatchObject({

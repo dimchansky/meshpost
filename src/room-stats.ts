@@ -1,4 +1,6 @@
 import type {
+  AudioReceiveStats,
+  AudioSendStats,
   PeerRoute,
   PeerStats,
   VideoEncodingStats,
@@ -25,6 +27,10 @@ interface RawStat {
   framesPerSecond?: unknown
   qualityLimitationReason?: unknown
   timestamp?: unknown
+  packetsSent?: unknown
+  packetsReceived?: unknown
+  packetsLost?: unknown
+  jitter?: unknown
 }
 
 function asStat(value: unknown): RawStat | undefined {
@@ -111,17 +117,24 @@ export function parsePeerStats(
 
 const limitationReasons = new Set(['none', 'cpu', 'bandwidth', 'other'])
 
-/** The first video RTP stat of `type` in a sender's or receiver's own report. */
-function videoRtp(report: RTCStatsReport, type: 'outbound-rtp' | 'inbound-rtp'): RawStat | null {
+/** The first RTP stat of `type` and `kind` in a sender's or receiver's own report. */
+function rtpStat(
+  report: RTCStatsReport,
+  type: 'outbound-rtp' | 'inbound-rtp',
+  kind: 'audio' | 'video'
+): RawStat | null {
   let found: RawStat | null = null
   report.forEach((raw) => {
     const stat = asStat(raw)
     if (found || !stat || stat.type !== type) return
     // `kind` is current; older WebKit reports only `mediaType`.
-    if ((stat.kind ?? stat.mediaType) === 'video') found = stat
+    if ((stat.kind ?? stat.mediaType) === kind) found = stat
   })
   return found
 }
+
+const videoRtp = (report: RTCStatsReport, type: 'outbound-rtp' | 'inbound-rtp') =>
+  rtpStat(report, type, 'video')
 
 function frameFields(stat: RawStat | null) {
   const positive = (v: unknown) => {
@@ -176,5 +189,41 @@ export function parseVideoReceiveStats(
     tag,
     ...frameFields(stat),
     bytesReceived: nonNegativeNumber(stat?.bytesReceived) ?? 0
+  }
+}
+
+/** @internal One audio sender's own stats report (`sender.getStats()`). */
+export function parseAudioSendStats(
+  report: RTCStatsReport,
+  streamId: string,
+  tag: string | null
+): AudioSendStats {
+  const stat = rtpStat(report, 'outbound-rtp', 'audio')
+  return {
+    streamId,
+    tag,
+    timestamp: nonNegativeNumber(stat?.timestamp) ?? 0,
+    bytesSent: nonNegativeNumber(stat?.bytesSent) ?? 0,
+    packetsSent: nonNegativeNumber(stat?.packetsSent) ?? 0
+  }
+}
+
+/** @internal One audio receiver's own stats report (`receiver.getStats()`). */
+export function parseAudioReceiveStats(
+  report: RTCStatsReport,
+  streamId: string,
+  tag: string | null
+): AudioReceiveStats {
+  const stat = rtpStat(report, 'inbound-rtp', 'audio')
+  const jitter = nonNegativeNumber(stat?.jitter)
+  return {
+    streamId,
+    tag,
+    timestamp: nonNegativeNumber(stat?.timestamp) ?? 0,
+    bytesReceived: nonNegativeNumber(stat?.bytesReceived) ?? 0,
+    packetsReceived: nonNegativeNumber(stat?.packetsReceived) ?? 0,
+    // packetsLost is signed in RTCP (duplicates can make it negative); clamp to 0.
+    packetsLost: nonNegativeNumber(stat?.packetsLost) ?? 0,
+    jitterMs: jitter === null ? null : Math.round(jitter * 1000)
   }
 }

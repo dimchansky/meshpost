@@ -86,7 +86,7 @@ What follows for §1:
 
 ### 1. Room: per-link video encodings (internal)
 
-- **Per-link encodings are not public** (per ADR-0001): they sit behind `RoomInternals`, like `getRoomRemoteStreams`. (Stage 5 later added the read-only `room.getVideoStats()` for diagnostics.)
+- **Per-link encodings are not public** (per ADR-0001): they sit behind `RoomInternals`, like `getRoomRemoteStreams`. (Stage 5 later added the read-only `room.getVideoStats()` for diagnostics, since generalized to `room.getMediaStats()` with audio.)
 
   ```ts
   /** @internal */
@@ -281,7 +281,7 @@ interface CameraSnapshot {
 
 - **Public API:**
   - new: `createCamera`, `attachVideo`, `observeVideoView`, `listVideoInputs`, `onVideoInputsChange` and the camera types;
-  - `Room` gains the error code `'encoding-failed'` and the read-only `getVideoStats()` (with `PeerVideoStats`, `VideoStreamStats`, `VideoSendStats`, `VideoReceiveStats`, `VideoEncodingStats`); encodings stay internal;
+  - `Room` gains the error code `'encoding-failed'` and the read-only `getVideoStats()` (with `PeerVideoStats`, `VideoStreamStats`, `VideoSendStats`, `VideoReceiveStats`, `VideoEncodingStats`; later replaced by `getMediaStats()` / `PeerMediaStats`, which adds audio); encodings stay internal;
   - `GLOSSARY.md` gains _Camera_ and _Peer view_.
 - **Internal:**
   - `RoomInternals` gains per-link encodings;
@@ -305,4 +305,4 @@ Each stage ends with: critic review, fixes, the full local suite, commit, push, 
 2. **`createCamera` without views** (§2): the intent loop, errors, presets, devices, switch and flip with fallbacks, `interrupted`, `remote`, `attachVideo`, plus fail-closed e2e on all browsers.
 3. **Peer views** (§3): the channel, quantising, clamping, coalescing, per-stream state, e2e.
 4. **Docs:** `voice-and-media.md`, `api.md`, `SECURITY.md` (the view leak), `GLOSSARY.md`, `CHANGELOG.md`.
-5. **Playground and video stats:** `room.getVideoStats()`; in the playground, the camera button and menu, video in tiles with peer views, a spotlight, and a Video stats panel for checking per-link quality by hand.
+5. **Playground and video stats:** `room.getVideoStats()` (now `room.getMediaStats()`); in the playground, the camera button and menu, video in tiles with peer views, a spotlight, and a Video stats panel for checking per-link quality by hand.

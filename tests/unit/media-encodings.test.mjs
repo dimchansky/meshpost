@@ -361,7 +361,7 @@ describe('Room video encodings', () => {
   })
 })
 
-describe('room.getVideoStats', () => {
+describe('room.getMediaStats', () => {
   const report = (entries) => async () => new Map(entries)
 
   it('reports each video stream per link with frame stats and the applied encoding', async () => {
@@ -377,7 +377,6 @@ describe('room.getVideoStats', () => {
       a.room.addStream(plain)
       setRoomStreamEncoding(a.room, cam, { maxBitrate: 800_000, scaleResolutionDownBy: 2 })
       await waitFor(() => encodingOf(mesh, a, b, video)?.maxBitrate === 800_000)
-      await waitFor(() => b.room.getVideoStats(a.room.id).then((s) => s?.received.length === 2))
 
       const senders = mesh.pcBetween(a, b).getSenders()
       const camSender = senders.find((s) => s.track === video)
@@ -414,10 +413,16 @@ describe('room.getVideoStats', () => {
           }
         ]
       ])
-      const sent = await a.room.getVideoStats(b.room.id)
+      const both = await a.room.getMediaStats(b.room.id)
+      const sent = both.video
       assert.equal(sent.received.length, 0)
       const byId = new Map(sent.sent.map((s) => [s.streamId, s]))
-      assert.equal(byId.size, 2, 'audio is not listed')
+      assert.equal(byId.size, 2, 'audio is listed apart')
+      // The camera stream's audio track is listed under audio, with the same stream and tag.
+      assert.deepEqual(
+        both.audio.sent.map((s) => [s.streamId, s.tag]),
+        [[cam.id, 'camera']]
+      )
       assert.deepEqual(byId.get(cam.id), {
         streamId: cam.id,
         tag: 'camera',
@@ -459,7 +464,7 @@ describe('room.getVideoStats', () => {
           ]
         ])
       }
-      const got = await b.room.getVideoStats(a.room.id)
+      const got = (await b.room.getMediaStats(a.room.id)).video
       assert.equal(got.sent.length, 0)
       const tags = new Map(got.received.map((s) => [s.tag, s]))
       assert.deepEqual(tags.get('camera'), {
@@ -476,7 +481,7 @@ describe('room.getVideoStats', () => {
       // Mid-swap the sender's track is briefly null: it is still listed (kind from the slot).
       const swapping = camSender.track
       camSender.track = null
-      const midSwap = await a.room.getVideoStats(b.room.id)
+      const midSwap = (await a.room.getMediaStats(b.room.id)).video
       camSender.track = swapping
       assert.ok(midSwap.sent.some((s) => s.streamId === cam.id))
 
@@ -484,37 +489,133 @@ describe('room.getVideoStats', () => {
       camSender.getStats = async () => {
         throw new Error('boom')
       }
-      const partial = await a.room.getVideoStats(b.room.id)
+      const partial = (await a.room.getMediaStats(b.room.id)).video
       assert.deepEqual(
         partial.sent.map((s) => s.streamId),
         [plain.id]
       )
 
       // Unknown, self, closed.
-      assert.equal(await a.room.getVideoStats('nobody'), null)
-      assert.equal(await a.room.getVideoStats(a.room.id), null)
+      assert.equal(await a.room.getMediaStats('nobody'), null)
+      assert.equal(await a.room.getMediaStats(a.room.id), null)
       a.room.leave()
-      assert.equal(await a.room.getVideoStats(b.room.id), null)
+      assert.equal(await a.room.getMediaStats(b.room.id), null)
     } finally {
       mesh.close()
     }
   })
 
-  it('a link with no video makes no per-stream stats calls', async () => {
+  it('a link with no media makes no per-stream stats calls', async () => {
     const mesh = await createMesh(2)
     try {
       const [a, b] = mesh.peers
-      a.room.addStream(makeStream([makeTrack('audio')]))
-      await waitFor(() => mesh.pcBetween(b, a).getReceivers().length > 0)
       let calls = 0
-      for (const s of mesh.pcBetween(a, b).getSenders()) {
-        s.getStats = async () => {
-          calls++
-          return new Map()
+      const count = (pc) => {
+        for (const s of pc.getSenders()) {
+          s.getStats = async () => {
+            calls++
+            return new Map()
+          }
         }
       }
-      assert.deepEqual(await a.room.getVideoStats(b.room.id), { sent: [], received: [] })
+      count(mesh.pcBetween(a, b))
+      assert.deepEqual(await a.room.getMediaStats(b.room.id), {
+        audio: { sent: [], received: [] },
+        video: { sent: [], received: [] }
+      })
       assert.equal(calls, 0)
+
+      // An audio-only link reads its one audio sender and nothing for video.
+      a.room.addStream(makeStream([makeTrack('audio')]))
+      await waitFor(() =>
+        mesh
+          .pcBetween(a, b)
+          ?.getSenders()
+          .some((s) => s.track?.kind === 'audio')
+      )
+      count(mesh.pcBetween(a, b))
+      const audioOnly = await a.room.getMediaStats(b.room.id)
+      assert.equal(calls, 1)
+      assert.equal(audioOnly.audio.sent.length, 1)
+      assert.deepEqual(audioOnly.video, { sent: [], received: [] })
+    } finally {
+      mesh.close()
+    }
+  })
+})
+
+describe('room.getMediaStats audio', () => {
+  const report = (entries) => async () => new Map(entries)
+
+  it('reports audio sent and received with packets, loss and jitter', async () => {
+    const mesh = await createMesh(2)
+    try {
+      const [a, b] = mesh.peers
+      const mic = makeStream([makeTrack('audio')])
+      a.room.addStream(mic, { tag: 'voice' })
+      const audioSender = () =>
+        mesh
+          .pcBetween(a, b)
+          ?.getSenders()
+          .find((s) => s.track?.kind === 'audio')
+      await waitFor(() => audioSender() && mesh.pcBetween(b, a)?.getReceivers().length > 0)
+      const sender = audioSender()
+      sender.getStats = report([
+        ['ov', { type: 'outbound-rtp', kind: 'video', bytesSent: 1 }],
+        [
+          'oa',
+          { type: 'outbound-rtp', kind: 'audio', bytesSent: 4000, packetsSent: 50, timestamp: 9 }
+        ]
+      ])
+      const sent = await a.room.getMediaStats(b.room.id)
+      assert.deepEqual(sent.video, { sent: [], received: [] })
+      assert.deepEqual(sent.audio.sent, [
+        { streamId: mic.id, tag: 'voice', timestamp: 9, bytesSent: 4000, packetsSent: 50 }
+      ])
+
+      for (const r of mesh.pcBetween(b, a).getReceivers()) {
+        r.getStats = report([
+          [
+            'ia',
+            {
+              type: 'inbound-rtp',
+              mediaType: 'audio',
+              bytesReceived: 3000,
+              packetsReceived: 40,
+              packetsLost: 2,
+              jitter: 0.0125,
+              timestamp: 11
+            }
+          ]
+        ])
+      }
+      const got = await b.room.getMediaStats(a.room.id)
+      assert.deepEqual(got.audio.received, [
+        {
+          streamId: mic.id,
+          tag: 'voice',
+          timestamp: 11,
+          bytesReceived: 3000,
+          packetsReceived: 40,
+          packetsLost: 2,
+          jitterMs: 13
+        }
+      ])
+
+      // Malformed values fall back: negative loss is clamped, missing jitter is null.
+      for (const r of mesh.pcBetween(b, a).getReceivers()) {
+        r.getStats = report([['ia', { type: 'inbound-rtp', kind: 'audio', packetsLost: -3 }]])
+      }
+      const odd = await b.room.getMediaStats(a.room.id)
+      assert.deepEqual(odd.audio.received[0], {
+        streamId: mic.id,
+        tag: 'voice',
+        timestamp: 0,
+        bytesReceived: 0,
+        packetsReceived: 0,
+        packetsLost: 0,
+        jitterMs: null
+      })
     } finally {
       mesh.close()
     }

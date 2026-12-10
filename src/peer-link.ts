@@ -10,14 +10,24 @@ import {
 } from './local-senders.js'
 import { createRemoteStreams } from './remote-streams.js'
 import type {
+  AudioReceiveStats,
+  AudioSendStats,
   Delivery,
   PeerStats,
-  PeerVideoStats,
+  PeerMediaStats,
   PeerStreamMeta,
   RTCPeerConnectionConstructor,
-  SendResult
+  SendResult,
+  VideoReceiveStats,
+  VideoSendStats
 } from './room.js'
-import { parsePeerStats, parseVideoReceiveStats, parseVideoSendStats } from './room-stats.js'
+import {
+  parseAudioReceiveStats,
+  parseAudioSendStats,
+  parsePeerStats,
+  parseVideoReceiveStats,
+  parseVideoSendStats
+} from './room-stats.js'
 import type { ReclaimCandidate } from './room-reclaim.js'
 import { reportAsyncError } from './listeners.js'
 import {
@@ -181,8 +191,8 @@ export interface PeerLink {
   send(bytes: Uint8Array, delivery: Delivery): SendResult
   sendUnloadLeave(): void
   getStats(): Promise<PeerStats | null>
-  /** Per-stream video stats on this link, or `null` when not ready or closed. */
-  getVideoStats(): Promise<PeerVideoStats | null>
+  /** Per-stream audio and video stats on this link, or `null` when not ready or closed. */
+  getMediaStats(): Promise<PeerMediaStats | null>
   /**
    * Converge RTP senders towards `getDesiredMedia()` on the link's serialized RTC queue.
    * Resolves once a convergence pass that started after this call has finished, or the link closed.
@@ -1047,42 +1057,45 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
         return null
       }
     },
-    async getVideoStats() {
+    async getMediaStats() {
       if (closed || !ready) return null
       const live = () => !closed && ready
-      const sending = localSenders.videoSenders()
+      const sending = localSenders.mediaSenders()
       const desired = getDesiredMedia()
-      const receiving: Array<readonly [RTCRtpReceiver, string, string | null]> = []
+      const receiving: Array<readonly [RTCRtpReceiver, 'audio' | 'video', string, string | null]> =
+        []
       if (remotes.list().length > 0) {
         const receivers = pc.getReceivers()
         for (const [stream, meta] of remotes.list()) {
-          for (const track of stream.getVideoTracks()) {
+          for (const track of stream.getTracks()) {
+            if (track.kind !== 'audio' && track.kind !== 'video') continue
             const receiver = receivers.find((r) => r.track === track)
-            if (receiver) receiving.push([receiver, stream.id, meta.tag ?? null])
+            if (receiver) receiving.push([receiver, track.kind, stream.id, meta.tag ?? null])
           }
         }
       }
       // One failing sender or receiver drops only its own entry.
       const [sent, received] = await Promise.all([
         Promise.all(
-          sending.map(async ({ stream, sender, encoding }) => {
+          sending.map(async ({ stream, sender, kind, encoding }) => {
             try {
               const report = await sender.getStats()
-              return parseVideoSendStats(
-                report,
-                stream.id,
-                desired.get(stream)?.tag ?? null,
-                encoding
-              )
+              const tag = desired.get(stream)?.tag ?? null
+              return kind === 'video'
+                ? { video: parseVideoSendStats(report, stream.id, tag, encoding) }
+                : { audio: parseAudioSendStats(report, stream.id, tag) }
             } catch {
               return null
             }
           })
         ),
         Promise.all(
-          receiving.map(async ([receiver, streamId, tag]) => {
+          receiving.map(async ([receiver, kind, streamId, tag]) => {
             try {
-              return parseVideoReceiveStats(await receiver.getStats(), streamId, tag)
+              const report = await receiver.getStats()
+              return kind === 'video'
+                ? { video: parseVideoReceiveStats(report, streamId, tag) }
+                : { audio: parseAudioReceiveStats(report, streamId, tag) }
             } catch {
               return null
             }
@@ -1090,10 +1103,19 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
         )
       ])
       if (!live()) return null
-      return {
-        sent: sent.filter((entry) => entry !== null),
-        received: received.filter((entry) => entry !== null)
+      const out = {
+        audio: { sent: [] as AudioSendStats[], received: [] as AudioReceiveStats[] },
+        video: { sent: [] as VideoSendStats[], received: [] as VideoReceiveStats[] }
       }
+      for (const entry of sent) {
+        if (entry && 'video' in entry) out.video.sent.push(entry.video)
+        else if (entry) out.audio.sent.push(entry.audio)
+      }
+      for (const entry of received) {
+        if (entry && 'video' in entry) out.video.received.push(entry.video)
+        else if (entry) out.audio.received.push(entry.audio)
+      }
+      return out
     },
     syncMedia,
     getRemoteStreams() {

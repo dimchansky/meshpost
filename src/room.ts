@@ -315,7 +315,7 @@ export interface PeerStats {
   readonly bufferedReliable: number
 }
 
-/** Shared fields of one video stream on one link (see `room.getVideoStats()`). */
+/** Shared fields of one video stream on one link (see `room.getMediaStats()`). */
 export interface VideoStreamStats {
   /** Local `MediaStream.id` (sent) or the remote stream id (received). */
   readonly streamId: string
@@ -352,10 +352,46 @@ export interface VideoReceiveStats extends VideoStreamStats {
   readonly bytesReceived: number
 }
 
-/** Video sent to and received from one peer, returned by `room.getVideoStats()`. */
-export interface PeerVideoStats {
-  readonly sent: readonly VideoSendStats[]
-  readonly received: readonly VideoReceiveStats[]
+/** Shared fields of one audio stream on one link (see `room.getMediaStats()`). */
+export interface AudioStreamStats {
+  /** Local `MediaStream.id` (sent) or the remote stream id (received). */
+  readonly streamId: string
+  /** The stream's tag on this link, or `null`. */
+  readonly tag: string | null
+  /** Report time (ms). Diff two samples' counters and timestamps for rates. */
+  readonly timestamp: number
+}
+
+/** One audio stream sent to a peer. */
+export interface AudioSendStats extends AudioStreamStats {
+  /** Cumulative RTP payload bytes this sender sent on the current connection. */
+  readonly bytesSent: number
+  /** Cumulative RTP packets sent. */
+  readonly packetsSent: number
+}
+
+/** One audio stream received from a peer. */
+export interface AudioReceiveStats extends AudioStreamStats {
+  /** Cumulative RTP payload bytes received on the current connection. */
+  readonly bytesReceived: number
+  /** Cumulative RTP packets received. */
+  readonly packetsReceived: number
+  /** Cumulative RTP packets lost as the browser reports it; a negative count (duplicates) reads as 0. */
+  readonly packetsLost: number
+  /** Current interarrival jitter in milliseconds, or `null` if not reported. */
+  readonly jitterMs: number | null
+}
+
+/** Audio and video sent to and received from one peer, returned by `room.getMediaStats()`. */
+export interface PeerMediaStats {
+  readonly audio: {
+    readonly sent: readonly AudioSendStats[]
+    readonly received: readonly AudioReceiveStats[]
+  }
+  readonly video: {
+    readonly sent: readonly VideoSendStats[]
+    readonly received: readonly VideoReceiveStats[]
+  }
 }
 
 /** Structured error codes emitted via `room.onError()`. */
@@ -418,11 +454,12 @@ export interface Room {
   /** Read current ping, route, byte counts, and buffer sizes for a connected peer, or `null` if unavailable. */
   getStats(peerId: string): Promise<PeerStats | null>
   /**
-   * Read per-stream video statistics for a connected peer: frame size, frame rate and byte
-   * counts of each video stream sent to and received from it, and the send parameters the
-   * library applied. `null` if the peer is not connected. Costs one stats call per video stream.
+   * Read per-stream media statistics for a connected peer. Audio: byte and packet counts, and
+   * for received audio the packets lost and jitter. Video: frame size, frame rate and byte
+   * counts, and the send parameters the library applied. `null` if the peer is not connected.
+   * Costs one stats call per audio or video track.
    */
-  getVideoStats(peerId: string): Promise<PeerVideoStats | null>
+  getMediaStats(peerId: string): Promise<PeerMediaStats | null>
   /** Subscribe to incoming binary packets. Returns an unsubscribe function. */
   onPacket(
     fn: (from: string, bytes: Uint8Array, delivery: Delivery) => void,
@@ -1304,9 +1341,9 @@ export function joinRoom(name: string, options: RoomOptions): Room {
       if (stopped || peerId === self) return null
       return (await conns.get(peerId)?.link?.getStats()) ?? null
     },
-    async getVideoStats(peerId) {
+    async getMediaStats(peerId) {
       if (stopped || peerId === self) return null
-      return (await conns.get(peerId)?.link?.getVideoStats()) ?? null
+      return (await conns.get(peerId)?.link?.getMediaStats()) ?? null
     },
     send(bytes, { to, delivery = 'unreliable' } = {}) {
       if (stopped) throw new Error('Room is closed')

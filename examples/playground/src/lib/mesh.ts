@@ -7,7 +7,7 @@
 //   - createRpc() for request/response ping with clock-offset diagnostics
 //   - createVoice() for voice with mic device switching, per-peer volume and mute
 //   - createCamera() for camera video, with per-link quality driven by how large each viewer
-//     shows it (camera.viewPeer() + observeVideoView()), and room.getVideoStats() to watch it
+//     shows it (camera.viewPeer() + observeVideoView()), and room.getMediaStats() to watch it
 // Every subscription is bound to one AbortController, so leave() is a one-liner.
 // =============================================================================
 
@@ -23,7 +23,7 @@ import type { PublicTransportEvent } from '@dimchansky/meshpost/public'
 import {
   joinRoom,
   type PeerStats,
-  type PeerVideoStats,
+  type PeerMediaStats,
   type RoomError,
   type SendResult
 } from '@dimchansky/meshpost/room'
@@ -109,7 +109,7 @@ export interface MeshSession {
   sendRipple(point: Point): void
   peerUserId(peerId: string): string | null
   getStats(peerId: string): Promise<PeerStats | null>
-  getVideoStats(peerId: string): Promise<PeerVideoStats | null>
+  getMediaStats(peerId: string): Promise<PeerMediaStats | null>
   pingPeer(peerId: string, options?: { signal?: AbortSignal }): Promise<PingResponse>
   sendChat(payload: ChatPayload): ReadonlyMap<string, SendResult>
   sendDirect(payload: ChatPayload, to: string): ReadonlyMap<string, SendResult>
@@ -261,7 +261,7 @@ export function connectMesh(config: MeshConfig, handlers: MeshHandlers): MeshSes
       sendRipple: (point) => void trySend(() => ripples.send(point)),
       peerUserId: (peerId) => room.peerUserId(peerId),
       getStats: (peerId) => room.getStats(peerId),
-      getVideoStats: (peerId) => room.getVideoStats(peerId),
+      getMediaStats: (peerId) => room.getMediaStats(peerId),
       pingPeer: (peerId, options) => ping.call(peerId, { sentAt: Date.now() }, options),
       sendChat: (payload) => chat.send(payload),
       sendDirect: (payload, to) => direct.send(payload, { to }),

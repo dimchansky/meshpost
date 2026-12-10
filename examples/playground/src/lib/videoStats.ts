@@ -1,4 +1,4 @@
-// Pure helpers for the Video stats panel: bitrates from two getVideoStats() samples, and the
+// Pure helpers for the Video stats panel: bitrates from two getMediaStats() samples, and the
 // text of each line. No DOM, no signals (unit-tested in test/video-stats.test.ts).
 import type { CameraSnapshot, ViewSize } from '@dimchansky/meshpost/camera'
 import type { VideoReceiveStats, VideoSendStats } from '@dimchansky/meshpost/room'

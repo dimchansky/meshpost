@@ -194,13 +194,14 @@ export interface LocalSenders {
    */
   readonly hasEncodingWork: boolean
   /**
-   * Attached video senders, with the encoding last applied to each (`null`: never written, the
-   * browser's own). A slot's kind comes from the desired track, so a sender whose track is
-   * briefly null mid-swap is still listed.
+   * Attached audio and video senders, with the encoding last applied to each video sender
+   * (`null`: never written, the browser's own; always `null` for audio). A slot's kind comes from
+   * the desired track, so a sender whose track is briefly null mid-swap is still listed.
    */
-  videoSenders(): Array<{
+  mediaSenders(): Array<{
     readonly stream: MediaStream
     readonly sender: RTCRtpSender
+    readonly kind: 'audio' | 'video'
     readonly encoding: SenderEncoding | null
   }>
   clear(): void
@@ -757,19 +758,23 @@ export function createLocalSenders(config: {
       senderSetDirty = true
     },
 
-    videoSenders() {
+    mediaSenders() {
       const desired = getDesiredMedia()
       const out: Array<{
         readonly stream: MediaStream
         readonly sender: RTCRtpSender
+        readonly kind: 'audio' | 'video'
         readonly encoding: SenderEncoding | null
       }> = []
       for (const [stream, slots] of senders) {
         const tracks = desired.get(stream)?.tracks
         for (const [slot, sender] of slots) {
           const kind = tracks?.[slot]?.kind ?? sender.track?.kind
-          if (kind !== 'video') continue
-          out.push({ stream, sender, encoding: applied.get(sender) ?? null })
+          if (kind === 'video') {
+            out.push({ stream, sender, kind, encoding: applied.get(sender) ?? null })
+          } else if (kind === 'audio') {
+            out.push({ stream, sender, kind, encoding: null })
+          }
         }
       }
       return out
