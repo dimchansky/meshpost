@@ -6,6 +6,8 @@
 //   - createBlobChannel() for files and images larger than one 16 KiB packet
 //   - createRpc() for request/response ping with clock-offset diagnostics
 //   - createVoice() for voice with mic device switching, per-peer volume and mute
+//   - createCamera() for camera video, with per-link quality driven by how large each viewer
+//     shows it (camera.viewPeer() + observeVideoView()), and room.getVideoStats() to watch it
 // Every subscription is bound to one AbortController, so leave() is a one-liner.
 // =============================================================================
 
@@ -21,6 +23,7 @@ import type { PublicTransportEvent } from '@dimchansky/meshpost/public'
 import {
   joinRoom,
   type PeerStats,
+  type PeerVideoStats,
   type RoomError,
   type SendResult
 } from '@dimchansky/meshpost/room'
@@ -28,6 +31,7 @@ import { createRpc } from '@dimchansky/meshpost/rpc'
 import type { SignalingState } from '@dimchansky/meshpost/signaling'
 import { createPeerState, type PeerState } from '@dimchansky/meshpost/state'
 import { createVoice, type Voice } from '@dimchansky/meshpost/voice'
+import { createCamera, type Camera, type CameraQuality } from '@dimchansky/meshpost/camera'
 import {
   isChatPayload,
   isDeletePayload,
@@ -58,6 +62,8 @@ export interface MeshConfig {
   turnConfig?: readonly RTCIceServer[] | undefined
   identity?: PeerIdentity | undefined
   micDeviceId?: string | null | undefined
+  cameraDeviceId?: string | null | undefined
+  cameraQuality?: CameraQuality | undefined
   initialPresence: PresencePayload
 }
 
@@ -93,6 +99,7 @@ export interface MeshSession {
   readonly manual: ManualSignaling | undefined
   readonly privateTopic: boolean
   readonly voice: Voice
+  readonly camera: Camera
   readonly presence: PeerState<PresencePayload>
   readonly cursors: PeerState<Point>
   readonly maxDrawPayloadBytes: number
@@ -102,6 +109,7 @@ export interface MeshSession {
   sendRipple(point: Point): void
   peerUserId(peerId: string): string | null
   getStats(peerId: string): Promise<PeerStats | null>
+  getVideoStats(peerId: string): Promise<PeerVideoStats | null>
   pingPeer(peerId: string, options?: { signal?: AbortSignal }): Promise<PingResponse>
   sendChat(payload: ChatPayload): ReadonlyMap<string, SendResult>
   sendDirect(payload: ChatPayload, to: string): ReadonlyMap<string, SendResult>
@@ -205,6 +213,13 @@ export function connectMesh(config: MeshConfig, handlers: MeshHandlers): MeshSes
       deviceId: config.micDeviceId ?? null,
       fallbackToDefaultOnNotFound: true
     })
+    // Video only (the mic stays with voice). Off until the user starts it; it already lists
+    // remote cameras and tells their senders how large this device shows them.
+    const camera = createCamera(room, {
+      deviceId: config.cameraDeviceId ?? null,
+      fallbackToDefaultOnNotFound: true,
+      ...(config.cameraQuality ? { quality: config.cameraQuality } : {})
+    })
 
     // 4. Inbound subscriptions, all bound to the same AbortController.
     presence.onChange((peerId, next) => handlers.onPresenceChange(peerId, next), listen)
@@ -237,6 +252,7 @@ export function connectMesh(config: MeshConfig, handlers: MeshHandlers): MeshSes
       manual,
       privateTopic: effectivePrivateTopic,
       voice,
+      camera,
       presence,
       cursors,
       maxDrawPayloadBytes: draw.maxPayloadBytes,
@@ -245,6 +261,7 @@ export function connectMesh(config: MeshConfig, handlers: MeshHandlers): MeshSes
       sendRipple: (point) => void trySend(() => ripples.send(point)),
       peerUserId: (peerId) => room.peerUserId(peerId),
       getStats: (peerId) => room.getStats(peerId),
+      getVideoStats: (peerId) => room.getVideoStats(peerId),
       pingPeer: (peerId, options) => ping.call(peerId, { sentAt: Date.now() }, options),
       sendChat: (payload) => chat.send(payload),
       sendDirect: (payload, to) => direct.send(payload, { to }),

@@ -6,7 +6,14 @@ import type { SignalingState } from '@dimchansky/meshpost/signaling'
 import { connectMesh, type MeshHandlers, type MeshSession } from '../lib/mesh'
 import type { PeerIdentity } from '@dimchansky/meshpost/identity'
 import type { PresencePayload } from '../lib/payloads'
-import { clearSession, loadSavedMicDevice, saveSession, type RoomConfig } from '../lib/session'
+import {
+  clearSession,
+  loadSavedCameraDevice,
+  loadSavedCameraQuality,
+  loadSavedMicDevice,
+  saveSession,
+  type RoomConfig
+} from '../lib/session'
 import { summarizeTransports, transportKey } from '../lib/transports'
 
 export type Phase = 'setup' | 'joining' | 'room'
@@ -147,7 +154,9 @@ export function joinRoomSession({ config, name, turnConfig, identity }: JoinPara
         initialPresence,
         turnConfig,
         identity,
-        micDeviceId: loadSavedMicDevice()
+        micDeviceId: loadSavedMicDevice(),
+        cameraDeviceId: loadSavedCameraDevice(),
+        cameraQuality: loadSavedCameraQuality()
       },
       handlers
     )

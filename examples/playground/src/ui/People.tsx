@@ -1,7 +1,10 @@
-// Participants: a strip of 16:9 tiles (sized for future camera video). Each tile shows the
-// avatar, name, mic/sound state, a speaking ring and the round-trip time. Selecting a remote
-// tile opens its card (volume, mute, connection details, RPC ping); selecting your own tile
-// renames you.
+// Participants: a strip of 16:9 tiles. Each tile shows the person's camera (or their avatar),
+// name, mic/sound state, a speaking ring and the round-trip time. Selecting a remote tile opens
+// its card (volume, mute, connection details, RPC ping, enlarge video); selecting your own tile
+// renames you. Every remote video reports its displayed size to that peer's camera
+// (camera.viewPeer() + observeVideoView()), so the peer sends this link no more than shown.
+// A closed panel stays mounted but hidden: its tiles then report "not displayed" and those
+// peers pause the video they send here.
 import { useSignal } from '@preact/signals'
 import { useEffect, useRef } from 'preact/hooks'
 import { initials, peerFacts, tileMeta } from '../lib/callText'
@@ -23,6 +26,9 @@ import { peers, presenceByPeer, session } from '../state/room'
 import { setPeerMuted, setPeerVolume, voiceSnapshot } from '../state/voice'
 import { peerColor } from './CanvasStage'
 import { messagePrivately } from '../state/chat'
+import { cameraSnapshot, remoteCameras, spotlightPeer } from '../state/camera'
+import { trackView } from '../state/videoStats'
+import { attachVideo, observeVideoView } from '@dimchansky/meshpost/camera'
 import { Icon } from './icons'
 
 type AudioState = 'muted' | 'live' | 'idle'
@@ -59,7 +65,65 @@ function Avatar({ peerId, name }: { peerId: string; name: string }) {
   )
 }
 
-function SelfTile() {
+/**
+ * A camera stream in a tile or the spotlight. With `peerId` it reports its displayed size to
+ * that peer's camera. Playback resumes when the page or the panel becomes visible again (iOS
+ * may leave a hidden <video> paused).
+ */
+export function VideoView({
+  stream,
+  peerId,
+  mirror = false,
+  shown = true,
+  className = 'tile-video'
+}: {
+  stream: MediaStream
+  peerId?: string
+  mirror?: boolean
+  shown?: boolean
+  className?: string
+}) {
+  const ref = useRef<HTMLVideoElement>(null)
+  useEffect(() => {
+    const video = ref.current
+    const camera = session.peek()?.camera
+    if (!video) return
+    const detach = attachVideo(video, stream)
+    let stopObserving = () => {}
+    let release = () => {}
+    if (peerId && camera) {
+      const view = trackView(peerId, camera.viewPeer(peerId))
+      stopObserving = observeVideoView(view, video)
+      release = () => view.release()
+    }
+    const resume = () => {
+      if (document.visibilityState === 'visible' && video.paused) void video.play().catch(() => {})
+    }
+    document.addEventListener('visibilitychange', resume)
+    return () => {
+      document.removeEventListener('visibilitychange', resume)
+      stopObserving()
+      release()
+      detach()
+    }
+  }, [stream, peerId])
+  useEffect(() => {
+    const video = ref.current
+    if (shown && video?.paused) void video.play().catch(() => {})
+  }, [shown])
+  return (
+    <video
+      ref={ref}
+      class={className + (mirror ? ' mirrored' : '')}
+      muted
+      playsInline
+      autoPlay
+      aria-hidden="true"
+    />
+  )
+}
+
+function SelfTile({ shown }: { shown: boolean }) {
   const id = session.value?.id
   const editing = useSignal(false)
   const draft = useSignal('')
@@ -69,6 +133,7 @@ function SelfTile() {
   }, [editing.value])
   if (!id) return null
   const v = voiceSnapshot.value
+  const cam = cameraSnapshot.value
   const name = myName.value || 'You'
   const micOn = v.micStatus === 'live'
   const speaking = micOn && v.selfSpeaking
@@ -126,16 +191,30 @@ function SelfTile() {
   return (
     <button
       type="button"
-      class={'tile self' + (speaking ? ' speaking' : '')}
+      class={'tile self' + (speaking ? ' speaking' : '') + (cam.localStream ? ' has-video' : '')}
       data-testid="tile-self"
       data-peer-id={id}
-      aria-label={`${name} (you${session.value?.userId ? ', verified' : ''}). Rename`}
+      aria-label={`${name} (you${session.value?.userId ? ', verified' : ''}${cam.status === 'live' ? ', camera on' : ''}). Rename`}
       onClick={() => {
         draft.value = myName.peek()
         editing.value = true
       }}
     >
       <Avatar peerId={id} name={name} />
+      {cam.localStream && (
+        // Selfie views are mirrored, like a mirror; the back camera never is.
+        <VideoView
+          key={cam.localStream.id}
+          stream={cam.localStream}
+          mirror={cam.facingMode !== 'environment'}
+          shown={shown}
+        />
+      )}
+      {cam.status === 'live' && (cam.interrupted || cam.switching) && (
+        <span class="tile-veil" data-testid="self-camera-veil">
+          {cam.interrupted ? 'Camera paused' : 'Switching camera…'}
+        </span>
+      )}
       <span class="tile-bar">
         <span class={'tile-mic' + (micOn ? '' : ' off')} aria-hidden="true">
           <Icon name={micOn ? 'mic' : 'micOff'} size={14} />
@@ -177,7 +256,7 @@ function SelfTile() {
   )
 }
 
-function PeerTile({ peerId }: { peerId: string }) {
+function PeerTile({ peerId, shown }: { peerId: string; shown: boolean }) {
   const presence = presenceByPeer.value.get(peerId)
   const name = displayName(peerId)
   const audio = audioState(peerId)
@@ -186,19 +265,26 @@ function PeerTile({ peerId }: { peerId: string }) {
   const focused = focusedPeer.value === peerId
   const verified = Boolean(session.value?.peerUserId(peerId))
   const meta = tileMeta(stats)
+  const video = remoteCameras.value.get(peerId)
   return (
     <button
       type="button"
-      class={'tile' + (speaking ? ' speaking' : '') + (focused ? ' focused' : '')}
+      class={
+        'tile' +
+        (speaking ? ' speaking' : '') +
+        (focused ? ' focused' : '') +
+        (video ? ' has-video' : '')
+      }
       data-testid="tile"
       data-peer-id={peerId}
       data-audio={audio}
       aria-expanded={focused}
       aria-controls={focused ? 'peer-card' : undefined}
-      aria-label={`${name}, ${audioText[audio]}${speaking ? ', speaking' : ''}${verified ? ', verified' : ''}${meta ? ', ' + meta : ''}. Volume and details`}
+      aria-label={`${name}, ${audioText[audio]}${video ? ', camera on' : ''}${speaking ? ', speaking' : ''}${verified ? ', verified' : ''}${meta ? ', ' + meta : ''}. Volume and details`}
       onClick={() => (focusedPeer.value = focused ? null : peerId)}
     >
       <Avatar peerId={peerId} name={name} />
+      {video && <VideoView key={video.id} stream={video} peerId={peerId} shown={shown} />}
       <span class="tile-bar">
         <span
           class={'tile-mic' + (audio === 'muted' ? ' off' : audio === 'idle' ? ' idle' : '')}
@@ -331,6 +417,19 @@ function PeerCard({ peerId }: { peerId: string }) {
         >
           <Icon name="message" size={15} /> Message privately
         </button>
+        {remoteCameras.value.has(peerId) && (
+          <button
+            type="button"
+            class="chip-btn"
+            data-testid="peer-enlarge"
+            onClick={() => {
+              focusedPeer.value = null
+              spotlightPeer.value = peerId
+            }}
+          >
+            <Icon name="expand" size={15} /> Enlarge video
+          </button>
+        )}
         <button
           type="button"
           class="chip-btn"
@@ -348,16 +447,17 @@ function PeerCard({ peerId }: { peerId: string }) {
 export function People() {
   const ids = peers.value
   const focus = focusedPeer.value
-  if (!peopleOpen.value) return null
+  const shown = peopleOpen.value
+  // Hidden, not unmounted: hidden tiles tell their peers to pause the video sent here.
   return (
-    <aside class="people" aria-label="Participants" data-testid="people">
+    <aside class="people" aria-label="Participants" data-testid="people" hidden={!shown}>
       <div class="people-strip">
-        <SelfTile />
+        <SelfTile shown={shown} />
         {ids.map((id) => (
-          <PeerTile key={id} peerId={id} />
+          <PeerTile key={id} peerId={id} shown={shown} />
         ))}
       </div>
-      {focus && ids.includes(focus) && <PeerCard peerId={focus} />}
+      {shown && focus && ids.includes(focus) && <PeerCard peerId={focus} />}
     </aside>
   )
 }

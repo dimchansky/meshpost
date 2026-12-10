@@ -30,6 +30,8 @@ const links = (page) =>
   })
 const params = async (page) => (await links(page)).map(({ scale, active }) => ({ scale, active }))
 const minWidth = async (page) => Math.min(...(await links(page)).map((l) => l.width))
+/** room.getVideoStats(peer) in `page`. */
+const videoStats = (page, peerId) => page.evaluate((id) => room.getVideoStats(id), peerId)
 
 test('a small tile lowers only that link; a hidden tile pauses it; a big one restores it', async ({
   context,
@@ -42,6 +44,8 @@ test('a small tile lowers only that link; a hidden tile pauses it; a big one res
   const c = await cameraPeer(context, roomName)
   await expect.poll(() => a.evaluate(() => room.peers.length), { timeout: 20_000 }).toBe(2)
   const aid = await a.evaluate(() => room.id)
+  const bid = await b.evaluate(() => room.id)
+  const cid = await c.evaluate(() => room.id)
   expect(await a.evaluate(() => camera.startCamera())).toBe('live')
   for (const v of [b, c]) {
     await expect.poll(() => v.evaluate(() => remoteVideo().length), { timeout: 15_000 }).toBe(1)
@@ -67,6 +71,24 @@ test('a small tile lowers only that link; a hidden tile pauses it; a big one res
       .toBeLessThanOrEqual(320)
     expect((await links(a))[0].width).toBeGreaterThan(320)
   }
+  // The same through room.getVideoStats(): applied encoding per link, frames on both ends.
+  const toB = (await videoStats(a, bid)).sent
+  expect(toB).toHaveLength(1)
+  expect(toB[0]).toMatchObject({
+    tag: 'camera',
+    encoding: { active: true, scaleResolutionDownBy: 4 }
+  })
+  expect((await videoStats(a, cid)).sent[0].encoding?.scaleResolutionDownBy ?? 1).toBe(1)
+  if (rtp) {
+    expect(toB[0].width).toBeLessThanOrEqual(320)
+    expect(toB[0].bytesSent).toBeGreaterThan(0)
+    await expect
+      .poll(async () => (await videoStats(b, aid)).received[0]?.width ?? 0, { timeout: 20_000 })
+      .toBeLessThanOrEqual(320)
+    await expect
+      .poll(async () => (await videoStats(c, aid)).received[0]?.width ?? 0, { timeout: 20_000 })
+      .toBeGreaterThan(320)
+  }
 
   // Hidden: the link to B sends nothing; C is unaffected.
   await b.evaluate(() => view.set(null))
@@ -76,6 +98,7 @@ test('a small tile lowers only that link; a hidden tile pauses it; a big one res
       { scale: 1, active: false },
       { scale: 1, active: true }
     ])
+  expect((await videoStats(a, bid)).sent[0].encoding).toMatchObject({ active: false })
   if (rtp) {
     // [B's link (inactive), C's link]
     await a.waitForTimeout(1500)

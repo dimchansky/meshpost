@@ -12,11 +12,12 @@ import { createRemoteStreams } from './remote-streams.js'
 import type {
   Delivery,
   PeerStats,
+  PeerVideoStats,
   PeerStreamMeta,
   RTCPeerConnectionConstructor,
   SendResult
 } from './room.js'
-import { parsePeerStats } from './room-stats.js'
+import { parsePeerStats, parseVideoReceiveStats, parseVideoSendStats } from './room-stats.js'
 import type { ReclaimCandidate } from './room-reclaim.js'
 import { reportAsyncError } from './listeners.js'
 import {
@@ -180,6 +181,8 @@ export interface PeerLink {
   send(bytes: Uint8Array, delivery: Delivery): SendResult
   sendUnloadLeave(): void
   getStats(): Promise<PeerStats | null>
+  /** Per-stream video stats on this link, or `null` when not ready or closed. */
+  getVideoStats(): Promise<PeerVideoStats | null>
   /**
    * Converge RTP senders towards `getDesiredMedia()` on the link's serialized RTC queue.
    * Resolves once a convergence pass that started after this call has finished, or the link closed.
@@ -1042,6 +1045,54 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
         )
       } catch {
         return null
+      }
+    },
+    async getVideoStats() {
+      if (closed || !ready) return null
+      const live = () => !closed && ready
+      const sending = localSenders.videoSenders()
+      const desired = getDesiredMedia()
+      const receiving: Array<readonly [RTCRtpReceiver, string, string | null]> = []
+      if (remotes.list().length > 0) {
+        const receivers = pc.getReceivers()
+        for (const [stream, meta] of remotes.list()) {
+          for (const track of stream.getVideoTracks()) {
+            const receiver = receivers.find((r) => r.track === track)
+            if (receiver) receiving.push([receiver, stream.id, meta.tag ?? null])
+          }
+        }
+      }
+      // One failing sender or receiver drops only its own entry.
+      const [sent, received] = await Promise.all([
+        Promise.all(
+          sending.map(async ({ stream, sender, encoding }) => {
+            try {
+              const report = await sender.getStats()
+              return parseVideoSendStats(
+                report,
+                stream.id,
+                desired.get(stream)?.tag ?? null,
+                encoding
+              )
+            } catch {
+              return null
+            }
+          })
+        ),
+        Promise.all(
+          receiving.map(async ([receiver, streamId, tag]) => {
+            try {
+              return parseVideoReceiveStats(await receiver.getStats(), streamId, tag)
+            } catch {
+              return null
+            }
+          })
+        )
+      ])
+      if (!live()) return null
+      return {
+        sent: sent.filter((entry) => entry !== null),
+        received: received.filter((entry) => entry !== null)
       }
     },
     syncMedia,

@@ -20,6 +20,9 @@ import { Icon } from './icons'
 import { ManualPanel } from './ManualPanel'
 import { People } from './People'
 import { ShortcutsDialog } from './Shortcuts'
+import { Spotlight } from './Spotlight'
+import { VideoStatsPanel } from './VideoStatsPanel'
+import { setVideoStatsShown, videoStatsShown } from '../state/videoStats'
 import { ThemeSwitch } from './ThemeToggle'
 
 const securityDetail: Record<string, string> = {
@@ -127,6 +130,18 @@ function RoomInfo() {
         <dt>Appearance</dt>
         <dd>
           <ThemeSwitch />
+        </dd>
+        <dt>Diagnostics</dt>
+        <dd>
+          <button
+            type="button"
+            class={'chip-btn' + (videoStatsShown.value ? ' primary' : '')}
+            data-testid="video-stats-toggle"
+            aria-pressed={videoStatsShown.value}
+            onClick={() => setVideoStatsShown(!videoStatsShown.peek())}
+          >
+            <Icon name="gauge" size={15} /> Video stats
+          </button>
         </dd>
         <dt>Session</dt>
         <dd>
@@ -264,8 +279,10 @@ export function RoomScreen() {
       <CanvasStage topLeft={<RoomChip />} />
       <ManualPanel />
       <People />
+      <VideoStatsPanel />
       <ChatSheet />
       <CallDock />
+      <Spotlight />
       <ShortcutsDialog />
     </div>
   )

@@ -315,6 +315,49 @@ export interface PeerStats {
   readonly bufferedReliable: number
 }
 
+/** Shared fields of one video stream on one link (see `room.getVideoStats()`). */
+export interface VideoStreamStats {
+  /** Local `MediaStream.id` (sent) or the remote stream id (received). */
+  readonly streamId: string
+  /** The stream's tag on this link, or `null`. */
+  readonly tag: string | null
+  /** Frame size currently encoded (sent) or decoded (received), or `null` if not reported. */
+  readonly width: number | null
+  readonly height: number | null
+  readonly framesPerSecond: number | null
+  /** Report time (ms). Diff two samples' byte counts and timestamps for a bitrate. */
+  readonly timestamp: number
+}
+
+/** The video send parameters the library last applied to a sender. */
+export interface VideoEncodingStats {
+  readonly active: boolean
+  readonly maxBitrate: number
+  readonly scaleResolutionDownBy: number
+}
+
+/** One video stream sent to a peer. */
+export interface VideoSendStats extends VideoStreamStats {
+  /** Cumulative RTP payload bytes this sender sent on the current connection. */
+  readonly bytesSent: number
+  /** Why the encoder lowers quality now, or `null` if not reported. */
+  readonly qualityLimitationReason: 'none' | 'cpu' | 'bandwidth' | 'other' | null
+  /** Parameters the library last applied to this sender, or `null` (never set: browser default). */
+  readonly encoding: VideoEncodingStats | null
+}
+
+/** One video stream received from a peer. */
+export interface VideoReceiveStats extends VideoStreamStats {
+  /** Cumulative RTP payload bytes received on the current connection. */
+  readonly bytesReceived: number
+}
+
+/** Video sent to and received from one peer, returned by `room.getVideoStats()`. */
+export interface PeerVideoStats {
+  readonly sent: readonly VideoSendStats[]
+  readonly received: readonly VideoReceiveStats[]
+}
+
 /** Structured error codes emitted via `room.onError()`. */
 export type RoomErrorCode =
   | 'room-full'
@@ -374,6 +417,12 @@ export interface Room {
   send(bytes: Uint8Array, options?: SendOptions): ReadonlyMap<string, SendResult>
   /** Read current ping, route, byte counts, and buffer sizes for a connected peer, or `null` if unavailable. */
   getStats(peerId: string): Promise<PeerStats | null>
+  /**
+   * Read per-stream video statistics for a connected peer: frame size, frame rate and byte
+   * counts of each video stream sent to and received from it, and the send parameters the
+   * library applied. `null` if the peer is not connected. Costs one stats call per video stream.
+   */
+  getVideoStats(peerId: string): Promise<PeerVideoStats | null>
   /** Subscribe to incoming binary packets. Returns an unsubscribe function. */
   onPacket(
     fn: (from: string, bytes: Uint8Array, delivery: Delivery) => void,
@@ -1254,6 +1303,10 @@ export function joinRoom(name: string, options: RoomOptions): Room {
     async getStats(peerId) {
       if (stopped || peerId === self) return null
       return (await conns.get(peerId)?.link?.getStats()) ?? null
+    },
+    async getVideoStats(peerId) {
+      if (stopped || peerId === self) return null
+      return (await conns.get(peerId)?.link?.getVideoStats()) ?? null
     },
     send(bytes, { to, delivery = 'unreliable' } = {}) {
       if (stopped) throw new Error('Room is closed')

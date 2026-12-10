@@ -43,6 +43,7 @@ const groups: [string, [string[], string][]][] = [
     'Call',
     [
       [['M'], 'Microphone on / mute / unmute'],
+      [['V'], 'Camera on / off'],
       [['Esc'], 'Close menus, cancel Leave'],
       [['?'], 'This list']
     ]

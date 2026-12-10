@@ -55,9 +55,10 @@
 - Data: `send(bytes: Uint8Array, options?: SendOptions): ReadonlyMap<string, SendResult>`, `onPacket(fn, options?)`, `onDrain(fn, options?)`.
   - `Delivery = 'unreliable' | 'reliable'` (default `'unreliable'`).
   - `SendResult = 'accepted' | 'unavailable' | 'busy' | 'too-large'`.
-- Lifecycle & diagnostics: `onPeerJoin(fn, options?)`, `onPeerLeave(fn, options?)`, `onSignalingChange(fn, options?)`, `onError(fn, options?)`, `getStats(peerId): Promise<PeerStats | null>`, `leave(): void`.
+- Lifecycle & diagnostics: `onPeerJoin(fn, options?)`, `onPeerLeave(fn, options?)`, `onSignalingChange(fn, options?)`, `onError(fn, options?)`, `getStats(peerId): Promise<PeerStats | null>`, `getVideoStats(peerId): Promise<PeerVideoStats | null>`, `leave(): void`.
   - `RoomErrorCode = 'room-full' | 'ice-failed' | 'media-error' | 'encoding-failed' | 'auth-failed' | SignalingErrorCode`.
   - `PeerStats = { rttMs: number | null, route: 'direct' | 'relay' | 'unknown', bytesSent: number, bytesReceived: number, bufferedUnreliable: number, bufferedReliable: number }`.
+  - `PeerVideoStats = { sent: readonly VideoSendStats[], received: readonly VideoReceiveStats[] }`, one entry per video stream on the link. Both extend `VideoStreamStats = { streamId, tag: string | null, width: number | null, height: number | null, framesPerSecond: number | null, timestamp }`; `VideoSendStats` adds `bytesSent`, `qualityLimitationReason: 'none' | 'cpu' | 'bandwidth' | 'other' | null` and `encoding: VideoEncodingStats | null` (`{ active, maxBitrate, scaleResolutionDownBy }`, the parameters the library last applied; `null`: browser default); `VideoReceiveStats` adds `bytesReceived`.
 - Media streams: `addStream(stream, toOrOptions?: string | AddStreamOptions): boolean` (targets must be joined peers; identity-bound, see behavior.md), `removeStream(stream, toOrOptions?: string | RemoveStreamOptions)`, `replaceStreamTrack(stream, oldTrack, newTrack): Promise<void>`, `onPeerStream(fn, options?)`, `onPeerStreamEnd(fn, options?)`.
   - `AddStreamOptions = { to?: string, tag?: string }` (`tag`: `1..32` chars `[a-zA-Z0-9._-]`).
   - `PeerStreamMeta = { readonly tag?: string }`.

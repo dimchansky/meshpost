@@ -193,6 +193,16 @@ export interface LocalSenders {
    * or a failed / deferred one was released by a completed negotiation. Converge again.
    */
   readonly hasEncodingWork: boolean
+  /**
+   * Attached video senders, with the encoding last applied to each (`null`: never written, the
+   * browser's own). A slot's kind comes from the desired track, so a sender whose track is
+   * briefly null mid-swap is still listed.
+   */
+  videoSenders(): Array<{
+    readonly stream: MediaStream
+    readonly sender: RTCRtpSender
+    readonly encoding: SenderEncoding | null
+  }>
   clear(): void
 }
 
@@ -296,6 +306,8 @@ export function createLocalSenders(config: {
   // per sender for the sender's whole life on this link, not per attachment.
   /** The last write to each attached sender; dropped on detach and on a new track (rewritten). */
   const encodingRecords = new Map<RTCRtpSender, EncodingRecord>()
+  /** The encoding each sender last successfully took (it stays with the sender until rewritten). */
+  const applied = new Map<RTCRtpSender, SenderEncoding>()
   /** Senders we ever wrote: one we wrote must be reset when its new stream wants nothing. */
   const written = new Set<RTCRtpSender>()
   /** Whether each written sender last successfully had `active: true`. */
@@ -351,7 +363,10 @@ export function createLocalSenders(config: {
         const result = await chained(sender, () => port.setEncoding(sender, encoding))
         if (epoch !== encodingEpoch) return
         encodingRecords.set(sender, { key, state: result })
-        if (result === 'ok') lastActive.set(sender, encoding.active)
+        if (result === 'ok') {
+          lastActive.set(sender, encoding.active)
+          applied.set(sender, encoding)
+        }
         return
       } catch (error) {
         if (epoch !== encodingEpoch || isClosed()) return
@@ -742,6 +757,23 @@ export function createLocalSenders(config: {
       senderSetDirty = true
     },
 
+    videoSenders() {
+      const desired = getDesiredMedia()
+      const out: Array<{
+        readonly stream: MediaStream
+        readonly sender: RTCRtpSender
+        readonly encoding: SenderEncoding | null
+      }> = []
+      for (const [stream, slots] of senders) {
+        const tracks = desired.get(stream)?.tracks
+        for (const [slot, sender] of slots) {
+          const kind = tracks?.[slot]?.kind ?? sender.track?.kind
+          if (kind !== 'video') continue
+          out.push({ stream, sender, encoding: applied.get(sender) ?? null })
+        }
+      }
+      return out
+    },
     clear() {
       senders.clear()
       announcedTags.clear()
@@ -753,6 +785,7 @@ export function createLocalSenders(config: {
       deferredAdds = false
       senderSetDirty = false
       encodingRecords.clear()
+      applied.clear()
       written.clear()
       lastActive.clear()
       encodingChains.clear()

@@ -21,6 +21,7 @@ export type {
   PeerRoute,
   PeerStats,
   PeerStreamMeta,
+  PeerVideoStats,
   RemoveStreamOptions,
   Room,
   RoomError,
@@ -28,7 +29,11 @@ export type {
   RoomOptions,
   RTCPeerConnectionConstructor,
   SendOptions,
-  SendResult
+  SendResult,
+  VideoEncodingStats,
+  VideoReceiveStats,
+  VideoSendStats,
+  VideoStreamStats
 } from './room.js'
 export { binaryCodec, createChannel, createCodecChannel, jsonCodec, textCodec } from './channel.js'
 export type { Channel, ChannelOptions, ChannelSendOptions, Codec, CodecChannel } from './channel.js'

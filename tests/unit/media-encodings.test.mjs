@@ -360,3 +360,163 @@ describe('Room video encodings', () => {
     }
   })
 })
+
+describe('room.getVideoStats', () => {
+  const report = (entries) => async () => new Map(entries)
+
+  it('reports each video stream per link with frame stats and the applied encoding', async () => {
+    const mesh = await createMesh(2)
+    try {
+      const [a, b] = mesh.peers
+      const video = makeTrack('video')
+      const audio = makeTrack('audio')
+      const cam = makeStream([video, audio])
+      const plainVideo = makeTrack('video')
+      const plain = makeStream([plainVideo])
+      a.room.addStream(cam, { tag: 'camera' })
+      a.room.addStream(plain)
+      setRoomStreamEncoding(a.room, cam, { maxBitrate: 800_000, scaleResolutionDownBy: 2 })
+      await waitFor(() => encodingOf(mesh, a, b, video)?.maxBitrate === 800_000)
+      await waitFor(() => b.room.getVideoStats(a.room.id).then((s) => s?.received.length === 2))
+
+      const senders = mesh.pcBetween(a, b).getSenders()
+      const camSender = senders.find((s) => s.track === video)
+      const plainSender = senders.find((s) => s.track === plainVideo)
+      camSender.getStats = report([
+        ['junk', null],
+        ['oa', { type: 'outbound-rtp', kind: 'audio', bytesSent: 999 }],
+        [
+          'ov',
+          {
+            type: 'outbound-rtp',
+            kind: 'video',
+            frameWidth: 640,
+            frameHeight: 360,
+            framesPerSecond: 24,
+            bytesSent: 12_345,
+            qualityLimitationReason: 'bandwidth',
+            timestamp: 1000
+          }
+        ]
+      ])
+      // Older WebKit: `mediaType` only; malformed values fall back.
+      plainSender.getStats = report([
+        [
+          'ov',
+          {
+            type: 'outbound-rtp',
+            mediaType: 'video',
+            frameWidth: 0,
+            frameHeight: -1,
+            framesPerSecond: Number.NaN,
+            bytesSent: 5,
+            qualityLimitationReason: 'thermal'
+          }
+        ]
+      ])
+      const sent = await a.room.getVideoStats(b.room.id)
+      assert.equal(sent.received.length, 0)
+      const byId = new Map(sent.sent.map((s) => [s.streamId, s]))
+      assert.equal(byId.size, 2, 'audio is not listed')
+      assert.deepEqual(byId.get(cam.id), {
+        streamId: cam.id,
+        tag: 'camera',
+        width: 640,
+        height: 360,
+        framesPerSecond: 24,
+        timestamp: 1000,
+        bytesSent: 12_345,
+        qualityLimitationReason: 'bandwidth',
+        encoding: { active: true, maxBitrate: 800_000, scaleResolutionDownBy: 2 }
+      })
+      assert.deepEqual(byId.get(plain.id), {
+        streamId: plain.id,
+        tag: null,
+        width: null,
+        height: null,
+        framesPerSecond: null,
+        timestamp: 0,
+        bytesSent: 5,
+        qualityLimitationReason: null,
+        encoding: null
+      })
+
+      // Receiving side: the receiver of each remote video track.
+      const receivers = mesh.pcBetween(b, a).getReceivers()
+      for (const r of receivers) {
+        r.getStats = report([
+          [
+            'iv',
+            {
+              type: 'inbound-rtp',
+              kind: 'video',
+              frameWidth: 320,
+              frameHeight: 180,
+              framesPerSecond: 15,
+              bytesReceived: 777,
+              timestamp: 2000
+            }
+          ]
+        ])
+      }
+      const got = await b.room.getVideoStats(a.room.id)
+      assert.equal(got.sent.length, 0)
+      const tags = new Map(got.received.map((s) => [s.tag, s]))
+      assert.deepEqual(tags.get('camera'), {
+        streamId: cam.id,
+        tag: 'camera',
+        width: 320,
+        height: 180,
+        framesPerSecond: 15,
+        timestamp: 2000,
+        bytesReceived: 777
+      })
+      assert.ok(tags.has(null), 'the untagged stream is listed too')
+
+      // Mid-swap the sender's track is briefly null: it is still listed (kind from the slot).
+      const swapping = camSender.track
+      camSender.track = null
+      const midSwap = await a.room.getVideoStats(b.room.id)
+      camSender.track = swapping
+      assert.ok(midSwap.sent.some((s) => s.streamId === cam.id))
+
+      // A failing stats call drops only that entry.
+      camSender.getStats = async () => {
+        throw new Error('boom')
+      }
+      const partial = await a.room.getVideoStats(b.room.id)
+      assert.deepEqual(
+        partial.sent.map((s) => s.streamId),
+        [plain.id]
+      )
+
+      // Unknown, self, closed.
+      assert.equal(await a.room.getVideoStats('nobody'), null)
+      assert.equal(await a.room.getVideoStats(a.room.id), null)
+      a.room.leave()
+      assert.equal(await a.room.getVideoStats(b.room.id), null)
+    } finally {
+      mesh.close()
+    }
+  })
+
+  it('a link with no video makes no per-stream stats calls', async () => {
+    const mesh = await createMesh(2)
+    try {
+      const [a, b] = mesh.peers
+      a.room.addStream(makeStream([makeTrack('audio')]))
+      await waitFor(() => mesh.pcBetween(b, a).getReceivers().length > 0)
+      let calls = 0
+      for (const s of mesh.pcBetween(a, b).getSenders()) {
+        s.getStats = async () => {
+          calls++
+          return new Map()
+        }
+      }
+      assert.deepEqual(await a.room.getVideoStats(b.room.id), { sent: [], received: [] })
+      assert.equal(calls, 0)
+    } finally {
+      mesh.close()
+    }
+  })
+})

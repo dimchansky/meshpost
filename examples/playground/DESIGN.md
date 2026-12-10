@@ -278,6 +278,7 @@ Phone-call round buttons, 52px (48px on phones) with an 11px label under each, i
 - **Resting:** glass fill; hover lightens; press scales to 0.96.
 - **On / inverted:** white with ink icon (an open panel, a muted mic).
 - **Mic states:** off = dimmed icon, live = call green, muted = white, speaking = green halo. A 24px chevron at the mic's top-right opens the device menu.
+- **Camera:** right after the mic; off = dimmed icon, live = call green (it is sending). Its chevron opens the camera menu: cameras, quality (radio), Flip camera. On phones the six controls use 44px buttons in 48px columns.
 - **Leave:** always call red; asks to confirm with a red halo.
 - **Badge:** an 18px pill at the top-right, red when unread.
 - 52px, not 64: with labels a 64px row makes the dock about 110px tall over the canvas.
@@ -295,6 +296,13 @@ A pill of 38px circular buttons with 5px padding, hairline separators (1px by 22
 ### Participant Tiles
 
 16:9 rounded tiles (16px) in the dark tile colour, sized for camera video. A centred 46px avatar in the person's stable colour, a translucent black name bar (mic state, tool, name, verified mark, meta). Speaking lights the inner green ring; focus draws a 3px inset blue ring and reveals volume and mute.
+
+With a camera the video fills the tile (`object-fit: cover`) under the rings and the name bar, and the avatar hides. Your own preview is mirrored, except the back camera; an interrupted camera shows a dark "Camera paused" veil. A closed People panel stays mounted but hidden, which tells peers to pause what they send here.
+
+### Spotlight and Video Stats
+
+- **Spotlight:** one peer's camera, enlarged over the canvas from the peer card's "Enlarge video": a 16:9 glass frame (18px radius, `object-fit: contain` on black) over a 35% black backdrop that blocks the canvas, the name in a black pill at the top-left and a round close button. Escape, the close button or the backdrop close it; it closes itself when that camera stops.
+- **Video stats:** a diagnostics glass panel bottom-left, above the dock's row, opened from Room details › Diagnostics. Mono 12px tabular lines: your camera, then per peer what you send (↑), receive (↓) and how large you show them.
 
 ### Menus and Popovers
 

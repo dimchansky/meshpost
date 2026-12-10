@@ -29,7 +29,7 @@ Everything runs browser to browser over WebRTC with no app server: public relays
 
 - A room is joined from a join screen (name, room, optional password, advanced privacy/TURN/WebSocket settings) or straight from an invite link (`#hash`).
 - In a room: voice call with mic picker, per-peer volume and mute; a collaborative canvas with live cursors and ripples; chat to everyone or one peer, with files and images up to 8 MiB; peer list with Verified ID, ping (RPC) and direct messages; Mesh Inspector; keyboard shortcuts; invite link / new tab; leave with confirmation.
-- Camera video per participant and screen/window sharing are planned (not built yet); layout decisions must leave room for them.
+- Camera video per participant: on the tiles, enlarged on demand, each link sent no larger than its viewer shows it (a hidden People panel pauses it), with a Video stats panel for checking that. Screen/window sharing is planned (not built yet); layout decisions must leave room for it.
 
 ## Capabilities and Constraints
 
@@ -54,7 +54,7 @@ The live demo and the library itself. No testimonials, user counts or benchmarks
 2. Familiar call controls: mute, unmute, mic off and device choice behave like a phone call.
 3. Nothing gets lost: collapsed panels still signal activity (unread chat badge, speaking peers).
 4. One canvas, same picture everywhere: what one peer draws looks the same on every screen.
-5. Built to grow into video: the participant surface must accommodate camera tiles later.
+5. Video fits the call: camera video lives in the same tiles; enlarging one is a temporary overlay, never a different layout.
 
 ## Accessibility & Inclusion
 

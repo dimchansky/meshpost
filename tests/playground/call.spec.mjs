@@ -171,7 +171,7 @@ test('playground call: mic states, device menu, KeyM, sound, per-peer volume/mut
 
     // People toggle hides and shows the strip.
     await b.getByTestId('people-toggle').click()
-    await expect(b.getByTestId('people')).toHaveCount(0)
+    await expect(b.getByTestId('people')).toBeHidden()
     await b.getByTestId('people-toggle').click()
     await expect(b.getByTestId('people')).toBeVisible()
 

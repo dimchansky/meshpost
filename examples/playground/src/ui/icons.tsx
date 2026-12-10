@@ -101,7 +101,27 @@ const paths = {
   ),
   send: <path d="M22 2 11 13M22 2l-7 20-4-9-9-4Z" />,
   activity: <path d="M22 12h-4l-3 9L9 3l-3 9H2" />,
-  x: <path d="M18 6 6 18M6 6l12 12" />
+  x: <path d="M18 6 6 18M6 6l12 12" />,
+  video: (
+    <>
+      <path d="m16 13 5.22 3.48a.5.5 0 0 0 .78-.42V7.94a.5.5 0 0 0-.76-.43L16 10.5" />
+      <rect x="2" y="6" width="14" height="12" rx="2" />
+    </>
+  ),
+  videoOff: (
+    <>
+      <path d="M10.66 6H14a2 2 0 0 1 2 2v2.5l5.25-3.03a.5.5 0 0 1 .75.43v8.2M16 16a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h2" />
+      <path d="m2 2 20 20" />
+    </>
+  ),
+  flip: (
+    <>
+      <path d="M11 19H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h5M13 5h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-5" />
+      <path d="m15 15-3 3 3 3M9 9l3-3-3-3" />
+    </>
+  ),
+  expand: <path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7" />,
+  gauge: <path d="m12 14 4-4M3.34 19a10 10 0 1 1 17.32 0" />
 } satisfies Record<string, JSX.Element>
 
 export type IconName = keyof typeof paths

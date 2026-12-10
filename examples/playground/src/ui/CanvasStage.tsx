@@ -9,6 +9,7 @@ import { color, eraserMode, setEraserMode, tool, view, width } from '../state/ca
 import { bindStage, canvasEngine } from '../state/canvasRoom'
 import { activeConfig, presenceByPeer, session } from '../state/room'
 import { theme } from '../state/theme'
+import { spotlightPeer } from '../state/camera'
 import { CanvasToolbar } from './CanvasToolbar'
 import { ZoomPill } from './ZoomPill'
 
@@ -77,7 +78,9 @@ export function CanvasStage({ topLeft }: { topLeft: ComponentChildren }) {
         engine.redo()
       } else if (mod || e.altKey) {
         return
-      } else if (e.code === 'KeyB') tool.value = 'pen'
+      } else if (spotlightPeer.peek() !== null)
+        return // the canvas is behind the spotlight
+      else if (e.code === 'KeyB') tool.value = 'pen'
       else if (e.code === 'KeyE') {
         // E picks the eraser; E again switches its mode (part of the ink ↔ whole strokes).
         if (tool.peek() === 'eraser')

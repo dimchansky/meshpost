@@ -133,6 +133,12 @@ Note: when `password` is set, `privateTopic` defaults to `true` across `wsSignal
 - `bytesSent` and `bytesReceived` sum WebRTC `data-channel` application payload counters across stream `0` and stream `1` (for the current connection; monotonic across ICE path switches, reset on reconnect).
 - `bufferedUnreliable` and `bufferedReliable` report each channel's `bufferedAmount` read after `pc.getStats()` resolves.
 
+### Video stats (`room.getVideoStats(peerId)`)
+
+- Returns `Promise<PeerVideoStats | null>`: `null` under the same conditions as `getStats()` (or if the link closes while reading). Otherwise one `sent` entry per video stream published to that peer and one `received` entry per video stream received from it; a stream whose stats call fails is left out.
+- Each entry reads its own sender's or receiver's stats (`RTCRtpSender.getStats()` / `RTCRtpReceiver.getStats()`): the first video `outbound-rtp` / `inbound-rtp` report. `width` / `height` are the frame size currently encoded or decoded (`null` until reported or while paused), `framesPerSecond` likewise, `bytesSent` / `bytesReceived` the cumulative RTP payload bytes of the current connection (diff two samples by `timestamp` for a bitrate; a counter that goes back means a new connection).
+- `encoding` is what the library last applied to that sender (per-link camera quality, peer views); `active: false` means the viewer hides the video and no frames are sent. `qualityLimitationReason` is the browser's, where reported (Chromium, Safari).
+
 ### Media streams (`addStream`, `removeStream`, `replaceStreamTrack`)
 
 - **`Room` owns publications.** `addStream(stream, toOrOptions?)` registers a publication keyed by the caller's `MediaStream` handle (its `id` becomes the remote stream ID) and snapshots `stream.getTracks()` on the first call. Later calls with another target (`to` or broadcast) reuse that snapshot. Tracks added to or removed from the caller's `MediaStream` afterwards are **not** picked up: use `replaceStreamTrack()`, or remove every registration and call `addStream()` again. `Room` never mutates the caller's `MediaStream`.
