@@ -81,6 +81,7 @@ What follows for §1:
 - **WebKit has no encodings on an answerer's sender until the answer is applied.** Applying must wait for a non-empty `encodings` and retry after negotiation.
 - **Chrome rejects overlapping calls.** Applies are serialized per sender.
 - **Encodings can be set right after `addTrack()` on the offerer, before any offer**, and they survive negotiation. Stage 1's e2e (`tests/lib/video-encoding.spec.mjs`) checks that an open-room link whose video was paused before the link existed sends not one video byte until it is allowed.
+- **Reopening the same camera at a larger size while it is open does not work in Chrome** (Stage 2, `tests/spike/same-device.mjs`, fake capture devices). A second `getUserMedia()` asking for 1920×1080 on a camera open at 640×360 got 640×480, and stayed there after the first track was stopped; opened alone it got 1920×1080. Firefox's fake device opened independently (1920×1080). So a quality change on the same camera stops the current track first.
 - **Not measured:** ICE restart (expected to keep parameters, like renegotiation), a stopped transceiver (expected to reject; it is classified as dead and not reported, which unit tests cover), and `setParameters()` racing `replaceTrack()` on one sender (avoided by design: per-sender serialization, and a replaced sender is rewritten). The library performs no ICE restart today (a failed link is rebuilt), so none of these is on a path it takes.
 
 ### 1. Room: per-link video encodings (internal)
@@ -162,17 +163,17 @@ await camera.startCamera() // 'requesting' → 'live' | 'error'
 camera.stopCamera() // unpublish + track.stop(): the OS indicator goes out
 await camera.toggleCamera()
 await camera.switchDevice(deviceId)
-await camera.flip() // front ↔ back; rejects with one camera, camera stays live
+await camera.flip() // front ↔ back (or the next camera); with one camera nothing changes
 await camera.setQuality('720p')
-await camera.listVideoInputs()
-camera.onVideoInputsChange(fn, { signal })
+await listVideoInputs() // module functions, like listAudioInputs()
+onVideoInputsChange(fn, { immediate, signal })
 
-camera.setPeerView(peerId, { width, height } | null) // what I display of that peer's camera
+camera.setPeerView(peerId, { width, height } | null) // Stage 3: what I display of that peer's camera
 camera.getSnapshot(): CameraSnapshot
 camera.onChange(fn, { signal })
 camera.close()
 
-const detach = attachVideo(videoEl, stream) // muted, playsInline, autoplay, play(); detach() clears srcObject
+const detach = attachVideo(videoEl, stream, { muted }) // muted (default), playsInline, autoplay, play(); detach() clears srcObject
 ```
 
 ```ts
@@ -180,6 +181,7 @@ interface CameraSnapshot {
   readonly status: CameraStatus
   readonly error: CameraError | null // may be set while 'live' (e.g. a failed switch)
   readonly stopReason: 'stopped' | 'ended' | null
+  readonly switching: boolean // a device, facing or quality change is in progress while live
   readonly interrupted: boolean // track muted by the OS/browser: frames frozen
   readonly deviceId: string | null
   readonly facingMode: 'user' | 'environment' | null
@@ -209,13 +211,17 @@ interface CameraSnapshot {
   - The default is `720p`, not `auto`, because in a mesh the ceiling is paid once per receiver.
   - The ceilings are close to libwebrtc's own defaults for those sizes. §0 shows that a far higher explicit value makes Chrome and WebKit use it.
   - The numbers are internal constants, tuned in e2e.
-  - `setQuality()` uses **one path**: acquire a new track with the new constraints, then `replaceStreamTrack()`, the same as `switchDevice()`. There is no `applyConstraints()`: it does not reject for `ideal`, it behaves unevenly on iOS, and it would bypass Room's convergence.
+  - The written ceiling is the lower of the preset's and the one for the size actually captured (by its short edge), so `1080p` on a 720p webcam does not pay 4.5 Mbps per link for 720p video.
+  - `setQuality()` uses **one path**: acquire a new track with the new constraints, then `replaceStreamTrack()`, the same as `switchDevice()`. There is no `applyConstraints()`: it does not reject for `ideal`, it behaves unevenly on iOS, and it would bypass Room's convergence. It stops the current track first, because the same camera cannot be reopened at a larger size while it is open (§0).
 
 - **No uplink budget.** Each link's congestion control lowers that link when its path cannot carry the load, and the user picks the ceiling. Links do not coordinate, so they compete on a thin uplink. If measurements show calls of four or more people starving, a budget can be added inside `createCamera` without changing the API.
 - **Device switching.**
-  - `switchDevice()` opens the new device first. On `NotReadableError` (the device cannot be opened twice) it stops the old track and retries.
-  - `flip()` always stops first, because phones rarely open both cameras.
-  - If acquiring fails, the helper reopens the previous device. If that fails too, it unpublishes and sets `'error'`, so peers never see a frozen frame from a stopped track: `track.stop()` fires no `ended`.
+  - `switchDevice()` opens the new device first. On `NotReadableError`, or Firefox's `AbortError` (the device cannot be opened twice), it stops the old track and retries.
+  - `flip()` uses `facingMode: { exact }` when the live track reports a facing, and then stops first, because phones rarely open both cameras. If no camera faces the other way (a laptop camera that reports a facing beside a USB one), it cycles to the next camera in `listVideoInputs()`, as it does when no facing is reported (desktops, open-first). With fewer than two cameras it changes nothing and sets no error: an app hides the button by the device count.
+  - If acquiring fails while the old track still runs, the old one stays live and `error` is set. If it fails after the old track was stopped, the helper reopens the previous request (and keeps `error`). If that fails too, it unpublishes and sets `'error'`, so peers never see a frozen frame from a stopped track: `track.stop()` fires no `ended`.
+  - Between stopping the old track and the new one arriving, peers see the last frame. That window is bounded (10 s in all, the reopen of the previous camera included); past it the camera is unpublished with an error. `switching` is `true` and `localStream` is `null` meanwhile.
+  - If the old track ends on its own during a change (a phone ending the old camera as the new one opens; an unplugged camera), Room removes the one-track publication. The change then runs like a stop-first one: the new track is published fresh, with its ceiling; if it fails, the previous camera is reopened; if that fails too, the camera is off with an error. It is never left `'live'` with nothing published.
+  - A fresh publication loses per-peer state; the core reports every (re)publish so Stage 3 can re-apply per-peer ceilings.
   - Labels and ids need a granted permission, as for the microphone.
 - **Preview mirroring** is the app's choice. Mirror the preview unless `facingMode === 'environment'`. Desktop cameras report no `facingMode` (`null`).
 
@@ -242,7 +248,10 @@ interface CameraSnapshot {
 ### 4. Internal shape, ready for screen sharing
 
 - `src/camera.ts` is the facade.
-- A source-independent core (status and intent loop, publish/unpublish, `ended` / `mute` handling, presets, views) sits beside it. It is internal and not in GLOSSARY.md until `createScreenShare()` becomes its second user.
+- A source-independent core (`src/video-capture.ts`: status and intent loop, publish/unpublish, `ended` / `mute` handling, encoding ceilings; views in Stage 3) sits beside it. It is internal and not in GLOSSARY.md until `createScreenShare()` becomes its second user.
+  - The source calls its capture API synchronously from `start()`: `getDisplayMedia()` needs the user's gesture.
+  - It manages one video track per published stream. A screen share that carries audio will generalise it (ending the share when its video ends, dropping only audio when audio ends).
+- `listVideoInputs()` / `onVideoInputsChange()` share `src/media-inputs.ts` with the microphone's device listing.
 - The camera supplies the acquire step (`getUserMedia`, `contentHint: 'motion'`).
 - Screen sharing will supply `getDisplayMedia` and `contentHint: 'detail'`.
 
@@ -273,7 +282,7 @@ interface CameraSnapshot {
 - **Tests:**
   - **Unit:** fake `getUserMedia`, tracks and senders cover the intent loop, errors, presets, switch and flip fallbacks, `ended` / `mute`, view clamping, quantising and coalescing, the applied-record, and non-fatal encoding failures.
   - **Encoding and view e2e:** use `canvas.captureStream()` instead of `getUserMedia`, so they run on Chromium **and Firefox**. They assert the real effect through `getStats` `outbound-rtp` (`frameWidth`, `bytesSent` stalling under `active: false`), not through `getParameters()`. The Firefox CI job gains this spec.
-  - **Lifecycle e2e:** Chromium's fake camera.
+  - **Lifecycle e2e:** on every engine with `getUserMedia()` replaced by a canvas stream (`tests/lib/camera.spec.mjs`, also the fail-closed check), and on Chromium's fake camera for the real capture path (`tests/lib/camera-device.spec.mjs`).
 - **Limits:** voice, camera and a future screen with audio come to 4 of the 16 tracks allowed per peer (`maxTracksPerPeer`).
 
 ## Implementation stages

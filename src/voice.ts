@@ -1,4 +1,5 @@
-import { bindAbort, createListeners, reportAsyncError } from './listeners.js'
+import { createListeners } from './listeners.js'
+import { listInputs, onInputsChange, type InputsChangeOptions } from './media-inputs.js'
 import { bindRoomLifecycle, getRoomRemoteStreams, type ListenOptions, type Room } from './room.js'
 import { createLocalMic, defaultAudioConstraints, normalizeDeviceIdArg } from './voice-mic.js'
 import { createRemoteAudio } from './voice-remote.js'
@@ -201,46 +202,12 @@ const defaultStreamTag = 'voice'
  * Returns an empty frozen array if `navigator.mediaDevices.enumerateDevices()` is unavailable or rejects.
  * Entries are deduplicated by non-empty `deviceId` and returned with trimmed labels (may be `''` before first `getUserMedia`).
  */
-export async function listAudioInputs(): Promise<readonly AudioInputDevice[]> {
-  if (
-    typeof navigator === 'undefined' ||
-    typeof navigator.mediaDevices?.enumerateDevices !== 'function'
-  ) {
-    return Object.freeze([])
-  }
-  let raw: MediaDeviceInfo[]
-  try {
-    raw = await navigator.mediaDevices.enumerateDevices()
-  } catch {
-    return Object.freeze([])
-  }
-  const seen = new Set<string>()
-  const result: AudioInputDevice[] = []
-  for (const dev of raw) {
-    if (!dev || dev.kind !== 'audioinput') continue
-    if (typeof dev.deviceId !== 'string' || dev.deviceId.length === 0) continue
-    if (seen.has(dev.deviceId)) continue
-    seen.add(dev.deviceId)
-    result.push(
-      Object.freeze({
-        deviceId: dev.deviceId,
-        label: typeof dev.label === 'string' ? dev.label.trim() : '',
-        groupId: typeof dev.groupId === 'string' ? dev.groupId : ''
-      })
-    )
-  }
-  return Object.freeze(result)
+export function listAudioInputs(): Promise<readonly AudioInputDevice[]> {
+  return listInputs('audioinput')
 }
 
 /** Options for `onAudioInputsChange()`. */
-export interface AudioInputsChangeOptions extends ListenOptions {
-  /**
-   * Immediately run `listAudioInputs()` and invoke the listener using the same internal epoch
-   * guard as `'devicechange'` events (preventing out-of-order initial vs hot-plug races).
-   * @default false
-   */
-  immediate?: boolean
-}
+export type AudioInputsChangeOptions = InputsChangeOptions
 
 /**
  * Subscribe to `navigator.mediaDevices` `'devicechange'` events and receive the updated
@@ -252,57 +219,7 @@ export function onAudioInputsChange(
   fn: (devices: readonly AudioInputDevice[]) => void,
   options?: AudioInputsChangeOptions
 ): () => void {
-  if (typeof fn !== 'function') throw new TypeError('Expected a listener function')
-  if (options?.immediate !== undefined && typeof options.immediate !== 'boolean') {
-    throw new TypeError('Expected immediate option to be a boolean')
-  }
-  const signal = options?.signal
-  if (signal?.aborted) return () => {}
-  const immediate = options?.immediate ?? false
-  const mediaDevices = typeof navigator !== 'undefined' ? navigator.mediaDevices : undefined
-  const canListen = typeof mediaDevices?.addEventListener === 'function'
-  if (!canListen && !immediate) {
-    return () => {}
-  }
-  const once = Boolean(options?.once)
-  let active = true
-  let epoch = 0
-  let unbindAbort: (() => void) | undefined
-
-  const off = () => {
-    if (!active) return
-    active = false
-    epoch++
-    unbindAbort?.()
-    if (canListen) {
-      try {
-        mediaDevices!.removeEventListener('devicechange', handleChange)
-      } catch {
-        // Ignore cleanup errors on restricted runtimes.
-      }
-    }
-  }
-
-  const handleChange = () => {
-    if (!active) return
-    const myEpoch = ++epoch
-    void listAudioInputs().then((devices) => {
-      if (!active || myEpoch !== epoch) return
-      if (once || !canListen) off()
-      try {
-        fn(devices)
-      } catch (error) {
-        reportAsyncError(error)
-      }
-    })
-  }
-
-  if (canListen) {
-    mediaDevices!.addEventListener('devicechange', handleChange)
-  }
-  unbindAbort = bindAbort(signal, off)
-  if (immediate) handleChange()
-  return off
+  return onInputsChange('audioinput', fn, options)
 }
 
 /**
