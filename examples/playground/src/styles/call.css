@@ -10,8 +10,8 @@
   align-items: center;
   gap: 8px;
   pointer-events: none;
-  /* above the chat sheet so notices and the mic menu stay visible */
-  z-index: 2;
+  /* above the chat sheet and the spotlight so notices, menus and call controls stay usable */
+  z-index: 3;
 }
 .call-dock-wrap > * {
   pointer-events: auto;
@@ -99,6 +99,19 @@
 .call-btn.is-on .call-badge:not(.unread) {
   background: var(--glass-strong);
   color: #fff;
+}
+
+/* Camera: off = quiet, live = call green (it is sending, like a live mic). No muted state. */
+.camera-off .camera-btn,
+.camera-error .camera-btn {
+  color: var(--on-glass-2);
+}
+.camera-live .camera-btn {
+  background: var(--green);
+  color: #fff;
+}
+.camera-live .camera-btn:hover {
+  background: #3fd364;
 }
 
 /* Mic: off = quiet, live = call green, muted = white (phone convention), speaking = ring. */
@@ -528,6 +541,146 @@
   }
 }
 
+/* Camera video on tiles: fills the 16:9 tile under the name bar (cover crops, like a call). */
+.tile-video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  border-radius: inherit;
+  background: var(--tile);
+  pointer-events: none;
+}
+.tile-video.mirrored,
+.spotlight-video.mirrored {
+  transform: scaleX(-1);
+}
+.tile.has-video .tile-avatar {
+  visibility: hidden;
+}
+/* the rings and the name bar stay above the video */
+.tile.has-video::after,
+.tile.has-video .tile-bar {
+  z-index: 1;
+}
+/* the focus ring is an inset box-shadow on the tile, which the video would cover */
+.tile.has-video.focused::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  border-radius: inherit;
+  box-shadow: inset 0 0 0 3px var(--blue);
+  pointer-events: none;
+}
+.tile-veil {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  display: grid;
+  place-items: center;
+  border-radius: inherit;
+  background: rgb(0 0 0 / 0.55);
+  color: var(--on-glass);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+/* Spotlight: one peer's camera, enlarged over the canvas; the backdrop keeps the canvas still.
+   Below the top bar and the call dock (z 3), which stay usable around it. */
+.spotlight-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: grid;
+  place-items: center;
+  padding: 76px 14px 130px;
+  background: rgb(0 0 0 / 0.35);
+  touch-action: none;
+}
+.spotlight {
+  position: relative;
+  width: min(100%, calc((100vh - 206px) * 16 / 9));
+  aspect-ratio: 16 / 9;
+  max-height: 100%;
+  overflow: hidden;
+  border-radius: var(--radius-panel);
+  animation: pop 160ms var(--ease);
+}
+.spotlight-video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  background: #000;
+}
+.spotlight-bar {
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  top: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.spotlight-name {
+  min-width: 0;
+  padding: 4px 10px;
+  overflow: hidden;
+  border-radius: var(--radius-pill);
+  background: rgb(0 0 0 / 0.5);
+  color: var(--on-glass);
+  font-size: 13px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Video stats: a diagnostics panel, bottom-left above the dock's row (the chat sheet covers it
+   while open). */
+.video-stats {
+  position: absolute;
+  left: 14px;
+  bottom: 104px;
+  width: min(400px, calc(100vw - 28px));
+  max-height: calc(100% - 76px - 118px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 10px 12px 12px;
+  border-radius: var(--radius-panel);
+  color: var(--on-glass);
+}
+.video-stats-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 4px;
+  font-size: 13px;
+}
+.video-stats-peer {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--glass-edge);
+}
+.video-stats-name {
+  font-size: 12px;
+  font-weight: 600;
+}
+.video-stats-line {
+  margin: 2px 0 0;
+  font-family: var(--mono);
+  font-size: 12px;
+  line-height: 1.4;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.video-stats-line.muted {
+  color: var(--on-glass-2);
+}
+
 /* Phones: participants become a horizontal strip under the toolbar. */
 @media (max-width: 760px) {
   .people {
@@ -571,13 +724,34 @@
     width: 220px;
     aspect-ratio: auto;
   }
+  /* Six controls on a 360px phone: 44px buttons in 48px columns, chevrons tucked in. */
   .call-dock {
-    gap: 8px;
-    padding: 8px 12px 6px;
+    gap: 6px;
+    padding: 8px 10px 6px;
+  }
+  .dock-item {
+    min-width: 48px;
   }
   .call-btn {
-    width: 48px;
-    height: 48px;
+    width: 44px;
+    height: 44px;
+  }
+  .mic-chevron {
+    right: -6px;
+  }
+  .mic-chevron::before {
+    /* not to the right: the next button starts 8px past this column */
+    inset: -4px 0 -4px -4px;
+  }
+  .spotlight-backdrop {
+    padding: 134px 8px 124px;
+  }
+  .spotlight {
+    width: 100%;
+  }
+  .video-stats {
+    bottom: 124px;
+    max-height: 40vh;
   }
 }
 

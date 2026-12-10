@@ -19,7 +19,18 @@ import {
   unlockAudio,
   voiceSnapshot
 } from '../state/voice'
-import { micLabel } from '../lib/callText'
+import { cameraLabel, micLabel } from '../lib/callText'
+import {
+  cameraDevices,
+  cameraSnapshot,
+  canFlip,
+  chooseCamera,
+  flipCamera,
+  pressCamera,
+  setCameraQuality
+} from '../state/camera'
+import { cameraQualities } from '../lib/session'
+import type { CameraQuality } from '@dimchansky/meshpost/camera'
 import { notice } from '../state/notices'
 import { chatOpen, hasMessages, setChatOpen, unread } from '../state/chat'
 import { badgeText } from '../lib/chatModel'
@@ -93,6 +104,106 @@ function MicMenu({ onClose }: { onClose: CloseMenu }) {
   )
 }
 
+const qualityText: Record<CameraQuality, string> = {
+  auto: 'Auto (best up to 1080p)',
+  '360p': '360p',
+  '720p': '720p',
+  '1080p': '1080p'
+}
+
+function CameraMenu({ onClose }: { onClose: CloseMenu }) {
+  const { ref: menuRef, onKeyDown } = useMenuKeys(onClose)
+  const snap = cameraSnapshot.value
+  const devices = cameraDevices.value
+  const busy = snap.status === 'requesting' || snap.switching
+  const current = snap.deviceId
+  const isCurrent = (id: string | null) =>
+    id === null ? !current || !devices.some((d) => d.deviceId === current) : current === id
+  const run = (task: () => Promise<void>) => {
+    onClose(true)
+    void task()
+  }
+  return (
+    <div
+      class="dock-menu glass"
+      role="menu"
+      aria-label="Camera"
+      data-testid="camera-menu"
+      id="camera-menu"
+      ref={menuRef}
+      onKeyDown={onKeyDown}
+    >
+      <div role="group" aria-labelledby="camera-menu-devices">
+        <div class="dock-menu-title" id="camera-menu-devices">
+          Camera
+        </div>
+        {[{ deviceId: null as string | null, label: 'Default camera' }, ...devices].map((d, i) => (
+          <button
+            key={d.deviceId ?? ''}
+            type="button"
+            role="menuitemradio"
+            tabIndex={-1}
+            aria-checked={isCurrent(d.deviceId)}
+            aria-disabled={busy || undefined}
+            class="dock-menu-item"
+            data-testid={d.deviceId === null ? 'camera-device-default' : 'camera-device'}
+            onClick={() => !busy && run(() => chooseCamera(d.deviceId))}
+          >
+            <span class="dock-menu-check">
+              {isCurrent(d.deviceId) && <Icon name="check" size={16} />}
+            </span>
+            <span class="dock-menu-label">{d.label || `Camera ${i}`}</span>
+          </button>
+        ))}
+      </div>
+      <div class="dock-menu-sep" role="separator" />
+      <div role="group" aria-labelledby="camera-menu-quality">
+        <div class="dock-menu-title" id="camera-menu-quality">
+          Quality
+        </div>
+        {cameraQualities.map((q) => (
+          <button
+            key={q}
+            type="button"
+            role="menuitemradio"
+            tabIndex={-1}
+            aria-checked={snap.quality === q}
+            aria-disabled={busy || undefined}
+            class="dock-menu-item"
+            data-testid="camera-quality"
+            data-quality={q}
+            onClick={() => !busy && run(() => setCameraQuality(q))}
+          >
+            <span class="dock-menu-check">
+              {snap.quality === q && <Icon name="check" size={16} />}
+            </span>
+            <span class="dock-menu-label">{qualityText[q]}</span>
+          </button>
+        ))}
+      </div>
+      {canFlip.value && (
+        <>
+          <div class="dock-menu-sep" role="separator" />
+          <button
+            type="button"
+            role="menuitem"
+            tabIndex={-1}
+            aria-disabled={busy || undefined}
+            class="dock-menu-item"
+            data-testid="camera-flip"
+            onClick={() => !busy && run(flipCamera)}
+          >
+            <span class="dock-menu-check">
+              <Icon name="flip" size={16} />
+            </span>
+            <span class="dock-menu-label">Flip camera</span>
+          </button>
+        </>
+      )}
+    </div>
+  )
+}
+
 function Toast() {
   const shown = useSignal<{ id: number; text: string; error: boolean } | null>(null)
   useSignalEffect(() => {
@@ -114,12 +225,18 @@ function Toast() {
 
 export function CallDock() {
   const menuOpen = useSignal(false)
+  const cameraMenuOpen = useSignal(false)
   const leaveArmed = useSignal(false)
   const rootRef = useRef<HTMLDivElement>(null)
   const chevronRef = useRef<HTMLButtonElement>(null)
+  const cameraChevronRef = useRef<HTMLButtonElement>(null)
   const closeMenu: CloseMenu = (returnFocus) => {
     menuOpen.value = false
     if (returnFocus) chevronRef.current?.focus()
+  }
+  const closeCameraMenu: CloseMenu = (returnFocus) => {
+    cameraMenuOpen.value = false
+    if (returnFocus) cameraChevronRef.current?.focus()
   }
 
   // An armed Leave quietly disarms if not confirmed.
@@ -132,27 +249,33 @@ export function CallDock() {
   const snap = voiceSnapshot.value
   const label = micLabel(status)
   const deafened = snap.deafened
+  const cam = cameraSnapshot.value
+  const camLabel = cameraLabel(cam.status, cam.switching)
+  const camLive = cam.status === 'live'
 
   // Close the device menu on outside click / Escape; Escape also disarms Leave.
   useEffect(() => {
     const onDown = (e: PointerEvent) => {
       if (!rootRef.current?.contains(e.target as Node)) {
         menuOpen.value = false
+        cameraMenuOpen.value = false
         leaveArmed.value = false
       }
     }
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         if (menuOpen.peek()) closeMenu(true)
+        if (cameraMenuOpen.peek()) closeCameraMenu(true)
         leaveArmed.value = false
         return
       }
       // By character (AZERTY) or by key position (non-Latin layouts such as Russian, where M is 'ь').
       const isM = e.key.toLowerCase() === 'm' || e.code === 'KeyM'
-      if (!isM || e.repeat || e.isComposing) return
+      const isV = e.key.toLowerCase() === 'v' || e.code === 'KeyV'
+      if ((!isM && !isV) || e.repeat || e.isComposing) return
       if (e.ctrlKey || e.metaKey || e.altKey || e.shiftKey || isTyping(e)) return
       if (document.querySelector('dialog[open]')) return
-      void pressMic()
+      void (isM ? pressMic() : pressCamera())
     }
     document.addEventListener('pointerdown', onDown, true)
     window.addEventListener('keydown', onKey)
@@ -186,6 +309,7 @@ export function CallDock() {
         </button>
       )}
       {menuOpen.value && <MicMenu onClose={closeMenu} />}
+      {cameraMenuOpen.value && <CameraMenu onClose={closeCameraMenu} />}
       <div
         class="call-dock glass"
         role="toolbar"
@@ -221,13 +345,53 @@ export function CallDock() {
               aria-label="Microphone options"
               aria-haspopup="menu"
               aria-expanded={menuOpen.value}
-              onClick={() => (menuOpen.value = !menuOpen.value)}
+              onClick={() => {
+                cameraMenuOpen.value = false
+                menuOpen.value = !menuOpen.value
+              }}
             >
               <Icon name="chevronUp" size={14} />
             </button>
           </div>
           <span class="dock-label" aria-hidden="true">
             {label.text}
+          </span>
+        </div>
+
+        <div class={'dock-item mic-split camera-' + cam.status}>
+          <div class="mic-pair">
+            <button
+              type="button"
+              class="call-btn camera-btn"
+              data-testid="camera"
+              data-state={cam.status}
+              aria-label={camLabel.action}
+              aria-pressed={camLive}
+              title={camLabel.action}
+              aria-disabled={cam.status === 'requesting' || undefined}
+              onClick={() => cam.status !== 'requesting' && void pressCamera()}
+            >
+              <Icon name={camLive ? 'video' : 'videoOff'} size={22} />
+            </button>
+            <button
+              type="button"
+              class="mic-chevron"
+              ref={cameraChevronRef}
+              aria-controls={cameraMenuOpen.value ? 'camera-menu' : undefined}
+              data-testid="camera-chevron"
+              aria-label="Camera options"
+              aria-haspopup="menu"
+              aria-expanded={cameraMenuOpen.value}
+              onClick={() => {
+                menuOpen.value = false
+                cameraMenuOpen.value = !cameraMenuOpen.value
+              }}
+            >
+              <Icon name="chevronUp" size={14} />
+            </button>
+          </div>
+          <span class="dock-label" aria-hidden="true">
+            {camLabel.text}
           </span>
         </div>
 

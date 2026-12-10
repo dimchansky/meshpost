@@ -1,6 +1,6 @@
 // Canonical RoomConfig normalization, compact #c= invites (plus legacy #room= params),
 // saved session / name / mic / TURN settings, and relay URL validation. No DOM.
-
+import type { CameraQuality } from '@dimchansky/meshpost/camera'
 import { decoder, encoder, sanitizeName } from './format'
 import { safeLocal, safeSession, storageKeys } from './storage'
 
@@ -85,6 +85,41 @@ export function saveMicDevice(deviceId: string | null): void {
   } else {
     safeLocal.remove(storageKeys.micDevice)
   }
+}
+
+export function loadSavedCameraDevice(): string | null {
+  const raw = safeLocal.get(storageKeys.cameraDevice)
+  return typeof raw === 'string' && raw.trim().length > 0 && raw.length <= 256 ? raw : null
+}
+
+export function saveCameraDevice(deviceId: string | null): void {
+  if (typeof deviceId === 'string' && deviceId.trim().length > 0 && deviceId.length <= 256) {
+    safeLocal.set(storageKeys.cameraDevice, deviceId)
+  } else {
+    safeLocal.remove(storageKeys.cameraDevice)
+  }
+}
+
+export const cameraQualities: readonly CameraQuality[] = ['auto', '360p', '720p', '1080p']
+export const defaultCameraQuality: CameraQuality = '720p'
+
+/** The saved quality, or the default for a missing or unknown value (never throws). */
+export function loadSavedCameraQuality(): CameraQuality {
+  const raw = safeLocal.get(storageKeys.cameraQuality)
+  return cameraQualities.find((q) => q === raw) ?? defaultCameraQuality
+}
+
+export function saveCameraQuality(quality: CameraQuality): void {
+  if (cameraQualities.includes(quality)) safeLocal.set(storageKeys.cameraQuality, quality)
+}
+
+export function loadVideoStatsShown(): boolean {
+  return safeLocal.get(storageKeys.videoStats) === '1'
+}
+
+export function saveVideoStatsShown(shown: boolean): void {
+  if (shown) safeLocal.set(storageKeys.videoStats, '1')
+  else safeLocal.remove(storageKeys.videoStats)
 }
 
 export function loadSavedName(): string {

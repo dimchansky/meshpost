@@ -2,7 +2,12 @@
 // published tracks, how they converge to the desired snapshot Room publishes for this peer, which
 // streams must be announced as ended, and the re-tag sequence (end, then re-add under the new tag).
 // PeerLink owns the queue, readiness and SDP; this module owns sender state and its rules.
-import { estimatedMediaSectionChars, maxEndedStreamsPerOffer } from './limits.js'
+import {
+  defaultVideoMaxBitrate,
+  estimatedMediaSectionChars,
+  maxEncodingPassesPerSync,
+  maxEndedStreamsPerOffer
+} from './limits.js'
 
 /**
  * @internal State of a detached sender kept for reuse:
@@ -30,7 +35,39 @@ export interface SenderPort {
     stream: MediaStream,
     previousStreamId: string
   ): Promise<boolean>
+  /**
+   * Write `encoding` completely into the sender's only encoding. Resolves `'deferred'` when the
+   * sender has no encodings yet (WebKit's answerer before its answer is applied). Rejects if the
+   * engine refuses. Callers serialize calls per sender (Chrome rejects overlapping ones).
+   */
+  setEncoding(sender: RTCRtpSender, encoding: SenderEncoding): Promise<'ok' | 'deferred'>
 }
+
+/**
+ * @internal Video send parameters for one sender on one link. Every field is always written,
+ * never deleted: WebKit keeps a deleted field, and parameters survive reuse (docs/adr/0002 §0).
+ */
+export interface SenderEncoding {
+  readonly maxBitrate: number
+  readonly scaleResolutionDownBy: number
+  readonly active: boolean
+}
+
+/** What a sender we once wrote returns to when its stream asks for nothing. */
+const neutralEncoding: SenderEncoding = Object.freeze({
+  maxBitrate: defaultVideoMaxBitrate,
+  scaleResolutionDownBy: 1,
+  active: true
+})
+
+const encodingKey = (e: SenderEncoding): string =>
+  `${e.maxBitrate}/${e.scaleResolutionDownBy}/${e.active ? 1 : 0}`
+
+/**
+ * @internal A write that would turn a video sender back on kept failing: the peer could never see
+ * this video again, so the link's media fails (unlike other encoding failures, which are not fatal).
+ */
+export class EncodingEnableError extends Error {}
 
 const hasSend = (direction: string | null | undefined): boolean =>
   direction === 'sendrecv' || direction === 'sendonly'
@@ -86,6 +123,18 @@ export function peerConnectionSenderPort(pc: RTCPeerConnection): SenderPort {
       } catch {
         return release(sender)
       }
+    },
+    async setEncoding(sender, encoding) {
+      // getParameters() and setParameters() in one task (the transactionId may expire otherwise),
+      // and the returned encoding is mutated in place: WebKit rejects new encoding objects.
+      const parameters = sender.getParameters()
+      const target = parameters.encodings?.[0]
+      if (!target) return 'deferred'
+      target.maxBitrate = encoding.maxBitrate
+      target.scaleResolutionDownBy = encoding.scaleResolutionDownBy
+      target.active = encoding.active
+      await sender.setParameters(parameters)
+      return 'ok'
     }
   }
 }
@@ -139,6 +188,21 @@ export interface LocalSenders {
   answerApplied(): { readonly resync: boolean }
   /** The last offer was rolled back (glare): its ended streams are announced again next time. */
   rolledBack(): void
+  /**
+   * Some video encoding is not up to date: a write was left for a later pass (bounded per sync),
+   * or a failed / deferred one was released by a completed negotiation. Converge again.
+   */
+  readonly hasEncodingWork: boolean
+  /**
+   * Attached video senders, with the encoding last applied to each (`null`: never written, the
+   * browser's own). A slot's kind comes from the desired track, so a sender whose track is
+   * briefly null mid-swap is still listed.
+   */
+  videoSenders(): Array<{
+    readonly stream: MediaStream
+    readonly sender: RTCRtpSender
+    readonly encoding: SenderEncoding | null
+  }>
   clear(): void
 }
 
@@ -190,12 +254,32 @@ const sameDesired = (a: DesiredMedia, b: DesiredMedia): boolean => {
   return true
 }
 
+/** State of the last encoding write to a sender on this link. */
+interface EncodingRecord {
+  readonly key: string
+  /** `ok`: applied; `failed` / `deferred`: not applied, retried after the next negotiation. */
+  state: 'ok' | 'failed' | 'deferred'
+}
+
+/** Delays between retries of a failed write that turns sending back on, before giving up. */
+const defaultEnableRetryDelaysMs: readonly number[] = [250, 500, 1000]
+
 /** @internal */
 export function createLocalSenders(config: {
   readonly port: SenderPort
   readonly getDesiredMedia: () => DesiredMedia
+  /**
+   * Video send parameters wanted for `stream` on this link, or undefined for the browser's own.
+   * Compared by value; Room may return a new object on every call.
+   */
+  readonly getDesiredEncoding?: (stream: MediaStream) => SenderEncoding | undefined
+  /** A video encoding could not be applied (reported once per link; the link keeps working). */
+  readonly onEncodingError?: (message: string) => void
+  /** Test hook: delays between retries of a write that re-enables sending. */
+  readonly enableRetryDelaysMs?: readonly number[]
 }): LocalSenders {
-  const { port, getDesiredMedia } = config
+  const { port, getDesiredMedia, getDesiredEncoding, onEncodingError } = config
+  const enableRetryDelaysMs = config.enableRetryDelaysMs ?? defaultEnableRetryDelaysMs
   /** Stream -> slot -> sender. */
   const senders = new Map<MediaStream, Map<number, RTCRtpSender>>()
   /** Tag each stream was announced with to this peer. */
@@ -217,12 +301,142 @@ export function createLocalSenders(config: {
   const idle = new Map<RTCRtpSender, IdleSender>()
   let deferredAdds = false
 
+  // Video encodings. Parameters stay with an RTP sender through replaceTrack, renegotiation, reuse
+  // and addTrack() taking over its transceiver (measured, docs/adr/0002 §0), so they are tracked
+  // per sender for the sender's whole life on this link, not per attachment.
+  /** The last write to each attached sender; dropped on detach and on a new track (rewritten). */
+  const encodingRecords = new Map<RTCRtpSender, EncodingRecord>()
+  /** The encoding each sender last successfully took (it stays with the sender until rewritten). */
+  const applied = new Map<RTCRtpSender, SenderEncoding>()
+  /** Senders we ever wrote: one we wrote must be reset when its new stream wants nothing. */
+  const written = new Set<RTCRtpSender>()
+  /** Whether each written sender last successfully had `active: true`. */
+  const lastActive = new Map<RTCRtpSender, boolean>()
+  /** One promise chain per sender: Chrome rejects overlapping setParameters() calls. */
+  const encodingChains = new Map<RTCRtpSender, Promise<unknown>>()
+  let encodingErrorReported = false
+  /** Bumped by clear(): a write that settles afterwards records nothing. */
+  let encodingEpoch = 0
+
+  /** The encoding a video sender should carry for `stream`, or null to leave it alone. */
+  const wantedEncoding = (sender: RTCRtpSender, stream: MediaStream): SenderEncoding | null => {
+    if (sender.track?.kind !== 'video') return null
+    const desired = getDesiredEncoding?.(stream)
+    if (desired) return desired
+    return written.has(sender) ? neutralEncoding : null
+  }
+
+  const chained = <T>(sender: RTCRtpSender, task: () => Promise<T>): Promise<T> => {
+    const previous = encodingChains.get(sender) ?? Promise.resolve()
+    const next = previous.then(task, task)
+    const settled = next.then(
+      () => {},
+      () => {}
+    )
+    encodingChains.set(sender, settled)
+    void settled.then(() => {
+      if (encodingChains.get(sender) === settled) encodingChains.delete(sender)
+    })
+    return next
+  }
+
+  const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))
+
+  /**
+   * Write `encoding` to `sender`. Never throws for a quality failure: the sender is recorded as
+   * failed (retried after the next negotiation) and the error is reported once per link. A write
+   * that turns sending back on is retried a few times and then throws: a peer that can never
+   * see this video again is a correctness failure, which fails the link's media.
+   */
+  const writeEncoding = async (
+    sender: RTCRtpSender,
+    encoding: SenderEncoding,
+    isClosed: () => boolean
+  ): Promise<void> => {
+    const key = encodingKey(encoding)
+    const epoch = encodingEpoch
+    const enabling = encoding.active && lastActive.get(sender) === false
+    const attempts = enabling ? enableRetryDelaysMs.length + 1 : 1
+    for (let attempt = 0; ; attempt++) {
+      try {
+        written.add(sender)
+        const result = await chained(sender, () => port.setEncoding(sender, encoding))
+        if (epoch !== encodingEpoch) return
+        encodingRecords.set(sender, { key, state: result })
+        if (result === 'ok') {
+          lastActive.set(sender, encoding.active)
+          applied.set(sender, encoding)
+        }
+        return
+      } catch (error) {
+        if (epoch !== encodingEpoch || isClosed()) return
+        if (port.senderState(sender) === 'dead') {
+          // The peer is going away: not an encoding problem.
+          encodingRecords.delete(sender)
+          return
+        }
+        if (attempt + 1 < attempts) {
+          await sleep(enableRetryDelaysMs[attempt]!)
+          if (epoch !== encodingEpoch || isClosed()) return
+          continue
+        }
+        if (enabling) {
+          throw new EncodingEnableError('Could not turn a video sender back on', { cause: error })
+        }
+        encodingRecords.set(sender, { key, state: 'failed' })
+        if (!encodingErrorReported) {
+          encodingErrorReported = true
+          const reason = error instanceof Error ? `${error.name}: ${error.message}` : String(error)
+          onEncodingError?.(`Could not apply video send parameters (${reason})`)
+        }
+        return
+      }
+    }
+  }
+
+  /** Attached video senders whose wanted encoding differs from the last write (or never written). */
+  const encodingWork = (): Array<readonly [RTCRtpSender, SenderEncoding]> => {
+    const work: Array<readonly [RTCRtpSender, SenderEncoding]> = []
+    for (const [stream, slots] of senders) {
+      for (const sender of slots.values()) {
+        const wanted = wantedEncoding(sender, stream)
+        if (!wanted) continue
+        // A dead transceiver (the peer is going away) can never be written: not work.
+        if (port.senderState(sender) === 'dead') continue
+        const record = encodingRecords.get(sender)
+        // A failed or deferred write is not retried with the same value until a negotiation
+        // completed (encodingsToRetry), so convergence never spins on it.
+        if (record && record.key === encodingKey(wanted)) continue
+        work.push([sender, wanted])
+      }
+    }
+    return work
+  }
+
+  /** A sender got a new track or stream: its parameters are written again (they may be stale). */
+  const forgetEncoding = (sender: RTCRtpSender) => {
+    encodingRecords.delete(sender)
+  }
+
+  /** A negotiation completed: failed and deferred writes may succeed now. Returns if any. */
+  const releaseEncodingRetries = (): boolean => {
+    let any = false
+    for (const [sender, record] of encodingRecords) {
+      if (record.state === 'ok') continue
+      encodingRecords.delete(sender)
+      any = true
+    }
+    return any
+  }
+
   const addSender = (stream: MediaStream, slot: number, track: MediaStreamTrack, tag?: string) => {
     const sender = port.addTrack(track, stream)
     // addTrack() may itself take over a transceiver that never sent (e.g. ours, detached before it
-    // was ever negotiated): it is no longer idle.
+    // was ever negotiated): it is no longer idle, and it keeps that sender's parameters.
     idle.delete(sender)
+    forgetEncoding(sender)
     attach(stream, slot, sender, tag)
+    return sender
   }
 
   const attach = (stream: MediaStream, slot: number, sender: RTCRtpSender, tag?: string) => {
@@ -247,6 +461,7 @@ export function createLocalSenders(config: {
     if (sender.track !== null) {
       throw new Error('RTCPeerConnection.removeTrack() did not stop the sender')
     }
+    forgetEncoding(sender)
     if (kind) idle.set(sender, { kind, streamId: stream.id })
   }
 
@@ -376,6 +591,7 @@ export function createLocalSenders(config: {
   return {
     async converge({ canAdd, isClosed }) {
       let previous: DesiredMedia | null = null
+      let encodingPasses = 0
       for (let pass = 0; ; pass++) {
         if (isClosed()) return 'closed'
         const desired = getDesiredMedia()
@@ -391,12 +607,28 @@ export function createLocalSenders(config: {
           plan.replace.length === 0 &&
           adds.length === 0 &&
           plan.layout.length === 0
-        if (empty) return 'converged'
+        if (empty) {
+          // Senders are in place; bring their video encodings up to date. Each write either
+          // lands or is recorded as failed/deferred. A change made meanwhile is picked up by the
+          // next pass; after a few such passes this yields ('converged' with hasEncodingWork) so
+          // a stream of encoding changes never holds the RTC queue (offers, answers, renegotiation).
+          const work = encodingWork()
+          if (work.length === 0 || encodingPasses >= maxEncodingPassesPerSync) return 'converged'
+          encodingPasses++
+          await Promise.all(
+            work.map(([sender, encoding]) => writeEncoding(sender, encoding, isClosed))
+          )
+          if (isClosed()) return 'closed'
+          // Encoding writes are not sender work: they never count toward maxSyncPasses.
+          pass--
+          continue
+        }
         if (pass >= maxSyncPasses) return 'not-converged'
         for (const stream of plan.retag) awaitingStreamEnd.add(stream)
         for (const [stream, sender] of plan.remove) detach(stream, sender)
         for (const [stream, layout] of plan.layout) setLayout(stream, layout)
         senderSetDirty ||= plan.remove.length > 0
+        for (const [sender] of plan.replace) forgetEncoding(sender)
         await Promise.all(plan.replace.map(([sender, track]) => sender.replaceTrack(track)))
         if (isClosed()) return 'closed'
         // Adds go last: a track swapped out of one stream may be re-published in another, and a
@@ -412,6 +644,9 @@ export function createLocalSenders(config: {
             const reused = await port.reuseSender(sender, track, stream, info.streamId)
             if (isClosed()) return 'closed'
             if (reused) {
+              // A reused sender keeps the parameters its last stream left (e.g. active: false):
+              // the next pass writes the ones this stream wants before anything else happens.
+              forgetEncoding(sender)
               attach(stream, slot, sender, tag)
               continue
             }
@@ -437,7 +672,15 @@ export function createLocalSenders(config: {
         )
         if (cost > remaining) continue
         remaining -= cost
-        tracks.forEach((track, slot) => addSender(stream, slot, track, tag))
+        tracks.forEach((track, slot) => {
+          const sender = addSender(stream, slot, track, tag)
+          // Before the initial offer (parameters are not part of SDP and survive negotiation), so
+          // 0-RTT video starts capped. Serialized with every later write; failures are recorded.
+          const wanted = wantedEncoding(sender, stream)
+          if (wanted) {
+            void writeEncoding(sender, wanted, () => false).catch(() => forgetEncoding(sender))
+          }
+        })
         attached = true
       }
       return attached
@@ -449,6 +692,10 @@ export function createLocalSenders(config: {
 
     get hasDeferredAdds() {
       return deferredAdds
+    },
+
+    get hasEncodingWork() {
+      return encodingWork().length > 0
     },
 
     streamTags() {
@@ -466,6 +713,7 @@ export function createLocalSenders(config: {
 
     descriptionSent() {
       markAttachedAnnounced()
+      releaseEncodingRetries()
     },
 
     offerSent() {
@@ -497,8 +745,9 @@ export function createLocalSenders(config: {
       }
       for (const id of inFlightEnds) announced.delete(id)
       inFlightEnds.clear()
+      const retry = releaseEncodingRetries()
       // Draining senders may be idle now.
-      return { resync: resync || deferredAdds }
+      return { resync: resync || deferredAdds || retry }
     },
 
     rolledBack() {
@@ -508,6 +757,23 @@ export function createLocalSenders(config: {
       senderSetDirty = true
     },
 
+    videoSenders() {
+      const desired = getDesiredMedia()
+      const out: Array<{
+        readonly stream: MediaStream
+        readonly sender: RTCRtpSender
+        readonly encoding: SenderEncoding | null
+      }> = []
+      for (const [stream, slots] of senders) {
+        const tracks = desired.get(stream)?.tracks
+        for (const [slot, sender] of slots) {
+          const kind = tracks?.[slot]?.kind ?? sender.track?.kind
+          if (kind !== 'video') continue
+          out.push({ stream, sender, encoding: applied.get(sender) ?? null })
+        }
+      }
+      return out
+    },
     clear() {
       senders.clear()
       announcedTags.clear()
@@ -518,6 +784,12 @@ export function createLocalSenders(config: {
       idle.clear()
       deferredAdds = false
       senderSetDirty = false
+      encodingRecords.clear()
+      applied.clear()
+      written.clear()
+      lastActive.clear()
+      encodingChains.clear()
+      encodingEpoch++
     }
   }
 }

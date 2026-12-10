@@ -1,4 +1,10 @@
-import type { PeerRoute, PeerStats } from './room.js'
+import type {
+  PeerRoute,
+  PeerStats,
+  VideoEncodingStats,
+  VideoReceiveStats,
+  VideoSendStats
+} from './room.js'
 
 interface RawStat {
   type?: unknown
@@ -12,6 +18,13 @@ interface RawStat {
   candidateType?: unknown
   bytesSent?: unknown
   bytesReceived?: unknown
+  kind?: unknown
+  mediaType?: unknown
+  frameWidth?: unknown
+  frameHeight?: unknown
+  framesPerSecond?: unknown
+  qualityLimitationReason?: unknown
+  timestamp?: unknown
 }
 
 function asStat(value: unknown): RawStat | undefined {
@@ -93,5 +106,75 @@ export function parsePeerStats(
     bytesReceived,
     bufferedUnreliable,
     bufferedReliable
+  }
+}
+
+const limitationReasons = new Set(['none', 'cpu', 'bandwidth', 'other'])
+
+/** The first video RTP stat of `type` in a sender's or receiver's own report. */
+function videoRtp(report: RTCStatsReport, type: 'outbound-rtp' | 'inbound-rtp'): RawStat | null {
+  let found: RawStat | null = null
+  report.forEach((raw) => {
+    const stat = asStat(raw)
+    if (found || !stat || stat.type !== type) return
+    // `kind` is current; older WebKit reports only `mediaType`.
+    if ((stat.kind ?? stat.mediaType) === 'video') found = stat
+  })
+  return found
+}
+
+function frameFields(stat: RawStat | null) {
+  const positive = (v: unknown) => {
+    const n = nonNegativeNumber(v)
+    return n !== null && n > 0 ? n : null
+  }
+  return {
+    width: positive(stat?.frameWidth),
+    height: positive(stat?.frameHeight),
+    framesPerSecond: nonNegativeNumber(stat?.framesPerSecond),
+    timestamp: nonNegativeNumber(stat?.timestamp) ?? 0
+  }
+}
+
+/** @internal One sender's own stats report (`sender.getStats()`). */
+export function parseVideoSendStats(
+  report: RTCStatsReport,
+  streamId: string,
+  tag: string | null,
+  encoding: VideoEncodingStats | null
+): VideoSendStats {
+  const stat = videoRtp(report, 'outbound-rtp')
+  const reason = stat?.qualityLimitationReason
+  return {
+    streamId,
+    tag,
+    ...frameFields(stat),
+    bytesSent: nonNegativeNumber(stat?.bytesSent) ?? 0,
+    qualityLimitationReason:
+      typeof reason === 'string' && limitationReasons.has(reason)
+        ? (reason as VideoSendStats['qualityLimitationReason'])
+        : null,
+    encoding: encoding
+      ? {
+          active: encoding.active,
+          maxBitrate: encoding.maxBitrate,
+          scaleResolutionDownBy: encoding.scaleResolutionDownBy
+        }
+      : null
+  }
+}
+
+/** @internal One receiver's own stats report (`receiver.getStats()`). */
+export function parseVideoReceiveStats(
+  report: RTCStatsReport,
+  streamId: string,
+  tag: string | null
+): VideoReceiveStats {
+  const stat = videoRtp(report, 'inbound-rtp')
+  return {
+    streamId,
+    tag,
+    ...frameFields(stat),
+    bytesReceived: nonNegativeNumber(stat?.bytesReceived) ?? 0
   }
 }

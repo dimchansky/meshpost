@@ -2,6 +2,7 @@ import { attachRoomCrypto, createRoomCrypto, toBase64Url } from './crypto.js'
 import { isValidPeerIdentity, type PeerIdentity } from './identity.js'
 import { createListeners, reportAsyncError } from './listeners.js'
 import {
+  defaultVideoMaxBitrate,
   maxSignalSdpChars,
   maxTracksPerPeer,
   maxTrickleCandidates,
@@ -9,7 +10,7 @@ import {
 } from './limits.js'
 import { streamTagPattern } from './stream-tags.js'
 import { createPeerLink, type PeerLink, type PeerLinkEnvironment } from './peer-link.js'
-import type { DesiredStream } from './local-senders.js'
+import type { DesiredStream, SenderEncoding } from './local-senders.js'
 import { createAdmission, type AdmissionDecision, type LinkDropInfo } from './room-admission.js'
 import { createSessionReclaim } from './room-reclaim.js'
 import {
@@ -30,6 +31,112 @@ interface RoomInternals {
   isClosed(): boolean
   onClose(fn: () => void): () => void
   getRemoteStreams(): Array<[string, MediaStream, PeerStreamMeta]>
+  setStreamEncoding(stream: MediaStream, encoding: VideoEncoding | null, to?: string): boolean
+}
+
+/**
+ * Video send parameters for a published stream (docs/adr/0002 §1). Internal: helpers such as the
+ * camera set them; the public Room interface is unchanged (ADR-0001).
+ *
+ * @internal
+ */
+export interface VideoEncoding {
+  /**
+   * Highest bitrate in bits per second (integer in `[30_000, 20_000_000]`). Unset means the
+   * library default ceiling (`defaultVideoMaxBitrate`, 2.5 Mbps): a sender never runs uncapped.
+   */
+  readonly maxBitrate?: number
+  /** Downscale factor relative to the captured frame (`[1, 16]`). */
+  readonly scaleResolutionDownBy?: number
+  /** `false`: keep the sender negotiated but send no frames. */
+  readonly active?: boolean
+}
+
+const minEncodingBitrate = 30_000
+const maxEncodingBitrate = 20_000_000
+const maxEncodingScale = 16
+
+function validateVideoEncoding(value: unknown): VideoEncoding {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    throw new TypeError('Expected an encoding object')
+  }
+  const { maxBitrate, scaleResolutionDownBy, active } = value as Record<string, unknown>
+  for (const key of Object.keys(value)) {
+    if (key !== 'maxBitrate' && key !== 'scaleResolutionDownBy' && key !== 'active') {
+      throw new TypeError(`Unknown encoding field: ${key}`)
+    }
+  }
+  if (
+    maxBitrate !== undefined &&
+    (!Number.isInteger(maxBitrate) ||
+      (maxBitrate as number) < minEncodingBitrate ||
+      (maxBitrate as number) > maxEncodingBitrate)
+  ) {
+    throw new TypeError(
+      `maxBitrate must be an integer in [${minEncodingBitrate}, ${maxEncodingBitrate}]`
+    )
+  }
+  if (
+    scaleResolutionDownBy !== undefined &&
+    (typeof scaleResolutionDownBy !== 'number' ||
+      !Number.isFinite(scaleResolutionDownBy) ||
+      scaleResolutionDownBy < 1 ||
+      scaleResolutionDownBy > maxEncodingScale)
+  ) {
+    throw new TypeError(`scaleResolutionDownBy must be a number in [1, ${maxEncodingScale}]`)
+  }
+  if (active !== undefined && typeof active !== 'boolean') {
+    throw new TypeError('active must be a boolean')
+  }
+  return Object.freeze({
+    ...(maxBitrate !== undefined ? { maxBitrate: maxBitrate as number } : {}),
+    ...(scaleResolutionDownBy !== undefined ? { scaleResolutionDownBy } : {}),
+    ...(active !== undefined ? { active } : {})
+  })
+}
+
+/**
+ * The most restrictive of a stream's default encoding and a link's override. When neither sets
+ * `maxBitrate`, the library default ceiling applies, so every written encoding has one.
+ */
+function effectiveEncoding(
+  base: VideoEncoding | undefined,
+  override: VideoEncoding | undefined
+): SenderEncoding | undefined {
+  if (!base && !override) return undefined
+  const lowest = Math.min(base?.maxBitrate ?? Infinity, override?.maxBitrate ?? Infinity)
+  return {
+    maxBitrate: lowest === Infinity ? defaultVideoMaxBitrate : lowest,
+    scaleResolutionDownBy: Math.max(
+      base?.scaleResolutionDownBy ?? 1,
+      override?.scaleResolutionDownBy ?? 1
+    ),
+    active: base?.active !== false && override?.active !== false
+  }
+}
+
+/**
+ * Set the video send parameters of a published stream: its default for every link, or (with
+ * `to`) an override for one joined peer's link. The effective encoding on a link is the most
+ * restrictive of the two. `null` clears. Overrides end when the peer leaves; all of it ends when
+ * the stream is unpublished. Returns false if nothing was set (stream not published, peer not
+ * joined, or not a Meshpost room). Throws `TypeError` for invalid values. Audio is never touched.
+ *
+ * @internal
+ */
+export function setRoomStreamEncoding(
+  room: Room,
+  stream: MediaStream,
+  encoding: VideoEncoding | null,
+  options?: { readonly to?: string }
+): boolean {
+  if (options !== undefined && (typeof options !== 'object' || options === null)) {
+    throw new TypeError('Expected an options object')
+  }
+  const to = options?.to
+  if (to !== undefined && typeof to !== 'string') throw new TypeError('to must be a peer id')
+  const checked = encoding === null ? null : validateVideoEncoding(encoding)
+  return roomInternals.get(room)?.setStreamEncoding(stream, checked, to) ?? false
 }
 
 const roomInternals = new WeakMap<Room, RoomInternals>()
@@ -208,11 +315,55 @@ export interface PeerStats {
   readonly bufferedReliable: number
 }
 
+/** Shared fields of one video stream on one link (see `room.getVideoStats()`). */
+export interface VideoStreamStats {
+  /** Local `MediaStream.id` (sent) or the remote stream id (received). */
+  readonly streamId: string
+  /** The stream's tag on this link, or `null`. */
+  readonly tag: string | null
+  /** Frame size currently encoded (sent) or decoded (received), or `null` if not reported. */
+  readonly width: number | null
+  readonly height: number | null
+  readonly framesPerSecond: number | null
+  /** Report time (ms). Diff two samples' byte counts and timestamps for a bitrate. */
+  readonly timestamp: number
+}
+
+/** The video send parameters the library last applied to a sender. */
+export interface VideoEncodingStats {
+  readonly active: boolean
+  readonly maxBitrate: number
+  readonly scaleResolutionDownBy: number
+}
+
+/** One video stream sent to a peer. */
+export interface VideoSendStats extends VideoStreamStats {
+  /** Cumulative RTP payload bytes this sender sent on the current connection. */
+  readonly bytesSent: number
+  /** Why the encoder lowers quality now, or `null` if not reported. */
+  readonly qualityLimitationReason: 'none' | 'cpu' | 'bandwidth' | 'other' | null
+  /** Parameters the library last applied to this sender, or `null` (never set: browser default). */
+  readonly encoding: VideoEncodingStats | null
+}
+
+/** One video stream received from a peer. */
+export interface VideoReceiveStats extends VideoStreamStats {
+  /** Cumulative RTP payload bytes received on the current connection. */
+  readonly bytesReceived: number
+}
+
+/** Video sent to and received from one peer, returned by `room.getVideoStats()`. */
+export interface PeerVideoStats {
+  readonly sent: readonly VideoSendStats[]
+  readonly received: readonly VideoReceiveStats[]
+}
+
 /** Structured error codes emitted via `room.onError()`. */
 export type RoomErrorCode =
   | 'room-full'
   | 'ice-failed'
   | 'media-error'
+  | 'encoding-failed'
   | 'auth-failed'
   | SignalingErrorCode
 
@@ -266,6 +417,12 @@ export interface Room {
   send(bytes: Uint8Array, options?: SendOptions): ReadonlyMap<string, SendResult>
   /** Read current ping, route, byte counts, and buffer sizes for a connected peer, or `null` if unavailable. */
   getStats(peerId: string): Promise<PeerStats | null>
+  /**
+   * Read per-stream video statistics for a connected peer: frame size, frame rate and byte
+   * counts of each video stream sent to and received from it, and the send parameters the
+   * library applied. `null` if the peer is not connected. Costs one stats call per video stream.
+   */
+  getVideoStats(peerId: string): Promise<PeerVideoStats | null>
   /** Subscribe to incoming binary packets. Returns an unsubscribe function. */
   onPacket(
     fn: (from: string, bytes: Uint8Array, delivery: Delivery) => void,
@@ -370,6 +527,10 @@ interface Publication {
   broadcast: boolean
   /** Targeted peer ID → the `peerUserId()` it was registered for (identity-bound, see addStream). */
   readonly targets: Map<string, string | null>
+  /** Video send parameters for every link (internal, setRoomStreamEncoding). */
+  encoding?: VideoEncoding
+  /** Per-link overrides by joined peer ID; cleared when the peer leaves. */
+  readonly peerEncodings: Map<string, VideoEncoding>
 }
 
 /**
@@ -747,6 +908,8 @@ export function joinRoom(name: string, options: RoomOptions): Room {
     if (conn.earlyIce?.attempt === link.attempt) delete conn.earlyIce
     // Leave events exactly for a joined peer (onPeerJoin before onPeerLeave, room.peers in sync).
     if (joined.delete(id)) {
+      // Per-link encodings exist only for joined peers.
+      for (const publication of publications.values()) publication.peerEncodings.delete(id)
       for (const [stream, meta] of endedStreams) peerStreamEndListeners.fire(id, stream, meta)
       leaves.fire(id)
     }
@@ -800,6 +963,12 @@ export function joinRoom(name: string, options: RoomOptions): Room {
         peerId: id,
         attempt,
         getDesiredMedia: () => desiredMediaFor(id),
+        getDesiredEncoding: (stream) => {
+          const publication = publications.get(stream)
+          return publication
+            ? effectiveEncoding(publication.encoding, publication.peerEncodings.get(id))
+            : undefined
+        },
         zeroRtt: !conn.zeroRttOff,
         events: {
           onPublishSdp(kind, sdp) {
@@ -873,6 +1042,9 @@ export function joinRoom(name: string, options: RoomOptions): Room {
           },
           onMediaError(message) {
             if (isCurrent()) errors.fire({ code: 'media-error', peerId: id, message })
+          },
+          onEncodingError(message) {
+            if (isCurrent()) errors.fire({ code: 'encoding-failed', peerId: id, message })
           }
         }
       })
@@ -1040,7 +1212,8 @@ export function joinRoom(name: string, options: RoomOptions): Room {
         publication = {
           media: Object.freeze({ tag, tracks: Object.freeze(tracks) }),
           broadcast: false,
-          targets: new Map()
+          targets: new Map(),
+          peerEncodings: new Map()
         }
         publications.set(stream, publication)
       }
@@ -1131,6 +1304,10 @@ export function joinRoom(name: string, options: RoomOptions): Room {
       if (stopped || peerId === self) return null
       return (await conns.get(peerId)?.link?.getStats()) ?? null
     },
+    async getVideoStats(peerId) {
+      if (stopped || peerId === self) return null
+      return (await conns.get(peerId)?.link?.getVideoStats()) ?? null
+    },
     send(bytes, { to, delivery = 'unreliable' } = {}) {
       if (stopped) throw new Error('Room is closed')
       if (!(bytes instanceof Uint8Array)) throw new TypeError('Expected a Uint8Array')
@@ -1202,6 +1379,23 @@ export function joinRoom(name: string, options: RoomOptions): Room {
         for (const [stream, meta] of conn.link.getRemoteStreams()) out.push([id, stream, meta])
       }
       return out
+    },
+    setStreamEncoding(stream, encoding, to) {
+      if (stopped) return false
+      const publication = publications.get(stream)
+      if (!publication) return false
+      if (to === undefined) {
+        if (encoding) publication.encoding = encoding
+        else delete publication.encoding
+        void syncLinks()
+        return true
+      }
+      // Overrides only for joined peers (bounded by the roster, cleared on leave).
+      if (!joined.has(to)) return false
+      if (encoding) publication.peerEncodings.set(to, encoding)
+      else publication.peerEncodings.delete(to)
+      void conns.get(to)?.link?.syncMedia()
+      return true
     }
   })
 

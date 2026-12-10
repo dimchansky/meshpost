@@ -79,8 +79,9 @@
   align-items: start;
   gap: 10px;
   pointer-events: none;
-  /* toolbar popovers live inside the glass stacking context; lift the whole bar */
-  z-index: 2;
+  /* toolbar popovers live inside the glass stacking context; lift the whole bar (above the
+     spotlight, so the room chip and tools stay usable) */
+  z-index: 3;
 }
 .topbar > * {
   pointer-events: auto;

@@ -353,6 +353,6 @@ Because `room.onPeerLeave` invokes listeners in registration order, always regis
 ## See also
 
 - [Guide](./guide.md) — progressive walkthrough of rooms, channels, state, RPC, blobs, and identity
-- [API Reference](./api.md) — complete signatures and option defaults across all 17 subpaths
+- [API Reference](./api.md) — complete signatures and option defaults across all 18 subpaths
 - [Behavior & Security Spec](./behavior.md) — wire protocol, cryptographic details, limits, and edge cases
 - [Security Policy](../SECURITY.md) — threat model, guarantees, residual risks, and `v0.7` → `v0.8` migration notes

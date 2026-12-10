@@ -1,4 +1,5 @@
 // Pure text helpers for the call dock and participant tiles (unit-tested; no DOM, no signals).
+import type { CameraStatus } from '@dimchansky/meshpost/camera'
 import type { PeerStats } from '@dimchansky/meshpost/room'
 import type { MicStatus } from '@dimchansky/meshpost/voice'
 import { formatBytes } from './format'
@@ -18,6 +19,20 @@ export function micLabel(status: MicStatus): { text: string; action: string } {
     default:
       return { text: 'Mic off', action: 'Turn on microphone (M)' }
   }
+}
+
+/** Camera button: short label under it and the action it performs. */
+export function cameraLabel(
+  status: CameraStatus,
+  switching: boolean
+): { text: string; action: string } {
+  if (status === 'requesting') return { text: 'Starting…', action: 'Starting camera' }
+  if (status === 'live') {
+    return switching
+      ? { text: 'Switching…', action: 'Turn off camera (V)' }
+      : { text: 'Camera', action: 'Turn off camera (V)' }
+  }
+  return { text: 'Camera', action: 'Turn on camera (V)' }
 }
 
 /** One or two letters for an avatar; grapheme-safe for astral characters. */

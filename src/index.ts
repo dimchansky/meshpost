@@ -21,6 +21,7 @@ export type {
   PeerRoute,
   PeerStats,
   PeerStreamMeta,
+  PeerVideoStats,
   RemoveStreamOptions,
   Room,
   RoomError,
@@ -28,7 +29,11 @@ export type {
   RoomOptions,
   RTCPeerConnectionConstructor,
   SendOptions,
-  SendResult
+  SendResult,
+  VideoEncodingStats,
+  VideoReceiveStats,
+  VideoSendStats,
+  VideoStreamStats
 } from './room.js'
 export { binaryCodec, createChannel, createCodecChannel, jsonCodec, textCodec } from './channel.js'
 export type { Channel, ChannelOptions, ChannelSendOptions, Codec, CodecChannel } from './channel.js'
@@ -56,6 +61,31 @@ export type {
   VoiceOptions,
   VoiceSnapshot
 } from './voice.js'
+export {
+  attachVideo,
+  createCamera,
+  listVideoInputs,
+  observeVideoView,
+  onVideoInputsChange
+} from './camera.js'
+export type {
+  AttachVideoOptions,
+  Camera,
+  CameraError,
+  CameraErrorCode,
+  CameraFacing,
+  CameraOptions,
+  CameraQuality,
+  CameraSettings,
+  CameraSnapshot,
+  CameraStatus,
+  CameraStopReason,
+  PeerView,
+  RemoteCamera,
+  VideoInputDevice,
+  VideoInputsChangeOptions,
+  ViewSize
+} from './camera.js'
 export { fetchTurnCredentials } from './turn.js'
 export type { FetchTurnOptions } from './turn.js'
 export { tabSignaling } from './tabs.js'

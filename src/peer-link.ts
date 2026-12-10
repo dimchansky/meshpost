@@ -1,16 +1,23 @@
 import { parseIncomingStreamTags } from './stream-tags.js'
 import { extractUniqueDtlsFingerprint, type PeerIdentity } from './identity.js'
 import { createLinkHandshake, type HandshakeResult } from './link-handshake.js'
-import { createLocalSenders, peerConnectionSenderPort, type DesiredMedia } from './local-senders.js'
+import {
+  createLocalSenders,
+  peerConnectionSenderPort,
+  EncodingEnableError,
+  type DesiredMedia,
+  type SenderEncoding
+} from './local-senders.js'
 import { createRemoteStreams } from './remote-streams.js'
 import type {
   Delivery,
   PeerStats,
+  PeerVideoStats,
   PeerStreamMeta,
   RTCPeerConnectionConstructor,
   SendResult
 } from './room.js'
-import { parsePeerStats } from './room-stats.js'
+import { parsePeerStats, parseVideoReceiveStats, parseVideoSendStats } from './room-stats.js'
 import type { ReclaimCandidate } from './room-reclaim.js'
 import { reportAsyncError } from './listeners.js'
 import {
@@ -136,6 +143,8 @@ export interface PeerLinkEvents {
   readonly onStream: (stream: MediaStream, meta: PeerStreamMeta) => void
   readonly onStreamEnd: (stream: MediaStream, meta: PeerStreamMeta) => void
   readonly onMediaError: (message: string) => void
+  /** Video send parameters could not be applied; the link keeps working (once per link). */
+  readonly onEncodingError: (message: string) => void
 }
 
 /** @internal */
@@ -145,6 +154,8 @@ export interface PeerLinkConfig {
   readonly attempt: number
   /** Local media (owned by Room): stream handle -> its tag + tracks by slot for this link. */
   readonly getDesiredMedia: () => DesiredMedia
+  /** Video send parameters for a published stream on this link (undefined: browser defaults). */
+  readonly getDesiredEncoding?: (stream: MediaStream) => SenderEncoding | undefined
   /** Attach media to the initial offer (open rooms, initial offerer only). */
   readonly zeroRtt: boolean
   readonly events: PeerLinkEvents
@@ -170,6 +181,8 @@ export interface PeerLink {
   send(bytes: Uint8Array, delivery: Delivery): SendResult
   sendUnloadLeave(): void
   getStats(): Promise<PeerStats | null>
+  /** Per-stream video stats on this link, or `null` when not ready or closed. */
+  getVideoStats(): Promise<PeerVideoStats | null>
   /**
    * Converge RTP senders towards `getDesiredMedia()` on the link's serialized RTC queue.
    * Resolves once a convergence pass that started after this call has finished, or the link closed.
@@ -186,7 +199,7 @@ export interface PeerLink {
 
 /** @internal */
 export function createPeerLink(config: PeerLinkConfig): PeerLink {
-  const { env, peerId, attempt, getDesiredMedia, zeroRtt, events } = config
+  const { env, peerId, attempt, getDesiredMedia, getDesiredEncoding, zeroRtt, events } = config
   const {
     appId,
     roomName,
@@ -214,7 +227,8 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
     onDrain,
     onStream,
     onStreamEnd,
-    onMediaError
+    onMediaError,
+    onEncodingError
   } = events
 
   const pc = new PeerConnection(rtcConfig)
@@ -267,7 +281,14 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
   let renegotiateQueued = false
   let syncWaiters: Array<() => void> = []
   let syncQueued = false
-  const localSenders = createLocalSenders({ port: peerConnectionSenderPort(pc), getDesiredMedia })
+  const localSenders = createLocalSenders({
+    port: peerConnectionSenderPort(pc),
+    getDesiredMedia,
+    ...(getDesiredEncoding ? { getDesiredEncoding } : {}),
+    onEncodingError: (message) => {
+      if (!closed) onEncodingError(message)
+    }
+  })
   const remotes = createRemoteStreams({ onStream, onStreamEnd, isClosed: () => closed })
 
   let deadline: Timer | undefined
@@ -391,8 +412,12 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
           // Defensive: a deferred addition waits for a negotiation; make sure one happens.
           enqueueRenegotiate()
         }
-      } catch {
-        failMedia('Failed to update media senders')
+        // Encoding writes yielded the queue: continue them behind whatever is waiting.
+        if (result === 'converged' && localSenders.hasEncodingWork) requestSync()
+      } catch (error) {
+        failMedia(
+          error instanceof EncodingEnableError ? error.message : 'Failed to update media senders'
+        )
       } finally {
         for (const resolve of waiters) resolve()
       }
@@ -547,8 +572,9 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
           }
           localSenders.descriptionSent()
           if (!sendDescription('answer')) return
-          // Our answer settled the directions it negotiated: a draining sender may be idle now.
-          if (localSenders.hasDeferredAdds) requestSync()
+          // Our answer settled the directions it negotiated: a draining sender may be idle now,
+          // and a sender without encodings before the answer (WebKit) can be written.
+          if (localSenders.hasDeferredAdds || localSenders.hasEncodingWork) requestSync()
         } catch {
           failMedia('Failed to apply media offer')
         }
@@ -1019,6 +1045,54 @@ export function createPeerLink(config: PeerLinkConfig): PeerLink {
         )
       } catch {
         return null
+      }
+    },
+    async getVideoStats() {
+      if (closed || !ready) return null
+      const live = () => !closed && ready
+      const sending = localSenders.videoSenders()
+      const desired = getDesiredMedia()
+      const receiving: Array<readonly [RTCRtpReceiver, string, string | null]> = []
+      if (remotes.list().length > 0) {
+        const receivers = pc.getReceivers()
+        for (const [stream, meta] of remotes.list()) {
+          for (const track of stream.getVideoTracks()) {
+            const receiver = receivers.find((r) => r.track === track)
+            if (receiver) receiving.push([receiver, stream.id, meta.tag ?? null])
+          }
+        }
+      }
+      // One failing sender or receiver drops only its own entry.
+      const [sent, received] = await Promise.all([
+        Promise.all(
+          sending.map(async ({ stream, sender, encoding }) => {
+            try {
+              const report = await sender.getStats()
+              return parseVideoSendStats(
+                report,
+                stream.id,
+                desired.get(stream)?.tag ?? null,
+                encoding
+              )
+            } catch {
+              return null
+            }
+          })
+        ),
+        Promise.all(
+          receiving.map(async ([receiver, streamId, tag]) => {
+            try {
+              return parseVideoReceiveStats(await receiver.getStats(), streamId, tag)
+            } catch {
+              return null
+            }
+          })
+        )
+      ])
+      if (!live()) return null
+      return {
+        sent: sent.filter((entry) => entry !== null),
+        received: received.filter((entry) => entry !== null)
       }
     },
     syncMedia,

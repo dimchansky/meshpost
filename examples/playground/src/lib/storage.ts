@@ -11,6 +11,11 @@ export const storageKeys = {
   /** Eraser mode: 'strokes' erases whole own strokes; absent = erase the ink under it. */
   eraser: 'meshpost-eraser',
   micDevice: 'meshpost-mic-device',
+  cameraDevice: 'meshpost-camera-device',
+  /** '360p' | '720p' | '1080p' | 'auto'; anything else is ignored. */
+  cameraQuality: 'meshpost-camera-quality',
+  /** '1' while the Video stats panel is shown. */
+  videoStats: 'meshpost-video-stats',
   turn: 'meshpost-turn'
 } as const
 
