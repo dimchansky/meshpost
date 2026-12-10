@@ -1,6 +1,6 @@
 # ADR-0002: Camera Video (`createCamera`) and Per-Link Video Quality
 
-- **Status:** Proposed (Stage 0 browser spike pending; it may revise §1)
+- **Status:** Proposed (Stage 0 done: §0 holds the measured browser behaviour)
 - **Date:** 2026-12-10
 
 ## Context
@@ -38,16 +38,50 @@ Transport and per-link quality are shared with the camera.
 
 ## Decision
 
-### 0. A browser capability spike comes first
+### 0. Measured browser behaviour (Stage 0)
 
-Several `setParameters()` behaviours decide the failure semantics below. Measure them before building on them, in Chromium and Firefox in CI and in Safari by hand:
+Measured on 2026-12-10 with two manual spikes in `tests/spike/`. They assert nothing and only log a report per engine.
 
-- calling it before negotiation completes;
-- whether parameters survive `replaceTrack`, an inbound renegotiation, and sender reuse;
-- support for `encodings[].active`, `scaleResolutionDownBy` and `maxBitrate`;
-- how faithfully `getParameters()` reads values back.
+- `encoding2.spike.mjs` runs each behaviour on a fresh pair of loopback `RTCPeerConnection`s. Rates are taken over a 2–4 s window after a 12 s ramp-up, with an uncapped control. Its source is a high-motion 1280×720 `canvas.captureStream()`.
+- `encoding.spike.mjs` runs the first pass: many behaviours on one sender, so later steps inherit earlier state. It is used here only for the rows marked ¹.
 
-Record the results in this ADR.
+The engines are Chrome 158 (system install), Playwright 1.56.1 Firefox 142 and Playwright 1.56.1 WebKit 26.0, all on macOS. Playwright WebKit stands in for Safari; real Safari, and iOS Safari above all, is checked by hand once the camera works end to end. To run:
+
+```sh
+MESHPOST_CHROME_CHANNEL=chrome npx playwright test -c tests/spike/playwright.config.mjs --browser=chromium
+npx playwright test -c tests/spike/playwright.config.mjs --browser=firefox
+npx playwright test -c tests/spike/playwright.config.mjs --browser=webkit
+```
+
+| Behaviour                                                                                   | Chrome                                       | Firefox                    | WebKit                                                                                 |
+| ------------------------------------------------------------------------------------------- | -------------------------------------------- | -------------------------- | -------------------------------------------------------------------------------------- |
+| Sustained rate with **no `maxBitrate`** (control)                                           | 597 kbps, 320×180                            | 2611 kbps, 960×540         | 1615 kbps, 640×360                                                                     |
+| `maxBitrate` 300k / 1.5M                                                                    | 300 / 1504 kbps                              | 297 / 1516 kbps            | 282 / 1425 kbps                                                                        |
+| `maxBitrate` **20M**                                                                        | **11.2 Mbps, 1280×720**                      | 2.45 Mbps (as the control) | **9.3 Mbps, 1280×720**                                                                 |
+| A deleted `maxBitrate`                                                                      | cleared (604 kbps)                           | cleared (468 kbps)         | **kept at 300k**                                                                       |
+| `scaleResolutionDownBy: 2` after ramp-up                                                    | 160×90 (≤ half)                              | 480×270 (half of 960×540)  | 160×90 (≤ half)                                                                        |
+| `active: false`, then `true`                                                                | 0 kbps, then resumes at the earlier size     | same                       | same                                                                                   |
+| Answerer: `addTrack()` onto an offered transceiver, before `createAnswer()`                 | `encodings[0]` exists; set works and is kept | same                       | **`encodings` is empty**: nothing can be set until the answer is applied               |
+| `setParameters()` in `have-local-offer` / `have-remote-offer`                               | works                                        | works                      | works                                                                                  |
+| … then rollback                                                                             | parameters are kept (not rolled back)        | kept                       | kept                                                                                   |
+| Reuse exactly as `reuseSender()` does it, from a sender left at `active: false`, scale 4    | **keeps both: sends nothing**                | same                       | same                                                                                   |
+| `addTrack()` taking over a never-sent transceiver whose sender had `active: false`, scale 4 | **takes over, keeps both: sends nothing**    | same                       | same                                                                                   |
+| ¹ Replacing `encodings` with new objects                                                    | accepted                                     | accepted                   | rejects (`InvalidModificationError`), probably because of the read-only `rid` / `ssrc` |
+| ¹ Two overlapping `setParameters()`                                                         | **second rejects** (`InvalidStateError`)     | both apply                 | both apply                                                                             |
+| ¹ Kept across `replaceTrack()` and renegotiation in either direction                        | kept                                         | kept                       | kept                                                                                   |
+| ¹ A task between `getParameters()` and `setParameters()`                                    | accepted                                     | accepted                   | accepted                                                                               |
+| ¹ `scaleResolutionDownBy` read back                                                         | exact (1.5)                                  | exact                      | exact                                                                                  |
+| ¹ `maxFramerate: 10`                                                                        | 10 fps                                       | 10 fps                     | about 25–30 fps (not enforced), never cleared                                          |
+
+What follows for §1:
+
+- **`maxBitrate`, `scaleResolutionDownBy` and `active` take real effect in all three engines.** Rates and frame sizes were measured, not read back. Bandwidth adaptation can only make frames _smaller_ than `source / scale`, so tests assert `≤`.
+- **An explicit `maxBitrate` is not neutral.** In Chrome and WebKit an explicit ceiling _raises_ what a link uses: 20M gave 9–11 Mbps at full 720p, where the control used 0.6–1.6 Mbps. Firefox did not go past its own default. So "no cap" written as a huge value would multiply upload per link in a mesh. Every preset therefore writes a **sane explicit ceiling**; there is no "uncapped" value at all. This also avoids WebKit's deleted-field bug.
+- **Parameters stick to the sender through every operation measured.** That covers `replaceTrack()`, renegotiation, rollback, reuse, and `addTrack()` taking over an idle transceiver. A reused or taken-over sender sends **nothing** if the last writer left `active: false`. Writing the complete encoding on attach, reuse and takeover is therefore required for correctness.
+- **WebKit has no encodings on an answerer's sender until the answer is applied.** Applying must wait for a non-empty `encodings` and retry after negotiation.
+- **Chrome rejects overlapping calls.** Applies are serialized per sender.
+- **Encodings can be set right after `addTrack()` on the offerer, before any offer**, and they survive negotiation. Whether a 0-RTT link really sends capped from its first frame is checked in Stage 1's e2e.
+- **Not measured, left to Stage 1 e2e:** ICE restart (expected to keep parameters), a stopped transceiver (expected to reject; classified as dead, not reported), and `setParameters()` racing `replaceTrack()` on one sender (avoided by the per-sender serialization).
 
 ### 1. Room: per-link video encodings (internal)
 
@@ -80,24 +114,32 @@ Record the results in this ADR.
 
   Audio senders are never touched.
 
-- **Applying, on each PeerLink's serialized media queue:**
-  - `getParameters()` → write the **complete** encoding → `setParameters()`.
-    - These run synchronously in one task, because an `await` in between invalidates the `transactionId`.
-    - Each `setParameters()` is awaited before the next one.
-    - Absent fields are deleted. `scaleResolutionDownBy` defaults to 1 and `active` to `true`, so a reused sender never keeps the last stream's values. Example: a screen share reusing an m-section that the camera left at `active: false`.
-  - Encodings are applied when a sender is attached, reused or replaced, before its direction turns `send`. They are also re-applied when the desired encoding changes.
-  - **Desired values are compared with a per-sender record of what was last applied** (`WeakMap<RTCRtpSender, AppliedEncoding>`), never with a `getParameters()` read-back. Browsers normalise values, so a read-back would re-plan forever. The record is dropped on detach.
+- **Applying.** One internal helper, `applyEncoding(sender, encoding)`, is the only place that calls `setParameters()`. It **owns a promise chain per sender** (`WeakMap<RTCRtpSender, Promise>`), so every caller is serialized whatever path it comes from: the media queue, the 0-RTT attach in PeerLink's constructor path, or a view change. Being on the media queue alone is not enough.
+  - `getParameters()` → write the **complete** encoding into the returned `encodings[0]` **in place** → `setParameters()`.
+    - Mutating in place is required because WebKit rejects new objects.
+    - `getParameters()` and `setParameters()` run in one task; the spec allows the `transactionId` to expire.
+    - Every field is always written, never deleted:
+      - `maxBitrate` gets the preset's ceiling, or the view-scaled value;
+      - `scaleResolutionDownBy` defaults to 1;
+      - `active` defaults to `true`.
+
+      An encoding with no ceiling does not exist (§0: a huge ceiling raises usage, and WebKit never clears a deleted one).
+
+  - If `encodings` is empty (WebKit's answerer before the answer, §0), nothing is written yet. The sender stays pending and is applied after the next negotiation completes.
+  - Encodings are applied when a sender is attached, reused or taken over by `addTrack()`, and when the desired encoding changes. §0 shows that otherwise a reused sender keeps the last writer's `active: false` and sends nothing. Example: a screen share reusing an m-section that the camera left hidden.
+  - **Desired values are compared with a per-sender record of what was last applied successfully** (`WeakMap<RTCRtpSender, AppliedEncoding>`), not with a `getParameters()` read-back. A read-back cannot tell an applied value from a stale one that WebKit kept after a delete, nor from a value an in-flight call is about to replace. The record is dropped on detach.
   - Encodings stay **out of `DesiredStream`**. `LocalSenders` compares the desired streams by identity; a per-peer object rebuilt each pass would break that comparison and its pass bound. Encodings are compared by value in a separate step. "Encoding differs from applied" counts as pending work, so a change made during an `await` is picked up by the next pass.
-- **Failures are not fatal.** Encoding is about quality, not confidentiality, so failing closed buys nothing. A rejection does **not** drop the link: data channels and audio keep working. Instead:
-  1. the link reports `onError('encoding-unsupported')` once (a new code);
-  2. it drops the offending field from a per-link capability set;
-  3. it retries without that field.
 
-  `'media-error'` stays reserved for sender add, remove and replace.
+- **Failures are not fatal, and never silently sticky.** Encoding is about quality, not confidentiality, so failing closed buys nothing: a rejection does **not** drop the link, and data channels and audio keep working.
+  - The sender is marked **failed**, not applied, so the record never claims a value the sender does not run.
+  - It is retried on the next natural event: an answer applied, `replaceTrack()`, reuse, or a change of the desired encoding.
+  - If the failed write was turning sending back on (`active: false` → `true`), it is retried with a bounded backoff (3 tries). If still stuck, the link's media fails as `'media-error'` (link dropped and retried), because a camera that peers can never see again is a correctness failure, not a quality one.
+  - The link reports `onError('encoding-failed')` once per link (a new code), unless the transceiver is dead (a peer leaving), which is not an error.
+  - `'media-error'` otherwise stays reserved for sender add, remove and replace.
 
-- **0-RTT (open rooms).** Video attached to the initial offer runs at browser defaults until the first encoding pass after the link is up. This is harmless and documented. Whether `addTransceiver(track, { sendEncodings })` is reliable enough to set the encoding earlier is a Stage 0 question.
+- **0-RTT (open rooms).** The encoding is applied right after `addTrack()` in `attachInitial`, through `applyEncoding`, so it is serialized against every later apply. Per §0 the offerer can set it before any offer and it survives negotiation. Stage 1's e2e checks that the first frames are capped.
 - **Not simulcast.** Simulcast lets an SFU forward different layers to different receivers. In a mesh every receiver already has its own sender, so a per-link `scaleResolutionDownBy` gives the same result with one encode per link.
-- **Not included:** `degradationPreference` and `maxFramerate`. The camera does not need them, browser support is uneven, and `track.contentHint` (`'motion'` for the camera, `'detail'` for a screen) is the portable lever.
+- **Not included:** `degradationPreference` and `maxFramerate`. The camera does not need them. WebKit does not enforce `maxFramerate` and never clears it (§0). The effect of `degradationPreference` was not measured. `track.contentHint` (`'motion'` for the camera, `'detail'` for a screen) is the portable lever.
 
 ### 2. `createCamera(room, options)`
 
@@ -106,7 +148,7 @@ type CameraStatus = 'off' | 'requesting' | 'live' | 'error'
 type CameraQuality = 'auto' | '360p' | '720p' | '1080p'
 
 const camera = createCamera(room, {
-  quality: 'auto', // default
+  quality: '720p', // default
   deviceId: saved ?? null, // or facingMode: 'user' | 'environment'
   fallbackToDefaultOnNotFound: true,
   streamTag: 'camera', // default
@@ -154,12 +196,15 @@ interface CameraSnapshot {
 - **Track `mute` / `unmute`** (iOS backgrounding, a camera taken by another app) sets `interrupted`. The UI can then show a frozen frame as paused. The track is not stopped.
 - **Quality presets** are user-facing ceilings:
 
-  | Preset  | Capture (ideal) | `maxBitrate`                                 |
-  | ------- | --------------- | -------------------------------------------- |
-  | `360p`  | 640×360 @ 30    | 600 kbps                                     |
-  | `720p`  | 1280×720 @ 30   | 1.5 Mbps                                     |
-  | `1080p` | 1920×1080 @ 30  | 3 Mbps                                       |
-  | `auto`  | 1280×720 @ 30   | none; each link's congestion control decides |
+  | Preset           | Capture (ideal)                         | `maxBitrate` ceiling per link |
+  | ---------------- | --------------------------------------- | ----------------------------- |
+  | `360p`           | 640×360 @ 30                            | 800 kbps                      |
+  | `720p` (default) | 1280×720 @ 30                           | 2.5 Mbps                      |
+  | `1080p`          | 1920×1080 @ 30                          | 4.5 Mbps                      |
+  | `auto`           | the best the camera offers, up to 1080p | the ceiling of that size      |
+  - Every preset is a ceiling. Below it, each link's congestion control picks the rate its path carries, so every preset adapts down on a weak channel. `auto` only chooses the capture size from the camera.
+  - The default is `720p`, not `auto`, because in a mesh the ceiling is paid once per receiver.
+  - The ceilings are close to libwebrtc's own defaults for those sizes. §0 shows that a far higher explicit value makes Chrome and WebKit use it.
   - The numbers are internal constants, tuned in e2e.
   - `setQuality()` uses **one path**: acquire a new track with the new constraints, then `replaceStreamTrack()`, the same as `switchDevice()`. There is no `applyConstraints()`: it does not reject for `ideal`, it behaves unevenly on iOS, and it would bypass Room's convergence.
 
@@ -213,7 +258,7 @@ interface CameraSnapshot {
 
 - **Public API:**
   - new: `createCamera`, `attachVideo` and the camera types;
-  - `Room` gains one error code, `'encoding-unsupported'`; its interface is otherwise unchanged;
+  - `Room` gains one error code, `'encoding-failed'`; its interface is otherwise unchanged;
   - `GLOSSARY.md` gains _Camera_ and _Peer view_.
 - **Internal:**
   - `RoomInternals` gains per-link encodings;
@@ -223,7 +268,7 @@ interface CameraSnapshot {
   - E2e checks the fail-closed rule. On WebKit, Linux CI sends no video RTP, so there it can prove only the absence of video.
   - Views can only reduce what a link sends. The tile-tier leak is documented.
 - **Tests:**
-  - **Unit:** fake `getUserMedia`, tracks and senders cover the intent loop, errors, presets, switch and flip fallbacks, `ended` / `mute`, view clamping, quantising and coalescing, the applied-record, and the capability set.
+  - **Unit:** fake `getUserMedia`, tracks and senders cover the intent loop, errors, presets, switch and flip fallbacks, `ended` / `mute`, view clamping, quantising and coalescing, the applied-record, and non-fatal encoding failures.
   - **Encoding and view e2e:** use `canvas.captureStream()` instead of `getUserMedia`, so they run on Chromium **and Firefox**. They assert the real effect through `getStats` `outbound-rtp` (`frameWidth`, `bytesSent` stalling under `active: false`), not through `getParameters()`. The Firefox CI job gains this spec.
   - **Lifecycle e2e:** Chromium's fake camera.
 - **Limits:** voice, camera and a future screen with audio come to 4 of the 16 tracks allowed per peer (`maxTracksPerPeer`).
@@ -232,7 +277,7 @@ interface CameraSnapshot {
 
 Each stage ends with: critic review, fixes, the full local suite, commit, push, and green CI.
 
-0. **Browser spike** (§0). Results go into this ADR, and §1's semantics are adjusted to them.
+0. **Browser spike** (§0): done. Results are recorded, and §1 is adjusted to them.
 1. **Room encodings, internal** (§1): validation, the applied-record, write-complete on attach/reuse/replace, non-fatal failures, unit tests and Chromium + Firefox `getStats` e2e.
 2. **`createCamera` without views** (§2): the intent loop, errors, presets, devices, switch and flip with fallbacks, `interrupted`, `remote`, `attachVideo`, plus fail-closed e2e on all browsers.
 3. **Peer views** (§3): the channel, quantising, clamping, coalescing, per-stream state, e2e.
