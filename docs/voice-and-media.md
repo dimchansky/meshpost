@@ -1,6 +1,6 @@
 # Voice & Media
 
-Meshpost provides a headless P2P voice chat controller (`createVoice`), tree-shakeable microphone device helpers (`listAudioInputs`, `onAudioInputsChange`), and low-level `MediaStream` primitives (`addStream`, `replaceStreamTrack`, `removeStream`) for video or screen sharing.
+Meshpost provides a headless P2P voice chat controller (`createVoice`), a headless camera controller with per-link video quality (`createCamera`), tree-shakeable device helpers (`listAudioInputs`, `onAudioInputsChange`, `listVideoInputs`, `onVideoInputsChange`), and low-level `MediaStream` primitives (`addStream`, `replaceStreamTrack`, `removeStream`) for screen sharing or custom media.
 
 ---
 
@@ -181,9 +181,124 @@ console.log(voice.isPeerMuted(peerId)) // true
 
 ---
 
-## 6. Custom `MediaStream`s (video & screen sharing)
+## 6. Camera video with `createCamera()`
 
-For camera video, screen sharing, or custom Web Audio pipelines, use the room's low-level media API directly. Pass a distinct `tag` (e.g. `'screen'` or `'camera'`) so receivers can tell streams apart. `createVoice()` plays only streams tagged with its `streamTag` (`'voice'` by default), so never tag screen-share or camera audio `'voice'`.
+`createCamera()` is the camera counterpart of `createVoice()`: capture, publishing, device and front/back switching, quality presets, the list of remote cameras, and per-link quality driven by how large each viewer shows your video. It is video only; the microphone stays with `createVoice()`.
+
+```ts
+import { attachVideo, createCamera, observeVideoView } from '@dimchansky/meshpost/camera'
+
+const camera = createCamera(room, { quality: '720p' })
+
+camera.onChange((snap) => {
+  // snap: CameraSnapshot
+  // { status, error, stopReason, switching, interrupted, deviceId, facingMode, quality,
+  //   settings, localStream, remote }
+  cameraBtn.textContent = snap.status === 'live' ? 'Stop camera' : 'Start camera'
+  renderPreview(snap.localStream, snap.facingMode)
+  renderTiles(snap.remote)
+})
+
+// getUserMedia() runs synchronously inside the call: call it from the click handler.
+cameraBtn.addEventListener('click', () => camera.toggleCamera())
+```
+
+Like `voice`, `camera.close()` runs on `room.leave()`, `onChange()` is asynchronous and coalesced, and `getSnapshot()` is synchronous and stable (React: `useSyncExternalStore(camera.onChange, camera.getSnapshot)`). A peer without a camera uses `createCamera()` too: it lists remote cameras and sends views without capturing anything until `startCamera()`.
+
+### Showing local and remote video
+
+```ts
+function renderPreview(stream: MediaStream | null, facing: 'user' | 'environment' | null) {
+  if (!stream) return void (preview.srcObject = null)
+  attachVideo(preview, stream) // muted, playsInline, autoplay, play()
+  // Mirror the selfie view; never the back camera. Desktop cameras report no facing (null).
+  preview.style.transform = facing === 'environment' ? '' : 'scaleX(-1)'
+}
+
+// One tile per remote camera.
+function mountTile(peerId: string, stream: MediaStream) {
+  const video = document.createElement('video')
+  video.style.objectFit = 'cover'
+  const detach = attachVideo(video, stream)
+  const view = camera.viewPeer(peerId) // this tile's view of that peer's camera
+  const stopObserving = observeVideoView(view, video)
+  tiles.append(video)
+  return () => {
+    stopObserving()
+    view.release()
+    detach()
+    video.remove()
+  }
+}
+```
+
+`snap.localStream` is a new `MediaStream` object whenever the track changes (switch, flip, quality); re-attach it. For a remote peer the stream stays the same object across those changes (the track is swapped in place), and a new stream arrives only when the camera restarts.
+
+### Lifecycle
+
+| Call                                          | Transition                                     | Notes                                                                                                                                                                                                      |
+| --------------------------------------------- | ---------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `startCamera()` / `toggleCamera()` when off   | `'off' \| 'error'` → `'requesting'` → `'live'` | Captures video only and publishes it with `{ tag: 'camera' }`. Concurrent calls coalesce; a superseded call resolves with the final status.                                                                |
+| `stopCamera()` / `toggleCamera()` when active | any → `'off'` (`stopReason: 'stopped'`)        | Synchronous: unpublishes, stops the track (the camera light goes out), and abandons a pending `getUserMedia()` (its late track is stopped). There is no soft mute: a camera is either sending or released. |
+| The track ends (unplugged, revoked)           | `'live'` → `'off'` (`stopReason: 'ended'`)     | Peers see `onPeerStreamEnd`; `error` is cleared.                                                                                                                                                           |
+
+`error.code` is `'permission-denied' | 'not-found' | 'in-use' | 'insecure-context' | 'room-closed' | 'unknown'`. `error` may be set while `'live'`: a failed switch keeps the previous camera and says why. `interrupted` is `true` while the OS or browser mutes the track (an app in the background on a phone): peers see a frozen frame until it unmutes.
+
+### Devices, flip and quality
+
+```ts
+import { onVideoInputsChange, type CameraQuality } from '@dimchansky/meshpost/camera'
+
+// Before camera permission most browsers list no cameras (or one without a label); the list is
+// delivered again when it changes, so keep the UI in this callback.
+onVideoInputsChange(
+  (devices) => {
+    renderCameraSelect(devices)
+    flipBtn.hidden = devices.length < 2
+  },
+  { immediate: true, signal }
+)
+
+cameraSelect.addEventListener('change', () => camera.switchDevice(cameraSelect.value || null))
+flipBtn.addEventListener('click', () => camera.flip())
+qualitySelect.addEventListener('change', () =>
+  camera.setQuality(qualitySelect.value as CameraQuality)
+)
+```
+
+- `switchDevice(id)` opens the new camera first and swaps it in without renegotiation, so peers keep the same stream. If the new camera cannot open while the current one is open (phones), it stops the current one and tries again. A failure keeps the current camera live and sets `error`; if the current camera had already been stopped, the previous one is reopened. Off: it only preselects the device.
+- `flip()` switches between the front and back camera (`facingMode: { exact }`), stopping the current one first because phones rarely open two. Where cameras report no facing (desktops), or no camera faces the other way, it moves to the next camera. While live with fewer than two cameras it does nothing and sets no error. While off it only preselects the other facing (clearing a preselected device) for the next start.
+- `fallbackToDefaultOnNotFound: true` lets a start from off fall back to the default camera when the saved `deviceId` (the one passed to `createCamera()`) is gone. A device chosen with `switchDevice()`, live or while off, never falls back: it fails with `'not-found'`.
+- While the camera is reopened, `switching` is `true` and `localStream` is `null`; peers see the last frame for that moment (at most 10 s, after which the camera is unpublished with an error).
+
+| `quality`        | Capture (ideal)   | Highest bitrate per link |
+| ---------------- | ----------------- | ------------------------ |
+| `'360p'`         | 640×360           | 800 kbps                 |
+| `'720p'` default | 1280×720          | 2.5 Mbps                 |
+| `'1080p'`        | 1920×1080         | 4.5 Mbps                 |
+| `'auto'`         | same as `'1080p'` | 4.5 Mbps                 |
+
+The ceiling never exceeds what the camera actually captures (`'1080p'` on a 720p webcam uses the 720p ceiling), and every link always has an explicit ceiling. `setQuality()` reopens the same camera at the new size, which stops it for a moment: browsers cannot reopen an open camera at a larger size.
+
+### Per-link quality from peer views
+
+In a mesh you encode your camera once per peer. Each viewer tells you how large it shows your video, and the link to that viewer sends no more than that:
+
+- A small tile lowers only that viewer's link (`scaleResolutionDownBy`, and the bitrate by the same pixel ratio, down to 150 kbps). A hidden tile (`view.set(null)`, `display: none`, a zero-sized element) stops frames on that link. A large tile returns to the preset; a view can never raise a link above it.
+- `observeVideoView(view, video)` keeps the view current from the element's size, `object-fit`, the frame's aspect and the device pixel ratio. Call `view.set({ width, height } | null)` yourself for anything else (CSS pixels of the whole rendered frame; transforms are not seen).
+- A peer shown in several tiles (a thumbnail and a spotlight) gets the largest; it is hidden only when every tile is. With no tile, or none sized yet, it sends its preset. Release a tile's view when the tile goes; closing the camera controller withdraws all of its views.
+- Views are coarse (a few size buckets) and sent at most every 250 ms per peer; the sender applies them at most every 250 ms per peer.
+- **Not a privacy control.** A hidden tile saves bandwidth; it does not stop that peer from being able to receive your camera. Views reveal to the sender a coarse size tier and whether you show their video at all.
+
+### Sending to one peer
+
+`createCamera(room, { to: peerId })` sends the camera to that peer only, with the same identity binding as `createVoice({ to })`: it is sent once that peer has joined (`'live'` does not mean sent), and only that peer's views are accepted. Remote cameras from all peers are still listed.
+
+---
+
+## 7. Custom `MediaStream`s (screen sharing & custom media)
+
+For screen sharing, custom video, or custom Web Audio pipelines, use the room's low-level media API directly (`createCamera()` covers the camera). Pass a distinct `tag` (e.g. `'screen'`) so receivers can tell streams apart. Do not reuse `createCamera()`'s `streamTag` (`'camera'` by default): such a stream is listed in every peer's `camera.remote` and receives peer views. `createVoice()` plays only streams tagged with its `streamTag` (`'voice'` by default), so never tag screen-share or camera audio `'voice'`.
 
 ```ts
 // Broadcast screen share to all connected and future peers (or pass { to: peerId, tag: 'screen' })
@@ -238,7 +353,7 @@ A published track that the browser ends (`'ended'`: "Stop sharing", an unplugged
 
 ---
 
-## 7. Security model for voice & media
+## 8. Security model for voice & media
 
 - **End-to-end transport encryption:** WebRTC encrypts all audio and video streams with **DTLS-SRTP** and all `RTCDataChannel` traffic with **DTLS** directly between peers. A TURN relay forwards only encrypted DTLS/SRTP packets and cannot decrypt voice, video, or messages.
 - **Mandatory mutual authentication before any media flows:** In a password-protected room (`joinRoom(name, { password })`), every new `PeerLink` must complete DTLS-fingerprint-bound `HMAC-SHA256` challenge-response authentication (`meshpost/2/auth-init` + `meshpost/2/auth-proof`) before any local `MediaStream` track is attached (`0-RTT` media is disabled). Even if signaling is unencrypted or compromised, an unauthenticated peer receives zero audio/video SDP descriptions and zero RTP packets (assuming a standard RFC 8122-compliant WebRTC stack that verifies remote DTLS certificates against SDP; see [SECURITY.md](../SECURITY.md)).
@@ -257,6 +372,15 @@ A published track that the browser ends (`'ended'`: "Stop sharing", an unplugged
 | **Detached** (`room.removeStream(stream)` / `room.removeStream(stream, { to: peerId })`) | Depends on caller               | **No** (once all registrations for a peer are cleared) | Removes RTP senders (asynchronously, on each link's queue) once neither a broadcast nor a targeted registration keeps `stream` active for that peer; use `track.enabled = false` or `track.stop()` to cut media instantly. `room.removeStream(stream)` clears only the broadcast registration; if the stream was also published with `addStream(stream, { to: peerId })`, that peer keeps receiving until `room.removeStream(stream, { to: peerId })` is called too. Does **not** call `track.stop()`. |
 | **Released** (`voice.stopMic()` / `voice.close()`)                                       | **No** (OS indicator off)       | **No**                                                 | Detaches stream **and** calls `track.stop()`, releasing hardware access.                                                                                                                                                                                                                                                                                                                                                                                                                               |
 
+### Camera capture vs. transmission states
+
+| State                                                  | Camera capturing?         | Sending video?                               | Notes                                                                                                                                                                                                          |
+| ------------------------------------------------------ | ------------------------- | -------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Live** (`startCamera()`)                             | Yes (camera light on)     | Yes, to every joined peer (or the `to` peer) | Per link, at most the preset, lowered by that viewer's view.                                                                                                                                                   |
+| **A viewer hides your tile** (`view.set(null)`)        | Yes                       | No frames on that link                       | Bandwidth control only: the link stays negotiated and resumes when the view changes (at that view's level) or the viewer's controller closes (at the preset); any peer that sends no view receives the preset. |
+| **Switching** (`switchDevice` / `flip` / `setQuality`) | Old or new camera         | Yes (a frozen last frame while reopening)    | At most 10 s, then the camera is unpublished with an error.                                                                                                                                                    |
+| **Off** (`stopCamera()` / `close()` / track ended)     | **No** (camera light off) | **No**                                       | Unpublished and the track stopped. There is no soft-muted camera state.                                                                                                                                        |
+
 See [SECURITY.md](../SECURITY.md) for the complete threat model.
 
 ---
@@ -264,6 +388,7 @@ See [SECURITY.md](../SECURITY.md) for the complete threat model.
 ## See also
 
 - [Guide](./guide.md) — core rooms, channels, state, RPC, blobs, and identity
-- [API Reference](./api.md#dimchanskymeshpostvoice) — exact `Voice`, `VoiceOptions`, and `VoiceSnapshot` types
+- [API Reference](./api.md#dimchanskymeshpostvoice) — exact `Voice`, `VoiceOptions`, and `VoiceSnapshot` types; [camera](./api.md#dimchanskymeshpostcamera) — `Camera`, `CameraOptions`, `CameraSnapshot`, `PeerView`
+- [ADR-0002](./adr/0002-camera-video.md) — camera and per-link video quality design, with measured browser behaviour
 - [Security Policy](../SECURITY.md) — threat model, guarantees, and limitations
 - [examples/playground/src/state/voice.ts](../examples/playground/src/state/voice.ts) — complete working voice controller (the call dock UI is in `src/ui/CallDock.tsx`)

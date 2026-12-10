@@ -67,6 +67,10 @@
       "types": "./dist/voice.d.ts",
       "import": "./dist/voice.js"
     },
+    "./camera": {
+      "types": "./dist/camera.d.ts",
+      "import": "./dist/camera.js"
+    },
     "./turn": {
       "types": "./dist/turn.d.ts",
       "import": "./dist/turn.js"

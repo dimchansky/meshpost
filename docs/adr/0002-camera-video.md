@@ -258,8 +258,8 @@ interface CameraSnapshot {
 
 ### 4. Internal shape, ready for screen sharing
 
-- `src/camera.ts` is the facade.
-- A source-independent core (`src/video-capture.ts`: status and intent loop, publish/unpublish, `ended` / `mute` handling, encoding ceilings; views in Stage 3) sits beside it. It is internal and not in GLOSSARY.md until `createScreenShare()` becomes its second user.
+- `src/camera-controller.ts` is the facade; `src/camera.ts` is the public entry (`@dimchansky/meshpost/camera`) that re-exports it.
+- A source-independent core (`src/video-capture.ts`: status and intent loop, publish/unpublish, `ended` / `mute` handling, encoding ceilings) sits beside it, with peer views in `src/video-views.ts`. Both are internal (listed in GLOSSARY.md).
   - The source calls its capture API synchronously from `start()`: `getDisplayMedia()` needs the user's gesture.
   - It manages one video track per published stream. A screen share that carries audio will generalise it (ending the share when its video ends, dropping only audio when audio ends).
 - `listVideoInputs()` / `onVideoInputsChange()` share `src/media-inputs.ts` with the microphone's device listing.

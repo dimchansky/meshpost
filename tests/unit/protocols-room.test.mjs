@@ -1693,6 +1693,11 @@ describe('package exports', () => {
       'createVoice',
       'listAudioInputs',
       'onAudioInputsChange',
+      'createCamera',
+      'listVideoInputs',
+      'onVideoInputsChange',
+      'attachVideo',
+      'observeVideoView',
       'fetchTurnCredentials',
       'tabSignaling',
       'manualSignaling',
@@ -1716,6 +1721,13 @@ describe('package exports', () => {
     './state': ['createPeerState'],
     './blob': ['createBlobChannel'],
     './voice': ['createVoice', 'listAudioInputs', 'onAudioInputsChange'],
+    './camera': [
+      'createCamera',
+      'listVideoInputs',
+      'onVideoInputsChange',
+      'attachVideo',
+      'observeVideoView'
+    ],
     './turn': ['fetchTurnCredentials'],
     './identity': [
       'createIdentity',
@@ -1773,7 +1785,11 @@ describe('package exports', () => {
       'limits',
       'crypto',
       'peer-link',
-      'bip340'
+      'bip340',
+      'camera-controller',
+      'video-capture',
+      'video-views',
+      'media-inputs'
     ]
     const targets = Object.values(pkg.exports).map((t) => t.import)
     for (const name of internals) {
@@ -1799,9 +1815,27 @@ describe('package exports', () => {
       'onRoomClose',
       'isValidCodec',
       'getRoomRemoteStreams',
-      'maxPacketBytes'
+      'maxPacketBytes',
+      'createCameraWith',
+      'cameraMaxBitrate',
+      'classifyCameraError',
+      'renderedFrameSize',
+      'defaultCameraMediaAdapter'
     ]) {
       assert.equal(barrel[hidden], undefined, `root barrel must not expose ${hidden}`)
     }
+  })
+})
+
+describe('camera subpath', () => {
+  it('exposes only the public camera API', async () => {
+    const camera = await import('@dimchansky/meshpost/camera')
+    assert.deepEqual(Object.keys(camera).sort(), [
+      'attachVideo',
+      'createCamera',
+      'listVideoInputs',
+      'observeVideoView',
+      'onVideoInputsChange'
+    ])
   })
 })

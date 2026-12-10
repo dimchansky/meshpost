@@ -13,6 +13,7 @@
 | `@dimchansky/meshpost/rpc`       | `createRpc`, `RpcError` (typed request-response RPC)                                                |
 | `@dimchansky/meshpost/blob`      | `createBlobChannel` (chunked reliable binary transfers >16 KiB)                                     |
 | `@dimchansky/meshpost/voice`     | `createVoice`, `listAudioInputs`, `onAudioInputsChange`                                             |
+| `@dimchansky/meshpost/camera`    | `createCamera`, `attachVideo`, `observeVideoView`, `listVideoInputs`, `onVideoInputsChange`         |
 | `@dimchansky/meshpost/identity`  | `createIdentity`, `createIdentityStore`, `exportIdentity`, `importIdentity`, `isSerializedIdentity` |
 | `@dimchansky/meshpost/turn`      | `fetchTurnCredentials`                                                                              |
 | `@dimchansky/meshpost/public`    | `publicSignaling` (out-of-the-box WS + MQTT + Nostr + LocalTabs pool)                               |
@@ -55,7 +56,7 @@
   - `Delivery = 'unreliable' | 'reliable'` (default `'unreliable'`).
   - `SendResult = 'accepted' | 'unavailable' | 'busy' | 'too-large'`.
 - Lifecycle & diagnostics: `onPeerJoin(fn, options?)`, `onPeerLeave(fn, options?)`, `onSignalingChange(fn, options?)`, `onError(fn, options?)`, `getStats(peerId): Promise<PeerStats | null>`, `leave(): void`.
-  - `RoomErrorCode = 'room-full' | 'ice-failed' | 'media-error' | 'auth-failed' | SignalingErrorCode`.
+  - `RoomErrorCode = 'room-full' | 'ice-failed' | 'media-error' | 'encoding-failed' | 'auth-failed' | SignalingErrorCode`.
   - `PeerStats = { rttMs: number | null, route: 'direct' | 'relay' | 'unknown', bytesSent: number, bytesReceived: number, bufferedUnreliable: number, bufferedReliable: number }`.
 - Media streams: `addStream(stream, toOrOptions?: string | AddStreamOptions): boolean` (targets must be joined peers; identity-bound, see behavior.md), `removeStream(stream, toOrOptions?: string | RemoveStreamOptions)`, `replaceStreamTrack(stream, oldTrack, newTrack): Promise<void>`, `onPeerStream(fn, options?)`, `onPeerStreamEnd(fn, options?)`.
   - `AddStreamOptions = { to?: string, tag?: string }` (`tag`: `1..32` chars `[a-zA-Z0-9._-]`).
@@ -127,6 +128,26 @@
 - `listAudioInputs(): Promise<readonly AudioInputDevice[]>` — Safe cross-runtime audio input enumeration (`{ deviceId, label, groupId }`).
 - `onAudioInputsChange(fn: (devices: readonly AudioInputDevice[]) => void, options?: AudioInputsChangeOptions): () => void`
   - `AudioInputsChangeOptions` extends `ListenOptions` with `immediate?: boolean` (default `false`).
+
+---
+
+## `@dimchansky/meshpost/camera`
+
+- `createCamera(room: Room, options?: CameraOptions): Camera`
+  - Options: `quality` (`'720p'`), `deviceId` (`null`), `facingMode` (`'user' | 'environment'`, a preference; not together with `deviceId`), `fallbackToDefaultOnNotFound` (`false`), `streamTag` (`'camera'`), `to` (one peer: sent once it has joined, identity-bound; only its views are accepted).
+  - `CameraSnapshot`: `status: CameraStatus`, `error: CameraError | null` (may be set while `'live'` after a failed switch), `stopReason: CameraStopReason | null`, `switching: boolean`, `interrupted: boolean` (track muted by the OS/browser), `deviceId: string | null`, `facingMode: CameraFacing | null`, `quality: CameraQuality`, `settings: CameraSettings | null` (`{ width, height, frameRate }`), `localStream: MediaStream | null` (a new object whenever the track changes), `remote: readonly RemoteCamera[]` (`{ peerId, stream }`).
+  - Methods: `getSnapshot()`, `startCamera()`, `stopCamera()`, `toggleCamera()`, `switchDevice(deviceId?)`, `flip()`, `setQuality(quality)`, `viewPeer(peerId): PeerView`, `onChange(fn, options?)`, `close()` (also runs automatically on `room.leave()`).
+  - `startCamera()` calls `getUserMedia()` synchronously (call it from a user gesture); commands coalesce and a superseded call resolves with the final status. `onChange` / `getSnapshot()` behave as for `createVoice()` (coalesced, stable snapshot for `useSyncExternalStore`).
+  - `CameraStatus = 'off' | 'requesting' | 'live' | 'error'`.
+  - `CameraQuality = 'auto' | '360p' | '720p' | '1080p'` (capture `640×360` / `1280×720` / `1920×1080`, `'auto'` currently the same as `'1080p'`; per-link ceiling `0.8` / `2.5` / `4.5 Mbps`, capped by the captured size).
+  - `CameraStopReason = 'stopped' | 'ended'`.
+  - `CameraError = { code: CameraErrorCode, message: string }`.
+  - `CameraErrorCode = 'permission-denied' | 'not-found' | 'in-use' | 'insecure-context' | 'room-closed' | 'unknown'`.
+  - `PeerView = { set(size: ViewSize | null): void, release(): void }` — one per tile showing that peer's camera. `ViewSize = { width, height }` in CSS pixels of the whole rendered frame (the library multiplies by `devicePixelRatio`); `null`: not displayed. Tiles of one peer aggregate (largest; hidden only when every sized tile is hidden; unsized tiles never hide; none sized: the sender's preset).
+- `observeVideoView(view: PeerView, video: HTMLVideoElement): () => void` — keeps `view` set from the element's size, `object-fit`, the frame's aspect and the device pixel ratio (`display: none` or zero size: not displayed). Returns a function that stops observing (it does not release the view).
+- `attachVideo(video: HTMLVideoElement, stream: MediaStream, options?: AttachVideoOptions): () => void` — sets `muted` (`AttachVideoOptions.muted`, default `true`), `playsInline`, `autoplay`, `srcObject`, calls `play()` (rejections ignored), and returns `detach()`, which clears `srcObject` only if it still holds `stream`.
+- `listVideoInputs(): Promise<readonly VideoInputDevice[]>` — `{ deviceId, label, groupId }`, same rules as `listAudioInputs()`.
+- `onVideoInputsChange(fn, options?: VideoInputsChangeOptions): () => void` — `VideoInputsChangeOptions` extends `ListenOptions` with `immediate?: boolean`.
 
 ---
 

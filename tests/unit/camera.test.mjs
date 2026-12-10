@@ -11,7 +11,7 @@ import {
   cameraMaxBitrate,
   classifyCameraError,
   createCameraWith
-} from '../../dist/camera.js'
+} from '../../dist/camera-controller.js'
 import {
   FakeLocalTrack,
   FakeMediaStream,
@@ -272,7 +272,7 @@ describe('createCamera', () => {
     }
   })
 
-  it('falls back to the default camera for a missing saved device on the first start only', async () => {
+  it('falls back to the default camera for a missing saved device, never for a switchDevice choice', async () => {
     const t = await setup({ camera: { deviceId: 'gone', fallbackToDefaultOnNotFound: true } })
     try {
       assert.equal(await t.camera.startCamera(), 'live')
@@ -281,6 +281,15 @@ describe('createCamera', () => {
       // An explicit switch to a missing device does not fall back: it keeps the live camera.
       assert.equal(await t.camera.switchDevice('gone'), 'live')
       assert.equal(t.camera.getSnapshot().error.code, 'not-found')
+      assert.equal(t.camera.getSnapshot().deviceId, 'front')
+      // A missing device preselected while off does not fall back either.
+      t.camera.stopCamera()
+      assert.equal(await t.camera.switchDevice('also-gone'), 'off')
+      assert.equal(await t.camera.startCamera(), 'error')
+      assert.equal(t.camera.getSnapshot().error.code, 'not-found')
+      // The saved device still falls back on a later start.
+      assert.equal(await t.camera.switchDevice('gone'), 'off')
+      assert.equal(await t.camera.startCamera(), 'live')
       assert.equal(t.camera.getSnapshot().deviceId, 'front')
     } finally {
       t.mesh.close()

@@ -2046,6 +2046,12 @@ test('v0.3 createVoice: late-mount hydration, 4-stream cap, coalesced getUserMed
   ])
   await Promise.all([count(a, 1), count(b, 1)])
 
+  // Count raw arrivals from before A publishes, so a stream that lands early is not missed.
+  await b.evaluate(() => {
+    window.__rawStreamCount = 0
+    room.onPeerStream(() => window.__rawStreamCount++)
+  })
+
   // 1. Peer A attaches 5 audio streams BEFORE Peer B instantiates createVoice(room).
   await a.evaluate(() => {
     const ctx = new AudioContext()
@@ -2060,10 +2066,6 @@ test('v0.3 createVoice: late-mount hydration, 4-stream cap, coalesced getUserMed
     }
   })
 
-  await b.evaluate(() => {
-    window.__rawStreamCount = 0
-    room.onPeerStream(() => window.__rawStreamCount++)
-  })
   await expect
     .poll(() =>
       b.evaluate(() => {

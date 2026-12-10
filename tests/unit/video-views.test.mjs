@@ -11,7 +11,7 @@ import {
   viewEncoding,
   viewScale
 } from '../../dist/video-views.js'
-import { renderedFrameSize } from '../../dist/camera.js'
+import { renderedFrameSize } from '../../dist/camera-controller.js'
 
 const enc = (v) => viewCodec.encode(v)
 const raw = (o) => new TextEncoder().encode(JSON.stringify(o))

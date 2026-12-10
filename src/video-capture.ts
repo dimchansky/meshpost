@@ -409,7 +409,14 @@ export function createVideoCapture<R>(config: VideoCaptureConfig<R>): VideoCaptu
           intent.request = live.request
           return
         }
-        if (live && !reopening && !source.sameRequest(live.request, request)) {
+        // The frozen-frame deadline passed: no reopen (the gap has no time left; deciding by the
+        // error, not the clock, since a timer may fire a little before Date.now() says it is due).
+        if (
+          live &&
+          !reopening &&
+          err !== restartTimeoutError &&
+          !source.sameRequest(live.request, request)
+        ) {
           // The old track is gone: reopen what was live, and report why the change failed.
           reopening = true
           error = err

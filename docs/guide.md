@@ -2,7 +2,7 @@
 
 A progressive walkthrough of `@dimchansky/meshpost`, from a 15-line peer-to-peer chat to replicated state, RPC, large file transfers, verifiable identities, and production teardown.
 
-- Looking for microphone / audio streams? See [Voice & Media](./voice-and-media.md).
+- Looking for microphone, camera or other media streams? See [Voice & Media](./voice-and-media.md).
 - Looking for signaling transports, TURN, edge workers, or Node/Bun/Deno? See [Signaling & Production](./signaling-and-production.md).
 - Looking for exact types and option defaults? See [API Reference](./api.md) and [Behavior & Security Spec](./behavior.md).
 
@@ -112,7 +112,7 @@ const cursors = createCodecChannel(room, 'cursor', cursorCodec, {
 
 ### Cancelling subscriptions with `AbortController`
 
-Every event subscription (`room.on*`, `channel.on*`, `state.onChange`, `rpc.handle`, `blobs.on*`, `voice.onChange`, `onAudioInputsChange`) accepts `ListenOptions`: `{ once?: boolean, signal?: AbortSignal }`. Tie all UI/session listeners to one `AbortController`:
+Every event subscription (`room.on*`, `channel.on*`, `state.onChange`, `rpc.handle`, `blobs.on*`, `voice.onChange`, `onAudioInputsChange`, `camera.onChange`, `onVideoInputsChange`) accepts `ListenOptions`: `{ once?: boolean, signal?: AbortSignal }`. Tie all UI/session listeners to one `AbortController`:
 
 ```ts
 const ac = new AbortController()
@@ -389,12 +389,12 @@ for (const peerId of room.peers) {
 
 ### Clean teardown
 
-Calling `room.leave()` automatically closes every `createPeerState`, `createRpc`, `createBlobChannel`, and `createVoice` attached to that room, sends a best-effort goodbye frame, shuts down signaling, and releases all peer connections.
+Calling `room.leave()` automatically closes every `createPeerState`, `createRpc`, `createBlobChannel`, `createVoice`, and `createCamera` attached to that room, sends a best-effort goodbye frame, shuts down signaling, and releases all peer connections.
 
 ```ts
 // Leaving explicitly (e.g. "Leave room" button):
 ac.abort() // detaches your app's event listeners
-room.leave() // closes room + all attached state/rpc/blob/voice helpers
+room.leave() // closes room + all attached state/rpc/blob/voice/camera helpers
 ```
 
 > **Do not call `room.leave()` inside a `pagehide` listener.** `joinRoom()` already registers its own `pagehide` handler to notify peers and persist a one-time `F5` ghost-session reclaim token to `sessionStorage`. Calling `room.leave()` on `pagehide` clears that token and disables instant reload reclaim.
@@ -403,8 +403,8 @@ room.leave() // closes room + all attached state/rpc/blob/voice helpers
 
 ## Next steps
 
-- [Voice & Media](./voice-and-media.md) — microphone capture, hot-swapping devices, per-peer mixer, and screen sharing
+- [Voice & Media](./voice-and-media.md) — microphone capture, camera video with per-link quality, hot-swapping devices, per-peer mixer, and screen sharing
 - [Signaling & Production](./signaling-and-production.md) — `publicSignaling`, custom WS/SSE relays, TURN, edge workers, importmaps, and headless peers
-- [API Reference](./api.md) — every export across all 17 subpaths
+- [API Reference](./api.md) — every export across all 18 subpaths
 - [Interactive Playground](../examples/playground/README.md) — full working app using every feature above
 - [Security Policy](../SECURITY.md) — threat model, cryptographic guarantees, residual risks, and storage inventory
