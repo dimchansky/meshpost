@@ -52,7 +52,7 @@ jobs:
       - run: npx playwright test tests/lib/security.spec.mjs tests/lib/manual.spec.mjs tests/lib/video-encoding.spec.mjs tests/lib/camera.spec.mjs tests/lib/camera-views.spec.mjs tests/playground/fail-closed.spec.mjs --browser=firefox
 
   test-webkit:
-    name: Test (WebKit security, manual & playground fail-closed)
+    name: Test (WebKit security, manual & playground)
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -64,7 +64,7 @@ jobs:
       - run: npm ci
       - run: npm run demo
       - run: npx playwright install --with-deps webkit
-      - run: npx playwright test tests/lib/security.spec.mjs tests/lib/manual.spec.mjs tests/lib/camera.spec.mjs tests/lib/camera-views.spec.mjs tests/playground/fail-closed.spec.mjs --browser=webkit
+      - run: npx playwright test tests/lib/security.spec.mjs tests/lib/manual.spec.mjs tests/lib/camera.spec.mjs tests/lib/camera-views.spec.mjs tests/playground --browser=webkit
 
   test-turn-coturn:
     name: Test (Real coturn TURN E2E)
