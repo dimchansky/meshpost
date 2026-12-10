@@ -289,6 +289,7 @@ In a mesh you encode your camera once per peer. Each viewer tells you how large 
 - A peer shown in several tiles (a thumbnail and a spotlight) gets the largest; it is hidden only when every tile is. With no tile, or none sized yet, it sends its preset. Release a tile's view when the tile goes; closing the camera controller withdraws all of its views.
 - Views are coarse (a few size buckets) and sent at most every 250 ms per peer; the sender applies them at most every 250 ms per peer.
 - **Not a privacy control.** A hidden tile saves bandwidth; it does not stop that peer from being able to receive your camera. Views reveal to the sender a coarse size tier and whether you show their video at all.
+- **Checking it:** `room.getVideoStats(peerId)` reports, per video stream on that link, the frame size and bytes actually sent and received and the encoding the library applied (`active`, `maxBitrate`, `scaleResolutionDownBy`); diff two samples for a bitrate. A sender that rejects its parameters is reported as `'encoding-failed'` (the link stays up).
 
 ### Sending to one peer
 
@@ -388,7 +389,8 @@ See [SECURITY.md](../SECURITY.md) for the complete threat model.
 ## See also
 
 - [Guide](./guide.md) — core rooms, channels, state, RPC, blobs, and identity
-- [API Reference](./api.md#dimchanskymeshpostvoice) — exact `Voice`, `VoiceOptions`, and `VoiceSnapshot` types; [camera](./api.md#dimchanskymeshpostcamera) — `Camera`, `CameraOptions`, `CameraSnapshot`, `PeerView`
+- [API Reference](./api.md#dimchanskymeshpostvoice) — exact `Voice`, `VoiceOptions`, and voice snapshot fields; [camera](./api.md#dimchanskymeshpostcamera) — `Camera`, `CameraOptions`, `CameraSnapshot`, `PeerView`
 - [ADR-0002](./adr/0002-camera-video.md) — camera and per-link video quality design, with measured browser behaviour
 - [Security Policy](../SECURITY.md) — threat model, guarantees, and limitations
 - [examples/playground/src/state/voice.ts](../examples/playground/src/state/voice.ts) — complete working voice controller (the call dock UI is in `src/ui/CallDock.tsx`)
+- [examples/playground/src/state/camera.ts](../examples/playground/src/state/camera.ts) and [videoStats.ts](../examples/playground/src/state/videoStats.ts) — camera controller and per-link Video stats; tiles with peer views are in `src/ui/People.tsx`

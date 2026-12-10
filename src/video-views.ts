@@ -2,8 +2,8 @@
 // video, and the sender lowers that one link to match. Source-independent: a stream is addressed
 // by its tag and id, so a future screen share uses the same channel and rules.
 //
-// Viewer: tiles hold handles; per peer the handles aggregate (any unsized → no hint, all hidden →
-// hidden, else the largest), the size is quantised to coarse buckets with hysteresis, and the
+// Viewer: tiles hold handles; per peer the handles aggregate (the largest shown size; else no hint
+// if any tile is unsized or none exists; all sized tiles hidden → hidden), the size is quantised to coarse buckets with hysteresis, and the
 // result is sent (leading, then at most every 250 ms) on a reliable channel, re-sent when the
 // channel drains after 'busy' and on every new stream of that peer.
 // Sender: accepts a view only from a joined peer, for its own current stream, and turns it into a

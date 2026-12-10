@@ -57,7 +57,8 @@ All notable security and API changes to `@dimchansky/meshpost` are documented he
 - **Deleting chat messages:** the author can delete one message (for everyone who got it; a private one only for its recipient) or all of their messages. Deleted messages leave the history newcomers receive; files people already saved stay with them.
 - **Safe links in chat:** a link is made only when the typed host is exactly the URL's host (ASCII, no userinfo, no bidi controls); it opens in a new tab with `noopener noreferrer nofollow` and no referrer.
 - **Canvas:** an eraser mode that removes whole strokes of your own it touches (one undo step), synced undo/redo, clear mine / everyone, live cursors.
-- **Storage:** the playground's browser storage keys are listed in [SECURITY.md](./SECURITY.md) (new: `meshpost-eraser`).
+- **Camera video:** a camera button and menu in the call dock (`V`; camera, quality, flip), video on the participant tiles with peer views (a closed People panel pauses the video peers send you), an enlarged spotlight from the peer card, and a Video stats panel (Room details › Diagnostics) showing per link what is sent, received and shown.
+- **Storage:** the playground's browser storage keys are listed in [SECURITY.md](./SECURITY.md) (new: `meshpost-eraser`, `meshpost-camera-device`, `meshpost-camera-quality`, `meshpost-video-stats`).
 - **Tests:** library e2e runs on a blank `harness.html`; playground specs live in `tests/playground/`; Playwright actions and navigations are bounded (15 s / 30 s) so a stuck step fails fast and names itself.
 
 ### Breaking Changes (Upgrading from `v0.7.x`)

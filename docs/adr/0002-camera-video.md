@@ -1,6 +1,6 @@
 # ADR-0002: Camera Video (`createCamera`) and Per-Link Video Quality
 
-- **Status:** Proposed (Stage 0 done: §0 holds the measured browser behaviour)
+- **Status:** Accepted (implemented in stages 0–5; §0 holds the measured browser behaviour)
 - **Date:** 2026-12-10
 
 ## Context
@@ -11,7 +11,7 @@
 - `onPeerStream` / `onPeerStreamEnd`;
 - automatic unpublishing of a track the browser ends.
 
-[voice-and-media.md §6](../voice-and-media.md) shows camera and screen sharing done by hand on top of it. What an application still has to write itself, and easily gets wrong:
+Before this ADR, applications did camera and screen sharing by hand on top of it (as [voice-and-media.md §7](../voice-and-media.md#7-custom-mediastreams-screen-sharing--custom-media) still shows for custom media). What an application still has to write itself, and easily gets wrong:
 
 1. **A camera lifecycle.**
    - Capture with `getUserMedia`, including its errors.
@@ -86,7 +86,7 @@ What follows for §1:
 
 ### 1. Room: per-link video encodings (internal)
 
-- **The public `Room` interface does not change** (per ADR-0001). Encodings sit behind `RoomInternals`, like `getRoomRemoteStreams`:
+- **Per-link encodings are not public** (per ADR-0001): they sit behind `RoomInternals`, like `getRoomRemoteStreams`. (Stage 5 later added the read-only `room.getVideoStats()` for diagnostics.)
 
   ```ts
   /** @internal */
@@ -122,11 +122,11 @@ What follows for §1:
     - Mutating in place is required because WebKit rejects new objects.
     - `getParameters()` and `setParameters()` run in one task; the spec allows the `transactionId` to expire.
     - Every field is always written, never deleted:
-      - `maxBitrate` gets the preset's ceiling, or the view-scaled value. Where nothing sets one, the library default ceiling `defaultVideoMaxBitrate` (2.5 Mbps, the 720p preset's) applies. That includes the neutral encoding a reused sender gets when its new stream asks for nothing;
+      - `maxBitrate` gets the preset's ceiling, or the view-scaled value. A sender the library has written and whose new stream asks for nothing (a reused sender) gets the neutral encoding with the library default ceiling `defaultVideoMaxBitrate` (2.5 Mbps, the 720p preset's). A sender the library never wrote (plain `addStream()` video) keeps the browser default;
       - `scaleResolutionDownBy` defaults to 1;
       - `active` defaults to `true`.
 
-      An encoding with no ceiling does not exist (§0: a huge ceiling raises usage, and WebKit never clears a deleted one).
+      Once written, an encoding never loses its ceiling (§0: a huge ceiling raises usage, and WebKit never clears a deleted one).
 
   - If `encodings` is empty (WebKit's answerer before the answer, §0), nothing is written yet. The sender stays pending and is applied after the next negotiation completes.
   - Encodings are applied when a sender is attached, reused or taken over by `addTrack()`, and when the desired encoding changes. §0 shows that otherwise a reused sender keeps the last writer's `active: false` and sends nothing. Example: a screen share reusing an m-section that the camera left hidden.
@@ -280,8 +280,8 @@ interface CameraSnapshot {
 ## Consequences
 
 - **Public API:**
-  - new: `createCamera`, `attachVideo` and the camera types;
-  - `Room` gains one error code, `'encoding-failed'`; its interface is otherwise unchanged;
+  - new: `createCamera`, `attachVideo`, `observeVideoView`, `listVideoInputs`, `onVideoInputsChange` and the camera types;
+  - `Room` gains the error code `'encoding-failed'` and the read-only `getVideoStats()` (with `PeerVideoStats`, `VideoStreamStats`, `VideoSendStats`, `VideoReceiveStats`, `VideoEncodingStats`); encodings stay internal;
   - `GLOSSARY.md` gains _Camera_ and _Peer view_.
 - **Internal:**
   - `RoomInternals` gains per-link encodings;
@@ -305,5 +305,4 @@ Each stage ends with: critic review, fixes, the full local suite, commit, push, 
 2. **`createCamera` without views** (§2): the intent loop, errors, presets, devices, switch and flip with fallbacks, `interrupted`, `remote`, `attachVideo`, plus fail-closed e2e on all browsers.
 3. **Peer views** (§3): the channel, quantising, clamping, coalescing, per-stream state, e2e.
 4. **Docs:** `voice-and-media.md`, `api.md`, `SECURITY.md` (the view leak), `GLOSSARY.md`, `CHANGELOG.md`.
-
-The playground (video in tiles, enlarging to part of the screen or to fullscreen) is a separate branch after this one.
+5. **Playground and video stats:** `room.getVideoStats()`; in the playground, the camera button and menu, video in tiles with peer views, a spotlight, and a Video stats panel for checking per-link quality by hand.
