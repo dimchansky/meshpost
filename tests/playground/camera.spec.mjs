@@ -99,8 +99,15 @@ async function tileHasVideo(page) {
 }
 
 test('playground camera: on/off, menu, flip, peer video, panel pause, stage, stats', async ({
-  browser
+  browser,
+  browserName
 }) => {
+  // Every step after "camera on" needs frames from the peer; WebKit on Linux sends no video RTP
+  // (ADR-0002), and tests/lib/camera.spec.mjs covers its fail-closed path there.
+  test.skip(
+    browserName === 'webkit' && process.platform === 'linux',
+    'WebKitGTK sends no video RTP'
+  )
   const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } })
   await ctx.addInitScript(fakeCameras)
   const errors = []

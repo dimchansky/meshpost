@@ -41,6 +41,13 @@
   font-weight: 600;
   color: var(--ink-2);
 }
+/* WebKitGTK ignores overflow on a select and paints a long option past its box, widening the
+   page on a phone: clip the field sideways, with room left for the 3px focus ring. */
+.field:has(> select) {
+  overflow-x: clip;
+  padding-inline: 3px;
+  margin-inline: -3px;
+}
 .field input,
 .field select {
   /* a percentage width: the field never sizes its column to the input's default width */
