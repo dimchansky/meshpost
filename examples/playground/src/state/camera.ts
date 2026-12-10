@@ -28,8 +28,6 @@ const idle: CameraSnapshot = {
 
 export const cameraSnapshot = signal<CameraSnapshot>(idle)
 export const cameraDevices = signal<readonly VideoInputDevice[]>([])
-/** The peer whose camera is enlarged, or null. */
-export const spotlightPeer = signal<string | null>(null)
 
 export const cameraStatus = computed(() => cameraSnapshot.value.status)
 export const cameraOn = computed(
@@ -144,7 +142,6 @@ onRoomStart((signal) => {
     () => {
       cameraSnapshot.value = idle
       cameraDevices.value = []
-      spotlightPeer.value = null
     },
     { once: true }
   )

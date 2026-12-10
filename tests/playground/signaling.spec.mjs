@@ -10,14 +10,13 @@ import {
   chatFeed,
   expectPeers,
   file,
+  clipboardContext,
   inviteOf,
   joinRoom,
   leaveRoom,
   sendChat,
   uid
 } from '../helpers/playground.mjs'
-
-const clipboard = { permissions: ['clipboard-read', 'clipboard-write'] }
 
 /** Pointer moves over open canvas (chat closed) show up as a cursor on the other side. */
 async function seesCursor(from, to) {
@@ -124,7 +123,7 @@ test('file:// with an MQTT relay: isolated browsers connect and outlive the brok
 
 test('Nostr only: relay override and transport travel in the invite', async ({ browser }) => {
   const relay = await startNostrRelay()
-  const [ctxA, ctxB] = [await browser.newContext(clipboard), await browser.newContext()]
+  const [ctxA, ctxB] = [await clipboardContext(browser), await browser.newContext()]
   try {
     const [a, b] = [await ctxA.newPage(), await ctxB.newPage()]
     await a.goto(`${app}#relay=${encodeURIComponent(relay.url)}`)
@@ -156,12 +155,13 @@ test('hosted on GitHub Pages: WebSocket fast path, then silent fallback when it 
   const html = readFileSync(new URL('../../dist/playground.html', import.meta.url), 'utf8')
   const hosted = 'https://dimchansky.github.io/meshpost/'
   const nostrRelay = await startNostrRelay()
-  const opts = { ...clipboard }
-  const [ctxA, ctxB] = [await browser.newContext(opts), await browser.newContext(opts)]
-  for (const ctx of [ctxA, ctxB]) {
-    await ctx.grantPermissions(['clipboard-read', 'clipboard-write'], {
-      origin: 'https://dimchansky.github.io'
-    })
+  const [ctxA, ctxB] = [await clipboardContext(browser), await clipboardContext(browser)]
+  if (browser.browserType().name() === 'chromium') {
+    for (const ctx of [ctxA, ctxB]) {
+      await ctx.grantPermissions(['clipboard-read', 'clipboard-write'], {
+        origin: 'https://dimchansky.github.io'
+      })
+    }
   }
   let attempts = 0
   let refuse = false

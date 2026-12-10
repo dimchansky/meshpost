@@ -192,7 +192,7 @@ A neutral glass-and-paper base with three saturated call signals that never trad
 
 ### Secondary
 
-- **Selection Blue** (select-blue): the active tool, the focused tile ring, the user's own chat bubbles, primary buttons, the send button, the active swatch ring and the focus ring (`0 0 0 3px` at 45%).
+- **Selection Blue** (select-blue): the active tool, the user's own chat bubbles, primary buttons, the send button, the active swatch ring and the focus ring (`0 0 0 3px` at 45%).
 - **Amber** (amber): degraded-transport warnings only.
 
 ### Neutral
@@ -241,9 +241,10 @@ A neutral glass-and-paper base with three saturated call signals that never trad
 A fixed, full-bleed room: the canvas fills the viewport and chrome floats over it at a 14px inset from every edge.
 
 - **Top bar:** a three-column grid. The room chip sits top-left; the tool pill is centred. From 1101px up the toolbar stays centred on the call dock's axis, and the chip's column (`minmax(auto, 1fr)`) is never narrower than the chip's minimum: whole badges and at least 72px of name. Only when that minimum exceeds half the free row does the toolbar shift right, by just the shortfall. At 1100px and below the toolbar stacks under the chip. At 760px and below it stretches full width, hides inline swatches and widths, and its popovers span the toolbar.
-- **Room chip:** holds the name over a short status ("2 peers", "Waiting for others to join"), transport and security badges, and one round button that opens the details popover (360px) with Invite, the connection facts, the theme switch and Diagnostics (Video stats). When space runs out the name truncates in the middle, keeping its last 6 characters (the part that tells rooms apart; full name in its tooltip), down to 72px; badges stay whole (on phones the transport badge may shrink too, since it repeats in the details). The chip clips to its column, so its button never slides under the toolbar.
+- **Room chip:** holds the name over a short status ("2 peers", "Waiting for others to join"), transport and security badges, and one round button that opens the details popover (360px) with Invite, the connection facts, the theme switch and Diagnostics (Connection stats). When space runs out the name truncates in the middle, keeping its last 6 characters (the part that tells rooms apart; full name in its tooltip), down to 72px; badges stay whole (on phones the transport badge may shrink too, since it repeats in the details). The chip clips to its column, so its button never slides under the toolbar.
 - **Call dock:** bottom-centre, above the chat sheet in z-order so its toasts and the mic menu stay visible.
-- **Participants:** a 228px column of 16:9 tiles on the right edge. At 760px and below they become a horizontal strip of 132px tiles.
+- **Participants:** a 228px column of 16:9 tiles on the right edge. At 760px and below they become a horizontal strip of 132px tiles. The People menu chooses: beside the canvas, full screen (the stage), or hidden.
+- **Stage:** over the canvas between the room chip and the dock (z 2; the chip, dock, chat sheet and stats panel stay above), padded 76px top and 112px bottom (phones: 70px and 120px). The drawing toolbar and zoom pill hide while it is open, and the column steps aside.
 - **Zoom pill:** bottom-right. At 760px and below it lifts to clear the dock (124px).
 - **Chat sheet:** anchored left under the room chip (top 76px, bottom 14px), at least as wide as the chip (`max(380px, chip width)`). On phones it becomes a bottom sheet, `min(60vh, ...)` tall.
 - **Breakpoints:** 760px (phone) and 1100px (stacked top bar).
@@ -295,14 +296,14 @@ A pill of 38px circular buttons with 5px padding, hairline separators (1px by 22
 
 ### Participant Tiles
 
-16:9 rounded tiles (16px) in the dark tile colour, sized for camera video. A centred 46px avatar in the person's stable colour, a translucent black name bar (mic state, tool, name, verified mark, meta). Speaking lights the inner green ring; focus draws a 3px inset blue ring and reveals volume and mute.
+16:9 rounded tiles (16px) in the dark tile colour, sized for camera video. A centred 46px avatar in the person's stable colour, a translucent black name bar (mic state, pen colour, name, verified mark, "You" on your own). Speaking lights the inner green ring. Every tile is a button: tapping it puts that person in focus on the stage. Tiles carry no connection numbers; those live in Connection stats.
 
 With a camera the video fills the tile (`object-fit: cover`) under the rings and the name bar, and the avatar hides. Your own preview is mirrored, except the back camera; an interrupted camera shows a dark "Camera paused" veil. A closed People panel stays mounted but hidden, which tells peers to pause what they send here.
 
-### Spotlight and Video Stats
+### Stage and Connection Stats
 
-- **Spotlight:** one peer's camera, enlarged over the canvas from the peer card's "Enlarge video": a 16:9 glass frame (18px radius, `object-fit: contain` on black) over a 35% black backdrop that blocks the canvas, the name in a black pill at the top-left and a round close button. Escape, the close button or the backdrop close it; it closes itself when that camera stops.
-- **Video stats:** a diagnostics glass panel bottom-left, above the dock's row, opened from Room details › Diagnostics. Mono 12px tabular lines: your camera, then per peer what you send (↑), receive (↓) and how large you show them.
+- **Stage:** participants large over a near-opaque backdrop (`rgb(11 11 15 / 0.94)`), so the canvas recedes. Two layouts. **Grid:** everyone, you included, in equal 16:9 tiles; the column count is the one that makes the tiles largest in the space (`fitGrid`), with 8px gaps. **Focus:** one person fills the main area (`object-fit: contain` on near-black, the whole frame), the others in a 200px filmstrip on the right (on phones a row of 112px tiles below), and a glass controls bar underneath: name and verified ID, then for a peer mute, volume and "Message privately", for yourself "Rename". Two 44px round glass buttons top-right: "Show everyone" (focus only) and close. Tap a tile to focus it, `G` toggles the grid, Escape or close return to the canvas and to the tile that opened it. When the person in focus leaves, the grid takes over.
+- **Connection stats:** a diagnostics glass panel bottom-left, above the dock's row, opened from Room details › Diagnostics. Mono 12px tabular lines: your camera and microphone, then per peer its name, verified ID and a Ping pill, the link (route, round trip, join time), data, audio ↑/↓ (bitrate; received: recent loss and jitter), video ↑/↓, how large you show them, and the last RPC ping.
 
 ### Menus and Popovers
 

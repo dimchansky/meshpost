@@ -13,7 +13,7 @@ web
 Two audiences, product first:
 
 - **People in a room together:** they open an invite link, talk by voice, draw together on a shared board, chat and send files. Success is a call that just works, like a Telegram or iPhone call with a whiteboard.
-- **Developers evaluating meshpost:** they see what the library can do through that product, and read the playground code to learn the API. Technical surfaces (room details with connection facts and Video stats, transport badges, Verified IDs, offline text-code mode) stay available, but sit behind the product rather than in front of it.
+- **Developers evaluating meshpost:** they see what the library can do through that product, and read the playground code to learn the API. Technical surfaces (room details with Connection stats (link, audio, video, RPC ping), transport badges, Verified IDs, offline text-code mode) stay available, but sit behind the product rather than in front of it.
 
 Both desktop and mobile (phones, tablets) are first-class: touch drawing, pinch-zoom and pan, and panels that adapt to small screens.
 
@@ -28,8 +28,8 @@ Everything runs browser to browser over WebRTC with no app server: public relays
 ## Operating Context
 
 - A room is joined from a join screen (name, room, optional password, advanced privacy/TURN/WebSocket settings) or straight from an invite link (`#hash`).
-- In a room: voice call with mic picker, per-peer volume and mute; a collaborative canvas with live cursors and ripples; chat to everyone or one peer, with files and images up to 8 MiB; peer list with Verified ID, ping (RPC) and direct messages; room details (security, discovery, TURN, Verified ID, theme, Diagnostics › Video stats); keyboard shortcuts; invite link / new tab; leave with confirmation.
-- Camera video per participant: on the tiles, enlarged on demand, each link sent no larger than its viewer shows it (a hidden People panel pauses it), with a Video stats panel for checking that. Screen/window sharing is planned (not built yet); layout decisions must leave room for it.
+- In a room: voice call with mic picker, per-peer volume and mute; a collaborative canvas with live cursors and ripples; chat to everyone or one peer, with files and images up to 8 MiB; participants beside the canvas or on a full-screen stage (grid of everyone, or one person in focus with volume, mute, private message and rename); room details (security, discovery, TURN, Verified ID, theme, Diagnostics › Connection stats); keyboard shortcuts; invite link / new tab; leave with confirmation.
+- Camera video per participant: on the tiles and the stage, each link sent no larger than its viewer shows it (hidden People pause it), with Connection stats for checking that. Screen/window sharing is planned (not built yet); layout decisions must leave room for it.
 
 ## Capabilities and Constraints
 

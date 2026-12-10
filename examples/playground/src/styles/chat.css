@@ -13,7 +13,8 @@
   color: var(--on-glass);
   overflow: hidden;
   animation: sheet-in 220ms var(--ease);
-  z-index: 1;
+  /* over the stage too: chat while watching everyone */
+  z-index: 2;
 }
 .chat-sheet.drag-over {
   box-shadow:

@@ -1,11 +1,31 @@
-// Pure helpers for the Video stats panel: bitrates from two getMediaStats() samples, and the
-// text of each line. No DOM, no signals (unit-tested in test/video-stats.test.ts).
+// Pure helpers for the Connection stats panel: rates from two getMediaStats() samples, and the
+// text of each line. No DOM, no signals (unit-tested in test/stats.test.ts).
 import type { CameraSnapshot, ViewSize } from '@dimchansky/meshpost/camera'
-import type { VideoReceiveStats, VideoSendStats } from '@dimchansky/meshpost/room'
+import type { PeerStats, VideoReceiveStats, VideoSendStats } from '@dimchansky/meshpost/room'
+import type { MicStatus } from '@dimchansky/meshpost/voice'
+import type { PingResult } from './callText'
+import { formatBytes } from './format'
 
 export interface Sample {
   readonly bytes: number
   readonly timestamp: number
+}
+
+export interface PacketSample {
+  readonly received: number
+  readonly lost: number
+}
+
+/**
+ * Share of packets lost between two samples (0..1), or null when it cannot be told: no previous
+ * sample, nothing expected since, or a counter that went back.
+ */
+export function lossRate(prev: PacketSample | undefined, next: PacketSample): number | null {
+  if (!prev) return null
+  const received = next.received - prev.received
+  const lost = next.lost - prev.lost
+  if (received < 0 || lost < 0 || received + lost === 0) return null
+  return lost / (received + lost)
 }
 
 /**
@@ -31,11 +51,60 @@ const frame = (width: number | null, height: number | null): string =>
 const fps = (value: number | null): string | null =>
   value === null ? null : `${Math.round(value)} fps`
 
+/** The link itself: route, round trip and how long joining took. */
+export function connectionLine(stats: PeerStats | undefined, joinMs: number | undefined): string {
+  if (!stats) return joinMs !== undefined ? `Connected in ${joinMs} ms` : 'Measuring connection…'
+  const parts = [
+    stats.route === 'direct'
+      ? 'Direct P2P'
+      : stats.route === 'relay'
+        ? 'Relayed (TURN)'
+        : 'Connected'
+  ]
+  if (stats.rttMs !== null) parts.push(`${stats.rttMs} ms`)
+  if (joinMs !== undefined) parts.push(`joined in ${joinMs} ms`)
+  return parts.join(' · ')
+}
+
+/** App data on the data channels (chat, drawing, files, cursors). */
+export function dataLine(stats: PeerStats): string {
+  return `Data ↑ ${formatBytes(stats.bytesSent)} ↓ ${formatBytes(stats.bytesReceived)}`
+}
+
+/** My microphone as sent to one peer. */
+export function audioSentLine(bps: number | null): string {
+  return `Audio ↑ ${bps === null ? '…' : formatBitrate(bps)}`
+}
+
+/** One peer's microphone as received here. */
+export function audioReceivedLine(
+  bps: number | null,
+  loss: number | null,
+  jitterMs: number | null
+): string {
+  const parts = [`Audio ↓ ${bps === null ? '…' : formatBitrate(bps)}`]
+  if (loss !== null) parts.push(`loss ${(loss * 100).toFixed(loss > 0 && loss < 0.1 ? 1 : 0)}%`)
+  if (jitterMs !== null) parts.push(`jitter ${jitterMs} ms`)
+  return parts.join(' · ')
+}
+
+/** The last RPC ping to one peer. */
+export function pingLine(ping: PingResult): string {
+  if ('error' in ping) return 'Ping failed: check the connection and retry'
+  const sign = ping.clockOffsetMs >= 0 ? '+' : ''
+  return `RPC ping ${ping.rttMs} ms · clock Δ ${sign}${ping.clockOffsetMs} ms`
+}
+
+/** My microphone. */
+export function micLine(status: MicStatus): string {
+  return `Microphone: ${status}`
+}
+
 /** What I send to one peer. */
 export function sentLine(stats: VideoSendStats, bps: number | null): string {
   const enc = stats.encoding
-  if (enc && !enc.active) return '↑ paused: they are not showing you'
-  const parts = [`↑ ${frame(stats.width, stats.height)}`]
+  if (enc && !enc.active) return 'Video ↑ paused: they are not showing you'
+  const parts = [`Video ↑ ${frame(stats.width, stats.height)}`]
   const rate = fps(stats.framesPerSecond)
   if (rate) parts.push(rate)
   const scale = enc?.scaleResolutionDownBy ?? 1
@@ -51,7 +120,7 @@ export function sentLine(stats: VideoSendStats, bps: number | null): string {
 
 /** What I receive from one peer. */
 export function receivedLine(stats: VideoReceiveStats, bps: number | null): string {
-  const parts = [`↓ ${frame(stats.width, stats.height)}`]
+  const parts = [`Video ↓ ${frame(stats.width, stats.height)}`]
   const rate = fps(stats.framesPerSecond)
   if (rate) parts.push(rate)
   if (bps !== null) parts.push(formatBitrate(bps))

@@ -1,6 +1,6 @@
 // Playground call dock and participants: phone-style mic (start / mute / device menu /
-// turn off), KeyM, sound off, per-peer volume and mute, connection card with RPC ping, rename,
-// and the phone layout.
+// turn off), KeyM, sound off, the stage (focus with per-peer volume and mute, grid, People
+// menu), Connection stats with RPC ping, rename, and the phone layout.
 import { expect, test } from '@playwright/test'
 import { origin } from '../helpers/env.mjs'
 
@@ -45,7 +45,7 @@ function fakeMics() {
   })
 }
 
-test('playground call: mic states, device menu, KeyM, sound, per-peer volume/mute, ping, rename, leave', async ({
+test('playground call: mic states, device menu, KeyM, sound, stage, per-peer volume/mute, stats, rename, leave', async ({
   browser
 }) => {
   const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } })
@@ -123,13 +123,14 @@ test('playground call: mic states, device menu, KeyM, sound, per-peer volume/mut
     await expect(mic).toHaveAttribute('data-state', 'live')
     expect(await a.evaluate(() => window.__micRequests.at(-1))).toBe('usb-mic')
 
-    // B: per-peer card with volume, mute, connection facts and RPC ping.
+    // B: tapping Alice's tile opens the stage with her in focus; her controls sit underneath.
     await aOnB.click()
-    const card = b.getByTestId('peer-card')
-    await expect(card).toContainText('Alice')
-    await expect(b.getByTestId('peer-facts')).toContainText(/Direct P2P|Connected/, {
-      timeout: 15_000
-    })
+    const stageB = b.getByTestId('people-stage')
+    await expect(stageB).toHaveAttribute('data-layout', 'focus')
+    await expect(b.getByTestId('stage-main')).toHaveAttribute('aria-label', /^Alice/)
+    await expect(b.getByTestId('stage-close')).toBeFocused()
+    await expect(b.getByTestId('people')).toBeHidden()
+    await expect(b.getByTestId('toolbar')).toBeHidden()
     await b.getByTestId('peer-volume').fill('40')
     await expect(b.getByTestId('peer-volume-value')).toHaveText('40%')
     await b.getByTestId('peer-mute').click()
@@ -138,12 +139,49 @@ test('playground call: mic states, device menu, KeyM, sound, per-peer volume/mut
     await b.getByTestId('peer-mute').click()
     await expect(aOnB).toHaveAttribute('data-audio', 'live')
     await expect(b.getByTestId('peer-volume-value')).toHaveText('40%')
-    await b.getByTestId('peer-ping').click()
-    await expect(b.getByTestId('peer-facts')).toContainText(
-      /RPC ping \d+ ms \(clock Δ [+-]?\d+ ms\)/
+    // "Message privately" opens the chat over the stage; Escape there closes only the chat.
+    await b.getByTestId('peer-message').click()
+    await expect(b.getByTestId('chat-input')).toHaveAccessibleName('Private message to Alice')
+    await b.getByTestId('chat-input').focus()
+    await b.keyboard.press('Escape')
+    await expect(b.getByTestId('chat-panel')).toHaveCount(0)
+    await expect(stageB).toBeVisible()
+    // The next Escape closes the stage and, as everywhere, disarms an armed Leave.
+    await b.getByTestId('leave').click()
+    await expect(b.getByTestId('leave')).toHaveAccessibleName('Confirm leave')
+    await b.keyboard.press('Escape')
+    await expect(stageB).toHaveCount(0)
+    await expect(b.getByTestId('leave')).toHaveAccessibleName('Leave room')
+    await aOnB.click()
+    await expect(stageB).toHaveAttribute('data-layout', 'focus')
+    // G shows everyone; tapping a tile there focuses that person; Escape goes back to the canvas.
+    await b.keyboard.press('g')
+    await expect(stageB).toHaveAttribute('data-layout', 'grid')
+    await expect(b.getByTestId('stage-tile')).toHaveCount(2)
+    await b.getByTestId('stage-tile').filter({ hasText: 'Alice' }).click()
+    await expect(stageB).toHaveAttribute('data-layout', 'focus')
+    await b.keyboard.press('Escape')
+    await expect(stageB).toHaveCount(0)
+    await expect(aOnB).toBeFocused()
+    await expect(b.getByTestId('people')).toBeVisible()
+
+    // Connection stats (Room details → Diagnostics): the link, data, and an RPC ping.
+    await b.getByTestId('room-info-toggle').click()
+    await b.getByTestId('stats-toggle').click()
+    await b.keyboard.press('Escape')
+    const statsAlice = b.getByTestId('stats-peer')
+    await expect(statsAlice.getByTestId('stats-link')).toContainText(/Direct P2P|Connected/, {
+      timeout: 15_000
+    })
+    await expect(statsAlice.getByTestId('stats-audio-received')).toContainText(/Audio ↓ \d+ kbps/, {
+      timeout: 15_000
+    })
+    await statsAlice.getByTestId('stats-ping').click()
+    await expect(statsAlice.getByTestId('stats-ping-result')).toHaveText(
+      /RPC ping \d+ ms · clock Δ [+-]?\d+ ms/
     )
-    await b.getByTestId('peer-card-close').click()
-    await expect(card).toHaveCount(0)
+    await b.getByTestId('stats-close').click()
+    await expect(b.getByTestId('stats')).toHaveCount(0)
 
     // Sound off on B (deafen) and back.
     await b.getByTestId('speaker').click()
@@ -151,12 +189,16 @@ test('playground call: mic states, device menu, KeyM, sound, per-peer volume/mut
     await b.getByTestId('speaker').click()
     await expect(b.getByTestId('speaker')).toHaveAttribute('aria-pressed', 'false')
 
-    // Rename A; B sees the new name. Escape cancels an edit.
+    // Rename A from her own tile, on the stage; B sees the new name. Escape cancels an edit.
     await a.getByTestId('tile-self').click()
+    await expect(a.getByTestId('stage-main')).toHaveAttribute('aria-label', /\(you\)/)
+    await a.getByTestId('rename').click()
     await a.getByTestId('rename-input').fill('Alice Cooper')
     await a.keyboard.press('Escape')
-    await expect(a.getByTestId('tile-self')).toContainText('Alice')
-    await a.getByTestId('tile-self').click()
+    await expect(a.getByTestId('rename-input')).toHaveCount(0)
+    await expect(a.getByTestId('people-stage')).toBeVisible()
+    await expect(a.getByTestId('rename')).toBeFocused()
+    await a.getByTestId('rename').click()
     await a.getByTestId('rename-input').fill('Alice Cooper')
     // Save and Cancel are text pills whose labels fit (not squeezed into round icon buttons).
     for (const id of ['rename-save', 'rename-cancel']) {
@@ -166,13 +208,22 @@ test('playground call: mic states, device menu, KeyM, sound, per-peer volume/mut
       expect(fits, id).toBe(true)
     }
     await a.getByTestId('rename-save').click()
+    await expect(a.getByTestId('stage-controls')).toContainText('Alice Cooper (you)')
+    await a.getByTestId('stage-close').click()
     await expect(a.getByTestId('tile-self')).toContainText('Alice Cooper')
     await expect(b.getByTestId('tile')).toContainText('Alice Cooper')
 
-    // People toggle hides and shows the strip.
-    await b.getByTestId('people-toggle').click()
+    // The People menu: beside the canvas, full screen, or hidden.
+    const view = async (page, which) => {
+      await page.getByTestId('people-toggle').click()
+      await page.getByTestId('people-view-' + which).click()
+    }
+    await view(b, 'hidden')
     await expect(b.getByTestId('people')).toBeHidden()
-    await b.getByTestId('people-toggle').click()
+    await view(b, 'grid')
+    await expect(b.getByTestId('people-stage')).toHaveAttribute('data-layout', 'grid')
+    await view(b, 'sidebar')
+    await expect(b.getByTestId('people-stage')).toHaveCount(0)
     await expect(b.getByTestId('people')).toBeVisible()
 
     // Leave is two-step while someone is here.
@@ -383,13 +434,19 @@ test('playground call: audio elements follow controls, autoplay unlock, typing, 
     await b.getByTestId('speaker').click()
     await expect.poll(audio).toMatchObject({ muted: false })
 
-    // Traffic facts and a verified identity on the card.
-    await expect(b.getByTestId('peer-facts')).toContainText(/Sent \d/, { timeout: 15_000 })
-    await expect(b.getByTestId('peer-facts')).toContainText(/Received \d/)
-    const verified = b.getByTestId('peer-card').getByText(/Verified ID [\w-]{8}/)
+    // A verified identity under her name on the stage; data traffic in Connection stats.
+    const verified = b.getByTestId('stage-controls').getByText(/Verified [\w-]{8}/)
     await expect(verified).toBeVisible({ timeout: 15_000 })
-    const id = await verified.textContent()
-    await b.getByTestId('peer-card-close').click()
+    const id = (await verified.textContent()).replace('Verified', '').trim()
+    await b.getByTestId('stage-close').click()
+    await b.getByTestId('room-info-toggle').click()
+    await b.getByTestId('stats-toggle').click()
+    await b.keyboard.press('Escape')
+    await expect(b.getByTestId('stats-data')).toContainText(/Data ↑ \d.* ↓ \d/, {
+      timeout: 15_000
+    })
+    await expect(b.getByTestId('stats-peer').locator('.stats-id')).toContainText(id)
+    await b.getByTestId('stats-close').click()
 
     // Turning the mic off ends the capture track (the OS indicator goes away).
     await a.evaluate(() => {
@@ -418,7 +475,7 @@ test('playground call: audio elements follow controls, autoplay unlock, typing, 
     await expect(b.getByTestId('tile')).toHaveCount(1, { timeout: 30_000 })
     await expect(b.getByTestId('room-status')).toHaveText('1 peer', { timeout: 30_000 })
     await b.getByTestId('tile').click()
-    await expect(b.getByTestId('peer-card')).toContainText(id, { timeout: 15_000 })
+    await expect(b.getByTestId('stage-controls')).toContainText(id, { timeout: 15_000 })
     await b.waitForTimeout(1500)
     await expect(b.getByTestId('tile')).toHaveCount(1)
   } finally {

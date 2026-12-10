@@ -14,8 +14,8 @@ export const storageKeys = {
   cameraDevice: 'meshpost-camera-device',
   /** '360p' | '720p' | '1080p' | 'auto'; anything else is ignored. */
   cameraQuality: 'meshpost-camera-quality',
-  /** '1' while the Video stats panel is shown. */
-  videoStats: 'meshpost-video-stats',
+  /** '1' while the Connection stats panel is shown. */
+  stats: 'meshpost-stats',
   turn: 'meshpost-turn'
 } as const
 

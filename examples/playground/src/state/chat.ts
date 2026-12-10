@@ -170,7 +170,7 @@ export function chooseTarget(peerId: string | null): void {
   }
 }
 
-/** Opens the chat addressed privately to one peer (from the peer card). */
+/** Opens the chat addressed privately to one peer (from the stage's controls). */
 export function messagePrivately(peerId: string): void {
   chooseTarget(peerId)
   setChatOpen(true)

@@ -120,8 +120,23 @@ const paths = {
       <path d="m15 15-3 3 3 3M9 9l3-3-3-3" />
     </>
   ),
-  expand: <path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7" />,
-  gauge: <path d="m12 14 4-4M3.34 19a10 10 0 1 1 17.32 0" />
+  gauge: <path d="m12 14 4-4M3.34 19a10 10 0 1 1 17.32 0" />,
+  /** Everyone in equal tiles (the stage's grid). */
+  grid: (
+    <>
+      <rect x="3" y="3" width="7" height="7" rx="1" />
+      <rect x="14" y="3" width="7" height="7" rx="1" />
+      <rect x="3" y="14" width="7" height="7" rx="1" />
+      <rect x="14" y="14" width="7" height="7" rx="1" />
+    </>
+  ),
+  /** Tiles in a column beside the canvas. */
+  sidebar: (
+    <>
+      <rect x="3" y="3" width="18" height="18" rx="2" />
+      <path d="M15 3v18" />
+    </>
+  )
 } satisfies Record<string, JSX.Element>
 
 export type IconName = keyof typeof paths

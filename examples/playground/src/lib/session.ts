@@ -113,13 +113,15 @@ export function saveCameraQuality(quality: CameraQuality): void {
   if (cameraQualities.includes(quality)) safeLocal.set(storageKeys.cameraQuality, quality)
 }
 
-export function loadVideoStatsShown(): boolean {
-  return safeLocal.get(storageKeys.videoStats) === '1'
+export function loadStatsShown(): boolean {
+  // The camera build's key for the old Video stats panel; nothing reads it any more.
+  safeLocal.remove('meshpost-video-stats')
+  return safeLocal.get(storageKeys.stats) === '1'
 }
 
-export function saveVideoStatsShown(shown: boolean): void {
-  if (shown) safeLocal.set(storageKeys.videoStats, '1')
-  else safeLocal.remove(storageKeys.videoStats)
+export function saveStatsShown(shown: boolean): void {
+  if (shown) safeLocal.set(storageKeys.stats, '1')
+  else safeLocal.remove(storageKeys.stats)
 }
 
 export function loadSavedName(): string {

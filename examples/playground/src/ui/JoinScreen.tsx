@@ -72,6 +72,8 @@ function IdentityRow() {
             if (busy.value) return
             if (!armed.value) {
               armed.value = true
+              // Safari does not focus a clicked button: focus it so Escape reaches this row.
+              resetRef.current?.focus()
               status.value =
                 'Replacing your device ID cannot be undone. Peers will see a new verified ID. Select Confirm reset again or Cancel.'
               return

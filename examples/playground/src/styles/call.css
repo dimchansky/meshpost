@@ -10,7 +10,7 @@
   align-items: center;
   gap: 8px;
   pointer-events: none;
-  /* above the chat sheet and the spotlight so notices, menus and call controls stay usable */
+  /* above the chat sheet and the stage so notices, menus and call controls stay usable */
   z-index: 3;
 }
 .call-dock-wrap > * {
@@ -266,6 +266,10 @@
 .people > * {
   pointer-events: auto;
 }
+/* behind the stage: invisible and inert, but laid out, so its video views keep their size */
+.people.behind-stage {
+  visibility: hidden;
+}
 .people-strip {
   display: flex;
   flex-direction: column;
@@ -285,7 +289,6 @@
   display: grid;
   place-items: center;
   aspect-ratio: 16 / 9;
-  width: 100%;
   padding: 0;
   border: 0;
   border-radius: var(--radius-tile);
@@ -315,15 +318,6 @@
 .tile.speaking::after {
   opacity: 1;
   transition-duration: 120ms;
-}
-.tile.focused {
-  box-shadow:
-    inset 0 0 0 3px var(--blue),
-    var(--shadow);
-}
-.tile.focused::after {
-  inset: 3px;
-  border-radius: calc(var(--radius-tile) - 3px);
 }
 .tile-avatar {
   display: grid;
@@ -392,29 +386,6 @@
   color: var(--on-glass-2);
   font-variant-numeric: tabular-nums;
 }
-.tile.self.editing {
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
-  gap: 8px;
-  padding: 10px;
-}
-.tile-rename {
-  width: 100%;
-  height: 34px;
-  padding: 0 10px;
-  border: 0;
-  border-radius: 10px;
-  background: #fff;
-  color: #0b0b0f;
-  font: inherit;
-  font-size: 14px;
-}
-.tile-rename-actions {
-  display: flex;
-  gap: 6px;
-}
-
 .chip-btn {
   display: inline-flex;
   align-items: center;
@@ -457,83 +428,6 @@
   color: #0b0b0f;
 }
 
-.peer-card {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  padding: 12px;
-  border-radius: var(--radius-panel);
-  color: var(--on-glass);
-  font-size: 13px;
-}
-.peer-card-head {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-width: 0;
-}
-.peer-card-head .tile-avatar {
-  width: 36px;
-  height: 36px;
-  font-size: 14px;
-  flex: none;
-}
-.peer-card-title {
-  display: flex;
-  flex-direction: column;
-  min-width: 0;
-  flex: 1;
-}
-.peer-card-title strong {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: 14px;
-}
-.peer-card-title span {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  color: var(--on-glass-2);
-  font-size: 12px;
-}
-.peer-volume {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-.peer-volume input {
-  flex: 1;
-  min-width: 0;
-  accent-color: #fff;
-}
-.peer-volume-value {
-  min-width: 38px;
-  text-align: right;
-  font-variant-numeric: tabular-nums;
-  color: var(--on-glass-2);
-}
-.peer-facts {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-.peer-facts li {
-  padding: 3px 8px;
-  border-radius: var(--radius-pill);
-  background: var(--glass-fill);
-  color: var(--on-glass-2);
-  font-size: 12px;
-}
-.peer-card-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
 @media (max-width: 1100px) {
   .people {
     top: 132px;
@@ -552,8 +446,11 @@
   background: var(--tile);
   pointer-events: none;
 }
-.tile-video.mirrored,
-.spotlight-video.mirrored {
+.tile-video.fit {
+  object-fit: contain;
+  background: #000;
+}
+.tile-video.mirrored {
   transform: scaleX(-1);
 }
 .tile.has-video .tile-avatar {
@@ -563,16 +460,6 @@
 .tile.has-video::after,
 .tile.has-video .tile-bar {
   z-index: 1;
-}
-/* the focus ring is an inset box-shadow on the tile, which the video would cover */
-.tile.has-video.focused::before {
-  content: '';
-  position: absolute;
-  inset: 0;
-  z-index: 1;
-  border-radius: inherit;
-  box-shadow: inset 0 0 0 3px var(--blue);
-  pointer-events: none;
 }
 .tile-veil {
   position: absolute;
@@ -587,65 +474,218 @@
   font-weight: 600;
 }
 
-/* Spotlight: one peer's camera, enlarged over the canvas; the backdrop keeps the canvas still.
-   Below the top bar and the call dock (z 3), which stay usable around it. */
-.spotlight-backdrop {
+/* Tile variants: the column (full width of the 228px column), the stage grid (sized inline),
+   the filmstrip, and the person in focus (fills its box; the whole frame shows, letterboxed). */
+.tile-column {
+  width: 100%;
+}
+.tile-grid {
+  padding-bottom: 0;
+}
+.tile-strip {
+  width: 100%;
+  padding-bottom: 0;
+}
+.tile-main {
+  width: 100%;
+  height: 100%;
+  aspect-ratio: auto;
+  padding-bottom: 0;
+  background: #111114;
+  cursor: default;
+}
+.tile-grid .tile-avatar,
+.tile-main .tile-avatar {
+  width: clamp(46px, 18%, 128px);
+  height: auto;
+  aspect-ratio: 1;
+  font-size: clamp(17px, 5vmin, 44px);
+}
+.tile-main .tile-avatar {
+  width: clamp(64px, 16vmin, 160px);
+}
+.tile-grid .tile-bar,
+.tile-main .tile-bar {
+  left: 10px;
+  right: auto;
+  bottom: 10px;
+  max-width: calc(100% - 20px);
+  padding: 4px 10px 4px 5px;
+  font-size: 13px;
+}
+.tile-tool.dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+.tile-tool.dot.eraser {
+  box-shadow: inset 0 0 0 1.5px var(--on-glass-2);
+}
+
+/* The stage: participants large over the canvas, between the room chip and the dock (z 3),
+   which stay usable around it. Near-opaque, so the canvas recedes rather than competes. */
+.stage-backdrop {
   position: absolute;
   inset: 0;
   z-index: 2;
   display: grid;
-  place-items: center;
-  padding: 76px 14px 130px;
-  background: rgb(0 0 0 / 0.35);
+  padding: 76px 14px 112px;
+  background: rgb(11 11 15 / 0.94);
+  animation: stage-in 180ms var(--ease);
   touch-action: none;
 }
-.spotlight {
+@keyframes stage-in {
+  from {
+    opacity: 0;
+  }
+}
+.room:has(.stage-backdrop) .toolbar,
+.room:has(.stage-backdrop) .zoom-pill {
+  visibility: hidden;
+}
+.stage-view {
   position: relative;
-  width: min(100%, calc((100vh - 206px) * 16 / 9));
-  aspect-ratio: 16 / 9;
-  max-height: 100%;
-  overflow: hidden;
-  border-radius: var(--radius-panel);
-  animation: pop 160ms var(--ease);
-}
-.spotlight-video {
-  position: absolute;
-  inset: 0;
-  width: 100%;
-  height: 100%;
-  object-fit: contain;
-  background: #000;
-}
-.spotlight-bar {
-  position: absolute;
-  left: 10px;
-  right: 10px;
-  top: 10px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-}
-.spotlight-name {
+  display: grid;
   min-width: 0;
-  padding: 4px 10px;
-  overflow: hidden;
-  border-radius: var(--radius-pill);
-  background: rgb(0 0 0 / 0.5);
-  color: var(--on-glass);
+  min-height: 0;
+}
+.stage-actions {
+  position: fixed;
+  top: 14px;
+  right: 14px;
+  z-index: 3;
+  display: flex;
+  gap: 8px;
+}
+@media (max-width: 1100px) {
+  /* the room chip may span the row: keep the buttons below it */
+  .stage-actions {
+    top: 76px;
+  }
+}
+.stage-actions .round-btn {
+  width: 44px;
+  height: 44px;
+  background: var(--glass);
+}
+.stage-actions .round-btn:hover {
+  background: var(--glass-strong);
+}
+.stage-grid {
+  display: grid;
+  place-items: center;
+  min-width: 0;
+  min-height: 0;
+}
+.stage-grid-cells {
+  display: grid;
+  justify-content: center;
+}
+.stage-focus {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 200px;
+  grid-template-rows: minmax(0, 1fr) auto;
+  gap: 8px;
+  min-height: 0;
+}
+.stage-focus.alone {
+  grid-template-columns: minmax(0, 1fr);
+}
+.stage-main-wrap {
+  display: grid;
+  min-width: 0;
+  min-height: 0;
+}
+.stage-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+}
+.stage-strip .tile {
+  box-shadow: none;
+}
+.stage-controls {
+  grid-column: 1 / -1;
+  justify-self: center;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px 14px;
+  max-width: 100%;
+  padding: 8px 10px 8px 16px;
+  border-radius: var(--radius-panel);
   font-size: 13px;
-  font-weight: 600;
+}
+.stage-who {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.stage-who strong {
+  max-width: 220px;
+  overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  font-size: 14px;
+}
+.stage-id {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--on-glass-2);
+  font-size: 12px;
+}
+.stage-volume {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.stage-volume input {
+  width: 160px;
+  accent-color: #fff;
+}
+.stage-volume-value {
+  min-width: 38px;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+  color: var(--on-glass-2);
+}
+.stage-rename {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.stage-rename-input {
+  width: 200px;
+  height: 34px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 12px;
+  background: #fff;
+  color: #0b0b0f;
+  font: inherit;
+  font-size: 14px;
+}
+@media (pointer: coarse) {
+  .stage-rename-input {
+    font-size: 16px;
+  }
 }
 
-/* Video stats: a diagnostics panel, bottom-left above the dock's row (the chat sheet covers it
-   while open). */
-.video-stats {
+/* Connection stats: a diagnostics panel, bottom-left above the dock's row (the chat sheet covers
+   it while open). */
+.stats {
   position: absolute;
   left: 14px;
   bottom: 104px;
-  width: min(400px, calc(100vw - 28px));
+  z-index: 2;
+  width: min(420px, calc(100vw - 28px));
   max-height: calc(100% - 76px - 118px);
   overflow: auto;
   overscroll-behavior: contain;
@@ -653,23 +693,47 @@
   border-radius: var(--radius-panel);
   color: var(--on-glass);
 }
-.video-stats-head {
+.stats-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   margin-bottom: 4px;
   font-size: 13px;
 }
-.video-stats-peer {
+.stats-peer {
   margin-top: 8px;
   padding-top: 8px;
   border-top: 1px solid var(--glass-edge);
 }
-.video-stats-name {
+.stats-peer-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 2px;
+}
+.stats-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: 12px;
   font-weight: 600;
 }
-.video-stats-line {
+.stats-id {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  color: var(--on-glass-2);
+  font-family: var(--mono);
+  font-size: 11px;
+}
+.stats-ping {
+  height: 26px;
+  margin-left: auto;
+  padding: 0 10px;
+  font-size: 12px;
+}
+.stats-line {
   margin: 2px 0 0;
   font-family: var(--mono);
   font-size: 12px;
@@ -677,7 +741,7 @@
   font-variant-numeric: tabular-nums;
   overflow-wrap: anywhere;
 }
-.video-stats-line.muted {
+.stats-line.muted {
   color: var(--on-glass-2);
 }
 
@@ -701,10 +765,7 @@
   .tile {
     box-shadow: 0 2px 6px rgb(0 0 0 / 0.2);
   }
-  .tile.focused {
-    box-shadow: inset 0 0 0 3px var(--blue);
-  }
-  .tile {
+  .tile-column {
     width: 132px;
     padding-bottom: 26px;
   }
@@ -715,14 +776,6 @@
   }
   .tile-meta {
     display: none;
-  }
-  .peer-card {
-    max-height: calc(100vh - 134px - 96px - 130px);
-    overflow: auto;
-  }
-  .tile.self.editing {
-    width: 220px;
-    aspect-ratio: auto;
   }
   /* Six controls on a 360px phone: 44px buttons in 48px columns, chevrons tucked in. */
   .call-dock {
@@ -743,14 +796,30 @@
     /* not to the right: the next button starts 8px past this column */
     inset: -4px 0 -4px -4px;
   }
-  .spotlight-backdrop {
-    padding: 134px 8px 124px;
+  .stage-backdrop {
+    padding: 70px 8px 120px;
   }
-  .spotlight {
-    width: 100%;
+  .stage-actions {
+    top: 70px;
+    right: 14px;
   }
-  .video-stats {
-    bottom: 124px;
+  .stage-focus {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr) auto auto;
+  }
+  .stage-strip {
+    flex-direction: row;
+    overflow-x: auto;
+    overflow-y: hidden;
+  }
+  .tile-strip {
+    width: 112px;
+  }
+  .stage-controls {
+    grid-column: 1;
+  }
+  .stats {
+    bottom: 120px;
     max-height: 40vh;
   }
 }
@@ -762,5 +831,8 @@
   .call-btn,
   .tile {
     transition: none;
+  }
+  .stage-backdrop {
+    animation: none;
   }
 }

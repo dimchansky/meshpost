@@ -4,7 +4,7 @@
 // never borrows a saved key.
 import { createServer } from 'node:http'
 import { expect, test } from '@playwright/test'
-import { app, expectPeers, inviteOf, uid } from '../helpers/playground.mjs'
+import { app, clipboardContext, expectPeers, inviteOf, uid } from '../helpers/playground.mjs'
 
 const validKey = 'secret-turn-key-42'
 // Loopback on a closed port: fails at once, with no DNS lookup to stall teardown on CI.
@@ -75,9 +75,8 @@ test('TURN broker: key check, relay servers, invite, reload, and no key borrowin
   // Two rounds of peer connections with an unreachable TURN server: slow on CI runners.
   test.setTimeout(180_000)
   const broker = await startBroker()
-  const perms = { permissions: ['clipboard-read', 'clipboard-write'] }
   const [ctxA, ctxB, ctxC] = [
-    await browser.newContext(perms),
+    await clipboardContext(browser),
     await browser.newContext(),
     await browser.newContext()
   ]

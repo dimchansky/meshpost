@@ -243,8 +243,11 @@ test.describe('playground canvas', () => {
   })
 
   test('touch: one finger draws, two-finger pinch zooms without leaving ink', async ({
-    browser
+    browser,
+    browserName
   }) => {
+    // Multi-touch is dispatched through the Chrome DevTools Protocol.
+    test.skip(browserName !== 'chromium', 'two-finger touch needs CDP (Chromium only)')
     const ctx = await browser.newContext({
       viewport: { width: 390, height: 844 },
       hasTouch: true,

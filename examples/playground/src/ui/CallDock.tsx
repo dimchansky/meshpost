@@ -1,10 +1,12 @@
 // Bottom call dock, phone-call style: mic (tap = start / mute / unmute, chevron = device menu
-// with "Turn off microphone"), speaker (deafen), people, leave (two-step when it would drop
-// something). Voice notices show as a toast above the dock; a pill unlocks blocked audio.
+// with "Turn off microphone"), camera, speaker (deafen), chat, people (a menu: tiles beside the
+// canvas, everyone on the stage, or hidden), leave (two-step when it would drop something).
+// Voice notices show as a toast above the dock; a pill unlocks blocked audio.
 import { useSignal, useSignalEffect } from '@preact/signals'
 import { useEffect, useRef } from 'preact/hooks'
 import { inkCounts } from '../state/canvas'
 import { peopleOpen } from '../state/people'
+import { closeStage, showGrid, stage } from '../state/stage'
 import { leave } from '../state/join'
 import { peers } from '../state/room'
 import {
@@ -100,6 +102,70 @@ function MicMenu({ onClose }: { onClose: CloseMenu }) {
           </button>
         </>
       )}
+    </div>
+  )
+}
+
+type PeopleView = 'sidebar' | 'grid' | 'hidden'
+
+const peopleViews: ReadonlyArray<{
+  view: PeopleView
+  icon: 'sidebar' | 'grid' | 'eyeOff'
+  label: string
+}> = [
+  { view: 'sidebar', icon: 'sidebar', label: 'Beside the canvas' },
+  { view: 'grid', icon: 'grid', label: 'Full screen' },
+  { view: 'hidden', icon: 'eyeOff', label: 'Hidden' }
+]
+
+function currentPeopleView(): PeopleView {
+  if (stage.value) return 'grid'
+  return peopleOpen.value ? 'sidebar' : 'hidden'
+}
+
+function PeopleMenu({ onClose }: { onClose: CloseMenu }) {
+  const { ref: menuRef, onKeyDown } = useMenuKeys(onClose)
+  const current = currentPeopleView()
+  const pick = (view: PeopleView) => {
+    onClose(view !== 'grid')
+    if (view === 'grid') {
+      showGrid()
+      return
+    }
+    closeStage()
+    peopleOpen.value = view === 'sidebar'
+  }
+  return (
+    <div
+      class="dock-menu glass"
+      role="menu"
+      aria-label="People"
+      data-testid="people-menu"
+      id="people-menu"
+      ref={menuRef}
+      onKeyDown={onKeyDown}
+    >
+      <div class="dock-menu-title">Show people</div>
+      {peopleViews.map((p) => (
+        <button
+          key={p.view}
+          type="button"
+          role="menuitemradio"
+          tabIndex={-1}
+          aria-checked={current === p.view}
+          class="dock-menu-item"
+          data-testid={'people-view-' + p.view}
+          onClick={() => pick(p.view)}
+        >
+          <span class="dock-menu-check">
+            {current === p.view && <Icon name="check" size={16} />}
+          </span>
+          <span class="dock-menu-icon" aria-hidden="true">
+            <Icon name={p.icon} size={16} />
+          </span>
+          <span class="dock-menu-label">{p.label}</span>
+        </button>
+      ))}
     </div>
   )
 }
@@ -226,6 +292,12 @@ function Toast() {
 export function CallDock() {
   const menuOpen = useSignal(false)
   const cameraMenuOpen = useSignal(false)
+  const peopleMenuOpen = useSignal(false)
+  const peopleRef = useRef<HTMLButtonElement>(null)
+  const closePeopleMenu: CloseMenu = (returnFocus) => {
+    peopleMenuOpen.value = false
+    if (returnFocus) peopleRef.current?.focus()
+  }
   const leaveArmed = useSignal(false)
   const rootRef = useRef<HTMLDivElement>(null)
   const chevronRef = useRef<HTMLButtonElement>(null)
@@ -259,13 +331,17 @@ export function CallDock() {
       if (!rootRef.current?.contains(e.target as Node)) {
         menuOpen.value = false
         cameraMenuOpen.value = false
+        peopleMenuOpen.value = false
         leaveArmed.value = false
       }
     }
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        // A menu that closes takes the key: layers below it (the stage) keep theirs.
+        if (menuOpen.peek() || cameraMenuOpen.peek() || peopleMenuOpen.peek()) e.preventDefault()
         if (menuOpen.peek()) closeMenu(true)
         if (cameraMenuOpen.peek()) closeCameraMenu(true)
+        if (peopleMenuOpen.peek()) closePeopleMenu(true)
         leaveArmed.value = false
         return
       }
@@ -310,6 +386,7 @@ export function CallDock() {
       )}
       {menuOpen.value && <MicMenu onClose={closeMenu} />}
       {cameraMenuOpen.value && <CameraMenu onClose={closeCameraMenu} />}
+      {peopleMenuOpen.value && <PeopleMenu onClose={closePeopleMenu} />}
       <div
         class="call-dock glass"
         role="toolbar"
@@ -347,6 +424,7 @@ export function CallDock() {
               aria-expanded={menuOpen.value}
               onClick={() => {
                 cameraMenuOpen.value = false
+                peopleMenuOpen.value = false
                 menuOpen.value = !menuOpen.value
               }}
             >
@@ -384,6 +462,7 @@ export function CallDock() {
               aria-expanded={cameraMenuOpen.value}
               onClick={() => {
                 menuOpen.value = false
+                peopleMenuOpen.value = false
                 cameraMenuOpen.value = !cameraMenuOpen.value
               }}
             >
@@ -437,12 +516,19 @@ export function CallDock() {
         <div class="dock-item">
           <button
             type="button"
-            class={'call-btn' + (peopleOpen.value ? ' is-on' : '')}
+            ref={peopleRef}
+            class={'call-btn' + (currentPeopleView() !== 'hidden' ? ' is-on' : '')}
             data-testid="people-toggle"
-            aria-pressed={peopleOpen.value}
+            aria-haspopup="menu"
+            aria-expanded={peopleMenuOpen.value}
+            aria-controls={peopleMenuOpen.value ? 'people-menu' : undefined}
             aria-label={`People (${peers.value.length + 1})`}
-            title="Show or hide participants"
-            onClick={() => (peopleOpen.value = !peopleOpen.value)}
+            title="How to show people"
+            onClick={() => {
+              menuOpen.value = false
+              cameraMenuOpen.value = false
+              peopleMenuOpen.value = !peopleMenuOpen.value
+            }}
           >
             <Icon name="users" size={22} />
             <span class="call-badge" aria-hidden="true">

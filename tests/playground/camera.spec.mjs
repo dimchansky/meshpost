@@ -1,6 +1,6 @@
 // Playground camera: dock button and menu (device, quality, flip), peer tiles with video,
-// mirrored self view, a closed People panel pausing what peers send here, the spotlight, the
-// Video stats panel, and the phone dock with six controls.
+// mirrored self view, hidden People pausing what peers send here, the stage (focus raises what
+// a peer sends, the grid), the Connection stats panel, and the phone dock with six controls.
 import { expect, test } from '@playwright/test'
 import { origin } from '../helpers/env.mjs'
 
@@ -98,7 +98,7 @@ async function tileHasVideo(page) {
     .toBeGreaterThan(0)
 }
 
-test('playground camera: on/off, menu, flip, peer video, panel pause, spotlight, stats', async ({
+test('playground camera: on/off, menu, flip, peer video, panel pause, stage, stats', async ({
   browser
 }) => {
   const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } })
@@ -143,51 +143,65 @@ test('playground camera: on/off, menu, flip, peer video, panel pause, spotlight,
     await b.getByRole('menu').getByRole('menuitemradio', { name: '360p' }).click()
     expect(await b.evaluate(() => localStorage.getItem('meshpost-camera-quality'))).toBe('360p')
 
-    // Bob's Video stats: what he sends Alice, and her view of him from his side.
+    // Bob's Connection stats: what he sends Alice, and her view of him from his side.
     await b.getByTestId('room-info-toggle').click()
-    await b.getByTestId('video-stats-toggle').click()
+    await b.getByTestId('stats-toggle').click()
     await b.keyboard.press('Escape')
-    const sentLine = b.getByTestId('video-stats-sent')
-    await expect(sentLine).toHaveText(/^↑ \d+×\d+/, { timeout: 15_000 })
+    const sentLine = b.getByTestId('stats-video-sent')
+    await expect(sentLine).toHaveText(/^Video ↑ \d+×\d+/, { timeout: 15_000 })
 
-    // Alice closes People: her tile reports hidden, so Bob pauses the video sent to her.
-    await a.getByTestId('people-toggle').click()
+    // Alice hides People: her tile reports hidden, so Bob pauses the video sent to her.
+    const peopleView = async (which) => {
+      await a.getByTestId('people-toggle').click()
+      await a.getByTestId('people-view-' + which).click()
+    }
+    await peopleView('hidden')
     await expect(a.getByTestId('people')).toBeHidden()
-    await expect(sentLine).toHaveText('↑ paused: they are not showing you', { timeout: 15_000 })
-    await a.getByTestId('people-toggle').click()
-    await expect(sentLine).toHaveText(/^↑ \d+×\d+/, { timeout: 15_000 })
+    await expect(sentLine).toHaveText('Video ↑ paused: they are not showing you', {
+      timeout: 15_000
+    })
+    await peopleView('sidebar')
+    await expect(sentLine).toHaveText(/^Video ↑ \d+×\d+/, { timeout: 15_000 })
 
-    // Spotlight from the peer card: its larger view raises what Bob sends Alice (360p capture:
-    // a 228px tile gets half of 640, the spotlight all of it), and drops back once it closes.
+    // Tapping Bob's tile puts him in focus on the stage: the larger view raises what Bob sends
+    // Alice (360p capture: a 228px tile gets half of 640, the stage all of it), and it drops
+    // back once the stage closes.
     const sentWidth = async () =>
-      Number((await sentLine.textContent()).match(/^↑ (\d+)×/)?.[1] ?? 0)
+      Number((await sentLine.textContent()).match(/^Video ↑ (\d+)×/)?.[1] ?? 0)
     await expect.poll(sentWidth, { timeout: 15_000 }).toBeLessThanOrEqual(320)
     await a.getByTestId('tile').click()
-    await a.getByTestId('peer-enlarge').click()
-    const spot = a.getByTestId('spotlight')
-    await expect(spot).toBeVisible()
+    const stage = a.getByTestId('people-stage')
+    await expect(stage).toHaveAttribute('data-layout', 'focus')
+    const main = a.getByTestId('stage-main')
     await expect
-      .poll(() => spot.locator('video').evaluate((v) => v.videoWidth), { timeout: 15_000 })
+      .poll(() => main.locator('video').evaluate((v) => v.videoWidth), { timeout: 15_000 })
       .toBeGreaterThan(0)
     await expect.poll(sentWidth, { timeout: 15_000 }).toBeGreaterThan(320)
-    // The dock stays usable over the spotlight, and a menu takes Escape before the spotlight.
+    // The grid shows everyone: Bob's video, and Alice herself (camera off: her avatar).
+    await a.keyboard.press('g')
+    await expect(stage).toHaveAttribute('data-layout', 'grid')
+    await expect(a.getByTestId('stage-tile')).toHaveCount(2)
+    await expect(a.getByTestId('stage-tile').locator('video')).toHaveCount(1)
+    await a.keyboard.press('g')
+    await expect(stage).toHaveCount(0)
+    // The dock stays usable over the stage, and a menu takes Escape before the stage.
+    await a.getByTestId('tile').click()
     await a.getByTestId('camera-chevron').click()
     await expect(a.getByRole('menu')).toBeVisible()
     await a.keyboard.press('Escape')
     await expect(a.getByRole('menu')).toHaveCount(0)
-    await expect(spot).toBeVisible()
-    await a.keyboard.press('Escape')
-    await expect(spot).toHaveCount(0)
+    await expect(stage).toBeVisible()
+    await a.getByTestId('stage-close').click()
+    await expect(stage).toHaveCount(0)
     await expect.poll(sentWidth, { timeout: 15_000 }).toBeLessThanOrEqual(320)
-    // Closed from its own close button, focus goes back to the peer's tile.
+    // Focus goes back to the tile that opened it.
     await a.getByTestId('tile').click()
-    await a.getByTestId('peer-enlarge').click()
-    await expect(a.getByTestId('spotlight-close')).toBeFocused()
+    await expect(a.getByTestId('stage-close')).toBeFocused()
     await a.keyboard.press('Escape')
-    await expect(spot).toHaveCount(0)
+    await expect(stage).toHaveCount(0)
     await expect(a.getByTestId('tile')).toBeFocused()
 
-    // Bob turns the camera off: Alice's tile falls back to the avatar; the spotlight can't open.
+    // Bob turns the camera off: Alice's tile falls back to the avatar.
     await camBtn.click()
     await expect(camBtn).toHaveAttribute('aria-pressed', 'false')
     await expect(a.getByTestId('tile')).not.toHaveClass(/has-video/, { timeout: 15_000 })

@@ -1,14 +1,14 @@
 // Playground join flow: invite links (guest banner, URL clean-up, reload rejoin), room
 // details, offline mode with a real text-code exchange, advanced settings, identity and theme.
 import { expect, test } from '@playwright/test'
-import { inviteOf, origin, uid } from '../helpers/playground.mjs'
+import { clipboardContext, inviteOf, origin, readClipboard, uid } from '../helpers/playground.mjs'
 
 const app = `${origin}/`
 
 test('invite link: guest banner, private-topic choice, clean URL, reload rejoins', async ({
   browser
 }) => {
-  const ctx = await browser.newContext({ permissions: ['clipboard-read', 'clipboard-write'] })
+  const ctx = await clipboardContext(browser)
   const errors = []
   ctx.on('weberror', (e) => errors.push(String(e.error())))
   const a = await ctx.newPage()
@@ -39,7 +39,7 @@ test('invite link: guest banner, private-topic choice, clean URL, reload rejoins
     await a.getByTestId('room-copy-invite').click()
     await expect(a.getByTestId('room-copy-invite')).toContainText('Copied!')
     await expect(a.getByTestId('room-invite-warning')).toContainText('the room password')
-    const link = await a.evaluate(() => navigator.clipboard.readText())
+    const link = await readClipboard(a)
     expect(link.startsWith(app + '#c=')).toBe(true)
     await a.keyboard.press('Escape')
     await expect(a.getByTestId('room-info')).toHaveCount(0)
@@ -198,7 +198,7 @@ test('advanced settings: TURN URL validation, identity reset, theme', async ({ p
 test('join: password field, invite secrecy, saved session vs invite, identity, transport', async ({
   browser
 }) => {
-  const ctx = await browser.newContext({ permissions: ['clipboard-read', 'clipboard-write'] })
+  const ctx = await clipboardContext(browser)
   const page = await ctx.newPage()
   const other = await ctx.newPage()
   try {

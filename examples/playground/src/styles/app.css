@@ -13,7 +13,11 @@
 }
 .join-card {
   width: 100%;
+  /* the card's track and its fields may shrink below the inputs' intrinsic width (WebKit sizes
+     an input at its default size otherwise, which overflowed a 320px phone) */
+  min-width: 0;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 14px;
   padding: 28px;
   border-radius: 24px;
@@ -39,6 +43,12 @@
 }
 .field input,
 .field select {
+  /* a percentage width: the field never sizes its column to the input's default width */
+  width: 100%;
+  min-width: 0;
+  /* WebKit lets a long option label overflow a narrow select and widen the page */
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-size: 16px;
   font-weight: 400;
   color: var(--ink);
@@ -80,7 +90,7 @@
   gap: 10px;
   pointer-events: none;
   /* toolbar popovers live inside the glass stacking context; lift the whole bar (above the
-     spotlight, so the room chip and tools stay usable) */
+     stage, so the room chip stays usable) */
   z-index: 3;
 }
 .topbar > * {

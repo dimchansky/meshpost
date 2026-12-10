@@ -1,8 +1,9 @@
 // Playground chat: collapsible sheet with a Telegram-style unread badge, private
-// messages (from the selector and the peer card), offline recipients, files with preview and
+// messages (from the selector and the stage), offline recipients, files with preview and
 // lightbox, system notices, and the phone sheet layout.
 import { expect, test } from '@playwright/test'
 import { origin } from '../helpers/env.mjs'
+import { leaveRoom } from '../helpers/playground.mjs'
 
 const app = `${origin}/`
 // 1x1 transparent PNG
@@ -68,7 +69,7 @@ test('playground chat: unread badge, everyone and private messages, files, offli
     await expect(b.getByTestId('chat-panel')).toHaveCount(0)
     await expect(b.getByTestId('chat-toggle')).toBeFocused()
 
-    // Private message from the peer card: only the recipient gets it.
+    // Private message from the stage (tap Bob's tile): only the recipient gets it.
     await a.getByTestId('tile').filter({ hasText: 'Bob' }).click()
     await a.getByTestId('peer-message').click()
     await expect(a.getByTestId('chat-panel')).toBeVisible()
@@ -115,6 +116,7 @@ test('playground chat: unread badge, everyone and private messages, files, offli
 
     // A private recipient who leaves blocks sending until the user picks someone else.
     await a.getByTestId('chat-target').selectOption({ label: 'Carol' })
+    await leaveRoom(c) // explicit: WebKit's page.close() fires no pagehide (see below)
     await c.close()
     await expect(a.getByTestId('chat-offline')).toContainText('Carol left', { timeout: 15_000 })
     await expect(a.getByTestId('chat-messages')).toContainText('Carol left')
@@ -281,6 +283,9 @@ test('playground chat: a newcomer gets everyone’s own room-wide history, in or
     await expect(c.getByTestId('chat-messages')).not.toContainText('secret for bob')
 
     // Bob leaves; Dan joins after: only people still in the room share their history.
+    // Leave explicitly: closing a tab sends the departure on pagehide, which Playwright's WebKit
+    // does not fire on page.close().
+    await leaveRoom(b)
     await b.close()
     await expect(a.getByTestId('tile')).toHaveCount(1, { timeout: 15_000 })
     const d = await ctx.newPage()

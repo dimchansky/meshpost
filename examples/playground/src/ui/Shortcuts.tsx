@@ -44,7 +44,8 @@ const groups: [string, [string[], string][]][] = [
     [
       [['M'], 'Microphone on / mute / unmute'],
       [['V'], 'Camera on / off'],
-      [['Esc'], 'Close menus, cancel Leave'],
+      [['G'], 'Everyone full screen / back to the canvas'],
+      [['Esc'], 'Close menus and the full-screen view, cancel Leave'],
       [['?'], 'This list']
     ]
   ]

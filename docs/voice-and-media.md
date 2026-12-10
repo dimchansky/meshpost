@@ -286,7 +286,7 @@ In a mesh you encode your camera once per peer. Each viewer tells you how large 
 
 - A small tile lowers only that viewer's link (`scaleResolutionDownBy`, and the bitrate by the same pixel ratio, down to 150 kbps). A hidden tile (`view.set(null)`, `display: none`, a zero-sized element) stops frames on that link. A large tile returns to the preset; a view can never raise a link above it.
 - `observeVideoView(view, video)` keeps the view current from the element's size, `object-fit`, the frame's aspect and the device pixel ratio. Call `view.set({ width, height } | null)` yourself for anything else (CSS pixels of the whole rendered frame; transforms are not seen).
-- A peer shown in several tiles (a thumbnail and a spotlight) gets the largest; it is hidden only when every tile is. With no tile, or none sized yet, it sends its preset. Release a tile's view when the tile goes; closing the camera controller withdraws all of its views.
+- A peer shown in several tiles (a thumbnail and a large view) gets the largest; it is hidden only when every tile is. With no tile, or none sized yet, it sends its preset. Release a tile's view when the tile goes; closing the camera controller withdraws all of its views.
 - Views are coarse (a few size buckets) and sent at most every 250 ms per peer; the sender applies them at most every 250 ms per peer.
 - **Not a privacy control.** A hidden tile saves bandwidth; it does not stop that peer from being able to receive your camera. Views reveal to the sender a coarse size tier and whether you show their video at all.
 - **Checking it:** `room.getMediaStats(peerId).video` reports, per video stream on that link, the frame size and bytes actually sent and received and the encoding the library applied (`active`, `maxBitrate`, `scaleResolutionDownBy`); diff two samples for a bitrate. A sender that rejects its parameters is reported as `'encoding-failed'` (the link stays up).
@@ -393,4 +393,4 @@ See [SECURITY.md](../SECURITY.md) for the complete threat model.
 - [ADR-0002](./adr/0002-camera-video.md) — camera and per-link video quality design, with measured browser behaviour
 - [Security Policy](../SECURITY.md) — threat model, guarantees, and limitations
 - [examples/playground/src/state/voice.ts](../examples/playground/src/state/voice.ts) — complete working voice controller (the call dock UI is in `src/ui/CallDock.tsx`)
-- [examples/playground/src/state/camera.ts](../examples/playground/src/state/camera.ts) and [videoStats.ts](../examples/playground/src/state/videoStats.ts) — camera controller and per-link Video stats; tiles with peer views are in `src/ui/People.tsx`
+- [examples/playground/src/state/camera.ts](../examples/playground/src/state/camera.ts) and [stats.ts](../examples/playground/src/state/stats.ts) — camera controller and per-link Connection stats (`room.getMediaStats()`); tiles with peer views are in `src/ui/People.tsx` and the stage in `src/ui/Stage.tsx`

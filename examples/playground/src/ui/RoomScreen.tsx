@@ -20,9 +20,9 @@ import { Icon } from './icons'
 import { ManualPanel } from './ManualPanel'
 import { People } from './People'
 import { ShortcutsDialog } from './Shortcuts'
-import { Spotlight } from './Spotlight'
-import { VideoStatsPanel } from './VideoStatsPanel'
-import { setVideoStatsShown, videoStatsShown } from '../state/videoStats'
+import { Stage } from './Stage'
+import { StatsPanel } from './StatsPanel'
+import { setStatsShown, statsShown } from '../state/stats'
 import { ThemeSwitch } from './ThemeToggle'
 
 const securityDetail: Record<string, string> = {
@@ -135,12 +135,13 @@ function RoomInfo() {
         <dd>
           <button
             type="button"
-            class={'chip-btn' + (videoStatsShown.value ? ' primary' : '')}
-            data-testid="video-stats-toggle"
-            aria-pressed={videoStatsShown.value}
-            onClick={() => setVideoStatsShown(!videoStatsShown.peek())}
+            class={'chip-btn' + (statsShown.value ? ' primary' : '')}
+            data-testid="stats-toggle"
+            aria-pressed={statsShown.value}
+            title="Connection, audio and video per person"
+            onClick={() => setStatsShown(!statsShown.peek())}
           >
-            <Icon name="gauge" size={15} /> Video stats
+            <Icon name="gauge" size={15} /> Connection stats
           </button>
         </dd>
         <dt>Session</dt>
@@ -181,9 +182,13 @@ function RoomChip() {
     const onDown = (e: PointerEvent) => {
       if (!rootRef.current?.contains(e.target as Node)) close(false)
     }
-    // Escape closes the popover; other Escape handlers (chat, people card) still see the key.
+    // Escape closes the popover. Other handlers (chat) still see the key; the stage skips it
+    // (prevented), so one Escape closes one layer.
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') close(true)
+      if (e.key !== 'Escape') return
+      // Taken by the popover: the stage underneath stays open.
+      e.preventDefault()
+      close(true)
     }
     document.addEventListener('pointerdown', onDown, true)
     window.addEventListener('keydown', onKey, true)
@@ -279,10 +284,10 @@ export function RoomScreen() {
       <CanvasStage topLeft={<RoomChip />} />
       <ManualPanel />
       <People />
-      <VideoStatsPanel />
+      <Stage />
+      <StatsPanel />
       <ChatSheet />
       <CallDock />
-      <Spotlight />
       <ShortcutsDialog />
     </div>
   )

@@ -33,6 +33,37 @@ export async function expectPeers(page, n, timeout = 30_000) {
   )
 }
 
+/**
+ * A browser context whose pages can copy and read back the clipboard. Chromium reads the real
+ * clipboard (permissions granted); WebKit only reads it inside a user gesture, so there the
+ * page records what it wrote (the real write still happens) and readClipboard returns that.
+ */
+export async function clipboardContext(browser, options = {}) {
+  const chromium = browser.browserType().name() === 'chromium'
+  const ctx = await browser.newContext(
+    chromium ? { ...options, permissions: ['clipboard-read', 'clipboard-write'] } : options
+  )
+  if (!chromium) {
+    await ctx.addInitScript(() => {
+      const clip = navigator.clipboard
+      if (!clip) return
+      const write = clip.writeText.bind(clip)
+      clip.writeText = (text) => {
+        window.__copied = text
+        return write(text)
+      }
+    })
+  }
+  return ctx
+}
+
+/** The clipboard text, or (outside Chromium) the last text the page copied. */
+export function readClipboard(page) {
+  return page.context().browser().browserType().name() === 'chromium'
+    ? page.evaluate(() => navigator.clipboard.readText())
+    : page.evaluate(() => window.__copied ?? '')
+}
+
 /** The room's invite link, read from the details popover (needs clipboard permissions). */
 export async function inviteOf(page) {
   await page.getByTestId('room-info-toggle').click()
@@ -40,7 +71,7 @@ export async function inviteOf(page) {
   await expect(page.getByTestId('room-copy-invite')).toContainText('Copied!')
   // page.evaluate has no timeout of its own: a clipboard read that never settles must fail fast.
   const link = await Promise.race([
-    page.evaluate(() => navigator.clipboard.readText()),
+    readClipboard(page),
     new Promise((_, reject) =>
       setTimeout(() => reject(new Error('clipboard read did not settle in 10 s')), 10_000)
     )
