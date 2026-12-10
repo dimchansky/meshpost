@@ -2,7 +2,7 @@
 // enough that iOS does not zoom on focus, a tap draws, a tile tap shows that person full
 // screen with their controls and the grid fits, and no page errors.
 import { expect, test } from '@playwright/test'
-import { app, expectPeers, joinRoom, uid } from '../helpers/playground.mjs'
+import { app, expectPeers, joinRoom, phoneContext, uid } from '../helpers/playground.mjs'
 
 const longName = 'Maximilian-Alexandrovich' // 24 characters, the name limit
 
@@ -34,7 +34,7 @@ for (const viewport of [
   test(`phone ${viewport.width}×${viewport.height}: layout, tap to draw, participant full screen`, async ({
     browser
   }) => {
-    const ctx = await browser.newContext({ viewport, hasTouch: true, isMobile: true })
+    const ctx = await phoneContext(browser, { viewport, hasTouch: true })
     const errors = []
     ctx.on('weberror', (e) => errors.push(String(e.error())))
     try {

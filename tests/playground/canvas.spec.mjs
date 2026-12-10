@@ -1,6 +1,7 @@
 // Infinite canvas: world coordinates are identical on every screen size and zoom,
 // ops converge across peers, late joiners hydrate from snapshots, and the eraser only erases ink.
 import { expect, test } from '@playwright/test'
+import { phoneContext } from '../helpers/playground.mjs'
 import { origin } from '../helpers/env.mjs'
 
 const app = `${origin}/`
@@ -248,10 +249,9 @@ test.describe('playground canvas', () => {
   }) => {
     // Multi-touch is dispatched through the Chrome DevTools Protocol.
     test.skip(browserName !== 'chromium', 'two-finger touch needs CDP (Chromium only)')
-    const ctx = await browser.newContext({
+    const ctx = await phoneContext(browser, {
       viewport: { width: 390, height: 844 },
-      hasTouch: true,
-      isMobile: true
+      hasTouch: true
     })
     try {
       const page = await ctx.newPage()

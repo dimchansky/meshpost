@@ -2,6 +2,7 @@
 // turn off), KeyM, sound off, the stage (focus with per-peer volume and mute, grid, People
 // menu), Connection stats with RPC ping, rename, and the phone layout.
 import { expect, test } from '@playwright/test'
+import { phoneContext } from '../helpers/playground.mjs'
 import { origin } from '../helpers/env.mjs'
 
 const app = `${origin}/`
@@ -308,10 +309,9 @@ test('playground call: a saved microphone that exists is used on join', async ({
 })
 
 test('playground call: phone layout keeps chrome from overlapping', async ({ browser }) => {
-  const ctx = await browser.newContext({
+  const ctx = await phoneContext(browser, {
     viewport: { width: 375, height: 812 },
-    hasTouch: true,
-    isMobile: true
+    hasTouch: true
   })
   const a = await ctx.newPage()
   const b = await ctx.newPage()

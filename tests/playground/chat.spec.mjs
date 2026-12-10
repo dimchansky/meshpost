@@ -3,7 +3,7 @@
 // lightbox, system notices, and the phone sheet layout.
 import { expect, test } from '@playwright/test'
 import { origin } from '../helpers/env.mjs'
-import { leaveRoom } from '../helpers/playground.mjs'
+import { leaveRoom, phoneContext } from '../helpers/playground.mjs'
 
 const app = `${origin}/`
 // 1x1 transparent PNG
@@ -39,7 +39,13 @@ test('playground chat: unread badge, everyone and private messages, files, offli
     // Chat starts collapsed; A writes to everyone.
     await expect(b.getByTestId('chat-panel')).toHaveCount(0)
     await a.getByTestId('chat-toggle').click()
-    await expect(a.getByTestId('chat-input')).toBeFocused()
+    // The composer takes focus only with a mouse (no on-screen keyboard popping up on touch);
+    // headless Firefox on Linux reports no fine pointer.
+    if (await a.evaluate(() => matchMedia('(pointer: fine)').matches)) {
+      await expect(a.getByTestId('chat-input')).toBeFocused()
+    } else {
+      await expect(a.getByTestId('chat-input')).not.toBeFocused()
+    }
     await expect(a.getByTestId('chat-messages')).toContainText('Bob joined')
     await a.getByTestId('chat-input').fill('hello all')
     await a.keyboard.press('Enter')
@@ -153,9 +159,8 @@ test('playground chat: unread badge, everyone and private messages, files, offli
 test('playground chat: phone bottom sheet stays clear of the dock and the strip', async ({
   browser
 }) => {
-  const ctx = await browser.newContext({
+  const ctx = await phoneContext(browser, {
     viewport: { width: 375, height: 812 },
-    isMobile: true,
     hasTouch: true
   })
   const a = await ctx.newPage()

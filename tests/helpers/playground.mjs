@@ -34,6 +34,15 @@ export async function expectPeers(page, n, timeout = 30_000) {
 }
 
 /**
+ * A phone-sized touch context. Firefox has no mobile emulation in Playwright (isMobile throws),
+ * so there it is a touch-enabled context of the same viewport: the layout is what is tested.
+ */
+export function phoneContext(browser, options) {
+  const firefox = browser.browserType().name() === 'firefox'
+  return browser.newContext(firefox ? options : { ...options, isMobile: true })
+}
+
+/**
  * A browser context whose pages can copy and read back the clipboard. Chromium reads the real
  * clipboard (permissions granted); WebKit only reads it inside a user gesture, so there the
  * page records what it wrote (the real write still happens) and readClipboard returns that.
@@ -93,6 +102,9 @@ export async function chatFeed(page) {
 }
 
 export async function sendChat(page, text) {
+  // Typing goes to the active window: Firefox drops input to a background page of another
+  // context without an error.
+  await page.bringToFront()
   await openChat(page)
   await page.getByTestId('chat-input').fill(text)
   await page.getByTestId('chat-input').press('Enter')

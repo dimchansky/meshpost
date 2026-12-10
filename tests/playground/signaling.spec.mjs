@@ -59,6 +59,7 @@ test('file:// offline mode: text codes only, wrong-room check, zero network', as
       await expect(page.getByTestId('manual-contact')).not.toHaveValue('')
     }
     const apply = async (page, code) => {
+      await page.bringToFront() // Firefox types only into the active window (see sendChat)
       await page.getByTestId('manual-incoming').fill(code)
       await page.getByTestId('manual-apply').click()
     }

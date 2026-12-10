@@ -2,6 +2,7 @@
 // mirrored self view, hidden People pausing what peers send here, the stage (focus raises what
 // a peer sends, the grid), the Connection stats panel, and the phone dock with six controls.
 import { expect, test } from '@playwright/test'
+import { phoneContext } from '../helpers/playground.mjs'
 import { origin } from '../helpers/env.mjs'
 
 const app = `${origin}/`
@@ -222,10 +223,9 @@ test('playground camera: on/off, menu, flip, peer video, panel pause, stage, sta
 test('playground camera: six dock controls fit a 360px phone without overlapping', async ({
   browser
 }) => {
-  const ctx = await browser.newContext({
+  const ctx = await phoneContext(browser, {
     viewport: { width: 360, height: 740 },
-    hasTouch: true,
-    isMobile: true
+    hasTouch: true
   })
   await ctx.addInitScript(fakeCameras)
   const a = await ctx.newPage()

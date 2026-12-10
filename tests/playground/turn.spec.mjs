@@ -7,8 +7,9 @@ import { expect, test } from '@playwright/test'
 import { app, clipboardContext, expectPeers, inviteOf, uid } from '../helpers/playground.mjs'
 
 const validKey = 'secret-turn-key-42'
-// Loopback on a closed port: fails at once, with no DNS lookup to stall teardown on CI.
-const turnUrl = 'turn:127.0.0.1:9?transport=tcp'
+// Loopback on a closed port: fails at once, with no DNS lookup to stall teardown on CI. The
+// standard TURN port: Firefox refuses to construct RTCPeerConnection with a blocked one (9).
+const turnUrl = 'turn:127.0.0.1:3478?transport=tcp'
 
 function startBroker() {
   const auths = []
