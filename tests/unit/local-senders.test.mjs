@@ -58,6 +58,25 @@ function makePort(faults = {}) {
       if (faults.removeTrack === 'throw') throw new Error('removeTrack failed')
       if (faults.removeTrack === 'silent') return
       sender.track = null
+    },
+    // Like browsers (docs/adr/0002 §0): the encoding stays with the sender; overlapping calls
+    // reject (Chrome); `deferred` models a sender without encodings (WebKit's early answerer).
+    writes: [],
+    async setEncoding(sender, encoding) {
+      if (sender.setting) throw new Error('InvalidStateError: overlapping setParameters()')
+      sender.setting = true
+      try {
+        await null
+        if (faults.setEncoding?.(sender, encoding) === 'throw') {
+          throw new Error('OperationError: injected')
+        }
+        if (faults.setEncoding?.(sender, encoding) === 'deferred') return 'deferred'
+        sender.encoding = { ...encoding }
+        port.writes.push([sender, { ...encoding }])
+        return 'ok'
+      } finally {
+        sender.setting = false
+      }
     }
   }
   return port
@@ -65,8 +84,18 @@ function makePort(faults = {}) {
 
 function setup(faults) {
   const port = makePort(faults)
-  const state = { desired: new Map() }
-  const ls = createLocalSenders({ port, getDesiredMedia: () => state.desired })
+  const state = { desired: new Map(), encodings: new Map(), encodingErrors: [] }
+  const ls = createLocalSenders({
+    port,
+    getDesiredMedia: () => state.desired,
+    // A new object on every call, like Room's merge.
+    getDesiredEncoding: (st) => {
+      const e = state.encodings.get(st)
+      return e ? { ...e } : undefined
+    },
+    onEncodingError: (message) => state.encodingErrors.push(message),
+    enableRetryDelaysMs: [0, 0, 0]
+  })
   const converge = (canAdd = true) => ls.converge({ canAdd: () => canAdd, isClosed: () => false })
   // Snapshot identity changes on every publication change, like Room's.
   // Like Room: a frozen { tag, tracks } per stream, replaced on every change; the tag sticks
@@ -554,5 +583,244 @@ describe('LocalSenders', () => {
     assert.equal(t.port.all.length, 2)
     assert.equal(t.port.all[1].track, fresh)
     assert.equal(t.port.all[0].track, null)
+  })
+
+  describe('video encodings', () => {
+    // Every written encoding has a ceiling: the library default unless one is set.
+    const enc = (e) => ({ maxBitrate: 2_500_000, scaleResolutionDownBy: 1, active: true, ...e })
+
+    it('writes the wanted encoding to video senders only, and only when one is wanted', async () => {
+      const t = setup()
+      const cam = stream('cam')
+      const mic = stream('mic')
+      const v = track('video')
+      const a = track('audio')
+      t.publish(cam, [v])
+      t.publish(mic, [a])
+      t.state.encodings.set(cam, enc({ maxBitrate: 2_500_000 }))
+      t.state.encodings.set(mic, enc({ maxBitrate: 64_000 }))
+      assert.equal(await t.converge(), 'converged')
+      const video = t.port.all.find((s) => s.track === v)
+      const audio = t.port.all.find((s) => s.track === a)
+      assert.deepEqual(video.encoding, enc({ maxBitrate: 2_500_000 }))
+      assert.equal(audio.encoding, undefined, 'audio is never touched')
+      // No change: nothing is written again.
+      const writes = t.port.writes.length
+      assert.equal(await t.converge(), 'converged')
+      assert.equal(t.port.writes.length, writes)
+    })
+
+    it('leaves a video sender alone when its stream wants no encoding', async () => {
+      const t = setup()
+      const s1 = stream('s1')
+      t.publish(s1, [track('video')])
+      assert.equal(await t.converge(), 'converged')
+      assert.equal(t.port.writes.length, 0)
+    })
+
+    it('rewrites on change without renegotiation; a burst of changes yields and never fails', async () => {
+      const t = setup()
+      const cam = stream('cam')
+      t.publish(cam, [track('video')])
+      t.state.encodings.set(cam, enc({ maxBitrate: 800_000 }))
+      assert.equal(await t.converge(), 'converged')
+      t.ls.offerSent()
+      t.port.negotiate()
+      assert.equal(t.ls.needsRenegotiation, false)
+      // Change the wanted encoding during every write: many passes with no sender work.
+      let n = 0
+      const original = t.port.setEncoding
+      t.port.setEncoding = async (sender, e) => {
+        const r = await original(sender, e)
+        if (++n < 20) t.state.encodings.set(cam, enc({ scaleResolutionDownBy: 1 + n / 10 }))
+        return r
+      }
+      t.state.encodings.set(cam, enc({ active: false }))
+      assert.equal(await t.converge(), 'converged')
+      assert.equal(n, 3, 'a sync yields after a bounded number of encoding-only passes')
+      assert.equal(t.ls.hasEncodingWork, true, 'and says it has more to do')
+      let syncs = 1
+      while (t.ls.hasEncodingWork) {
+        assert.equal(await t.converge(), 'converged')
+        syncs++
+      }
+      assert.equal(n, 20)
+      assert.ok(syncs >= 7)
+      assert.equal(t.ls.needsRenegotiation, false, 'encodings never renegotiate')
+      assert.deepEqual(t.port.all[0].encoding, enc({ scaleResolutionDownBy: 2.9 }))
+    })
+
+    it('a reused sender left at active:false is reset for a stream that wants nothing', async () => {
+      const t = setup()
+      const cam = stream('cam')
+      const other = stream('other')
+      t.publish(cam, [track('video')])
+      t.state.encodings.set(
+        cam,
+        enc({ active: false, scaleResolutionDownBy: 4, maxBitrate: 300_000 })
+      )
+      assert.equal(await t.converge(), 'converged')
+      const sender = t.port.all[0]
+      t.unpublish(cam)
+      t.state.encodings.delete(cam)
+      assert.equal(await t.converge(), 'converged')
+      t.ls.offerSent()
+      t.port.negotiate()
+      t.ls.answerApplied()
+      t.publish(other, [track('video')])
+      assert.equal(await t.converge(), 'converged')
+      assert.equal(t.port.reused, 1, 'the m-section is reused')
+      assert.equal(sender.stream, other)
+      // The default ceiling is written explicitly: WebKit would keep a deleted 300k cap.
+      assert.deepEqual(sender.encoding, enc({}))
+    })
+
+    it("a reused sender gets the new stream's own encoding", async () => {
+      const t = setup()
+      const cam = stream('cam')
+      const screen = stream('screen')
+      t.publish(cam, [track('video')])
+      t.state.encodings.set(cam, enc({ active: false }))
+      assert.equal(await t.converge(), 'converged')
+      t.unpublish(cam)
+      assert.equal(await t.converge(), 'converged')
+      t.ls.offerSent()
+      t.port.negotiate()
+      t.ls.answerApplied()
+      t.publish(screen, [track('video')])
+      t.state.encodings.set(screen, enc({ maxBitrate: 1_000_000 }))
+      assert.equal(await t.converge(), 'converged')
+      assert.equal(t.port.reused, 1)
+      assert.deepEqual(t.port.all[0].encoding, enc({ maxBitrate: 1_000_000 }))
+    })
+
+    it('rewrites after a same-kind swap (replaceStreamTrack)', async () => {
+      const t = setup()
+      const cam = stream('cam')
+      const v1 = track('video')
+      t.publish(cam, [v1])
+      t.state.encodings.set(cam, enc({ maxBitrate: 800_000 }))
+      assert.equal(await t.converge(), 'converged')
+      const writes = t.port.writes.length
+      t.publish(cam, [track('video')])
+      assert.equal(await t.converge(), 'converged')
+      assert.equal(t.port.writes.length, writes + 1)
+      assert.deepEqual(t.port.all[0].encoding, enc({ maxBitrate: 800_000 }))
+    })
+
+    it('a failed write keeps the link, is reported once, and is retried after a negotiation', async () => {
+      let failing = true
+      const t = setup({ setEncoding: () => (failing ? 'throw' : undefined) })
+      const cam = stream('cam')
+      const cam2 = stream('cam2')
+      t.publish(cam, [track('video')])
+      t.publish(cam2, [track('video')])
+      t.state.encodings.set(cam, enc({ maxBitrate: 800_000 }))
+      t.state.encodings.set(cam2, enc({ maxBitrate: 900_000 }))
+      assert.equal(await t.converge(), 'converged', 'quality failures never fail convergence')
+      assert.equal(t.state.encodingErrors.length, 1, 'reported once per link')
+      assert.match(t.state.encodingErrors[0], /OperationError/)
+      // Not retried in a loop with the same value.
+      assert.equal(await t.converge(), 'converged')
+      assert.equal(t.port.writes.length, 0)
+      failing = false
+      t.ls.offerSent()
+      t.port.negotiate()
+      assert.equal(t.ls.answerApplied().resync, true, 'a negotiation releases failed writes')
+      assert.equal(await t.converge(), 'converged')
+      assert.deepEqual(
+        t.port.all.map((s) => s.encoding.maxBitrate),
+        [800_000, 900_000]
+      )
+      assert.equal(t.state.encodingErrors.length, 1)
+    })
+
+    it('a failed write that would turn sending back on is retried, then fails the link', async () => {
+      let failures = 0
+      const t = setup({
+        setEncoding: (s, e) => (e.active && failures++ < 100 ? 'throw' : undefined)
+      })
+      const cam = stream('cam')
+      t.publish(cam, [track('video')])
+      t.state.encodings.set(cam, enc({ active: false }))
+      assert.equal(await t.converge(), 'converged')
+      t.state.encodings.set(cam, enc({ active: true }))
+      await assert.rejects(t.converge(), /turn a video sender back on/)
+      assert.equal(failures, 4, 'one try and three retries')
+    })
+
+    it('a write that turns sending back on succeeds on a retry', async () => {
+      let failures = 0
+      const t = setup({
+        setEncoding: (s, e) => (e.active && s.encoding && failures++ < 2 ? 'throw' : undefined)
+      })
+      const cam = stream('cam')
+      t.publish(cam, [track('video')])
+      t.state.encodings.set(cam, enc({ active: false }))
+      assert.equal(await t.converge(), 'converged')
+      t.state.encodings.set(cam, enc({ active: true }))
+      assert.equal(await t.converge(), 'converged')
+      assert.equal(t.port.all[0].encoding.active, true)
+      assert.equal(t.state.encodingErrors.length, 0)
+    })
+
+    it('a failure on a sender that died during the write is not an error', async () => {
+      let die = false
+      const t = setup({
+        setEncoding: (s) => {
+          if (!die) return undefined
+          s.dead = true
+          return 'throw'
+        }
+      })
+      const cam = stream('cam')
+      t.publish(cam, [track('video')])
+      assert.equal(await t.converge(), 'converged')
+      die = true
+      t.state.encodings.set(cam, enc({ active: false }))
+      assert.equal(await t.converge(), 'converged')
+      assert.equal(t.state.encodingErrors.length, 0)
+      // An enabling write on a dying sender does not fail the link either.
+      die = false
+      t.port.all[0].dead = false
+      t.state.encodings.set(cam, enc({ active: false, maxBitrate: 400_000 }))
+      assert.equal(await t.converge(), 'converged')
+      die = true
+      t.state.encodings.set(cam, enc({ active: true }))
+      assert.equal(await t.converge(), 'converged')
+      assert.equal(t.state.encodingErrors.length, 0)
+    })
+
+    it('a sender without encodings is written after the next description', async () => {
+      let deferred = true
+      const t = setup({ setEncoding: () => (deferred ? 'deferred' : undefined) })
+      const cam = stream('cam')
+      t.publish(cam, [track('video')])
+      t.state.encodings.set(cam, enc({ maxBitrate: 500_000 }))
+      assert.equal(await t.converge(), 'converged', 'a deferred write does not spin')
+      assert.equal(t.ls.hasEncodingWork, false)
+      deferred = false
+      t.ls.descriptionSent()
+      assert.equal(t.ls.hasEncodingWork, true)
+      assert.equal(await t.converge(), 'converged')
+      assert.equal(t.port.all[0].encoding.maxBitrate, 500_000)
+      assert.equal(t.state.encodingErrors.length, 0)
+    })
+
+    it('attachInitial writes before the offer, serialized with later writes', async () => {
+      const t = setup()
+      const cam = stream('cam')
+      t.publish(cam, [track('video')])
+      t.state.encodings.set(cam, enc({ maxBitrate: 300_000 }))
+      assert.equal(t.ls.attachInitial(Infinity), true)
+      // A later change converges right away: the port rejects overlapping calls, so this only
+      // passes if the initial write and this one are serialized.
+      t.state.encodings.set(cam, enc({ maxBitrate: 600_000 }))
+      assert.equal(await t.converge(), 'converged')
+      assert.deepEqual(
+        t.port.writes.map(([, e]) => e.maxBitrate),
+        [300_000, 600_000]
+      )
+    })
   })
 })

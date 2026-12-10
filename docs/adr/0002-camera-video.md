@@ -80,8 +80,8 @@ What follows for §1:
 - **Parameters stick to the sender through every operation measured.** That covers `replaceTrack()`, renegotiation, rollback, reuse, and `addTrack()` taking over an idle transceiver. A reused or taken-over sender sends **nothing** if the last writer left `active: false`. Writing the complete encoding on attach, reuse and takeover is therefore required for correctness.
 - **WebKit has no encodings on an answerer's sender until the answer is applied.** Applying must wait for a non-empty `encodings` and retry after negotiation.
 - **Chrome rejects overlapping calls.** Applies are serialized per sender.
-- **Encodings can be set right after `addTrack()` on the offerer, before any offer**, and they survive negotiation. Whether a 0-RTT link really sends capped from its first frame is checked in Stage 1's e2e.
-- **Not measured, left to Stage 1 e2e:** ICE restart (expected to keep parameters), a stopped transceiver (expected to reject; classified as dead, not reported), and `setParameters()` racing `replaceTrack()` on one sender (avoided by the per-sender serialization).
+- **Encodings can be set right after `addTrack()` on the offerer, before any offer**, and they survive negotiation. Stage 1's e2e (`tests/lib/video-encoding.spec.mjs`) checks that an open-room link whose video was paused before the link existed sends not one video byte until it is allowed.
+- **Not measured:** ICE restart (expected to keep parameters, like renegotiation), a stopped transceiver (expected to reject; it is classified as dead and not reported, which unit tests cover), and `setParameters()` racing `replaceTrack()` on one sender (avoided by design: per-sender serialization, and a replaced sender is rewritten). The library performs no ICE restart today (a failed link is rebuilt), so none of these is on a path it takes.
 
 ### 1. Room: per-link video encodings (internal)
 
@@ -101,11 +101,13 @@ What follows for §1:
   These become public only if a second user needs them, for example an app publishing its own video.
 
 - **Effective encoding** is the most restrictive of the default and the override:
-  - the lowest `maxBitrate`;
+  - the lowest `maxBitrate` that either sets, else the library default ceiling;
   - the highest `scaleResolutionDownBy`;
   - `active` only when both are active.
 
   Overrides exist only for joined peers. They are cleared when the peer leaves and when the stream is removed, and are bounded by the roster.
+  - Each call **replaces** that default or that override as a whole (a new default without `maxBitrate` drops the previous one); `null` clears it.
+  - "Leaves" means every `onPeerLeave`, including a link that dropped and is rebuilt (ICE failure, a media failure). The caller re-applies its overrides in `onPeerJoin`. Until then, and in an open room on a 0-RTT link, the link runs with the default. A per-link `active: false` is therefore a bandwidth control, **not a privacy control**: every joined peer may receive the stream at the default encoding.
 
 - **Validation:**
   - `maxBitrate` is a finite integer in `[30_000, 20_000_000]`;
@@ -114,12 +116,12 @@ What follows for §1:
 
   Audio senders are never touched.
 
-- **Applying.** One internal helper, `applyEncoding(sender, encoding)`, is the only place that calls `setParameters()`. It **owns a promise chain per sender** (`WeakMap<RTCRtpSender, Promise>`), so every caller is serialized whatever path it comes from: the media queue, the 0-RTT attach in PeerLink's constructor path, or a view change. Being on the media queue alone is not enough.
+- **Applying.** One internal helper, `applyEncoding(sender, encoding)`, is the only place that calls `setParameters()`. It **owns a promise chain per sender** (per-link state, bounded by the m-section limit and dropped with the link), so every caller is serialized whatever path it comes from: the media queue, the 0-RTT attach in PeerLink's constructor path, or a view change. Being on the media queue alone is not enough.
   - `getParameters()` → write the **complete** encoding into the returned `encodings[0]` **in place** → `setParameters()`.
     - Mutating in place is required because WebKit rejects new objects.
     - `getParameters()` and `setParameters()` run in one task; the spec allows the `transactionId` to expire.
     - Every field is always written, never deleted:
-      - `maxBitrate` gets the preset's ceiling, or the view-scaled value;
+      - `maxBitrate` gets the preset's ceiling, or the view-scaled value. Where nothing sets one, the library default ceiling `defaultVideoMaxBitrate` (2.5 Mbps, the 720p preset's) applies. That includes the neutral encoding a reused sender gets when its new stream asks for nothing;
       - `scaleResolutionDownBy` defaults to 1;
       - `active` defaults to `true`.
 
@@ -127,13 +129,14 @@ What follows for §1:
 
   - If `encodings` is empty (WebKit's answerer before the answer, §0), nothing is written yet. The sender stays pending and is applied after the next negotiation completes.
   - Encodings are applied when a sender is attached, reused or taken over by `addTrack()`, and when the desired encoding changes. §0 shows that otherwise a reused sender keeps the last writer's `active: false` and sends nothing. Example: a screen share reusing an m-section that the camera left hidden.
-  - **Desired values are compared with a per-sender record of what was last applied successfully** (`WeakMap<RTCRtpSender, AppliedEncoding>`), not with a `getParameters()` read-back. A read-back cannot tell an applied value from a stale one that WebKit kept after a delete, nor from a value an in-flight call is about to replace. The record is dropped on detach.
+  - **Desired values are compared with a per-sender record of what was last applied successfully** (per link, like the chains), not with a `getParameters()` read-back. A read-back cannot tell an applied value from a stale one that WebKit kept after a delete, nor from a value an in-flight call is about to replace. The record is dropped on detach.
+  - Encoding-only passes do not count toward the sender pass limit. One media sync runs at most a few of them (`maxEncodingPassesPerSync`) and then yields: the remaining work is queued behind whatever waits on the RTC queue (offers, answers, renegotiation), so a stream of encoding changes can neither fail convergence nor starve signaling.
   - Encodings stay **out of `DesiredStream`**. `LocalSenders` compares the desired streams by identity; a per-peer object rebuilt each pass would break that comparison and its pass bound. Encodings are compared by value in a separate step. "Encoding differs from applied" counts as pending work, so a change made during an `await` is picked up by the next pass.
 
 - **Failures are not fatal, and never silently sticky.** Encoding is about quality, not confidentiality, so failing closed buys nothing: a rejection does **not** drop the link, and data channels and audio keep working.
   - The sender is marked **failed**, not applied, so the record never claims a value the sender does not run.
   - It is retried on the next natural event: an answer applied, `replaceTrack()`, reuse, or a change of the desired encoding.
-  - If the failed write was turning sending back on (`active: false` → `true`), it is retried with a bounded backoff (3 tries). If still stuck, the link's media fails as `'media-error'` (link dropped and retried), because a camera that peers can never see again is a correctness failure, not a quality one.
+  - If the failed write was turning sending back on (`active: false` → `true`), it is retried with a bounded backoff (one try and three retries after 250, 500 and 1000 ms; it stops if the link closes). If still stuck, the link's media fails as `'media-error'` with that reason (link dropped and retried), because a camera that peers can never see again is a correctness failure, not a quality one.
   - The link reports `onError('encoding-failed')` once per link (a new code), unless the transceiver is dead (a peer leaving), which is not an error.
   - `'media-error'` otherwise stays reserved for sender add, remove and replace.
 

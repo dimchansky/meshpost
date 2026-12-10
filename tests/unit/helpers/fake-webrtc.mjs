@@ -27,7 +27,11 @@
 // opts:
 // - faults?.{addTrack,removeTrack,replaceTrack,createOffer,setLocalDescription,
 //   setRemoteDescription}(pc): 'throw' makes the operation throw / reject; removeTrack 'silent'
-//   leaves the track on the sender.
+//   leaves the track on the sender. faults?.setParameters(sender, encoding): 'throw' rejects.
+// Sender parameters follow what browsers do (docs/adr/0002 §0): one encoding, kept by the sender
+// through replaceTrack, renegotiation, removeTrack and reuse; a deleted field is cleared (Chrome,
+// Firefox); a second setParameters() while one is pending rejects (Chrome). sender._encoding is
+// the encoding in force; pc.setParametersCalls counts calls.
 // - onWireMessage(label, payload, peerChannel, channel): return false to drop, a value to replace.
 // - delayMs(label, payload, channel): per-message delivery delay (ordered channels stay ordered).
 // - openOrder: negotiated channel ids in the order their `open` fires (default: ascending ids).
@@ -499,10 +503,41 @@ export function createFakeWebRtcHub(opts = {}) {
     setStreams(...streams) {
       this._streams = streams
     }
+    _encoding = { active: true }
+    _setting = false
     getParameters() {
-      return { encodings: [{}], codecs: [], headerExtensions: [], rtcp: {} }
+      return {
+        encodings: [{ ...this._encoding }],
+        codecs: [],
+        headerExtensions: [],
+        rtcp: {}
+      }
     }
-    async setParameters() {}
+    async setParameters(parameters) {
+      const pc = this._pc
+      pc.setParametersCalls = (pc.setParametersCalls ?? 0) + 1
+      if (this._setting) throw domError('InvalidStateError', 'setParameters() already pending')
+      if (pc.signalingState === 'closed' || this._transceiver.stopped) {
+        throw domError('InvalidStateError', 'RTCPeerConnection is closed')
+      }
+      const encoding = parameters?.encodings?.[0]
+      if (!encoding || parameters.encodings.length !== 1) {
+        throw domError('InvalidModificationError', 'encodings changed')
+      }
+      if (encoding.scaleResolutionDownBy !== undefined && encoding.scaleResolutionDownBy < 1) {
+        throw new RangeError('scaleResolutionDownBy must be >= 1.0')
+      }
+      this._setting = true
+      try {
+        await null
+        if (opts.faults?.setParameters?.(this, encoding) === 'throw') {
+          throw domError('OperationError', 'injected setParameters failure')
+        }
+        this._encoding = { ...encoding }
+      } finally {
+        this._setting = false
+      }
+    }
     async getStats() {
       return new Map()
     }

@@ -61,6 +61,14 @@ export function validatePositiveTimeout(value: number, errorMessage: string): vo
 }
 
 /** @internal Max outbound signaling messages waiting for encryption (per relay or tab channel). */
+/**
+ * Video `maxBitrate` (bps) a sender gets when nothing sets one (docs/adr/0002 §1). An encoding with
+ * no ceiling never exists: WebKit keeps a deleted `maxBitrate`, and a huge explicit one makes
+ * Chrome and WebKit use it. This is the default camera preset's (720p) ceiling.
+ */
+export const defaultVideoMaxBitrate = 2_500_000
+/** Encoding-only passes in one media sync before yielding the RTC queue to other work. */
+export const maxEncodingPassesPerSync = 3
 export const maxEncryptQueueDepth = 128
 /** @internal Max inbound signaling messages waiting for decryption. */
 export const maxDecryptQueueDepth = 64
