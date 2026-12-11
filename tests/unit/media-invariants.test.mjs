@@ -429,24 +429,29 @@ describe('Media publication invariants (randomized)', () => {
         publisherPcs.add(this)
       }
     }
-    const publisher = joinRoom('pending-media', {
-      signaling: bus.signaling(),
-      RTCPeerConnection: PublisherPc
-    })
+    const subscribers = [0, 1].map(() =>
+      joinRoom('pending-media', {
+        signaling: bus.signaling(),
+        RTCPeerConnection: hub.FakeRTCPeerConnection
+      })
+    )
+    // The publisher only attaches 0-RTT media as the offerer (lower peer ID), so it needs a
+    // subscriber with a higher ID. Peer IDs are random: rejoin with a fresh one until it has one
+    // (1 in 3 misses each time). Adding subscribers until one is higher instead could take
+    // hundreds of rooms when the publisher's ID happens to be near the top.
+    let publisher
+    for (;;) {
+      publisherPcs.clear()
+      publisher = joinRoom('pending-media', {
+        signaling: bus.signaling(),
+        RTCPeerConnection: PublisherPc
+      })
+      if (subscribers.some((r) => r.id > publisher.id)) break
+      publisher.leave()
+    }
     const stream = makeStream(['audio'])
     const [oldTrack] = stream.tracks
     publisher.addStream(stream)
-    // The publisher only attaches 0-RTT media as the offerer (lower peer ID): keep adding peers
-    // until at least one has a higher ID.
-    const subscribers = []
-    while (subscribers.length < 2 || subscribers.every((r) => r.id < publisher.id)) {
-      subscribers.push(
-        joinRoom('pending-media', {
-          signaling: bus.signaling(),
-          RTCPeerConnection: hub.FakeRTCPeerConnection
-        })
-      )
-    }
     try {
       // Links exist but cannot become ready while answers are held.
       // The publisher is the 0-RTT offerer for at least one peer, which already carries oldTrack.

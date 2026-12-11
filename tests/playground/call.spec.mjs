@@ -370,6 +370,8 @@ test('playground call: audio elements follow controls, autoplay unlock, typing, 
     const play = HTMLMediaElement.prototype.play
     HTMLMediaElement.prototype.play = function () {
       if (!window.__allowPlay) {
+        // A refused element stays paused, even one the engine started by itself.
+        this.pause()
         return Promise.reject(new DOMException('blocked', 'NotAllowedError'))
       }
       return play.call(this)

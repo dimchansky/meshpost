@@ -391,6 +391,8 @@ export function createRemoteAudio(config: RemoteAudioConfig): RemoteAudio {
             ? String((err as { name: unknown }).name)
             : ''
         if (name !== 'NotAllowedError') return
+        // Refused, yet the engine already started it by itself: it plays, so it is not blocked.
+        if (!entry.audio.paused) return
         entry.blocked = true
         markAutoplayBlocked()
       })
@@ -411,7 +413,10 @@ export function createRemoteAudio(config: RemoteAudioConfig): RemoteAudio {
     let attemptedPlay = false
     for (const [peerId, streams] of remotePeers) {
       for (const [streamId, entry] of streams) {
-        if (entry.audio.paused) {
+        // Blocked counts even when not paused: an engine may start the element by itself around
+        // a refused play() (WebKitGTK does), and a play() from this gesture settles it either
+        // way (resolves: unblocked; refused again: still blocked, as before).
+        if (entry.audio.paused || entry.blocked) {
           attemptedPlay = true
           tryPlayEntry(peerId, streamId, entry)
         }

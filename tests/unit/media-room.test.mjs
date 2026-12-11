@@ -721,39 +721,45 @@ describe('Room media: stream tags', () => {
     const hub = createFakeWebRtcHub()
     const bus = createMemoryBus()
     const pubPcs = []
-    const publisher = joinRoom('tags-0rtt', {
-      signaling: bus.signaling(),
-      RTCPeerConnection: trackingPc(hub, pubPcs)
+    let publisher
+    const subs = [0, 1].map(() => {
+      const sub = { joinView: null, events: [], pcs: [] }
+      sub.room = joinRoom('tags-0rtt', {
+        signaling: bus.signaling(),
+        RTCPeerConnection: trackingPc(hub, sub.pcs)
+      })
+      sub.room.onPeerJoin((id) => {
+        sub.events.push({ type: 'join', peer: id })
+        if (id !== publisher?.id) return
+        sub.joinView = getRoomRemoteStreams(sub.room)
+          .filter(([peer]) => peer === id)
+          .map(([peer, s, meta]) => [peer, s.id, meta.tag])
+      })
+      sub.room.onPeerStream((peer, s, meta) =>
+        sub.events.push({ type: 'start', peer, id: s.id, tag: meta.tag })
+      )
+      return sub
     })
+    // The publisher attaches 0-RTT media only as the offerer (lower id), so it needs a subscriber
+    // with a higher id. Ids are random: rejoin with a fresh one until it has one (1 in 3 misses
+    // each time). Adding subscribers until one is higher could take hundreds of rooms.
+    for (;;) {
+      pubPcs.length = 0
+      publisher = joinRoom('tags-0rtt', {
+        signaling: bus.signaling(),
+        RTCPeerConnection: trackingPc(hub, pubPcs)
+      })
+      if (subs.some((s) => s.room.id > publisher.id)) break
+      publisher.leave()
+    }
+    const fromPublisher = (sub) => sub.events.filter((e) => e.peer === publisher.id)
     const cam = makeStream([makeTrack('audio'), makeTrack('video')])
     const screen = makeStream([makeTrack('video')])
     publisher.addStream(cam, { tag: 'cam' })
     publisher.addStream(screen, { tag: 'screen' })
-    const subs = []
     try {
-      // The publisher attaches 0-RTT media only as the offerer (lower id): add subscribers until
-      // at least one has a higher id.
-      while (subs.length < 2 || subs.every((s) => s.room.id < publisher.id)) {
-        const sub = { joinView: null, events: [], pcs: [] }
-        sub.room = joinRoom('tags-0rtt', {
-          signaling: bus.signaling(),
-          RTCPeerConnection: trackingPc(hub, sub.pcs)
-        })
-        sub.room.onPeerJoin((id) => {
-          sub.events.push({ type: 'join', id })
-          sub.joinView = getRoomRemoteStreams(sub.room).map(([peer, s, meta]) => [
-            peer,
-            s.id,
-            meta.tag
-          ])
-        })
-        sub.room.onPeerStream((peer, s, meta) =>
-          sub.events.push({ type: 'start', peer, id: s.id, tag: meta.tag })
-        )
-        subs.push(sub)
-      }
       await waitFor(
-        () => subs.every((s) => s.events.filter((e) => e.type === 'start').length === 2),
+        () => subs.every((s) => fromPublisher(s).filter((e) => e.type === 'start').length === 2),
         15_000
       )
       const expected = [
@@ -762,8 +768,8 @@ describe('Room media: stream tags', () => {
       ].sort()
       let zeroRtt = 0
       for (const sub of subs) {
-        assert.equal(sub.events[0].type, 'join', 'onPeerJoin precedes onPeerStream')
-        const starts = sub.events
+        assert.equal(fromPublisher(sub)[0].type, 'join', 'onPeerJoin precedes onPeerStream')
+        const starts = fromPublisher(sub)
           .filter((e) => e.type === 'start')
           .map((e) => [e.id, e.tag])
           .sort()

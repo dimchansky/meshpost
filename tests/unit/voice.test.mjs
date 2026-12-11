@@ -418,6 +418,8 @@ describe('RemoteAudio: tag filtering, autoplay unlock, per-peer mixer, and speak
             if (opts.blockUntilUnlock && !opts.unlocked) {
               const err = new Error('Blocked')
               err.name = 'NotAllowedError'
+              // An engine that refuses play() but starts the element by itself anyway.
+              if (opts.startAnyway) paused = false
               return Promise.reject(err)
             }
             paused = false
@@ -425,6 +427,10 @@ describe('RemoteAudio: tag filtering, autoplay unlock, per-peer mixer, and speak
           },
           pause() {
             paused = true
+          },
+          // An engine starting playback by itself, before any play/playing event is delivered.
+          startSilently() {
+            paused = false
           },
           remove() {
             this.removed = true
@@ -578,6 +584,66 @@ describe('RemoteAudio: tag filtering, autoplay unlock, per-peer mixer, and speak
     // close() detaches everything still waiting.
     remote.close()
     assert.equal(s1b.listeners.size + more.reduce((n, st) => n + st.listeners.size, 0), 0)
+  })
+
+  it('a refused play() on an element that started anyway does not mark it blocked', async () => {
+    const fake = makeFakeRemoteAdapter({
+      blockUntilUnlock: true,
+      unlocked: false,
+      startAnyway: true
+    })
+    const remote = createRemoteAudio({
+      initialVolume: 1,
+      initialDeafened: false,
+      autoUnlock: true,
+      speakingDetection: false,
+      speakingThreshold: 0.03,
+      speakingIntervalMs: 50,
+      streamTag: 'voice',
+      strictStreamTag: false,
+      adapter: fake.adapter,
+      onChange() {}
+    })
+    remote.addRemoteStream(
+      '22222222-0000-4000-8000-000000000002',
+      makeFakeStream('voice-s', makeFakeTrack('t1')),
+      { tag: 'voice' }
+    )
+    await new Promise((r) => setTimeout(r, 15))
+    assert.equal(fake.elements[0].paused, false)
+    assert.equal(remote.autoplayBlocked, false)
+    remote.close()
+  })
+
+  it('a gesture retries a blocked stream even when its element no longer reports paused', async () => {
+    const state = { blockUntilUnlock: true, unlocked: false }
+    const fake = makeFakeRemoteAdapter(state)
+    const remote = createRemoteAudio({
+      initialVolume: 1,
+      initialDeafened: false,
+      autoUnlock: true,
+      speakingDetection: false,
+      speakingThreshold: 0.03,
+      speakingIntervalMs: 50,
+      streamTag: 'voice',
+      strictStreamTag: false,
+      adapter: fake.adapter,
+      onChange() {}
+    })
+    const peerId = '22222222-0000-4000-8000-000000000002'
+    remote.addRemoteStream(peerId, makeFakeStream('voice-s', makeFakeTrack('t1')), {
+      tag: 'voice'
+    })
+    await new Promise((r) => setTimeout(r, 15))
+    assert.equal(remote.autoplayBlocked, true)
+
+    // The engine starts the element on its own (no event yet); then the user taps.
+    fake.elements[0].startSilently()
+    state.unlocked = true
+    fake.fireGesture()
+    await new Promise((r) => setTimeout(r, 15))
+    assert.equal(remote.autoplayBlocked, false)
+    remote.close()
   })
 
   it('filters stream tags, recovers autoplayBlocked on gesture, and enforces 128-peer mixer LRU', async () => {

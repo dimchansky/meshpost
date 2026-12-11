@@ -1300,7 +1300,13 @@ describe('getStats via Room', () => {
       await waitFor(() => connected([A, B]))
       assert.equal(await A.getStats('unknown-id'), null)
       assert.equal(await A.getStats(A.id), null)
-      assert.deepEqual(await A.getStats(B.id), {
+      // Frames sent as the link came up (hello, state) may still be queued: let them drain.
+      let idle = await A.getStats(B.id)
+      for (const deadline = Date.now() + 3000; idle?.bufferedReliable && Date.now() < deadline; ) {
+        await sleep(10)
+        idle = await A.getStats(B.id)
+      }
+      assert.deepEqual(idle, {
         rttMs: null,
         route: 'unknown',
         bytesSent: 0,
