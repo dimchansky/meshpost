@@ -359,8 +359,7 @@ test('playground call: phone layout keeps chrome from overlapping', async ({ bro
 })
 
 test('playground call: audio elements follow controls, autoplay unlock, typing, verified ID', async ({
-  browser,
-  browserName
+  browser
 }) => {
   const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } })
   await ctx.addInitScript(fakeMics)
@@ -374,6 +373,19 @@ test('playground call: audio elements follow controls, autoplay unlock, typing, 
         return Promise.reject(new DOMException('blocked', 'NotAllowedError'))
       }
       return play.call(this)
+    }
+    // WebKitGTK starts a MediaStream <audio> by itself, bypassing play(): hold it paused and
+    // hide its play/playing events, undoing a start that a blocking browser would refuse.
+    for (const type of ['play', 'playing']) {
+      window.addEventListener(
+        type,
+        (e) => {
+          if (window.__allowPlay) return
+          e.stopImmediatePropagation()
+          e.target.pause()
+        },
+        { capture: true }
+      )
     }
   })
   const a = await ctx.newPage()
@@ -402,27 +414,19 @@ test('playground call: audio elements follow controls, autoplay unlock, typing, 
     await a.getByTestId('mic').click()
     await expect(a.getByTestId('mic')).toHaveAttribute('data-state', 'live')
 
+    // B's browser blocks autoplay: a "Tap to enable sound" button appears and unlocks it.
     const unlock = b.getByTestId('audio-unlock')
-    if (browserName === 'webkit' && process.platform === 'linux') {
-      // WebKitGTK starts a MediaStream <audio> by itself (a 'playing' event) even though play()
-      // was refused, so blocked autoplay cannot be staged here. Sound plays: no unlock button.
-      await expect(b.getByTestId('tile')).toHaveAttribute('data-audio', 'live')
-      await expect.poll(() => b.evaluate(() => document.querySelector('audio')?.paused)).toBe(false)
-      await expect(unlock).toHaveCount(0)
-    } else {
-      // B's browser blocks autoplay: a "Tap to enable sound" button appears and unlocks it.
-      await expect(unlock).toBeVisible({ timeout: 30_000 })
-      // Playback is allowed only from the tap itself.
-      await b.evaluate(() =>
-        document.addEventListener('pointerdown', () => (window.__allowPlay = true), {
-          capture: true,
-          once: true
-        })
-      )
-      await unlock.click()
-      await expect(unlock).toHaveCount(0)
-      await expect(b.getByTestId('tile')).toHaveAttribute('data-audio', 'live')
-    }
+    await expect(unlock).toBeVisible({ timeout: 30_000 })
+    // Playback is allowed only from the tap itself.
+    await b.evaluate(() =>
+      document.addEventListener('pointerdown', () => (window.__allowPlay = true), {
+        capture: true,
+        once: true
+      })
+    )
+    await unlock.click()
+    await expect(unlock).toHaveCount(0)
+    await expect(b.getByTestId('tile')).toHaveAttribute('data-audio', 'live')
 
     // The <audio> element follows the per-peer volume, mute and sound-off controls.
     const audio = () =>
@@ -567,6 +571,20 @@ function iosAudioGate() {
     }
     window.__mediaUnlocked = true
     return origPlay.apply(this, args)
+  }
+
+  // WebKitGTK starts a MediaStream <audio> by itself, bypassing play(): hold it paused and
+  // hide its play/playing events until media is unlocked, undoing a start iOS would refuse.
+  for (const type of ['play', 'playing']) {
+    window.addEventListener(
+      type,
+      (e) => {
+        if (window.__mediaUnlocked) return
+        e.stopImmediatePropagation()
+        e.target.pause()
+      },
+      { capture: true }
+    )
   }
 }
 
