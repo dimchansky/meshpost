@@ -435,7 +435,8 @@
   }
 }
 
-/* Camera video on tiles: fills the 16:9 tile under the name bar (cover crops, like a call). */
+/* Camera video on tiles: a landscape frame fills the 16:9 tile under the name bar (cover crops a
+   little, like a call); .fit shows the whole frame: a portrait one, and always in focus. */
 .tile-video {
   position: absolute;
   inset: 0;

@@ -249,10 +249,12 @@ export function renderedFrameSize(
 
 /**
  * Keep `view` set to how large `video` renders its frame: follows the element's size, its
- * `object-fit` (`cover` or `contain`-like), the frame's aspect, and the device pixel ratio. A
- * hidden element (`display: none`, zero size) counts as not displayed. CSS transforms (a zoomed
- * tile) are not seen: call `view.set()` yourself for those. Returns a function that stops observing (the view stays
- * as last set; call `view.release()` when the tile goes).
+ * `object-fit` (`cover` or `contain`-like, re-read when the element's `class` or `style`
+ * changes), the frame's aspect, and the device pixel ratio. A hidden element (`display: none`,
+ * zero size) counts as not displayed. Not seen: CSS transforms (a zoomed tile) and an
+ * `object-fit` changed by a rule on an ancestor; call `view.set()` yourself for those. Returns
+ * a function that stops observing (the view stays as last set; call `view.release()` when the
+ * tile goes).
  */
 export function observeVideoView(view: PeerView, video: HTMLVideoElement): () => void {
   if (!view || typeof view.set !== 'function') throw new TypeError('Expected a PeerView')
@@ -282,6 +284,10 @@ export function observeVideoView(view: PeerView, video: HTMLVideoElement): () =>
     : null
   observer?.observe(video)
   video.addEventListener('resize', update)
+  // A class or style change can switch object-fit (cover to contain) without resizing anything.
+  const Mutations = (globalThis as { MutationObserver?: typeof MutationObserver }).MutationObserver
+  const mutations = Mutations ? new Mutations(update) : null
+  mutations?.observe(video, { attributes: true, attributeFilter: ['class', 'style'] })
   // A device pixel ratio change (zoom, another monitor) resizes nothing in CSS pixels.
   let ratioQuery: MediaQueryList | null = null
   const watchRatio = () => {
@@ -299,6 +305,7 @@ export function observeVideoView(view: PeerView, video: HTMLVideoElement): () =>
   if (video.isConnected !== false) update()
   return () => {
     observer?.disconnect()
+    mutations?.disconnect()
     video.removeEventListener('resize', update)
     ratioQuery?.removeEventListener('change', onRatio)
   }

@@ -5,7 +5,7 @@
 // reports its displayed size to that peer's camera (camera.viewPeer() + observeVideoView()), so
 // the peer sends this link no more than shown. A hidden column stays mounted: its tiles then
 // report "not displayed", and peers shown nowhere else pause the video they send here.
-import { useEffect, useRef } from 'preact/hooks'
+import { useEffect, useRef, useState } from 'preact/hooks'
 import { initials } from '../lib/callText'
 import { displayName, peopleOpen } from '../state/people'
 import { color as myColor, tool as myTool } from '../state/canvas'
@@ -49,7 +49,10 @@ export function Avatar({ peerId, name }: { peerId: string; name: string }) {
 /**
  * A camera stream in a tile (column or stage). With `peerId` it reports its displayed size to
  * that peer's camera. Playback resumes when the page or the panel becomes visible again (iOS
- * may leave a hidden <video> paused).
+ * may leave a hidden <video> paused). In a 16:9 tile a landscape frame fills it (cropping a
+ * little); a portrait or square one, such as a phone held upright, is shown whole, since filling
+ * the tile would keep only a strip of it. The focus view (`fit` in `className`) always shows the
+ * whole frame.
  */
 export function VideoView({
   stream,
@@ -65,11 +68,18 @@ export function VideoView({
   className?: string
 }) {
   const ref = useRef<HTMLVideoElement>(null)
+  const [portrait, setPortrait] = useState(false)
   useEffect(() => {
     const video = ref.current
     const camera = session.peek()?.camera
     if (!video) return
     const detach = attachVideo(video, stream)
+    // The frame size arrives with the first frame and changes when the sender rotates.
+    const onFrameSize = () =>
+      setPortrait(video.videoWidth > 0 && video.videoHeight >= video.videoWidth)
+    video.addEventListener('loadedmetadata', onFrameSize)
+    video.addEventListener('resize', onFrameSize)
+    onFrameSize()
     let stopObserving = () => {}
     let release = () => {}
     if (peerId && camera) {
@@ -83,6 +93,8 @@ export function VideoView({
     document.addEventListener('visibilitychange', resume)
     return () => {
       document.removeEventListener('visibilitychange', resume)
+      video.removeEventListener('loadedmetadata', onFrameSize)
+      video.removeEventListener('resize', onFrameSize)
       stopObserving()
       release()
       detach()
@@ -95,7 +107,12 @@ export function VideoView({
   return (
     <video
       ref={ref}
-      class={className + (mirror ? ' mirrored' : '')}
+      class={
+        className +
+        (portrait && !className.split(' ').includes('fit') ? ' fit' : '') +
+        (mirror ? ' mirrored' : '')
+      }
+      data-frame={portrait ? 'portrait' : 'landscape'}
       muted
       playsInline
       autoPlay

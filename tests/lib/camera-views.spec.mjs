@@ -124,7 +124,7 @@ test('a small tile lowers only that link; a hidden tile pauses it; a big one res
   }
 })
 
-test('observeVideoView follows the element, object-fit and the frame, and stops cleanly', async ({
+test('observeVideoView follows the element, object-fit (style or class) and the frame, and stops cleanly', async ({
   context
 }) => {
   const page = await cameraPeer(context, `observe-${Date.now()}`)
@@ -155,6 +155,16 @@ test('observeVideoView follows the element, object-fit and the frame, and stops 
     video.style.width = '400px'
     video.style.height = '400px'
   })
+  await expect.poll(last, { timeout: 10_000 }).toEqual({ w: 711, h: 400 })
+  // A class alone switching object-fit, with no resize, is seen both ways.
+  await page.evaluate(() => {
+    const rule = document.createElement('style')
+    rule.textContent = 'video.whole { object-fit: contain !important }'
+    document.head.append(rule)
+    video.classList.add('whole')
+  })
+  await expect.poll(last, { timeout: 10_000 }).toEqual({ w: 400, h: 225 })
+  await page.evaluate(() => video.classList.remove('whole'))
   await expect.poll(last, { timeout: 10_000 }).toEqual({ w: 711, h: 400 })
   await page.evaluate(() => (video.style.display = 'none'))
   await expect.poll(last, { timeout: 10_000 }).toBeNull()

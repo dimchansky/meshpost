@@ -16,8 +16,20 @@ async function join(page, room, name) {
   await expect(page.getByTestId('room')).toBeVisible()
 }
 
-/** Two fake cameras (front/back): animated canvas streams whose settings report the device. */
+/**
+ * Two fake cameras (front/back): animated canvas streams whose settings report the device.
+ * window.__rotateCameras(portrait) turns the live ones, as a phone held upright would.
+ */
 function fakeCameras() {
+  const live = new Set()
+  window.__rotateCameras = (portrait) => {
+    for (const canvas of live) {
+      const long = Math.max(canvas.width, canvas.height)
+      const short = Math.min(canvas.width, canvas.height)
+      canvas.width = portrait ? short : long
+      canvas.height = portrait ? long : short
+    }
+  }
   const cams = [
     { deviceId: 'cam-front', label: 'Front Camera', facing: 'user', hue: 200 },
     { deviceId: 'cam-back', label: 'Back Camera', facing: 'environment', hue: 30 }
@@ -54,14 +66,16 @@ function fakeCameras() {
         const w = Math.min(v.width?.ideal ?? 1280, 1280)
         const h = Math.min(v.height?.ideal ?? 720, 720)
         const canvas = Object.assign(document.createElement('canvas'), { width: w, height: h })
+        live.add(canvas)
         const ctx = canvas.getContext('2d')
         let t = 0
         const timer = setInterval(() => {
           t++
+          const { width: cw, height: ch } = canvas
           ctx.fillStyle = `hsl(${cam.hue} 60% 35%)`
-          ctx.fillRect(0, 0, w, h)
+          ctx.fillRect(0, 0, cw, ch)
           ctx.fillStyle = '#fff'
-          ctx.fillRect((t * 7) % w | 0, h / 3, h / 4, h / 4)
+          ctx.fillRect((t * 7) % cw | 0, ch / 3, ch / 4, ch / 4)
         }, 40)
         const stream = canvas.captureStream(25)
         const track = stream.getVideoTracks()[0]
@@ -70,13 +84,14 @@ function fakeCameras() {
           ...settings(),
           deviceId: cam.deviceId,
           facingMode: cam.facing,
-          width: w,
-          height: h,
+          width: canvas.width,
+          height: canvas.height,
           frameRate: 25
         })
         const stop = track.stop.bind(track)
         track.stop = () => {
           clearInterval(timer)
+          live.delete(canvas)
           stop()
         }
         return stream
@@ -273,6 +288,36 @@ test('playground camera: six dock controls fit a 360px phone without overlapping
       expect(next, c.name).toBeTruthy()
       expect(c.right, c.name).toBeLessThanOrEqual(next.x)
     }
+  } finally {
+    await ctx.close()
+  }
+})
+
+test('playground camera: a landscape frame fills its tile, a portrait one shows whole', async ({
+  browser
+}) => {
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 } })
+  await ctx.addInitScript(fakeCameras)
+  const room = 'pg-camfit-' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6)
+  try {
+    const page = await ctx.newPage()
+    await join(page, room, 'Alice')
+    await page.getByTestId('camera').click()
+    const video = page.getByTestId('tile-self').locator('video')
+    const fit = () => video.evaluate((v) => getComputedStyle(v).objectFit)
+
+    // A laptop camera: the frame fills the 16:9 tile.
+    await expect(video).toHaveAttribute('data-frame', 'landscape')
+    await expect.poll(() => video.evaluate((v) => v.videoWidth)).toBeGreaterThan(0)
+    expect(await fit()).toBe('cover')
+
+    // Held upright, the frame is shown whole instead of a strip of it, and back again.
+    await page.evaluate(() => window.__rotateCameras(true))
+    await expect(video).toHaveAttribute('data-frame', 'portrait')
+    expect(await fit()).toBe('contain')
+    await page.evaluate(() => window.__rotateCameras(false))
+    await expect(video).toHaveAttribute('data-frame', 'landscape')
+    expect(await fit()).toBe('cover')
   } finally {
     await ctx.close()
   }

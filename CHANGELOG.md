@@ -17,6 +17,7 @@ All notable security and API changes to `@dimchansky/meshpost` are documented he
 
 ### Fixed
 
+- **`observeVideoView()` missed an `object-fit` switched by a class:** it re-read `object-fit` only on a resize, so a tile that changed from `cover` to `contain` without resizing kept asking the peer for the larger, cropped size. It now also re-reads it when the element's `class` or `style` changes.
 - **`wsSignaling` recovers from a handshake that never settles**: on `handshakeTimeoutMs` it now goes offline and schedules a reconnect itself instead of waiting for the stuck socket to fire `close`/`error` (which some runtimes never do).
 - **Open-room peers with many published tracks never connected:** the 0-RTT initial offer carried every published track (up to ~80 KB of SDP), which receivers and public relays drop, so the link timed out and retried the same offer forever. 0-RTT media now stays within an estimated `16 KiB` SDP budget (a per-m-section estimate; the rest follows in-band), an offer over 64 KiB is never sent, and a 0-RTT attempt that fails to connect is retried without 0-RTT media.
 - **`room.peers` matches the join/leave events:** a peer appeared in `room.peers` before its `onPeerJoin`, and a `'room-full'` listener that called `leave()` could fire `onPeerLeave` without `onPeerJoin`. `onPeerLeave` / `onPeerStreamEnd` now fire only for peers whose `onPeerJoin` fired, and `room.peerUserId()`, `room.send({ to })` and targeted media now follow the same membership.
